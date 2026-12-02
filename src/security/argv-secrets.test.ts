@@ -5,7 +5,7 @@
  * look like a secret in a command but are actually sent on stdin are listed
  * below with the reason.
  */
-import { readdirSync, readFileSync, statSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { describe, expect, it } from "vitest"
 
@@ -37,10 +37,10 @@ const SHELL_ARGV_SECRET = [
 
 function walk(dir: string, keep: (file: string) => boolean): string[] {
   const out: string[] = []
-  for (const name of readdirSync(dir)) {
-    if (name === "node_modules" || name.startsWith(".")) continue
-    const full = path.join(dir, name)
-    if (statSync(full).isDirectory()) out.push(...walk(full, keep))
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === "node_modules" || entry.name.startsWith(".")) continue
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) out.push(...walk(full, keep))
     else if (keep(full)) out.push(full)
   }
   return out
@@ -50,9 +50,14 @@ const rel = (file: string) => path.relative(ROOT, file).split(path.sep).join("/"
 const isSource = (file: string) => /\.tsx?$/.test(file) && !/\.test\.tsx?$/.test(file)
 const isShell = (file: string) => /\.sh$/.test(file) || path.basename(file) === "lux-host"
 
+/** Cheap reject before the interpolating pattern, which is slow on every template line. */
+const SECRET_HINT = /api[_-]?key|password|passwd|\bpass\b|secret|token|\bauth\b|ticket/i
+
 /** Whole-line check, so nested templates like `-H ${q(`Authorization: ${auth}`)}` still match. */
 function isShellSecretLine(line: string): boolean {
-  return !/^\s*(\/\/|\*)/.test(line) && line.includes("`") && SECRET_INTERP.test(line) && SHELL_WORDS.test(line)
+  if (!line.includes("`") || !line.includes("${") || !SECRET_HINT.test(line)) return false
+  if (/^\s*(\/\/|\*)/.test(line)) return false
+  return SECRET_INTERP.test(line) && SHELL_WORDS.test(line)
 }
 
 function tsFindings(): string[] {
@@ -86,7 +91,7 @@ function shellFindings(): string[] {
 describe("secrets stay out of process arguments", () => {
   it("builds no shell command that interpolates a secret", () => {
     expect(tsFindings(), "send the secret on stdin, or list it in SENT_ON_STDIN with the reason").toEqual([])
-  })
+  }, 30_000)
 
   it("passes no secret as a shell argument in the bundled scripts", () => {
     expect(shellFindings(), "use stdin, `curl -H @-`, `sshpass -e`, or an env var").toEqual([])

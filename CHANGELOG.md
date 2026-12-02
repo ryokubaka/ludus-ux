@@ -19,7 +19,16 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 
 ## Unreleased
 
+## [1.7.2] - 2026-12-02
+
+**LUX**
+
+- [Security] **minimatch** 11.0.10 — [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4), [GHSA-hqmv-qgp3-jx75](https://github.com/advisories/GHSA-hqmv-qgp3-jx75), and [GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw). Every copy resolves to this pin.
+- [Security] **cross-spawn** 7.1.2 — [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m). The override no longer resolves to 7.0.6.
+- [Security] **tar** 8.0.5 — [GHSA-3wwj-8j6r-q339](https://github.com/advisories/GHSA-3wwj-8j6r-q339). Closes the December 2026 node-tar advisories. Blueprint archives are packed with tar 8, which returns a promise and has no `sync` option.
 - [Fix] **LUXAI guest command** — A command is checked against the host before the proposal is shown. On Windows, `ps aux` becomes `Get-Process | Format-Table Name, Id -AutoSize` instead of failing in PowerShell. A command that will not run on that host is refused.
+- [Fix] **Range assign** — Assigning an unowned range reads the JSON result when Ludus writes another line after it. That extra line no longer fails the assignment.
+- [Fix] **Secret argv check** — The source scan skips template lines that cannot hold a secret, so the security job finishes instead of stopping at five seconds.
 - [Improve] **LUXAI messages** — Each message shows when it was sent. A message from today is the clock time. An older message includes the date. Export includes that time.
 
 ## [1.7.1] - 2026-11-20

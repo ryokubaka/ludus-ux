@@ -18,6 +18,30 @@ function atLeast(actual: string, minimum: string): boolean {
   return true
 }
 
+describe("December 2026 dependency advisories", () => {
+  it("pins minimatch at 11.0.10, cross-spawn at 7.1.2, and tar at 8.0.5 or newer", () => {
+    const lock = JSON.parse(readFileSync("package-lock.json", "utf8")) as {
+      packages: Record<string, { version?: string }>
+    }
+    const named = (pkg: string) =>
+      Object.entries(lock.packages).filter(([name]) => name === `node_modules/${pkg}` || name.endsWith(`/node_modules/${pkg}`))
+
+    const minimatch = named("minimatch")
+    expect(minimatch.length).toBeGreaterThan(0)
+    for (const [, pkg] of minimatch) {
+      expect(atLeast(pkg.version ?? "0", "11.0.10")).toBe(true)
+    }
+
+    const crossSpawn = named("cross-spawn")
+    expect(crossSpawn.length).toBeGreaterThan(0)
+    for (const [, pkg] of crossSpawn) {
+      expect(atLeast(pkg.version ?? "0", "7.1.2")).toBe(true)
+    }
+
+    expect(atLeast(lock.packages["node_modules/tar"]?.version ?? "0", "8.0.5")).toBe(true)
+  })
+})
+
 describe("November 2026 dependency advisories", () => {
   it("pins Next.js at 16.4.5 or newer and ws at 8.23.0 or newer", () => {
     const lock = JSON.parse(readFileSync("package-lock.json", "utf8")) as {

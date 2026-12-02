@@ -191,6 +191,14 @@ const FINDINGS: Record<string, Finding> = {
     source: "review",
     tests: { "src/security/route-audit.test.ts": ["changes no state in a GET handler"] },
   },
+  "minimatch 11.0.10, cross-spawn 7.1.2, and tar 8.0.5 close the December 2026 advisories": {
+    source: "advisory",
+    tests: {
+      "src/security/dependency-pins.test.ts": [
+        "pins minimatch at 11.0.10, cross-spawn at 7.1.2, and tar at 8.0.5 or newer",
+      ],
+    },
+  },
   "Next.js 16.4.5 and ws 8.23.0 close the November 2026 advisories": {
     source: "advisory",
     tests: {

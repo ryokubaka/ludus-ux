@@ -27,7 +27,7 @@ export async function buildBlueprintTarGz(files: BlueprintBundleFile[]): Promise
     }
 
     await tar.c(
-      { gzip: true, cwd: stagingDir, portable: true, file: archivePath, sync: true },
+      { gzip: true, cwd: stagingDir, portable: true, file: archivePath },
       relPaths,
     )
     return await fs.readFile(archivePath)

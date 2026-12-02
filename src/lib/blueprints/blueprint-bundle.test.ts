@@ -10,7 +10,7 @@ async function extractTarGz(archive: Buffer): Promise<Map<string, string>> {
   const archivePath = path.join(tmpDir, "bundle.tar.gz")
   try {
     await fs.writeFile(archivePath, archive)
-    await tar.x({ gzip: true, cwd: tmpDir, file: archivePath, sync: true })
+    await tar.x({ cwd: tmpDir, file: archivePath })
     const entries = new Map<string, string>()
 
     async function walk(rel = ""): Promise<void> {

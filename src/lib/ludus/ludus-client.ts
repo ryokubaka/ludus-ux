@@ -8,6 +8,7 @@
 
 import { getSettings, type RuntimeSettings } from "@/lib/settings/settings-store"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
+import { parseLudusJsonBody } from "@/lib/ludus/ludus-json"
 import { logWarn } from "@/lib/logs/log-safe"
 
 /** When `ludusAdminUrl` is blank, derive admin base from main Ludus URL (`:8080`→`:8081`, or default port→8081). */
@@ -129,7 +130,7 @@ export async function ludusRequest<T = unknown>(
 
     const contentType = response.headers.get("content-type") || ""
     if (contentType.includes("application/json")) {
-      const data = await response.json()
+      const data = parseLudusJsonBody(await response.text()) as { error?: string } | null
       if (!response.ok) {
         let errMsg = data?.error || `HTTP ${status}`
         if (status === 401 && useAdminEndpoint) {

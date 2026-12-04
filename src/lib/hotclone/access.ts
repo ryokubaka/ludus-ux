@@ -2,7 +2,6 @@
  * Who is calling, and what they may deploy from (spec §3.4, §4.2, §8.2).
  */
 import "server-only"
-import { createHash } from "node:crypto"
 import { NextResponse, type NextRequest } from "next/server"
 import { TtlCache } from "@/lib/core/server-cache"
 import {
@@ -97,11 +96,17 @@ export async function assertSourceUsableBy(caller: HotcloneCaller, source: Hotcl
 const BLUEPRINT_ACCESS_TTL_MS = 60_000
 const blueprintIdsCache = new TtlCache<ReadonlySet<string>>(BLUEPRINT_ACCESS_TTL_MS, 64)
 
-function apiKeyPartition(apiKey: string): string {
-  return createHash("sha256").update(apiKey).digest("hex").slice(0, 24)
+/**
+ * Cache partition for blueprint access. `caller.apiKey` always belongs to
+ * `ownerUsername` (the impersonated user while impersonating), so the owner
+ * names the partition and the key itself is never hashed or stored.
+ */
+function blueprintAccessPartition(caller: HotcloneCaller): string | null {
+  const owner = caller.ownerUsername?.trim().toLowerCase()
+  return owner ? `owner:${owner}` : null
 }
 
-/** Set of blueprint IDs the caller can access, cached for 60 s per API key hash unless `fresh` is set. */
+/** Set of blueprint IDs the caller can access, cached for 60 s per owner unless `fresh` is set. */
 export async function listCallerBlueprintIds(
   caller: HotcloneCaller,
   opts?: { fresh?: boolean },
@@ -113,8 +118,8 @@ export async function listCallerBlueprintIds(
     if (res.error || res.status !== 200) return new Set()
     return new Set(normalizeBlueprintList(res.data).map((bp) => bp.id))
   }
-  const partition = apiKeyPartition(key)
-  if (process.env.VITEST) return load()
+  const partition = blueprintAccessPartition(caller)
+  if (process.env.VITEST || !partition) return load()
   if (opts?.fresh) {
     const freshIds = await load()
     blueprintIdsCache.set(partition, freshIds)

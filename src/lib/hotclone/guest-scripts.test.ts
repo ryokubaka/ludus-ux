@@ -304,7 +304,8 @@ describe("Slice B modules stay pure", () => {
         const imports = [...text.matchAll(/(?:\bfrom\s+|^import\s+)"([^"]+)"/gm)].map((m) => m[1])
         for (const spec of imports) {
           expect(spec).not.toBe("server-only")
-          expect(spec).not.toMatch(/core\/db|\/ssh|goad-ssh|host-ops|settings|ludus-client|\/store$/)
+          expect(spec).not.toMatch(/core\/db|\/ssh|goad-ssh|host-ops|settings|ludus-client/)
+          expect(spec.endsWith("/store")).toBe(false)
         }
       }
     }

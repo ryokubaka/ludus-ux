@@ -573,6 +573,8 @@ export function useGoadStream(options?: UseGoadStreamOptions) {
     workspaceConfigYaml?: string,
     /** Passed to Ludus wrapper as `--only-roles` on each `ludus range deploy`. */
     ludusOnlyRoles?: string[],
+    /** Ask the server to run this install as the dedicated hotclone user. */
+    hotcloneOperator?: boolean,
   ) => {
     abortRef.current?.abort()
     const controller = new AbortController()
@@ -592,6 +594,7 @@ export function useGoadStream(options?: UseGoadStreamOptions) {
           ...(ludusDeployTags && ludusDeployTags.length > 0 ? { ludusDeployTags } : {}),
           ...(workspaceConfigYaml?.trim() ? { workspaceConfigYaml } : {}),
           ...(ludusOnlyRoles && ludusOnlyRoles.length > 0 ? { ludusOnlyRoles } : {}),
+          ...(hotcloneOperator ? { hotcloneOperator: true } : {}),
         }),
         signal: controller.signal,
       },

@@ -18,6 +18,8 @@ import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { clientIpFromRequest } from "@/lib/session/security-audit-log"
 import { logAppEvent } from "@/lib/logs/app-log"
 import { clearSelectedRangeCookie } from "@/lib/range/selected-range-cookie"
+import { ensureHotcloneOperator } from "@/lib/hotclone/hotclone-operator"
+import { isHotcloneError } from "@/lib/hotclone/errors"
 
 export async function GET(request: NextRequest) {
   await markRouteDynamic()
@@ -48,11 +50,47 @@ export async function POST(request: NextRequest) {
     ludusUserId?: string
     sshLogin?: string
     username?: string
+    /** Switch the admin session to the dedicated hotclone Ludus user. The key stays on the server. */
+    asHotclone?: boolean
   }
   try {
     body = await request.json()
   } catch {
     body = {}
+  }
+
+  if (body.asHotclone === true) {
+    let operator
+    try {
+      operator = await ensureHotcloneOperator(session.apiKey)
+    } catch (err) {
+      const message = isHotcloneError(err) ? err.message : "Could not use the hotclone user"
+      return NextResponse.json({ error: message }, { status: 400 })
+    }
+    const response = NextResponse.json({ ok: true, username: operator.userId })
+    clearSelectedRangeCookie(response)
+    let updated: Awaited<ReturnType<typeof updateSessionImpersonation>>
+    try {
+      updated = await updateSessionImpersonation(response, session, {
+        impersonationApiKey: operator.apiKey,
+        impersonationUserId: operator.userId,
+        impersonationLudusUserId: operator.userId,
+        impersonationSshLogin: operator.linuxUser,
+      })
+    } catch (err) {
+      return NextResponse.json(
+        { error: err instanceof Error ? err.message : "Failed to start impersonation" },
+        { status: 500 },
+      )
+    }
+    logAppEvent("impersonate_start", `Managing as ${operator.userId}`, {
+      username: session.username,
+      ip: clientIpFromRequest(request),
+      outcome: "success",
+    })
+    // Keep the impersonation fields: a stale-cookie refresh must not overwrite
+    // the session that was just written.
+    return finishAdminResponse(response, admin, updated)
   }
 
   if (!body.apiKey) {
@@ -100,8 +138,9 @@ export async function POST(request: NextRequest) {
 
   const response = NextResponse.json({ ok: true })
   clearSelectedRangeCookie(response)
+  let updated: Awaited<ReturnType<typeof updateSessionImpersonation>>
   try {
-    await updateSessionImpersonation(response, session, {
+    updated = await updateSessionImpersonation(response, session, {
       impersonationApiKey: body.apiKey,
       impersonationUserId: ludusPrincipal,
       impersonationLudusUserId: ludusUserId || fields.userID,
@@ -123,7 +162,7 @@ export async function POST(request: NextRequest) {
     ip: clientIpFromRequest(request),
     outcome: "success",
   })
-  return finishAdminResponse(response, admin)
+  return finishAdminResponse(response, admin, updated)
 }
 
 export async function DELETE(request: NextRequest) {

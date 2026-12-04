@@ -109,7 +109,7 @@ export async function establishSession(
 
 export async function updateSessionImpersonation(
   response: NextResponse,
-  session: SessionData,
+  session: SessionData & { apiKey?: string; sshPassword?: string },
   args: {
     impersonationApiKey: string
     impersonationUserId: string
@@ -117,9 +117,24 @@ export async function updateSessionImpersonation(
     impersonationSshLogin: string
   },
 ): Promise<SessionData> {
-  const ok = updateSessionCredentials(session.sessionId, {
+  let ok = updateSessionCredentials(session.sessionId, {
     impersonationApiKey: args.impersonationApiKey,
   })
+  if (!ok && session.apiKey?.trim()) {
+    // Heal missing vault rows (e.g. migrated legacy cookie or fresh DB) when we
+    // already hold the resolved session credentials in memory.
+    createSessionCredentials(
+      session.sessionId,
+      session.username,
+      {
+        apiKey: session.apiKey.trim(),
+        sshPassword: session.sshPassword,
+        impersonationApiKey: args.impersonationApiKey,
+      },
+      sessionRemainingTtlMs(session.loginAt),
+    )
+    ok = true
+  }
   if (!ok) {
     throw new Error("[session] failed to store impersonation API key in credential vault")
   }

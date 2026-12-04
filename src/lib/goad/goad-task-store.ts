@@ -89,6 +89,18 @@ function shouldHydrateTaskStoreOnImport(): boolean {
   return true
 }
 
+/**
+ * Recover the GOAD instance ID from a task log. GOAD prints the workspace it
+ * created, but the per-instance log directory is `_global` when the task was
+ * started before the instance existed.
+ */
+function instanceIdFromLog(text: string): string | null {
+  const created = /Instance\s+([A-Za-z0-9][A-Za-z0-9_-]{0,63})\s+created/i.exec(text)
+  if (created?.[1]) return created[1]
+  const workspace = /Instance vagrantfile created\s*:\s*\/workspace\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\//i.exec(text)
+  return workspace?.[1] ?? null
+}
+
 function hydrateFromDb(): void {
   try {
     fs.mkdirSync(TASKS_LOG_DIR, { recursive: true })
@@ -196,6 +208,7 @@ function hydrateFromDb(): void {
         let lineCount = 0
         let startedAt = Date.now()
         let endedAt = startedAt
+        let recoveredInstanceId = instanceId ?? null
         try {
           const stat = fs.fstatSync(fd)
           const match = taskId.match(/^goad-(\d+)-/)
@@ -204,6 +217,9 @@ function hydrateFromDb(): void {
           try {
             const content = fs.readFileSync(fd, "utf8")
             lineCount = content.split("\n").filter((l) => l.length > 0).length
+            if (!recoveredInstanceId) {
+              recoveredInstanceId = instanceIdFromLog(content)
+            }
           } catch (err) {
             console.warn(`[task-store] orphan scan: failed to read log file ${logPath}:`, (err as Error).message)
           }
@@ -217,7 +233,7 @@ function hydrateFromDb(): void {
             `INSERT OR IGNORE INTO goad_tasks
                (id, command, instance_id, username, status, started_at, ended_at, exit_code, line_count)
              VALUES (?, ?, ?, NULL, 'error', ?, ?, -1, ?)`
-          ).run(taskId, "recovered — container restarted mid-task", instanceId ?? null, startedAt, endedAt, lineCount)
+          ).run(taskId, "recovered — container restarted mid-task", recoveredInstanceId, startedAt, endedAt, lineCount)
         } catch (err) {
           console.warn(`[task-store] orphan scan: failed to persist recovered task ${taskId}:`, (err as Error).message)
         }
@@ -225,7 +241,7 @@ function hydrateFromDb(): void {
         const task: GoadTask = {
           id: taskId,
           command: "recovered — container restarted mid-task",
-          instanceId: instanceId ?? undefined,
+          instanceId: recoveredInstanceId ?? undefined,
           status: "error",
           startedAt,
           endedAt,
@@ -240,7 +256,7 @@ function hydrateFromDb(): void {
           linesLoaded: false,
         })
         taskOrder.push(taskId)
-        console.info(`[task-store] recovered orphaned task ${taskId} (${lineCount} lines, instance: ${instanceId ?? "none"})`)
+        console.info(`[task-store] recovered orphaned task ${taskId} (${lineCount} lines, instance: ${recoveredInstanceId ?? "none"})`)
       }
     } catch (scanErr) {
       console.warn("[task-store] orphan scan failed:", scanErr)

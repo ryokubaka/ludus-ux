@@ -1,0 +1,194 @@
+import { beforeEach, describe, expect, it, vi } from "vitest"
+
+const mocks = vi.hoisted(() => ({
+  ludusRequest: vi.fn(),
+  ludusFetch: vi.fn(),
+  setOwnership: vi.fn(),
+  removeOwnership: vi.fn(),
+  insertLuxDeployTagRun: vi.fn(() => "run1"),
+  updateLuxDeployTagRunLudusLogId: vi.fn(),
+  correlate: vi.fn(async () => null),
+}))
+
+vi.mock("@/lib/ludus/ludus-client", () => ({
+  ludusRequest: mocks.ludusRequest,
+  ludusRangeCreateApiKey: (session: string | undefined, root: string | undefined) => (session || "").trim() || (root || "").trim(),
+}))
+vi.mock("@/lib/ludus/ludus-fetch", () => ({ ludusFetch: mocks.ludusFetch }))
+vi.mock("@/lib/range/range-ownership-store", () => ({ setOwnership: mocks.setOwnership, removeOwnership: mocks.removeOwnership }))
+vi.mock("@/lib/logs/range-log-markers-store", () => ({
+  insertLuxDeployTagRun: mocks.insertLuxDeployTagRun,
+  updateLuxDeployTagRunLudusLogId: mocks.updateLuxDeployTagRunLudusLogId,
+}))
+vi.mock("@/lib/range/range-ludus-log-correlate", () => ({ correlateLudusLogIdAfterRangeAction: mocks.correlate }))
+vi.mock("@/lib/settings/settings-store", () => ({ getSettings: () => ({ ludusUrl: "https://ludus:8080", rootApiKey: "" }) }))
+vi.mock("@/lib/admin/admin-data", () => ({ bustAdminCache: vi.fn() }))
+vi.mock("@/lib/ludus/ludus-cache-revalidate", () => ({ revalidateLudusResource: vi.fn() }))
+
+import {
+  createRangeForOwner,
+  deleteRangeAndWait,
+  deployRange,
+  getRange,
+  getRangeConfigYaml,
+  isLudusNotFound,
+  ludusRangeTiming,
+  powerRange,
+  putRangeConfigYaml,
+  waitRangeSettled,
+} from "@/lib/hotclone/ludus-range"
+import { HotcloneError } from "@/lib/hotclone/errors"
+
+type Res = { data?: unknown; error?: string; status: number }
+/** Routes `ludusRequest(path, opts)` to a handler keyed by "METHOD path-prefix". */
+function route(table: Array<[string, (path: string, opts: { method?: string; body?: unknown }) => Res]>) {
+  mocks.ludusRequest.mockImplementation(async (path: string, opts: { method?: string; body?: unknown } = {}) => {
+    const method = opts.method ?? "GET"
+    for (const [key, fn] of table) {
+      const [m, prefix] = key.split(" ")
+      if (m === method && path.startsWith(prefix!)) return fn(path, opts)
+    }
+    throw new Error(`unrouted ${method} ${path}`)
+  })
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  ludusRangeTiming.pollMs = 1
+  ludusRangeTiming.settleGraceMs = 60_000
+  ludusRangeTiming.deleteMaxMs = 2_000
+  ludusRangeTiming.settleMaxMs = 2_000
+})
+
+describe("createRangeForOwner", () => {
+  it("resolves the owner from GET /user, creates, assigns, and records ownership", async () => {
+    route([
+      ["GET /user", () => ({ status: 200, data: [{ userID: "AL1", name: "alice" }] })],
+      ["POST /ranges/create", () => ({ status: 200, data: { rangeNumber: 7 } })],
+      ["POST /ranges/assign/AL1/LAB7", () => ({ status: 200, data: {} })],
+    ])
+    const out = await createRangeForOwner({ apiKey: "k", rangeId: "LAB7", name: "Lab", ownerHint: "alice", assignedBy: "admin" })
+    expect(out).toEqual({ userId: "AL1", rangeNumber: 7 })
+    const create = mocks.ludusRequest.mock.calls.find((c) => c[0] === "/ranges/create")!
+    expect(create[1]).toMatchObject({ useAdminEndpoint: true, body: { rangeID: "LAB7", name: "Lab", userID: ["AL1"] } })
+    expect(mocks.setOwnership).toHaveBeenCalledWith("LAB7", "AL1", "admin")
+  })
+
+  it("maps a conflict to target_exists", async () => {
+    route([
+      ["GET /user", () => ({ status: 200, data: [{ userID: "AL1", name: "alice" }] })],
+      ["POST /ranges/create", () => ({ status: 409, error: "range already exists" })],
+    ])
+    await expect(
+      createRangeForOwner({ apiKey: "k", rangeId: "LAB7", name: "Lab", ownerHint: "alice", assignedBy: "admin" }),
+    ).rejects.toMatchObject({ code: "target_exists" })
+  })
+})
+
+describe("reads", () => {
+  it("getRange flags a 404 as not found", async () => {
+    route([["GET /range?", () => ({ status: 404, error: "not found" })]])
+    const err = await getRange("k", "LAB7").catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(HotcloneError)
+    expect(isLudusNotFound(err)).toBe(true)
+  })
+
+  it("getRangeConfigYaml unwraps { result }", async () => {
+    route([["GET /range/config", () => ({ status: 200, data: { result: "ludus: []\n" } })]])
+    expect(await getRangeConfigYaml("k", "LAB7")).toBe("ludus: []\n")
+  })
+})
+
+describe("putRangeConfigYaml", () => {
+  it("uploads multipart with force", async () => {
+    mocks.ludusFetch.mockResolvedValue(new Response("{}", { status: 200 }))
+    await putRangeConfigYaml("k", "LAB 7", "ludus: []\n")
+    const [url, init] = mocks.ludusFetch.mock.calls[0]!
+    expect(url).toBe("https://ludus:8080/api/v2/range/config?rangeID=LAB%207")
+    expect(init.method).toBe("PUT")
+    expect(init.headers).toEqual({ "X-API-KEY": "k" })
+    const form = init.body as FormData
+    expect(form.get("force")).toBe("true")
+    expect(await (form.get("file") as Blob).text()).toBe("ludus: []\n")
+  })
+
+  it("throws ludus_error on failure", async () => {
+    mocks.ludusFetch.mockResolvedValue(new Response(JSON.stringify({ error: "bad yaml" }), { status: 400 }))
+    await expect(putRangeConfigYaml("k", "LAB7", "x")).rejects.toMatchObject({ code: "ludus_error" })
+  })
+})
+
+describe("deployRange", () => {
+  it("records a tag deploy for Range Logs", async () => {
+    route([["POST /range/deploy", () => ({ status: 200, data: {} })]])
+    const { requestedAt } = await deployRange("k", "LAB7", "network,assign-ip,dns-rewrites", "alice")
+    expect(mocks.ludusRequest.mock.calls[0]![1]).toMatchObject({ body: { tags: "network,assign-ip,dns-rewrites" } })
+    expect(mocks.insertLuxDeployTagRun).toHaveBeenCalledWith({
+      rangeId: "LAB7",
+      username: "alice",
+      tagsCsv: "network,assign-ip,dns-rewrites",
+      requestedAt,
+    })
+  })
+
+  it("sends no body and no marker for a full deploy", async () => {
+    route([["POST /range/deploy", () => ({ status: 200, data: {} })]])
+    await deployRange("k", "LAB7", null, "alice")
+    expect(mocks.ludusRequest.mock.calls[0]![1].body).toBeUndefined()
+    expect(mocks.insertLuxDeployTagRun).not.toHaveBeenCalled()
+  })
+})
+
+describe("waitRangeSettled", () => {
+  it("ignores the previous terminal state until the deploy is seen in flight", async () => {
+    const states = ["SUCCESS", "DEPLOYING", "DEPLOYING", "ERROR"]
+    route([["GET /range?", () => ({ status: 200, data: { rangeState: states.shift() ?? "ERROR" } })]])
+    expect(await waitRangeSettled("k", "LAB7", { requestedAt: Date.now() })).toBe("ERROR")
+    expect(states).toHaveLength(0)
+  })
+
+  it("accepts a terminal state whose lastDeployment is after the request", async () => {
+    const requestedAt = Date.now()
+    route([["GET /range?", () => ({ status: 200, data: { rangeState: "SUCCESS", lastDeployment: new Date(requestedAt + 1000).toISOString() } })]])
+    expect(await waitRangeSettled("k", "LAB7", { requestedAt })).toBe("SUCCESS")
+  })
+
+  it("returns ABORTED when cancelled", async () => {
+    route([["GET /range?", () => ({ status: 200, data: { rangeState: "DEPLOYING" } })]])
+    expect(await waitRangeSettled("k", "LAB7", { requestedAt: Date.now(), cancelled: () => true })).toBe("ABORTED")
+  })
+})
+
+describe("powerRange and deleteRangeAndWait", () => {
+  it("powers the range's VMs by name", async () => {
+    route([
+      ["GET /range?", () => ({ status: 200, data: { rangeNumber: 7, VMs: [{ name: "LAB7-dc" }, { name: "LAB7-ws" }] } })],
+      ["PUT /range/poweroff", () => ({ status: 200, data: {} })],
+    ])
+    await powerRange("k", "LAB7", false)
+    const put = mocks.ludusRequest.mock.calls.find((c) => String(c[0]).startsWith("/range/poweroff"))!
+    expect(put[1].body).toEqual({ machines: ["LAB7-dc", "LAB7-ws"] })
+  })
+
+  it("treats a 404 as already deleted", async () => {
+    route([["GET /range?", () => ({ status: 404, error: "gone" })]])
+    await deleteRangeAndWait("k", "LAB7")
+    expect(mocks.ludusRequest.mock.calls.some((c) => c[1]?.method === "DELETE")).toBe(false)
+    expect(mocks.removeOwnership).toHaveBeenCalledWith("LAB7")
+  })
+
+  it("deletes with force and waits until the range is gone", async () => {
+    let deleted = false
+    route([
+      ["GET /range?", () => (deleted ? { status: 404, error: "gone" } : { status: 200, data: { rangeState: "SUCCESS" } })],
+      ["DELETE /range?", (path) => {
+        expect(path).toBe("/range?rangeID=LAB7&force=true")
+        deleted = true
+        return { status: 200, data: {} }
+      }],
+    ])
+    await deleteRangeAndWait("k", "LAB7")
+    expect(deleted).toBe(true)
+    expect(mocks.removeOwnership).toHaveBeenCalledWith("LAB7")
+  })
+})

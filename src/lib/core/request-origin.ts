@@ -37,3 +37,25 @@ export function requestOriginAllowed(request: Pick<NextRequest, "method" | "head
   const originPort = originUrl.port || defaultPort
   return originPort === hostPort
 }
+
+/**
+ * Absolute URL for a redirect. `request.url` follows the address Next listens
+ * on (`0.0.0.0:3000` in Docker). The browser should stay on the host it opened.
+ */
+export function publicRedirectUrl(
+  request: { url: string; headers: { get(name: string): string | null } },
+  path: string,
+): URL {
+  const forwardedHost = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim() || ""
+  const hostHeader = forwardedHost || request.headers.get("host")?.trim() || ""
+  const hostName = hostHeader.split(":")[0]?.toLowerCase() ?? ""
+  const usable = hostName !== "" && hostName !== "0.0.0.0"
+  const forwardedProto = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase()
+  if (usable) {
+    const proto = forwardedProto === "http" || forwardedProto === "https"
+      ? forwardedProto
+      : new URL(request.url).protocol.replace(":", "")
+    return new URL(path, `${proto}://${hostHeader}`)
+  }
+  return new URL(path, request.url)
+}

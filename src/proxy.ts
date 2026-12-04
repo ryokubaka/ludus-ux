@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server"
 import { getSessionFromRequest } from "@/lib/session/session-edge"
-import { requestOriginAllowed } from "@/lib/core/request-origin"
+import { publicRedirectUrl, requestOriginAllowed } from "@/lib/core/request-origin"
 
 // Paths that are always public
 const PUBLIC_PREFIXES = [
@@ -106,7 +106,7 @@ export async function proxy(request: NextRequest) {
       applySecurityHeaders(unauth)
       return unauth
     }
-    const loginUrl = new URL("/login", request.url)
+    const loginUrl = publicRedirectUrl(request, "/login")
     loginUrl.searchParams.set("next", pathname)
     const redirect = NextResponse.redirect(loginUrl)
     applySecurityHeaders(redirect)
@@ -122,6 +122,6 @@ export const config = {
   // SSE routes check the session themselves. Running them through this proxy
   // buffers the body, so the browser sees a closed stream and reconnects.
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|api/logs/stream|api/admin/app-logs/stream|api/goad/tasks/events|api/goad/execute|api/goad/tasks/.+/stream).*)",
+    "/((?!_next/static|_next/image|favicon.ico|api/logs/stream|api/admin/app-logs/stream|api/goad/tasks/events|api/goad/execute|api/goad/tasks/.+/stream|api/hotclone/jobs/.+/stream).*)",
   ],
 }

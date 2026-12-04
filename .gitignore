@@ -71,3 +71,5 @@ docs/plans/
 # Local sync scripts
 sync-to-git.sh
 sync-to-git.ps1
+
+TEAM.md

@@ -78,6 +78,56 @@ async function readKeyFromHome(
 }
 
 /**
+ * Write LUDUS_API_KEY to a Ludus user's ~/.bashrc via host SSH. Uses the same
+ * host-account resolution as the read path. Returns `ok: false` when the host
+ * is not configured; callers may treat a failed write as non-fatal.
+ */
+export async function writeUserApiKeyToBashrc(
+  username: string,
+  apiKey: string,
+): Promise<{ ok: boolean; message?: string }> {
+  const linuxUser = username.trim().toLowerCase()
+  if (!isValidLudusSshUsername(linuxUser)) {
+    return { ok: false, message: "Valid username required" }
+  }
+  const key = apiKey.trim()
+  if (!key) return { ok: false, message: "API key required" }
+
+  const settings = getSettings()
+  if (!settings.sshHost?.trim()) {
+    return { ok: false, message: "LUDUS_SSH_HOST is not configured" }
+  }
+  if (!isRootProxmoxSshConfigured(settings)) {
+    return {
+      ok: false,
+      message: "Host SSH is not configured (set PROXMOX_SSH_PASSWORD, or mount a private key for PROXMOX_SSH_USER)",
+    }
+  }
+
+  const host = settings.sshHost.trim()
+  const port = settings.sshPort || 22
+  const sshUser = settings.proxmoxSshUser || "root"
+  const sshPw = settings.proxmoxSshPassword || ""
+
+  try {
+    await sshExec(
+      host,
+      port,
+      sshUser,
+      sshPw,
+      ["bashrc-apikey-set", linuxUser],
+      { stdin: `${key}\n` },
+    )
+    return { ok: true }
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : "SSH error writing ~/.bashrc",
+    }
+  }
+}
+
+/**
  * Read LUDUS_API_KEY from a Ludus user's shell init files via host SSH.
  * Mirrors roll-key SSH path: settings host + proxmox-ssh + getent home dir.
  */

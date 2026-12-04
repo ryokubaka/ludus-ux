@@ -20,7 +20,7 @@ All configuration is in `.env`. See [`.env.example`](../.env.example) for the fu
 | `SSH_KEY_PATH` | **Host** directory for the `PROXMOX_SSH_USER` private key copied from the Ludus server. Mounted **read-only** at **`/app/ssh`**. A key `LUX_UID` cannot read is copied at start to an in-memory `/run/lux-ssh`, see [Persistent data](persistent-data.md). Who that account is: [SSH and authentication](ssh-and-auth.md). | `./ssh` |
 | `LUX_UID` | Image user id. Passed into the Dockerfile as a build arg. Use a uid that `getent passwd` does not list on this host. A change applies on the next `docker compose up -d --build`. | `64532` |
 | `LUX_GID` | Image group id. Passed into the Dockerfile as a build arg, same rebuild rule as `LUX_UID`. | `64532` |
-| `DATA_DIR` | **Host** directory for SQLite, uploads, GOAD task logs (`/app/data` in the container) | `./data` |
+| `DATA_DIR` | **Host** directory for SQLite, uploads, GOAD task logs (`/app/data` in the container). A 9p or network mount (WSL `/mnt/e`) cannot lock SQLite’s WAL file, so LUX uses a rollback journal there. `LUX_SQLITE_JOURNAL=wal` or `delete` overrides that. | `./data` |
 | `LUX_REPO_PATH` | Optional override for the host git clone used by Settings → About. LUX auto-detects the Compose project directory and the host path of the `./data` → `/app/data` bind mount when the Docker socket is mounted. | unset |
 | `GITHUB_TOKEN` / `LUX_GITHUB_TOKEN` | Optional GitHub PAT. Used only when this clone's remote is GitHub, to attach release notes. The version list itself comes from `git ls-remote` on that remote. | unset |
 | `DOCKER_SOCKET_PATH` | Path to the host Docker socket inside the app container. Used by Settings → About to switch releases and to find this container's image. | `/var/run/docker.sock` |

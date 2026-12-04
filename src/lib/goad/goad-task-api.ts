@@ -45,6 +45,14 @@ export function toGoadTaskDetail(task: GoadTask): GoadTaskDetail {
   }
 }
 
+/** A task row belongs to this workspace when it is linked, or the command names the id. */
+export function goadTaskMatchesInstance(task: Pick<GoadTask, "instanceId" | "command">, instanceId: string): boolean {
+  const id = instanceId.trim()
+  if (!id) return false
+  if (task.instanceId === id) return true
+  return typeof task.command === "string" && task.command.includes(id)
+}
+
 /** An admin, or the operator who started the task. A task with no owner is open to its session's users. */
 export async function canAccessGoadTask(
   session: ResolvedSession,

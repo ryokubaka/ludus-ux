@@ -643,8 +643,9 @@ export async function workspaceSshExecPlan(
   innerCommand: string,
   userCreds: SSHCreds | undefined,
   workspaceDir?: string,
+  ownerOverride?: string,
 ): Promise<WorkspaceSshPlan> {
-  const owner = await workspaceOwnerLinuxUser(session, request)
+  const owner = ownerOverride?.trim() || (await workspaceOwnerLinuxUser(session, request))
   if (!owner) {
     return {
       ok: false,
@@ -682,8 +683,9 @@ export async function sshExecAsWorkspaceUser(
   command: string,
   userCreds: SSHCreds | undefined,
   workspaceDir?: string,
+  ownerOverride?: string,
 ): Promise<{ stdout: string; stderr: string; code: number }> {
-  const plan = await workspaceSshExecPlan(request, session, command, userCreds, workspaceDir)
+  const plan = await workspaceSshExecPlan(request, session, command, userCreds, workspaceDir, ownerOverride)
   if (!plan.ok) {
     throw new Error(plan.error)
   }

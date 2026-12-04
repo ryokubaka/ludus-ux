@@ -1,0 +1,278 @@
+/**
+ * Server-side Ludus range calls for Hot Clone jobs. They use `ludusRequest`, never `/api/proxy`
+ * (spec §3.4, §8.8), so the mutation guard never blocks a Hot Clone workflow's own call.
+ */
+import "server-only"
+import { bustAdminCache } from "@/lib/admin/admin-data"
+import type { RangeObject } from "@/lib/core/types"
+import { HotcloneError } from "@/lib/hotclone/errors"
+import { insertLuxDeployTagRun, updateLuxDeployTagRunLudusLogId } from "@/lib/logs/range-log-markers-store"
+import { ludusRangeCreateApiKey, ludusRequest } from "@/lib/ludus/ludus-client"
+import { revalidateLudusResource } from "@/lib/ludus/ludus-cache-revalidate"
+import { ludusFetch } from "@/lib/ludus/ludus-fetch"
+import { ludusCallerFromGetUser } from "@/lib/ludus/ludus-user-from-profile"
+import { correlateLudusLogIdAfterRangeAction } from "@/lib/range/range-ludus-log-correlate"
+import { removeOwnership, setOwnership } from "@/lib/range/range-ownership-store"
+import { getSettings } from "@/lib/settings/settings-store"
+
+/** A Ludus call failed. `ludusStatus` is the HTTP status Ludus answered (0 when unreachable). */
+export class LudusRangeError extends HotcloneError {
+  constructor(message: string, readonly ludusStatus: number) {
+    super("ludus_error", message)
+    this.name = "LudusRangeError"
+  }
+}
+
+export function isLudusNotFound(err: unknown): boolean {
+  return err instanceof LudusRangeError && err.ludusStatus === 404
+}
+
+/** Poll intervals. Tests shorten them. */
+export const ludusRangeTiming = {
+  pollMs: 10_000,
+  /** A terminal state read this soon after the deploy request may still be the previous run. */
+  settleGraceMs: 60_000,
+  /** `waitRangeSettled` gives up after this long. */
+  settleMaxMs: 6 * 60 * 60 * 1000,
+  deleteMaxMs: 20 * 60 * 1000,
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function rangeQuery(rangeId: string): string {
+  return `rangeID=${encodeURIComponent(rangeId)}`
+}
+
+function fail(what: string, res: { error?: string; status: number }): never {
+  const detail = (res.error || `HTTP ${res.status}`).slice(0, 300)
+  throw new LudusRangeError(`${what}: ${detail}`, res.status)
+}
+
+/**
+ * Creates `rangeId` and assigns it to the Ludus user behind `apiKey` (matched by
+ * `ownerHint`). The user ID comes from `GET /user`, never from client input.
+ */
+export async function createRangeForOwner(args: {
+  apiKey: string
+  adminApiKey?: string
+  rangeId: string
+  name: string
+  description?: string
+  ownerHint: string
+  assignedBy: string
+}): Promise<{ userId: string; rangeNumber: number }> {
+  const who = await ludusRequest<unknown>("/user", { apiKey: args.apiKey })
+  if (who.error || who.status !== 200) fail("Ludus GET /user failed", who)
+  const caller = ludusCallerFromGetUser(who.data, args.ownerHint)
+  if (!caller?.userId) {
+    throw new LudusRangeError(`Ludus has no user record for ${args.ownerHint}.`, who.status)
+  }
+  const userId = caller.userId
+
+  const createKey = ludusRangeCreateApiKey(args.apiKey, getSettings().rootApiKey)
+  const created = await ludusRequest<Record<string, unknown>>("/ranges/create", {
+    method: "POST",
+    apiKey: createKey,
+    useAdminEndpoint: true,
+    body: {
+      rangeID: args.rangeId,
+      name: args.name,
+      ...(args.description ? { description: args.description } : {}),
+      userID: [userId],
+    },
+  })
+  if (created.error) {
+    if (created.status === 409 || /exist/i.test(created.error)) {
+      throw new HotcloneError("target_exists", `Range ${args.rangeId} already exists.`)
+    }
+    fail("Ludus could not create the range", created)
+  }
+
+  const assignKey = args.adminApiKey?.trim() || getSettings().rootApiKey?.trim() || args.apiKey
+  let assigned = await ludusRequest(
+    `/ranges/assign/${encodeURIComponent(userId)}/${encodeURIComponent(args.rangeId)}`,
+    { method: "POST", apiKey: assignKey },
+  )
+  let alreadyOwned = typeof assigned.error === "string" && /already has access/i.test(assigned.error)
+  if (assigned.error && !alreadyOwned && assignKey !== args.apiKey) {
+    assigned = await ludusRequest(
+      `/ranges/assign/${encodeURIComponent(userId)}/${encodeURIComponent(args.rangeId)}`,
+      { method: "POST", apiKey: args.apiKey },
+    )
+    alreadyOwned = typeof assigned.error === "string" && /already has access/i.test(assigned.error)
+  }
+  if (assigned.error && !alreadyOwned) {
+    // `/ranges/create` already grants the `userID` list access. Keep the
+    // ownership row even when Ludus refuses the redundant assign call.
+    console.warn(
+      `[ludus-range] assign ${args.rangeId} to ${userId} failed: ${assigned.error.slice(0, 200)}`,
+    )
+  }
+  setOwnership(args.rangeId, userId, args.assignedBy)
+  revalidateLudusResource("ranges")
+  bustAdminCache()
+
+  let rangeNumber = Number((created.data as { rangeNumber?: unknown } | undefined)?.rangeNumber)
+  if (!Number.isInteger(rangeNumber) || rangeNumber <= 0) {
+    rangeNumber = (await getRange(args.apiKey, args.rangeId)).rangeNumber
+  }
+  return { userId, rangeNumber }
+}
+
+export async function getRange(apiKey: string, rangeId: string): Promise<RangeObject> {
+  const res = await ludusRequest<RangeObject>(`/range?${rangeQuery(rangeId)}`, { apiKey, timeout: 45_000 })
+  if (res.error || res.status >= 400 || !res.data || typeof res.data !== "object") {
+    fail(`Ludus could not read range ${rangeId}`, res)
+  }
+  const range = res.data as RangeObject
+  if (!Array.isArray(range.VMs)) range.VMs = Array.isArray(range.vms) ? range.vms : []
+  return range
+}
+
+/** True when the caller's key can read `rangeId`. A 404 or 403 is false; other failures throw. */
+export async function rangeExists(apiKey: string, rangeId: string): Promise<boolean> {
+  const res = await ludusRequest<RangeObject>(`/range?${rangeQuery(rangeId)}`, { apiKey, timeout: 45_000 })
+  if (res.status === 200 && res.data) return true
+  if (res.status === 404 || res.status === 403 || res.status === 400) return false
+  fail(`Ludus could not read range ${rangeId}`, res)
+}
+
+export async function getRangeConfigYaml(apiKey: string, rangeId: string): Promise<string> {
+  const res = await ludusRequest<unknown>(`/range/config?${rangeQuery(rangeId)}`, { apiKey, timeout: 45_000 })
+  if (res.error || res.status >= 400) fail(`Ludus could not read the config of ${rangeId}`, res)
+  const data = res.data
+  if (typeof data === "string") return data
+  if (data && typeof data === "object" && typeof (data as { result?: unknown }).result === "string") {
+    return (data as { result: string }).result
+  }
+  throw new LudusRangeError(`Ludus returned no config for ${rangeId}.`, res.status)
+}
+
+/** `PUT /range/config` as a multipart upload with `force=true` (the shape the Ludus v2 API takes). */
+export async function putRangeConfigYaml(apiKey: string, rangeId: string, yaml: string): Promise<void> {
+  const base = getSettings().ludusUrl.trim().replace(/\/$/, "")
+  if (!base) throw new LudusRangeError("The Ludus API URL is not set.", 0)
+  const form = new FormData()
+  form.append("file", new Blob([yaml], { type: "application/x-yaml" }), "range-config.yml")
+  form.append("force", "true")
+  let response: Response
+  try {
+    response = await ludusFetch(`${base}/api/v2/range/config?${rangeQuery(rangeId)}`, {
+      method: "PUT",
+      headers: { "X-API-KEY": apiKey },
+      body: form,
+      cache: "no-store",
+    })
+  } catch (err) {
+    throw new LudusRangeError(`Ludus could not save the config of ${rangeId}: ${(err as Error).message}`, 0)
+  }
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as { error?: string } | null
+    fail(`Ludus could not save the config of ${rangeId}`, { error: body?.error, status: response.status })
+  }
+}
+
+/** `tags` null is a full deploy. A tag deploy is recorded for Range Logs like a browser tag deploy. */
+export async function deployRange(apiKey: string, rangeId: string, tags: string | null, username: string): Promise<{ requestedAt: number }> {
+  const requestedAt = Date.now()
+  const res = await ludusRequest<unknown>(`/range/deploy?${rangeQuery(rangeId)}`, {
+    method: "POST",
+    apiKey,
+    body: tags ? { tags } : undefined,
+    timeout: 120_000,
+  })
+  if (res.error || res.status >= 400) fail(`Ludus could not start a deploy of ${rangeId}`, res)
+  if (tags) {
+    const runId = insertLuxDeployTagRun({ rangeId, username: username.trim() || "unknown", tagsCsv: tags, requestedAt })
+    void correlateLudusLogIdAfterRangeAction({ rangeId, apiKey, requestedAtMs: requestedAt })
+      .then((logId) => {
+        if (logId) updateLuxDeployTagRunLudusLogId(runId, logId)
+      })
+      .catch(() => {})
+  }
+  return { requestedAt }
+}
+
+const IN_FLIGHT = new Set(["DEPLOYING", "WAITING"])
+
+/**
+ * Polls `GET /range` until the deploy requested at `requestedAt` ends.
+ * A terminal state counts once the range was seen in flight, once
+ * `lastDeployment` is after the request, or after a grace period.
+ */
+export async function waitRangeSettled(
+  apiKey: string,
+  rangeId: string,
+  opts: { requestedAt: number; cancelled?: () => boolean; onPoll?: (state: string) => void },
+): Promise<"SUCCESS" | "ERROR" | "ABORTED" | "TIMEOUT"> {
+  const started = Date.now()
+  let sawInFlight = false
+  while (Date.now() - started < ludusRangeTiming.settleMaxMs) {
+    if (opts.cancelled?.()) return "ABORTED"
+    const res = await ludusRequest<RangeObject>(`/range?${rangeQuery(rangeId)}`, { apiKey, timeout: 45_000 })
+    const state = String(res.data?.rangeState ?? "").trim().toUpperCase()
+    if (state) opts.onPoll?.(state)
+    if (IN_FLIGHT.has(state)) {
+      sawInFlight = true
+    } else if (state) {
+      const last = Date.parse(String(res.data?.lastDeployment ?? ""))
+      const fresh =
+        sawInFlight ||
+        (Number.isFinite(last) && last >= opts.requestedAt - 5_000) ||
+        Date.now() - opts.requestedAt >= ludusRangeTiming.settleGraceMs
+      if (fresh) {
+        if (state === "SUCCESS") return "SUCCESS"
+        if (state === "ABORTED") return "ABORTED"
+        return "ERROR"
+      }
+    }
+    await sleep(ludusRangeTiming.pollMs)
+  }
+  return "TIMEOUT"
+}
+
+/** Powers every VM in the range on or off. */
+export async function powerRange(apiKey: string, rangeId: string, on: boolean): Promise<void> {
+  const range = await getRange(apiKey, rangeId)
+  const machines = range.VMs.map((vm) => vm.name || vm.vmName || "").filter(Boolean)
+  if (machines.length === 0) return
+  const res = await ludusRequest(`/range/${on ? "poweron" : "poweroff"}?${rangeQuery(rangeId)}`, {
+    method: "PUT",
+    apiKey,
+    body: { machines },
+    timeout: 120_000,
+  })
+  if (res.error || res.status >= 400) fail(`Ludus could not power ${on ? "on" : "off"} ${rangeId}`, res)
+}
+
+/** `DELETE /range?rangeID=…&force=true`, then waits until the range is gone. A 404 counts as done. */
+export async function deleteRangeAndWait(apiKey: string, rangeId: string): Promise<void> {
+  const deadline = Date.now() + ludusRangeTiming.deleteMaxMs
+  // A destroy or deploy in flight must finish before Ludus accepts the delete.
+  while (Date.now() < deadline) {
+    const res = await ludusRequest<RangeObject>(`/range?${rangeQuery(rangeId)}`, { apiKey, timeout: 45_000 })
+    if (res.status === 404) {
+      removeOwnership(rangeId)
+      return
+    }
+    const state = String(res.data?.rangeState ?? "").trim().toUpperCase()
+    if (state !== "DESTROYING" && !IN_FLIGHT.has(state)) break
+    await sleep(ludusRangeTiming.pollMs)
+  }
+
+  const del = await ludusRequest(`/range?${rangeQuery(rangeId)}&force=true`, { method: "DELETE", apiKey, timeout: 120_000 })
+  if (del.status !== 404 && (del.error || del.status >= 400)) fail(`Ludus could not delete ${rangeId}`, del)
+
+  let gone = del.status === 404
+  while (!gone && Date.now() < deadline) {
+    const res = await ludusRequest<RangeObject>(`/range?${rangeQuery(rangeId)}`, { apiKey, timeout: 45_000 })
+    if (res.status === 404) gone = true
+    else await sleep(ludusRangeTiming.pollMs)
+  }
+  if (!gone) throw new LudusRangeError(`Range ${rangeId} is still listed after the delete.`, 0)
+  removeOwnership(rangeId)
+  revalidateLudusResource("ranges")
+  bustAdminCache()
+}

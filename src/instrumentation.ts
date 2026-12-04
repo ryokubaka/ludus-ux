@@ -19,5 +19,14 @@ export async function register() {
     startDeployLogClockLoop()
     const { startRangeVnetLoop } = await import("@/lib/sdn/range-vnet-control")
     startRangeVnetLoop()
+    // Hot Clone jobs outlive a restart: the host clone and the Ludus deploy keep running.
+    // Both deploy handlers are registered before the runner resumes active jobs.
+    const { registerDeployJobHandlers } = await import("@/lib/hotclone/deploy-service")
+    registerDeployJobHandlers()
+    const { resumeHotcloneJobs } = await import("@/lib/hotclone/job-runner")
+    resumeHotcloneJobs()
+    // Warm plugin status cache in the background so first Hot Clone UI loads are instant.
+    const { getPluginStatus } = await import("@/lib/hotclone/plugin-service")
+    void getPluginStatus().catch(() => {})
   }
 }

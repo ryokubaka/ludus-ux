@@ -42,6 +42,7 @@ import { APP_VERSION, APP_VERSION_LABEL } from "@/lib/core/changelog"
 import { LudusReleasesPanel } from "@/components/settings/ludus-releases-panel"
 import { LuxReleasesPanel } from "@/components/settings/lux-releases-panel"
 import { SshHostKeysPanel } from "@/components/settings/ssh-host-keys-panel"
+import { HostToolsCard } from "@/components/hotclone/host-tools-card"
 import { useResolvedSession } from "@/hooks/use-resolved-session"
 import { useQuery } from "@tanstack/react-query"
 import { queryKeys } from "@/lib/ui/query-keys"
@@ -262,6 +263,7 @@ function SettingsContent() {
     () => [
       { value: "general", label: "General" },
       { value: "ssh", label: "Auth" },
+      ...(session?.isAdmin ? [{ value: "host-tools", label: "Host Tools" }] : []),
       ...(session?.isAdmin ? [{ value: "branding", label: "Branding" }] : []),
       { value: "about", label: "About" },
     ],
@@ -684,6 +686,13 @@ function SettingsContent() {
 
           {renderSaveBar("confirm-ssh-password-general")}
         </TabsContent>
+
+        {/* ── Host Tools ──────────────────────────────────────────────── */}
+        {session?.isAdmin && (
+          <TabsContent value="host-tools" className="space-y-4 mt-0">
+            <HostToolsCard />
+          </TabsContent>
+        )}
 
         {/* ── Auth ────────────────────────────────────────────────────── */}
         <TabsContent value="ssh" className="space-y-4 mt-0">

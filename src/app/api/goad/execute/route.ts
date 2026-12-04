@@ -19,6 +19,9 @@ import { scheduleGoadDeployLinkage } from "@/lib/goad/goad-deploy-link"
 import { stripRangeIdHostnames } from "@/lib/range/hostname-range-id"
 import { assertGoadInstanceAccess, goadTargetInstanceIds } from "@/lib/goad/goad-instance-access"
 import { liveSessionIsAdmin } from "@/lib/session/session-admin-check"
+import { getInstanceRangeLocal } from "@/lib/goad/goad-instance-range-store"
+import { hotcloneRangeGuard } from "@/lib/hotclone/guard"
+import { ensureHotcloneOperator } from "@/lib/hotclone/hotclone-operator"
 
 
 export async function POST(request: NextRequest) {
@@ -56,6 +59,8 @@ export async function POST(request: NextRequest) {
     ludusDeployTags?: unknown
     ludusOnlyRoles?: unknown
     workspaceConfigYaml?: string
+    /** Run the install as the dedicated hotclone Ludus user. Admin only. */
+    hotcloneOperator?: boolean
   }
 
   const ludusDeployTags =
@@ -89,6 +94,24 @@ export async function POST(request: NextRequest) {
     if (await assertGoadInstanceAccess(session, request, target)) {
       return new Response("data: [ERROR] Forbidden\n\n", {
         status: 403,
+        headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
+      })
+    }
+  }
+
+  // A ready Hot Clone source, or the target of a running Hot Clone deploy, takes no GOAD action.
+  // The guard lets a source in `deploying` through: that is its own first install.
+  const guardedRanges = new Set<string>()
+  if (typeof bodyRangeId === "string" && bodyRangeId.trim()) guardedRanges.add(bodyRangeId.trim())
+  for (const target of goadTargetInstanceIds(args, instanceId)) {
+    const linked = getInstanceRangeLocal(target)
+    if (linked) guardedRanges.add(linked)
+  }
+  for (const guardedRange of guardedRanges) {
+    const guard = hotcloneRangeGuard(guardedRange, "goad_action")
+    if (!guard.allowed) {
+      return new Response(`data: [ERROR] ${guard.error}\n\n`, {
+        status: guard.status,
         headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
       })
     }
@@ -136,21 +159,40 @@ export async function POST(request: NextRequest) {
     )
   }
 
+  let goadImpersonate = effectiveImpersonate
+  if (body.hotcloneOperator === true) {
+    if (!isAdmin) {
+      return new Response("data: [ERROR] Admin session required for the hotclone user\n\n", {
+        status: 403,
+        headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
+      })
+    }
+    try {
+      const operator = await ensureHotcloneOperator(session.apiKey)
+      goadImpersonate = { username: operator.linuxUser, apiKey: operator.apiKey }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not use the hotclone user"
+      return new Response(`data: [ERROR] ${message}\n\n`, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
+      })
+    }
+  }
+
   // ── Determine the rangeId to inject as LUDUS_RANGE_ID ────────────────────
   // Priority: 1) explicit in request body (client passes instance.ludusRangeId)
   //           2) read from .goad_range_id file in workspace (existing instance)
   //           3) omit — no range scoping (falls back to user's default range)
   //
-  // Note: we intentionally read the .goad_range_id file even when impersonating.
-  //       The previous guard (!impersonateAs) meant impersonated destroy/start/stop
-  //       commands never received range scoping, causing them to target the wrong
-  //       (default) range.
+  // Built after `goadImpersonate` so `hotcloneOperator: true` runs workspace
+  // mutations (such as writing `.goad_range_id`) as the `hotclone` Linux user
+  // rather than the admin account, avoiding permission errors.
   const userCreds =
     session.sshPassword && session.username
       ? { username: session.username, password: session.sshPassword }
       : undefined
   const runAsOwner = (command: string) =>
-    sshExecAsWorkspaceUser(request, session, command, userCreds)
+    sshExecAsWorkspaceUser(request, session, command, userCreds, undefined, goadImpersonate?.username)
 
   let effectiveRangeId: string | undefined = bodyRangeId || undefined
   if (!effectiveRangeId && instanceId) {
@@ -163,7 +205,7 @@ export async function POST(request: NextRequest) {
 
   // Use the impersonated user's API key as LUDUS_API_KEY when impersonating,
   // so GOAD's `ludus` calls are authenticated as the correct user.
-  const apiKey = (effectiveImpersonate?.apiKey || session?.apiKey) ?? null
+  const apiKey = (goadImpersonate?.apiKey || session?.apiKey) ?? null
 
   if (apiKey) {
     const router = await assertRouterTemplateReady(apiKey)
@@ -183,12 +225,12 @@ export async function POST(request: NextRequest) {
   // Use the session's own credentials so GOAD runs as the logged-in user,
   // using their personal LUDUS_API_KEY and their own GOAD workspace.
   // When impersonating, creds are ignored — root SSH + sudo handles auth.
-  const creds = (!effectiveImpersonate && session?.sshPassword)
+  const creds = (!goadImpersonate && session?.sshPassword)
     ? { username: session.username, password: session.sshPassword }
     : undefined
 
   // Task is attributed to the impersonated user so it appears in their history
-  const taskOwner = effectiveImpersonate?.username ?? session?.username
+  const taskOwner = goadImpersonate?.username ?? session?.username
   const taskId = createTask(args, instanceId, taskOwner, apiKey ?? undefined)
   logAppEvent("goad_execute", `task=${taskId} instance=${instanceId ?? "none"}`, {
     username: session.username,
@@ -266,7 +308,7 @@ export async function POST(request: NextRequest) {
             resolve()
           },
           creds,
-          effectiveImpersonate ?? undefined,
+          goadImpersonate ?? undefined,
           taskOwner ?? undefined,
           effectiveRangeId,
           ludusDeployTags.length > 0 ? ludusDeployTags : undefined,

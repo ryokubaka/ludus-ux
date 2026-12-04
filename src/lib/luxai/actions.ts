@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server"
 import { cookieImpersonation } from "@/lib/admin/admin-impersonation-request"
 import { getInstanceIdForRange } from "@/lib/goad/goad-instance-range-store"
+import { hotcloneRangeGuard, type HotcloneGuardAction } from "@/lib/hotclone/guard"
 import { assertGoadInstanceAccess } from "@/lib/goad/goad-instance-access"
 import { discoverGoadCatalog, getInstanceInventories, isGoadConfigured, sshExec } from "@/lib/goad/goad-ssh"
 import { launchGoadInstall } from "@/lib/luxai/goad-launch"
@@ -66,6 +67,12 @@ async function putRangeConfig(apiKey: string, rangeId: string, yamlText: string)
   }
 }
 
+/** A Hot Clone source, or the target of a running Hot Clone deploy, is not changed by an assistant action. */
+function assertHotcloneAllows(rangeId: string, action: HotcloneGuardAction): void {
+  const guard = hotcloneRangeGuard(rangeId, action)
+  if (!guard.allowed) throw new Error(guard.error)
+}
+
 export function createLiveHost(session: ResolvedSession, request: NextRequest): LuxaiHost {
   return {
     async listRanges(apiKey) {
@@ -85,7 +92,10 @@ export function createLiveHost(session: ResolvedSession, request: NextRequest): 
       if (result.error || result.status >= 400) throw ludusError(result.status, result.error, apiKey)
       return configText(result.data)
     },
-    writeConfig: putRangeConfig,
+    async writeConfig(apiKey, rangeId, yamlText) {
+      assertHotcloneAllows(rangeId, "set_config")
+      await putRangeConfig(apiKey, rangeId, yamlText)
+    },
     async power(apiKey, rangeId, mode, machines) {
       const path = mode === "on" ? "poweron" : "poweroff"
       const result = await ludusPut(
@@ -96,6 +106,7 @@ export function createLiveHost(session: ResolvedSession, request: NextRequest): 
       if (result.error || result.status >= 400) throw ludusError(result.status, result.error, apiKey)
     },
     async deploy(apiKey, rangeId, spec: DeploySpec) {
+      assertHotcloneAllows(rangeId, "deploy")
       const body: Record<string, unknown> = {}
       if (spec.tags.length > 0) body.tags = spec.tags.join(",")
       if (spec.limit) body.limit = spec.limit
@@ -206,6 +217,7 @@ export function createLiveHost(session: ResolvedSession, request: NextRequest): 
       setOwnership(rangeId, caller.userId, session.username)
     },
     async deleteRange(apiKey, rangeId) {
+      assertHotcloneAllows(rangeId, "delete_range")
       const removed = await ludusRequest(`/range?rangeID=${encodeURIComponent(rangeId)}&force=true`, {
         method: "DELETE",
         apiKey,

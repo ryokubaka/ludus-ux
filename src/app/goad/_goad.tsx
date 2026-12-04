@@ -37,6 +37,8 @@ import { useImpersonation } from "@/lib/session/impersonation-context"
 import { useRange } from "@/lib/range/range-context"
 import { useShellSession } from "@/components/providers/shell-session-provider"
 import { useToast } from "@/hooks/use-toast"
+import { CreateHotCloneButton, useCanManageHotClones } from "@/components/hotclone/create-hot-clone-button"
+import { listSources } from "@/lib/hotclone/client"
 
 interface TaskSummary {
   id: string
@@ -202,6 +204,21 @@ export function GoadPageClient() {
     enabled: isAdmin,
   })
 
+  // Hot Clone sources (admin, not impersonating): mark the instances they were built from.
+  const canManageHotClones = useCanManageHotClones()
+  const { data: hotcloneSourcesData } = useQuery({
+    queryKey: queryKeys.hotcloneSources(scopeTag),
+    queryFn: () => listSources(),
+    staleTime: STALE.medium,
+    enabled: isAdmin && canManageHotClones,
+    retry: false,
+  })
+  const hotcloneSourceInstanceIds = new Set(
+    (canManageHotClones ? (hotcloneSourcesData?.sources ?? []) : [])
+      .map((source) => source.goadInstanceId)
+      .filter((id): id is string => !!id),
+  )
+
   const configured = instancesData?.configured ?? true
   const error = instancesData?.error ?? null
 
@@ -288,6 +305,17 @@ export function GoadPageClient() {
     }
   }
 
+  const hotcloneSourceBadge = (instanceId: string, small = false) =>
+    hotcloneSourceInstanceIds.has(instanceId) ? (
+      <Badge
+        variant="info"
+        className={small ? "text-[10px] px-1 py-0" : "text-xs"}
+        title="This instance is a Hot Clone source. Manage it from Administration → Hot Clones."
+      >
+        Hot Clone source
+      </Badge>
+    ) : null
+
   const renderInstanceCard = (instance: GoadInstance) => (
     <Link
       key={instance.instanceId}
@@ -307,6 +335,7 @@ export function GoadPageClient() {
                   <Badge variant="secondary" className="text-xs">{instance.lab}</Badge>
                   {getStatusBadge(instance.status)}
                   {instance.isDefault && <Badge variant="cyan" className="text-xs">Default</Badge>}
+                  {hotcloneSourceBadge(instance.instanceId)}
                 </div>
                 <div className="flex gap-4 mt-1.5 flex-wrap">
                   {instance.ownerUserId && (
@@ -354,6 +383,7 @@ export function GoadPageClient() {
           <Button asChild>
             <Link href="/goad/new"><Plus className="h-4 w-4" />New Instance</Link>
           </Button>
+          <CreateHotCloneButton kind="goad" label="Create Hot Clone" />
           <Button variant="ghost" size="icon" onClick={invalidateGoad} disabled={loading || adminLoading}>
             <RefreshCw className={cn("h-4 w-4", (loading || adminLoading || goadRefreshSpin) && "animate-spin")} />
           </Button>
@@ -502,6 +532,7 @@ export function GoadPageClient() {
                                         {inst.instanceId}
                                       </Link>
                                       {inst.isDefault && <Badge variant="cyan" className="text-[10px] px-1 py-0">default</Badge>}
+                                      {hotcloneSourceBadge(inst.instanceId, true)}
                                     </div>
                                   </td>
                                   <td className="p-3">

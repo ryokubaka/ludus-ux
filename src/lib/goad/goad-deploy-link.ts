@@ -7,7 +7,11 @@
  */
 
 import { createDeployHandoff, linkHandoffToTask } from "@/lib/goad/goad-deploy-handoff-store"
-import { setInstanceRangeLocal } from "@/lib/goad/goad-instance-range-store"
+import {
+  getAllInstanceRangesLocal,
+  getInstanceRangeLocal,
+  setInstanceRangeLocal,
+} from "@/lib/goad/goad-instance-range-store"
 import { chownGoadInstance, listGoadInstances, writeGoadRangeId } from "@/lib/goad/goad-ssh"
 import { getRunningTasksForInstance, getTask, listTasks, updateTaskInstance } from "@/lib/goad/goad-task-store"
 import { rootPasswordCredsIfSet } from "@/lib/ssh/root-ssh-auth"
@@ -16,9 +20,98 @@ import { getSettings } from "@/lib/settings/settings-store"
 import { setOwnership } from "@/lib/range/range-ownership-store"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { ludusCallerFromGetUser } from "@/lib/ludus/ludus-user-from-profile"
+import { getSourceByRangeId, updateSource } from "@/lib/hotclone/store"
+
+function syncHotcloneSourceInstance(rangeId: string, instanceId: string): void {
+  try {
+    const src = getSourceByRangeId(rangeId)
+    if (src && src.goadInstanceId !== instanceId) {
+      updateSource(src.id, { goadInstanceId: instanceId })
+    }
+  } catch {
+    // Best effort: SQLite hotclone_sources may not exist in minimal unit-test fixtures.
+  }
+}
 
 const POLL_MS = 3_000
 const POLL_MAX_MS = 5 * 60 * 1000
+
+/** Active unlinked deploy pollers (taskId → { rangeId, username }) for concurrency disambiguation. */
+const activeUnlinkedPollers = new Map<string, { rangeId: string; username: string }>()
+/** In-process claim lock (instanceId → rangeId) preventing two concurrent pollers from linking one workspace. */
+const activeInstanceClaims = new Map<string, string>()
+
+function safeGetInstanceRangeLocal(instanceId: string): string | null {
+  try {
+    return typeof getInstanceRangeLocal === "function" ? getInstanceRangeLocal(instanceId) : null
+  } catch {
+    return null
+  }
+}
+
+function safeGetAllInstanceRangesLocal(): Map<string, string> {
+  try {
+    return typeof getAllInstanceRangesLocal === "function" ? getAllInstanceRangesLocal() : new Map()
+  } catch {
+    return new Map()
+  }
+}
+
+function claimInstanceForRange(instanceId: string, rangeId: string): boolean {
+  const existingClaim = activeInstanceClaims.get(instanceId)
+  if (existingClaim && existingClaim !== rangeId) return false
+  const storedRange = safeGetInstanceRangeLocal(instanceId)
+  if (storedRange && storedRange !== rangeId) return false
+  activeInstanceClaims.set(instanceId, rangeId)
+  return true
+}
+
+function releaseInstanceClaim(instanceId: string, rangeId: string): void {
+  if (activeInstanceClaims.get(instanceId) === rangeId) {
+    activeInstanceClaims.delete(instanceId)
+  }
+}
+
+function excludedInstanceIdsForRange(rangeId: string): Set<string> {
+  const excluded = new Set<string>()
+  for (const [instId, ownerRange] of activeInstanceClaims) {
+    if (ownerRange !== rangeId) excluded.add(instId)
+  }
+  for (const [instId, storedRange] of safeGetAllInstanceRangesLocal()) {
+    if (storedRange !== rangeId) excluded.add(instId)
+  }
+  return excluded
+}
+
+function hasConcurrentPeerPoller(taskId: string, username: string): boolean {
+  for (const [otherTaskId, info] of activeUnlinkedPollers) {
+    if (otherTaskId !== taskId && sameLinuxUser(info.username, username)) {
+      return true
+    }
+  }
+  return false
+}
+
+async function resolveRangeNumberForLink(rangeId: string, apiKey?: string | null): Promise<number | null> {
+  try {
+    const src = getSourceByRangeId(rangeId)
+    if (src?.rangeNumber != null) return src.rangeNumber
+  } catch {
+    // Minimal test fixture
+  }
+  const key = apiKey?.trim()
+  if (!key) return null
+  try {
+    const res = await ludusRequest<{ rangeNumber?: unknown }>(
+      `/range?rangeID=${encodeURIComponent(rangeId)}`,
+      { apiKey: key, timeout: 10_000 },
+    )
+    const n = Number(res.data?.rangeNumber)
+    return Number.isInteger(n) && n > 0 ? n : null
+  } catch {
+    return null
+  }
+}
 
 function sameLinuxUser(a: string, b: string): boolean {
   const left = a.trim().toLowerCase()
@@ -69,6 +162,29 @@ function hostGoadProcessActive(taskId: string, instanceId: string): boolean {
   return setRangeHostProcessActive(instanceId)
 }
 
+/**
+ * Save the instance↔range mapping as soon as a new workspace is identified.
+ * The host file and chown wait for GOAD to stop writing, but the dashboard and
+ * source reconciliation need this row while the install is still running.
+ * A workspace owned by another account is not linked.
+ */
+function linkInstanceEarly(opts: {
+  taskId: string
+  rangeId: string
+  instanceId: string
+  username: string
+  directoryOwner: string
+}): boolean {
+  const hostUser = effectivePrivilegedSshUser(getSettings().proxmoxSshUser)
+  const gate = workspaceOwnerGate(opts.directoryOwner, opts.username, hostUser)
+  if (gate === "foreign") return false
+  if (!claimInstanceForRange(opts.instanceId, opts.rangeId)) return false
+  setInstanceRangeLocal(opts.instanceId, opts.rangeId)
+  updateTaskInstance(opts.taskId, opts.instanceId)
+  syncHotcloneSourceInstance(opts.rangeId, opts.instanceId)
+  return true
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -105,15 +221,42 @@ export type GoadDeployLinkageResult =
 
 /** Pure helper — pick the new instance from a list (exported for tests). */
 export function pickNewGoadInstanceId(
-  instances: Array<{ instanceId: string; ludusRangeId?: string }>,
-  opts: { rangeId: string; beforeIds: Set<string> },
+  instances: Array<{ instanceId: string; ludusRangeId?: string; ipRange?: string }>,
+  opts: {
+    rangeId: string
+    beforeIds: Set<string>
+    rangeNumber?: number | null
+    taskLogText?: string | null
+    excludeInstanceIds?: ReadonlySet<string>
+    allowUnverifiedFallback?: boolean
+  },
 ): string | null {
-  const byRange = instances.find(
-    (i) => i.ludusRangeId && i.ludusRangeId === opts.rangeId && !opts.beforeIds.has(i.instanceId),
+  const excluded = opts.excludeInstanceIds
+  const eligible = instances.filter(
+    (i) => !opts.beforeIds.has(i.instanceId) && (!excluded || !excluded.has(i.instanceId)),
   )
+  const byRange = eligible.find((i) => i.ludusRangeId && i.ludusRangeId === opts.rangeId)
   if (byRange) return byRange.instanceId
-  const neu = instances.find((i) => !opts.beforeIds.has(i.instanceId))
-  return neu?.instanceId ?? null
+
+  const unclaimed = eligible.filter((i) => !i.ludusRangeId || i.ludusRangeId === opts.rangeId)
+
+  if (opts.taskLogText) {
+    const byLog = unclaimed.find((i) => opts.taskLogText!.includes(i.instanceId))
+    if (byLog) return byLog.instanceId
+  }
+
+  if (opts.rangeNumber != null) {
+    const expectedOctet = String(opts.rangeNumber)
+    const byIp = unclaimed.find((i) => i.ipRange && i.ipRange.split(".")[1] === expectedOctet)
+    if (byIp) return byIp.instanceId
+  }
+
+  if (opts.allowUnverifiedFallback === false) return null
+  const nonContradicting =
+    opts.rangeNumber != null
+      ? unclaimed.filter((i) => !i.ipRange || i.ipRange.split(".")[1] === String(opts.rangeNumber))
+      : unclaimed
+  return nonContradicting[0]?.instanceId ?? null
 }
 
 export async function finalizeGoadDeployLinkage(opts: {
@@ -176,6 +319,7 @@ export async function finalizeGoadDeployLinkage(opts: {
 
   setInstanceRangeLocal(instanceId, rangeId)
   updateTaskInstance(taskId, instanceId)
+  syncHotcloneSourceInstance(rangeId, instanceId)
 
   if (apiKey?.trim()) {
     try {
@@ -217,6 +361,13 @@ export function scheduleGoadDeployLinkage(opts: GoadDeployLinkageOpts): { handof
           const listed = await listGoadInstances(rootCreds)
           const directoryOwner =
             listed.find((i) => i.instanceId === instanceId)?.ownerUserId?.trim() ?? ""
+          linkInstanceEarly({
+            taskId: opts.taskId,
+            rangeId,
+            instanceId,
+            username,
+            directoryOwner,
+          })
           const linked = await finalizeGoadDeployLinkage({
             taskId: opts.taskId,
             rangeId,
@@ -245,6 +396,8 @@ export function scheduleGoadDeployLinkage(opts: GoadDeployLinkageOpts): { handof
         )
       } catch (err) {
         console.error("[goad-deploy-link] finalize known instance:", err)
+      } finally {
+        releaseInstanceClaim(instanceId, rangeId)
       }
     })()
     return { handoffId: handoff.id }
@@ -253,54 +406,92 @@ export function scheduleGoadDeployLinkage(opts: GoadDeployLinkageOpts): { handof
   const beforeIds = new Set(
     [...(opts.beforeInstanceIds || [])].map((id) => id.trim()).filter(Boolean),
   )
+  activeUnlinkedPollers.set(opts.taskId, { rangeId, username })
 
   void (async () => {
     const settings = getSettings()
     const rootCreds = rootPasswordCredsIfSet(settings)
     let deadline = Date.now() + POLL_MAX_MS
     let heldId: string | null = null
-    while (true) {
-      if (!heldId && Date.now() >= deadline) break
-      if (!heldId) await sleep(POLL_MS)
-      try {
-        const instances = await listGoadInstances(rootCreds)
-        const newId: string | null = heldId ?? pickNewGoadInstanceId(instances, { rangeId, beforeIds })
-        if (!newId) continue
-        const directoryOwner =
-          instances.find((i) => i.instanceId === newId)?.ownerUserId?.trim() ?? ""
-        const linked = await finalizeGoadDeployLinkage({
-          taskId: opts.taskId,
-          rangeId,
-          instanceId: newId,
-          username,
-          apiKey: opts.apiKey,
-          runAsOwner: opts.runAsOwner,
-          directoryOwner,
-          hostProcessActive: hostGoadProcessActive(opts.taskId, newId),
-        })
-        if (linked.ok) return
-        if (linked.awaitingProcess) {
-          heldId = newId
-          await waitWhileHostGoadWrites(opts.taskId, newId)
-          deadline = Date.now() + POLL_MAX_MS
-          continue
+    let claimedId: string | null = null
+    let rangeNumber: number | null | undefined = undefined
+    try {
+      while (true) {
+        if (!heldId && Date.now() >= deadline) break
+        if (!heldId) await sleep(POLL_MS)
+        try {
+          if (rangeNumber === undefined) {
+            rangeNumber = await resolveRangeNumberForLink(rangeId, opts.apiKey)
+          }
+          const instances = await listGoadInstances(rootCreds)
+          const taskLines = getTask(opts.taskId)?.lines
+          const taskLogText = Array.isArray(taskLines) && taskLines.length > 0 ? taskLines.join("\n") : null
+          const newId: string | null =
+            heldId ??
+            pickNewGoadInstanceId(instances, {
+              rangeId,
+              beforeIds,
+              rangeNumber,
+              taskLogText,
+              excludeInstanceIds: excludedInstanceIdsForRange(rangeId),
+              allowUnverifiedFallback: !hasConcurrentPeerPoller(opts.taskId, username),
+            })
+          if (!newId) continue
+          const directoryOwner =
+            instances.find((i) => i.instanceId === newId)?.ownerUserId?.trim() ?? ""
+          const claimed = linkInstanceEarly({
+            taskId: opts.taskId,
+            rangeId,
+            instanceId: newId,
+            username,
+            directoryOwner,
+          })
+          if (!claimed) {
+            if (!heldId) beforeIds.add(newId)
+            heldId = null
+            continue
+          }
+          claimedId = newId
+          const linked = await finalizeGoadDeployLinkage({
+            taskId: opts.taskId,
+            rangeId,
+            instanceId: newId,
+            username,
+            apiKey: opts.apiKey,
+            runAsOwner: opts.runAsOwner,
+            directoryOwner,
+            hostProcessActive: hostGoadProcessActive(opts.taskId, newId),
+          })
+          if (linked.ok) return
+          if (linked.awaitingProcess) {
+            heldId = newId
+            await waitWhileHostGoadWrites(opts.taskId, newId)
+            deadline = Date.now() + POLL_MAX_MS
+            continue
+          }
+          releaseInstanceClaim(newId, rangeId)
+          claimedId = null
+          heldId = null
+          if (linked.pending) continue
+          if (linked.skip) {
+            beforeIds.add(newId)
+            continue
+          }
+          console.warn("[goad-deploy-link] finalize:", linked.error)
+          return
+        } catch (err) {
+          console.warn("[goad-deploy-link] poll:", (err as Error).message)
+          if (heldId) await sleep(POLL_MS)
         }
-        heldId = null
-        if (linked.pending) continue
-        if (linked.skip) {
-          beforeIds.add(newId)
-          continue
-        }
-        console.warn("[goad-deploy-link] finalize:", linked.error)
-        return
-      } catch (err) {
-        console.warn("[goad-deploy-link] poll:", (err as Error).message)
-        if (heldId) await sleep(POLL_MS)
       }
+      console.warn(
+        `[goad-deploy-link] timed out waiting for GOAD instance (task=${opts.taskId} range=${rangeId})`,
+      )
+    } finally {
+      activeUnlinkedPollers.delete(opts.taskId)
+      if (claimedId) releaseInstanceClaim(claimedId, rangeId)
+      if (heldId) releaseInstanceClaim(heldId, rangeId)
     }
-    console.warn(
-      `[goad-deploy-link] timed out waiting for GOAD instance (task=${opts.taskId} range=${rangeId})`,
-    )
   })()
 
   return { handoffId: handoff.id }

@@ -19,6 +19,14 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 
 ## Unreleased
 
+## [1.7.3] - 2026-12-04
+
+**LUX**
+
+- [Add] **Hot Clones** — Live-clone warm Blueprint and GOAD ranges in about a minute using [pve-hotclone](https://github.com/ryokubaka/pve-hotclone), installed onto your Proxmox host directly from **Settings → Host Tools** and managed under **Administration → Hot Clones**. Published sources surface **Hot Clone Ready** deploy options across Deploy New Range, Blueprints, GOAD, and Range Builder with automatic rollback and persistent dashboard progress. See [Hot Clones](docs/hotclones.md).
+- [Fix] **SQLite on a Windows drive** — The database uses a rollback journal when its folder is a 9p or network mount. WAL on that filesystem was turning a normal write into `database disk image is malformed`.
+- [Fix] **Signed-out refresh** — A refresh stays on the host you opened. It no longer follows the app’s listen address, `0.0.0.0:3000`.
+
 ## [1.7.2] - 2026-12-02
 
 **LUX**

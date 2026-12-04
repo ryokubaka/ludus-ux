@@ -7,6 +7,28 @@ export { IMPERSONATION_STORAGE_KEY }
 /** Dispatched on `window` after impersonation enter/exit (same tab). */
 export const IMPERSONATION_CHANGED_EVENT = "impersonation-changed"
 
+/** Cross-tab notification channel and localStorage key (carries username only, never secrets). */
+const SYNC_CHANNEL = "lux_impersonation_sync"
+const SYNC_STORAGE_KEY = "lux_impersonation_sync_v1"
+
+function broadcastImpersonationChange(username: string | null): void {
+  const payload = { username, ts: Date.now() }
+  try {
+    if (typeof BroadcastChannel !== "undefined") {
+      const ch = new BroadcastChannel(SYNC_CHANNEL)
+      ch.postMessage(payload)
+      ch.close()
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    localStorage.setItem(SYNC_STORAGE_KEY, JSON.stringify(payload))
+  } catch {
+    /* ignore */
+  }
+}
+
 /** Must match `STORAGE_KEY` in range-context.tsx */
 const RANGE_STORAGE_KEY = "lux_selected_range"
 
@@ -81,6 +103,32 @@ export async function saveImpersonation(data: {
   sessionStorage.removeItem(RANGE_STORAGE_KEY)
   syncSelectedRangeCookie(null)
   window.dispatchEvent(new Event(IMPERSONATION_CHANGED_EVENT))
+  broadcastImpersonationChange(data.ludusPrincipal)
+}
+
+/**
+ * Switch an admin session to the dedicated hotclone user. The API key stays
+ * in the session cookie. Used when a Hot Clone source install starts, so the
+ * GOAD page and its logs are scoped to that user.
+ */
+export async function impersonateHotcloneOperator(): Promise<{ username: string }> {
+  const res = await fetch("/api/auth/impersonate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({ asHotclone: true }),
+  })
+  const data = (await res.json().catch(() => ({}))) as { error?: string; username?: string }
+  if (!res.ok) {
+    throw new Error(data.error || "Could not impersonate the hotclone user")
+  }
+  const username = data.username?.trim() || "hotclone"
+  sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ username }))
+  sessionStorage.removeItem(RANGE_STORAGE_KEY)
+  syncSelectedRangeCookie(null)
+  window.dispatchEvent(new Event(IMPERSONATION_CHANGED_EVENT))
+  broadcastImpersonationChange(username)
+  return { username }
 }
 
 export function ImpersonationProvider({ children }: { children: React.ReactNode }) {
@@ -90,58 +138,97 @@ export function ImpersonationProvider({ children }: { children: React.ReactNode 
   const queryClient = useQueryClient()
 
   useEffect(() => {
+    const applyNextIdentity = (next: ImpersonationData | null, opts?: { clearIfChanged?: boolean }) => {
+      if (exitingRef.current) return
+      const current = readStorage()
+      const currentUser = current?.username ?? null
+      const nextUser = next?.username ?? null
+      if (nextUser) {
+        sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ username: nextUser }))
+      } else {
+        sessionStorage.removeItem(STORAGE_KEY)
+      }
+      if (currentUser !== nextUser) {
+        sessionStorage.removeItem(RANGE_STORAGE_KEY)
+        syncSelectedRangeCookie(null)
+      }
+      setImpersonation(next)
+      if (opts?.clearIfChanged !== false && currentUser !== nextUser) {
+        queryClient.clear()
+      }
+    }
+
+    const syncFromCookie = () => {
+      if (exitingRef.current) return
+      fetch("/api/auth/impersonate")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { impersonating: boolean; username: string | null } | null) => {
+          if (!data || exitingRef.current) return
+          const next = data.impersonating && data.username ? { username: data.username } : null
+          applyNextIdentity(next)
+        })
+        .catch(() => {})
+    }
+
     // Immediately apply sessionStorage state (for instant UI)
     const stored = readStorage()
     setImpersonation(stored)
 
     // Sync sessionStorage against the session cookie. The cookie is authoritative.
-    fetch("/api/auth/impersonate")
-      .then((r) => r.ok ? r.json() : null)
-      .then((data: { impersonating: boolean; username: string | null } | null) => {
-        if (!data) return
-        if (data.impersonating && data.username) {
-          if (!stored) {
-            // New tab: cookie has impersonation but sessionStorage is empty.
-            // Restore the username from the cookie response — the apiKey stays
-            // in the cookie and does not need to be in sessionStorage.
-            sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ username: data.username }))
-            setImpersonation({ username: data.username })
-          }
-        } else if (!data.impersonating && stored) {
-          // Cookie says NOT impersonating but sessionStorage has stale data —
-          // clear it (cookie is authoritative after logout or explicit deletion).
-          sessionStorage.removeItem(STORAGE_KEY)
-          setImpersonation(null)
-          queryClient.clear()
-        }
-      })
-      .catch(() => { })
+    syncFromCookie()
 
     // Re-read when the same-tab code dispatches our custom event after writing
-    // to sessionStorage.  (The native 'storage' event only fires in other tabs.)
+    // to sessionStorage.
     const handleChanged = () => {
-      // Exit flow hard-navigates — ignore events during exit.
       if (exitingRef.current) return
       const next = readStorage()
       setImpersonation(next)
-      // Clear the entire query cache so the new user's pages load fresh data
-      // immediately, rather than briefly flashing stale data from the previous
-      // identity before a background refetch completes.
       queryClient.clear()
     }
     window.addEventListener(IMPERSONATION_CHANGED_EVENT, handleChanged)
 
+    // Cross-tab sync via localStorage storage event (only fires in OTHER tabs).
     const handleStorage = (e: StorageEvent) => {
       if (e.key === STORAGE_KEY) {
-        setImpersonation(e.newValue ? JSON.parse(e.newValue) : null)
-        queryClient.clear()
+        applyNextIdentity(e.newValue ? (JSON.parse(e.newValue) as ImpersonationData) : null)
+        return
+      }
+      if (e.key === SYNC_STORAGE_KEY && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue) as { username?: string | null }
+          applyNextIdentity(parsed.username ? { username: parsed.username } : null)
+        } catch {
+          syncFromCookie()
+        }
       }
     }
     window.addEventListener("storage", handleStorage)
 
+    // Cross-tab sync via BroadcastChannel (immediate even if same username toggled).
+    let channel: BroadcastChannel | null = null
+    try {
+      if (typeof BroadcastChannel !== "undefined") {
+        channel = new BroadcastChannel(SYNC_CHANNEL)
+        channel.onmessage = (event: MessageEvent<{ username?: string | null }>) => {
+          const username = event.data?.username
+          applyNextIdentity(username ? { username } : null)
+        }
+      }
+    } catch {
+      channel = null
+    }
+
+    // Reconcile against the shared session cookie when switching back to this tab.
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") syncFromCookie()
+    }
+    document.addEventListener("visibilitychange", handleVisibility)
+
     return () => {
       window.removeEventListener(IMPERSONATION_CHANGED_EVENT, handleChanged)
       window.removeEventListener("storage", handleStorage)
+      document.removeEventListener("visibilitychange", handleVisibility)
+      channel?.close()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -171,6 +258,7 @@ export function ImpersonationProvider({ children }: { children: React.ReactNode 
       } catch {
         /* still navigate home */
       }
+      broadcastImpersonationChange(null)
 
       window.location.assign(new URL("/", window.location.origin).href)
     })()

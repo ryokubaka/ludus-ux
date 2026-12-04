@@ -28,6 +28,9 @@ import type { RangeObject } from "@/lib/core/types"
 import { effectiveScopeTagFromSession } from "@/lib/session/effective-scope"
 import { revalidateLudusResource, revalidateLudusScopeResource } from "@/lib/ludus/ludus-cache-revalidate"
 import { invalidateInProcessLudusCachesAfterMutation } from "@/lib/ludus/ludus-swr-invalidate"
+import { getInstanceRangeLocal } from "@/lib/goad/goad-instance-range-store"
+import { hotcloneRangeGuard } from "@/lib/hotclone/guard"
+import { getSourceByGoadInstance } from "@/lib/hotclone/store"
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -87,6 +90,21 @@ export async function POST(
     /** When true, only removes the workspace — does NOT delete the Ludus range.
      *  Used when re-deploying into an existing range (range is reused, not deleted). */
     skipRangeDeletion?: boolean
+  }
+
+  // The workspace and range of a Hot Clone source are removed only from Administration → Hot Clones.
+  // The check covers the instance's linked range, the range the body names, and the source's own instance ID.
+  const guardedRanges = new Set<string>()
+  const linkedRange = getInstanceRangeLocal(instanceId)
+  if (linkedRange) guardedRanges.add(linkedRange)
+  if (typeof bodyRangeId === "string" && bodyRangeId.trim()) guardedRanges.add(bodyRangeId.trim())
+  const sourceForInstance = getSourceByGoadInstance(instanceId)
+  if (sourceForInstance) guardedRanges.add(sourceForInstance.rangeId)
+  for (const guardedRange of guardedRanges) {
+    const guard = hotcloneRangeGuard(guardedRange, "goad_delete")
+    if (!guard.allowed) {
+      return NextResponse.json({ error: guard.error, code: guard.code }, { status: guard.status })
+    }
   }
 
   const { apiKey: impersonateApiKey } = await resolveAdminImpersonationFromRequest(session, request)

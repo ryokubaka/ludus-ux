@@ -1,0 +1,81 @@
+# Hot Clones
+
+**Hot Clones** let LUX deploy pre-built Ludus Blueprints and GOAD labs in about a minute by live-cloning running Proxmox VMs instead of provisioning every machine from scratch.
+
+Hot Clones depend on **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)** installed on your Proxmox/Ludus host. Admins can check, install, repair, and uninstall `pve-hotclone` directly from LUX under **Settings → Host Tools** (`/settings?tab=host-tools`).
+
+---
+
+## Dependency: `pve-hotclone`
+
+LUX does not clone VMs itself. It orchestrates **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)** on the Proxmox host over SSH (directly as root, or through `/usr/local/sbin/lux-host` v10+ for non-root SSH accounts).
+
+### Host requirements
+
+- **Proxmox VE 9.x** with **QEMU 11** and the incoming-migration helper required by `pve-hotclone`
+- **Single Proxmox node** (source and target VMs run on the same node)
+- **`qcow2` disks on Proxmox `dir` storage** (for example `local` at `/var/lib/vz`)
+- **QEMU guest agent** installed and enabled on every source VM
+- **Supported guest OS types:** Linux (`l26`) and Windows (`win10`, `win11`, `w2k*`)
+- **Not supported on source VMs:** TPM state, active VM snapshots, mounted CD-ROM/ISO media, or locked/template VMs (`qcow2` EFI disks emit a warning but remain cloneable)
+
+### Installing `pve-hotclone` from LUX
+
+1. Open **Administration → Hot Clones** (`/admin/hotclones`). LUX automatically checks whether `pve-hotclone` is installed and ready on the host; when it is missing or needs repair, a banner links straight to **Settings → Host Tools**.
+2. Open **Settings → Host Tools** (`/settings?tab=host-tools`).
+3. Click **Install** (or **Check** to re-verify host compatibility). LUX checks out the pinned tag (`v0.1.0`) and verifies its commit hash before installing the `pve-hotclone` CLI, helper, and Proxmox API module.
+4. If a Proxmox upgrade later drops the API registration, **Settings → Host Tools** reports **Needs repair** and offers one-click **Repair**.
+
+Install, repair, and uninstall refuse to run while an Ansible deploy, Packer build, or Hot Clone job is active. Uninstall is also blocked while any Hot Clone source still exists.
+
+---
+
+## How Hot Clones work
+
+### 1. Warm sources (`HC*` ranges)
+
+A **Hot Clone source** is a running Ludus range kept warm on Proxmox so its memory and disk state can be cloned on demand:
+
+- **Fresh source:** Deploying a new source from **Administration → Hot Clones** (or the **Create Hot Clone** action on **Blueprints** or **GOAD Management**) creates an `HC*` range (for example `HCBP…` for blueprints, `HCGM…` for GOAD-Mini, `HCGD…` for GOAD, `HCGL…` for GOAD-Light) owned by a dedicated `hotclone` Ludus user.
+- **Adopted source:** Admins can also adopt an already-deployed compatible Blueprint or GOAD range without rebuilding its VMs.
+- **Start on boot & protection:** Source VMs are marked `onboot=1` so they come back up after a Proxmox reboot. LUX blocks accidental range deletion, VM destruction, config edits, redeploys, and testing mode on active sources through the Ludus proxy and GOAD routes.
+- **Publish & rebuild:** Only **Published** sources in the `ready` state are offered to non-admin users (at most one published source per blueprint or GOAD lab + extension set). **Rebuild** deploys a successor generation and transfers publication once ready without invalidating existing clones.
+- **Safe deletion & GC:** Deleting a source is refused while any dependent clone still references its `qcow2` backing chain on disk. Once dependents are gone, LUX deletes the source range and garbage-collects leftover frozen `.hotclone-` backing layers.
+
+### 2. Instant deploy pipeline
+
+When a user deploys from a Hot Clone source, LUX runs an 11-step durable job in the background job runner (started from `src/instrumentation.ts`):
+
+1. **Create / prepare target** — Creates the new Ludus range (or backs up the existing empty/router-only range's config for rollback).
+2. **Write range config** — Generates the target `range-config.yml` (remapping VM names, `10.<octet>.*` subnets, DNS servers, and any custom firewall rules while preserving guest hostnames).
+3. **Check target network** — Verifies target pool, host memory headroom, and bridge/SDN presence (asking Ludus to build the router/network first if needed).
+4. **Acquire source lock** — Re-checks source compatibility under a per-host FIFO lock and host `flock` (`/run/lock/lux-hotclone.lock`).
+5. **Clone VMs** — Launches `pve-hotclone` as a detached `systemd-run` unit allocating target VMIDs in the `800000–899999` band with fresh `BC:24:11:*` MACs. Once Step 5 starts, LUX redirects to the new range's Dashboard where a live progress panel (with elapsed timer, step checklist, and SSE logs) stays visible across refreshes until completion.
+6. **Reboot Linux VMs** — Reboots cloned Linux guests so NIC MACs match Proxmox config cleanly.
+7. **Re-address guests** — Runs bounded guest-agent scripts inside target-pool VMs to move every clone off the source `10.<srcOctet>.*` subnet before Ludus runs.
+8. **Ludus network deploy** — Verifies no target VM still reports a source IP, then runs Ludus `network,assign-ip,dns-rewrites`.
+9. **Clean up Windows network** — Removes stale source-subnet addresses and refreshes DC DNS bindings on Windows clones.
+10. **Copy GOAD workspace** *(GOAD sources)* — Clones the source GOAD workspace to a fresh instance owned by the deploying user, rewrites range metadata, and links the instance to the new range.
+11. **Verify range** — Confirms target VMs are running and healthy. If the user selected extra GOAD extensions not included in the Hot Clone base, LUX queues a server-side GOAD `install_extension` task automatically.
+
+If any step fails or is cancelled, LUX rolls back target VMs, cloned GOAD workspaces, and newly created ranges (or restores an existing range's backed-up config) while leaving the source range untouched. Because the host clone unit and SQLite job state outlive the container, restarting LUX resumes an in-flight job instead of repeating or abandoning it.
+
+---
+
+## Deploying from a Hot Clone
+
+Published sources show **Hot Clone Ready** badges across LUX:
+
+- **Deploy New Range → Hot Clone Ready** (`/range/new`) — Browse all ready Blueprint and GOAD sources with included VMs, RAM, VLANs, and extensions; pick a new or empty existing range, add firewall rules, and optionally queue extra GOAD extensions.
+- **Blueprints** (`/blueprints` and **Deploy New Range → From Blueprint**) — Apply and deploy directly from a matching ready source.
+- **GOAD → Deploy New Instance** (`/goad/new`) — Clone an exact matching lab + extension set, or clone a ready base lab and automatically install extra selected extensions afterward.
+- **Range Builder** (`/range/builder`) — Empty ranges offer Hot Clone deployment for ready Blueprints and GOAD labs (including base + extra extensions).
+
+---
+
+## Security & host trust model
+
+- Non-root SSH accounts execute only fixed, argument-validated `lux-host` operations (`scripts/lux-host/lux-host`).
+- `hotclone-install pinned` accepts only pinned tags and verifies the commit hash embedded in `lux-host`; custom sources require an HMAC-SHA256 signature verified against `/etc/lux-host.update-key`.
+- Guest execution and cleanup operations restrict VMIDs to the `800000–899999` Hot Clone band inside the target range pool and can never reach source VMs.
+- Non-admin users only see published sources they have permission to deploy, and source range IDs, configs, and host facts are never exposed to non-admins.

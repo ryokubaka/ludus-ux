@@ -32,6 +32,7 @@ import {
   PanelLeftOpen,
   ExternalLink,
   X,
+  Flame,
 } from "lucide-react"
 import { Separator } from "@/components/ui/separator"
 import { Badge } from "@/components/ui/badge"
@@ -101,6 +102,7 @@ const navGroups: NavGroup[] = [
       { href: "/groups", label: "Groups", icon: Users2, adminOnly: true },
       { href: "/admin/performance", label: "Ludus Performance", icon: Activity, adminOnly: true },
       { href: "/admin/app-logs", label: "Application Logs", icon: ScrollText, adminOnly: true },
+      { href: "/admin/hotclones", label: "Hot Clones", icon: Flame, adminOnly: true },
     ],
   },
   {

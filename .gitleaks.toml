@@ -18,7 +18,7 @@ regex = '''\b(LUDUS_API_KEY|ludusApiKey|apiKey)\s*[:=]\s*["']([A-Za-z0-9]{2,20}\
 secretGroup = 2
 keywords = ["ludus_api_key", "ludusapikey", "apikey"]
 
-[allowlist]
+[[allowlists]]
 description = "Example env files, lockfile integrity hashes, and documented placeholders"
 paths = [
   '''(^|/)\.env\.example$''',
@@ -30,4 +30,18 @@ regexes = [
   # Throwaway secret for the compose smoke test, which has no Ludus server.
   '''APP_SECRET=ci-smoke-test-secret-min-32-chars-ok\s*$''',
   '''E2E_LUDUS_API_KEY='\.\.\.'\s*$''',
+]
+
+[[allowlists]]
+description = "Synthetic dummy test keys from earlier v1.7.3 unit-test commits"
+condition = "AND"
+paths = [
+  '''\.test\.ts$''',
+]
+regexes = [
+  '''\b(bob|alice)-key-123456\b''',
+  '''\balice\.SECRETKEY123\b''',
+  '''\bSECRETKEY-0123456789\b''',
+  '''\bludus-api-key-ABCDEFGH12345\b''',
+  '''\bABCDEFGH12345\b''',
 ]

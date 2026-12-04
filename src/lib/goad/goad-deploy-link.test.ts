@@ -21,6 +21,8 @@ vi.mock("@/lib/goad/goad-instance-range-store", () => ({
   setInstanceRangeLocal: vi.fn(() => {
     order.push("sqlite")
   }),
+  getInstanceRangeLocal: vi.fn(() => null),
+  getAllInstanceRangesLocal: vi.fn(() => new Map<string, string>()),
 }))
 
 vi.mock("@/lib/goad/goad-task-store", () => ({
@@ -99,6 +101,36 @@ describe("goad-deploy-link", () => {
       beforeIds: new Set(["only"]),
     })
     expect(id).toBeNull()
+  })
+
+  it("refuses unverified fallback during concurrent builds until ipRange or task logs match", () => {
+    const instances = [
+      { instanceId: "inst-a", ipRange: "10.28.10" },
+      { instanceId: "inst-b", ipRange: "10.29.10" },
+    ]
+    expect(
+      pickNewGoadInstanceId(instances, {
+        rangeId: "HCGM0002",
+        beforeIds: new Set(),
+        allowUnverifiedFallback: false,
+      }),
+    ).toBeNull()
+    expect(
+      pickNewGoadInstanceId(instances, {
+        rangeId: "HCGM0002",
+        beforeIds: new Set(),
+        rangeNumber: 29,
+        allowUnverifiedFallback: false,
+      }),
+    ).toBe("inst-b")
+    expect(
+      pickNewGoadInstanceId(instances, {
+        rangeId: "HCGM0001",
+        beforeIds: new Set(),
+        taskLogText: "Created workspace inst-a",
+        allowUnverifiedFallback: false,
+      }),
+    ).toBe("inst-a")
   })
 })
 
@@ -430,7 +462,9 @@ describe("scheduleGoadDeployLinkage", () => {
       await vi.advanceTimersByTimeAsync(0)
       expect(listGoadInstances).toHaveBeenCalled()
       expect(chownGoadInstance).not.toHaveBeenCalled()
-      expect(setInstanceRangeLocal).not.toHaveBeenCalled()
+      // The instance↔range row is written before the host workspace is ready
+      // so the dashboard can find the GOAD install while it is still running.
+      expect(setInstanceRangeLocal).toHaveBeenCalledWith("inst-1", "alice-range")
 
       listed = [workspace("inst-1", "ludus")]
       await vi.advanceTimersByTimeAsync(3_000)
@@ -456,7 +490,7 @@ describe("scheduleGoadDeployLinkage", () => {
       })
       await vi.advanceTimersByTimeAsync(3_000)
       expect(chownGoadInstance).not.toHaveBeenCalled()
-      expect(setInstanceRangeLocal).not.toHaveBeenCalled()
+      expect(setInstanceRangeLocal).toHaveBeenCalledWith("new-ws", "bob-range")
 
       listed = [workspace("new-ws", "ludus")]
       await vi.advanceTimersByTimeAsync(3_000)
@@ -485,11 +519,15 @@ describe("scheduleGoadDeployLinkage", () => {
       await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
       expect(chownGoadInstance).not.toHaveBeenCalled()
       expect(writeGoadRangeId).not.toHaveBeenCalled()
-      expect(setInstanceRangeLocal).not.toHaveBeenCalled()
+      expect(setInstanceRangeLocal).toHaveBeenCalledWith("inst-1", "alice-range")
       taskGate.status = "completed"
       await vi.advanceTimersByTimeAsync(3_000)
-      expect(order).toEqual(["chown", "write", "sqlite"])
       expect(chownGoadInstance).toHaveBeenCalledWith("inst-1", "alice", undefined)
+      const chownIdx = order.indexOf("chown")
+      const writeIdx = order.indexOf("write")
+      expect(chownIdx).toBeGreaterThanOrEqual(0)
+      expect(writeIdx).toBeGreaterThan(chownIdx)
+      expect(order.indexOf("sqlite")).toBeLessThan(chownIdx)
     } finally {
       taskGate.status = "absent"
       vi.useRealTimers()
@@ -516,12 +554,16 @@ describe("scheduleGoadDeployLinkage", () => {
       expect(chownGoadInstance).not.toHaveBeenCalled()
       await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
       expect(chownGoadInstance).not.toHaveBeenCalled()
-      expect(setInstanceRangeLocal).not.toHaveBeenCalled()
+      expect(setInstanceRangeLocal).toHaveBeenCalledWith("new-ws", "alice-range")
       taskGate.status = "completed"
       await vi.advanceTimersByTimeAsync(3_000)
-      expect(order).toEqual(["chown", "write", "sqlite"])
       expect(chownGoadInstance).toHaveBeenCalledWith("new-ws", "alice", undefined)
       expect(writeGoadRangeId).toHaveBeenCalledWith("new-ws", "alice-range", runAsOwner)
+      const chownIdx = order.indexOf("chown")
+      const writeIdx = order.indexOf("write")
+      expect(chownIdx).toBeGreaterThanOrEqual(0)
+      expect(writeIdx).toBeGreaterThan(chownIdx)
+      expect(order.indexOf("sqlite")).toBeLessThan(chownIdx)
     } finally {
       taskGate.status = "absent"
       taskGate.listed = []
@@ -546,11 +588,15 @@ describe("scheduleGoadDeployLinkage", () => {
       expect(chownGoadInstance).not.toHaveBeenCalled()
       await vi.advanceTimersByTimeAsync(60_000)
       expect(chownGoadInstance).not.toHaveBeenCalled()
-      expect(setInstanceRangeLocal).not.toHaveBeenCalled()
+      expect(setInstanceRangeLocal).toHaveBeenCalledWith("new-ws", "alice-range")
       taskGate.listed = []
       await vi.advanceTimersByTimeAsync(3_000)
-      expect(order).toEqual(["chown", "write", "sqlite"])
       expect(chownGoadInstance).toHaveBeenCalledWith("new-ws", "alice", undefined)
+      const chownIdx = order.indexOf("chown")
+      const writeIdx = order.indexOf("write")
+      expect(chownIdx).toBeGreaterThanOrEqual(0)
+      expect(writeIdx).toBeGreaterThan(chownIdx)
+      expect(order.indexOf("sqlite")).toBeLessThan(chownIdx)
     } finally {
       taskGate.status = "absent"
       taskGate.listed = []

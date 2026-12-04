@@ -36,6 +36,7 @@ import {
   RotateCcw,
   Terminal,
   Workflow,
+  Zap,
 } from "lucide-react"
 import { YamlEditor } from "@/components/range/yaml-editor"
 import { validateGoadConfigYaml } from "@/lib/goad/goad-preview-config"
@@ -76,6 +77,14 @@ import {
   resolveDeployOnlyRoles,
 } from "@/lib/ludus/ludus-deploy-only-roles"
 import { DeployAdvancedOptionsPanel } from "@/components/range/deploy-advanced-options-panel"
+import { HotcloneDeployOption, useHotcloneAvailability } from "@/components/hotclone/hotclone-deploy-option"
+import { HotcloneDeployDialog } from "@/components/hotclone/hotclone-deploy-dialog"
+import { HotcloneReadyBadge, useHotcloneReadyCatalog } from "@/components/hotclone/hotclone-ready-catalog"
+import { HotcloneReadyWizard } from "@/components/hotclone/hotclone-ready-wizard"
+import { findReadyBlueprintSource } from "@/lib/hotclone/ready-match"
+import { deployRequestForRangeWizard } from "@/lib/hotclone/deploy-request"
+import { statusBadge } from "@/lib/ui/status-colors"
+import type { HotcloneDeployRequest } from "@/lib/hotclone/types"
 import { NewGoadInstancePageClient } from "@/app/goad/new/_new"
 
 // Config Method is first. Target Range follows for Wizard, YAML, Blueprint, and Range Builder.
@@ -134,7 +143,25 @@ export function NewRangePageClient() {
   const [showAllTemplates, setShowAllTemplates] = useState(false)
 
   // ── Config method (chosen on step 0) ────────────────────────────────────────
-  const [configMethod, setConfigMethod] = useState<"wizard" | "yaml" | "blueprint" | "builder" | "goad" | null>(null)
+  const [configMethod, setConfigMethod] = useState<"hotclone" | "wizard" | "yaml" | "blueprint" | "builder" | "goad" | null>(null)
+  const readyCatalogQuery = useHotcloneReadyCatalog(true)
+  const readyCatalog = readyCatalogQuery.data ?? null
+  const readyCount = readyCatalog?.pluginReady ? readyCatalog.items.length : 0
+  const readyBadge = (() => {
+    if (readyCatalogQuery.isPending && !readyCatalog) {
+      return { label: "Checking…", tone: "neutral" as const }
+    }
+    if (readyCatalogQuery.isError && !readyCatalog) {
+      return { label: "Unavailable", tone: "warning" as const }
+    }
+    if (readyCatalog && !readyCatalog.pluginReady && readyCatalog.items.length > 0) {
+      return { label: "Plugin unavailable", tone: "warning" as const }
+    }
+    if (readyCount > 0) {
+      return { label: `${readyCount} ready`, tone: "success" as const }
+    }
+    return { label: "None ready", tone: "neutral" as const }
+  })()
 
   // ── Step 1: Range selection ──────────────────────────────────────────────────
   const [mode, setMode] = useState<"existing" | "new">("existing")
@@ -188,6 +215,15 @@ export function NewRangePageClient() {
   const [reviewBlueprintEdited, setReviewBlueprintEdited] = useState(false)
   const [loadingBlueprintPreview, setLoadingBlueprintPreview] = useState(false)
   const [blueprintDepsReady, setBlueprintDepsReady] = useState(false)
+
+  // ── Blueprint review: deploy from a Hot Clone instead of the Ludus deploy ──
+  const [hotcloneSelected, setHotcloneSelected] = useState(false)
+  const [hotcloneRequest, setHotcloneRequest] = useState<HotcloneDeployRequest | null>(null)
+  const hotcloneAvailability = useHotcloneAvailability(
+    configMethod === "blueprint" && selectedBlueprintId ? { kind: "blueprint", blueprintId: selectedBlueprintId } : null,
+  )
+  const hotcloneSource = hotcloneAvailability?.source ?? null
+  const hotcloneChosen = configMethod === "blueprint" && hotcloneSelected && hotcloneSource != null
 
   // ── Shared deploy state ──────────────────────────────────────────────────────
   const [deploying, setDeploying] = useState(false)
@@ -460,10 +496,10 @@ export function NewRangePageClient() {
     setCreating(false)
   }
 
-  const pickConfigMethod = (method: "wizard" | "yaml" | "blueprint" | "builder" | "goad") => {
+  const pickConfigMethod = (method: "hotclone" | "wizard" | "yaml" | "blueprint" | "builder" | "goad") => {
     setConfigMethod(method)
     setShowAdvancedDeployOptions(false)
-    if (method === "goad") {
+    if (method === "goad" || method === "hotclone") {
       setStep(0)
       return
     }
@@ -523,6 +559,25 @@ export function NewRangePageClient() {
   // configMethod determines which YAML to upload and whether tags apply.
 
   const handleDeploy = async () => {
+    if (hotcloneChosen && hotcloneSource) {
+      // The range step already created a new range, so it is an existing (empty) target by now.
+      const targetMode = mode === "new" && !rangeCreated ? "new" : "existing"
+      try {
+        setHotcloneRequest(
+          deployRequestForRangeWizard({
+            sourceId: hotcloneSource.id,
+            rangeMode: targetMode,
+            rangeId: effectiveRangeId || "",
+            name: rangeName,
+            description: rangeDesc,
+          }),
+        )
+      } catch (err) {
+        toast({ title: "Cannot deploy from Hot Clone", description: (err as Error).message, variant: "destructive" })
+      }
+      return
+    }
+
     setDeploying(true)
     setDeployResult(null)
     setDeployStatus("")
@@ -801,7 +856,7 @@ export function NewRangePageClient() {
         </div>
       </div>
 
-      {configMethod === "goad" ? (
+      {configMethod === "goad" || configMethod === "hotclone" ? (
         <div className="flex items-center gap-2">
           <div className="flex items-center justify-center h-7 w-7 rounded-full text-xs font-bold bg-status-success/20 text-status-success border border-green-500/40">
             <Check className="h-3.5 w-3.5" />
@@ -827,6 +882,16 @@ export function NewRangePageClient() {
       </div>
       )}
 
+      {configMethod === "hotclone" && (
+        <HotcloneReadyWizard
+          accessibleRanges={allRanges}
+          onBackToMethods={() => {
+            setConfigMethod(null)
+            setStep(0)
+          }}
+        />
+      )}
+
       {configMethod === "goad" && (
         <NewGoadInstancePageClient
           embedded
@@ -838,7 +903,7 @@ export function NewRangePageClient() {
       )}
 
       {/* ── Step 1: Select or Create Range ──────────────────────────────────── */}
-      {configMethod !== "goad" && step === 1 && (
+      {configMethod !== "goad" && configMethod !== "hotclone" && step === 1 && (
         <Card>
           <CardHeader><CardTitle className="text-sm">Target Range</CardTitle></CardHeader>
           <CardContent className="space-y-4">
@@ -1002,7 +1067,35 @@ export function NewRangePageClient() {
             How do you want to configure this range?
           </p>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            {/* Hot Clone Ready option */}
+            <button
+              type="button"
+              onClick={() => pickConfigMethod("hotclone")}
+              className="text-left p-5 rounded-xl border-2 border-border hover:border-primary/60 hover:bg-primary/5 transition-all space-y-2.5 group"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="h-9 w-9 rounded-lg bg-primary/10 flex items-center justify-center flex-shrink-0 group-hover:bg-primary/20 transition-colors">
+                    <Zap className="h-4 w-4 text-primary" />
+                  </div>
+                  <div>
+                    <p className="font-semibold text-sm">Hot Clone Ready</p>
+                    <p className="text-xs text-muted-foreground">Instant deploy a ready Blueprint or GOAD lab</p>
+                  </div>
+                </div>
+                <Badge
+                  variant="outline"
+                  className={cn(
+                    "text-[10px] shrink-0",
+                    statusBadge(readyBadge.tone),
+                  )}
+                >
+                  {readyBadge.label}
+                </Badge>
+              </div>
+            </button>
+
             {/* Wizard option */}
             <button
               onClick={() => pickConfigMethod("wizard")}
@@ -1126,9 +1219,16 @@ export function NewRangePageClient() {
                         )}
                       >
                         <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <code className="font-mono text-sm text-primary">{entry.typeKey}</code>
                             <span className="text-sm">{entry.displayName}</span>
+                            {(() => {
+                              const hc =
+                                findReadyBlueprintSource(readyCatalog, bpId) ??
+                                entry.aliasIds.map((id) => findReadyBlueprintSource(readyCatalog, id)).find(Boolean) ??
+                                null
+                              return hc ? <HotcloneReadyBadge detail={`${hc.vmCount} VMs`} /> : null
+                            })()}
                             {entry.aliasCount > 0 && (
                               <Badge variant="outline" className="text-[10px]">
                                 +{entry.aliasCount} duplicate install{entry.aliasCount === 1 ? "" : "s"}
@@ -1457,7 +1557,7 @@ export function NewRangePageClient() {
                   </div>
                 )}
               </div>
-              {(configMethod === "wizard" || configMethod === "blueprint") && (
+              {(configMethod === "wizard" || (configMethod === "blueprint" && !hotcloneChosen)) && (
                 <DeployAdvancedOptionsPanel
                   selectedTags={selectedTags}
                   onToggleTag={toggleTag}
@@ -1476,6 +1576,14 @@ export function NewRangePageClient() {
               )}
             </CardContent>
           </Card>
+
+          {configMethod === "blueprint" && selectedBlueprintId && (
+            <HotcloneDeployOption
+              query={{ kind: "blueprint", blueprintId: selectedBlueprintId }}
+              selected={hotcloneSelected}
+              onSelectedChange={setHotcloneSelected}
+            />
+          )}
 
           <Card>
             <CardHeader>
@@ -1514,7 +1622,7 @@ export function NewRangePageClient() {
                     variant="ghost"
                     size="sm"
                     className="h-7 text-xs gap-1"
-                    disabled={!reviewBlueprintDirty}
+                    disabled={!reviewBlueprintDirty || hotcloneChosen}
                     onClick={() => {
                       setReviewBlueprintEdited(false)
                       setReviewBlueprintYaml(blueprintPreviewYaml)
@@ -1571,6 +1679,7 @@ export function NewRangePageClient() {
                       setReviewBlueprintYaml(value)
                     }}
                     height="320px"
+                    readOnly={hotcloneChosen}
                   />
                 </div>
               ) : (
@@ -1584,7 +1693,14 @@ export function NewRangePageClient() {
             </CardContent>
           </Card>
 
-          {mode === "existing" && existingDeployedVMs.length > 0 && (
+          {hotcloneChosen && mode === "existing" && existingDeployedVMs.length > 0 && (
+            <p className="text-sm text-destructive">
+              A Hot Clone deploys only into an empty range. Range {selectedExistingRange} has{" "}
+              {existingDeployedVMs.length} VM{existingDeployedVMs.length !== 1 ? "s" : ""}. Remove them or create a new range.
+            </p>
+          )}
+
+          {!hotcloneChosen && mode === "existing" && existingDeployedVMs.length > 0 && (
             <Alert variant="destructive">
               <AlertTriangle className="h-4 w-4" />
               <AlertDescription className="text-xs space-y-1">
@@ -1599,7 +1715,7 @@ export function NewRangePageClient() {
             </Alert>
           )}
 
-          {configMethod === "blueprint" && selectedBlueprintId && (
+          {configMethod === "blueprint" && selectedBlueprintId && !hotcloneChosen && (
             <BlueprintDependenciesPanel
               blueprintId={selectedBlueprintId}
               onReadyChange={setBlueprintDepsReady}
@@ -1612,6 +1728,9 @@ export function NewRangePageClient() {
               {configMethod === "wizard"
                 ? <>This will upload the configuration and start deploying {vms.length} VMs to range{" "}
                     <strong>{effectiveRangeId || "default"}</strong>.</>
+                : hotcloneChosen
+                  ? <>This clones the running Hot Clone of <strong className="font-mono">{selectedBlueprintId}</strong> into
+                      range <strong>{effectiveRangeId || "default"}</strong>.</>
                 : configMethod === "blueprint"
                   ? <>This will apply blueprint <strong className="font-mono">{selectedBlueprintId}</strong> and
                       start deploying to range <strong>{effectiveRangeId || "default"}</strong>.</>
@@ -1638,13 +1757,15 @@ export function NewRangePageClient() {
                   (configMethod === "yaml" && !yamlConfig.trim()) ||
                   (configMethod === "wizard" &&
                     (!reviewConfigYaml.trim() || !wizardYamlValidation.valid)) ||
-                  (configMethod === "blueprint" && (!selectedBlueprintId || !blueprintDepsReady))
+                  (configMethod === "blueprint" && !hotcloneChosen && (!selectedBlueprintId || !blueprintDepsReady)) ||
+                  (hotcloneChosen && (!effectiveRangeId || (mode === "existing" && existingDeployedVMs.length > 0)))
                 }
                 className="min-w-36"
               >
                 {deploying
                   ? <><Loader2 className="h-4 w-4 animate-spin" /> {deletingVMs ? "Destroying VMs…" : "Deploying…"}</>
                   : deployResult === "success" ? <><Check className="h-4 w-4" /> Deployed</>
+                  : hotcloneChosen ? <><Play className="h-4 w-4" /> Deploy from Hot Clone</>
                   : <><Play className="h-4 w-4" /> Deploy Range</>}
               </Button>
             </div>
@@ -1657,6 +1778,26 @@ export function NewRangePageClient() {
           )}
         </div>
       )}
+
+      <HotcloneDeployDialog
+        request={hotcloneRequest}
+        open={hotcloneRequest != null}
+        onOpenChange={(open) => {
+          if (!open) setHotcloneRequest(null)
+        }}
+        onSucceeded={(job) => {
+          const rid = job.targetRangeId ?? hotcloneRequest?.target.rangeId ?? ""
+          setHotcloneRequest(null)
+          void (async () => {
+            await refreshRanges()
+            if (rid) {
+              await queryClient.invalidateQueries({ queryKey: queryKeys.rangeStatus(scopeTag, rid) })
+              selectRange(rid)
+            }
+            router.push("/")
+          })()
+        }}
+      />
     </div>
   )
 }

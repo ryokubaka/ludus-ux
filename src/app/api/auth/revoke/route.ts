@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { decryptCookiePayload, readCookieToken } from "@/lib/session/session-edge"
 import { layoutSessionFromPayload } from "@/lib/session/session-layout"
 import { clearSessionWithCredentials } from "@/lib/session/session-node"
+import { publicRedirectUrl } from "@/lib/core/request-origin"
 
 /**
  * Clear a cookie whose vault row is already gone, then send the browser to login.
@@ -12,9 +13,9 @@ export async function GET(request: NextRequest) {
   const token = await readCookieToken(request)
   const payload = token ? await decryptCookiePayload(token) : null
   if (payload && !layoutSessionFromPayload(payload).revoked) {
-    return NextResponse.redirect(new URL("/", request.url))
+    return NextResponse.redirect(publicRedirectUrl(request, "/"))
   }
-  const response = NextResponse.redirect(new URL("/login", request.url))
+  const response = NextResponse.redirect(publicRedirectUrl(request, "/login"))
   clearSessionWithCredentials(response, payload?.sessionId)
   return response
 }

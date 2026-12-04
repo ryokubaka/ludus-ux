@@ -67,7 +67,6 @@ import {
   goadTaskShortKind,
   correlateHistoryEntries,
   aggregateDeployStatuses,
-  type GoadTaskForCorrelation,
 } from "@/lib/goad/goad-deploy-history-correlation"
 import { useRange } from "@/lib/range/range-context"
 import type { RangeObject, VMObject, LogHistoryEntry } from "@/lib/core/types"
@@ -84,7 +83,7 @@ import { STALE } from "@/lib/ui/query-client"
 import { omitBlankLogLines } from "@/lib/logs/log-line-timestamp"
 import { stampHistoryWithRecordedClock } from "@/lib/logs/deploy-log-clock"
 import { splitLogText } from "@/lib/logs/strip-ansi"
-import { fetchGoadTaskLogLines } from "@/lib/goad/goad-task-lines"
+import { fetchGoadTaskLogLines, fetchGoadTasksForInstance } from "@/lib/goad/goad-task-lines"
 import { fetchDeployElapsedAnchorMs } from "@/lib/range/range-deploy-elapsed-anchor"
 import {
   clearRangeAborting,
@@ -104,6 +103,7 @@ import {
 } from "@/lib/ui/dashboard-vm-merge"
 import { restartRangeVms, waitForVmPowerConfirmation } from "@/lib/proxmox/wait-for-vm-power-state"
 import { LudusHostResources } from "@/components/dashboard/ludus-host-resources"
+import { DashboardHotclonePanel } from "@/components/hotclone/dashboard-hotclone-panel"
 import {
   DeployStartupRangeStatusError,
   TransientRangeStatusError,
@@ -432,14 +432,7 @@ export function DashboardPageClient({
 
   const { data: goadTasksForRange, isLoading: goadTasksListLoading } = useQuery({
     queryKey: queryKeys.goadTasksForInstance(scopeTag, goadInstanceForRange ?? ""),
-    queryFn: async () => {
-      const iid = goadInstanceForRange!
-      const res = await fetch("/api/goad/tasks", { headers: getImpersonationHeaders() })
-      if (!res.ok) return [] as GoadTaskForCorrelation[]
-      const data = (await res.json()) as { tasks?: GoadTaskForCorrelation[] }
-      const all = data.tasks ?? []
-      return all.filter((t) => t.instanceId === iid || t.command.includes(iid))
-    },
+    queryFn: () => fetchGoadTasksForInstance(goadInstanceForRange!, getImpersonationHeaders()),
     enabled: !rangeCtxLoading && !hasNoRanges && !!goadInstanceForRange,
     staleTime: STALE.short,
     // Poll while any GOAD task is running so the dashboard picks up
@@ -1287,6 +1280,16 @@ export function DashboardPageClient({
     prevActiveTaskIdRef.current = curr
   }, [activeGoadTask?.id, selectedRangeId, queryClient, scopeTag])
 
+  const handleHotcloneDeployFinished = useCallback(() => {
+    void refreshRanges()
+    if (!selectedRangeId) return
+    void queryClient.invalidateQueries({ queryKey: queryKeys.rangeStatus(scopeTag, selectedRangeId) })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.rangeLogHistory(scopeTag, selectedRangeId) })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.rangeLogEnrichment(scopeTag, selectedRangeId) })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.goadInstanceForRange(scopeTag, selectedRangeId) })
+    void queryClient.invalidateQueries({ queryKey: [...queryKeys.goadTasks(), scopeTag], exact: false })
+  }, [queryClient, refreshRanges, scopeTag, selectedRangeId])
+
   // Stale phase guard: if SQLite still says network-deploy but Ludus history
   // already shows a terminal network follow-up, clear phase so the Step 2 banner
   // does not persist (e.g. after a page refresh mid-wait or a missed poll).
@@ -1409,6 +1412,12 @@ export function DashboardPageClient({
         </CardContent>
       </Card>
       </div>
+
+      {/* ── Active Hot Clone deploy panel (survives page refresh) ─────────── */}
+      <DashboardHotclonePanel
+        rangeId={selectedRangeId}
+        onDeployFinished={handleHotcloneDeployFinished}
+      />
 
       {/* ── Selected range (single card; range switcher is in the sidebar) ─── */}
       {waitingForRangeSelection ? (

@@ -4,6 +4,8 @@ import { Check, Loader2, Puzzle, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { cn } from "@/lib/core/utils"
+import { HotcloneReadyBadge, useHotcloneReadyCatalog } from "@/components/hotclone/hotclone-ready-catalog"
+import { describeReadyExtensionSets, findReadyGoadSourcesForLab } from "@/lib/hotclone/ready-match"
 import type { GoadExtensionDef, GoadLabDef } from "@/lib/core/types"
 import {
   compatibleGoadExtensions,
@@ -36,6 +38,7 @@ function SectionLabel({ children }: { children: string }) {
 export function GoadLabPicker({ pick }: { pick: GoadLabPick }) {
   const readiness = pick.readiness
   const extensions = compatibleGoadExtensions(pick.selectedLab, pick.extensions)
+  const { data: readyCatalog } = useHotcloneReadyCatalog(true)
 
   return (
     <div className="space-y-4 border-b border-border p-3">
@@ -77,10 +80,18 @@ export function GoadLabPicker({ pick }: { pick: GoadLabPick }) {
                         : "cursor-not-allowed border-dashed border-border bg-muted/30 opacity-70",
                   )}
                 >
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
                     <code className="truncate font-mono text-primary">{lab.name}</code>
                     {selected && <Check className="ml-auto h-3.5 w-3.5 flex-shrink-0 text-primary" />}
                   </div>
+                  {(() => {
+                    const readyForLab = findReadyGoadSourcesForLab(readyCatalog, lab.name)
+                    return readyForLab.length > 0 ? (
+                      <div className="mt-1">
+                        <HotcloneReadyBadge detail={describeReadyExtensionSets(readyForLab)} />
+                      </div>
+                    ) : null
+                  })()}
                   <p className="mt-0.5 text-[10px] text-muted-foreground">
                     {lab.vmCount} VMs
                     {lab.domains > 0 ? ` · ${lab.domains} domain${lab.domains === 1 ? "" : "s"}` : ""}

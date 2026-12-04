@@ -7,7 +7,9 @@ import { revalidateLudusResource } from "@/lib/ludus/ludus-cache-revalidate"
 import { ludusRequest, ludusRangeCreateApiKey } from "@/lib/ludus/ludus-client"
 import { ludusCallerFromGetUser } from "@/lib/ludus/ludus-user-from-profile"
 import { getSettings } from "@/lib/settings/settings-store"
+import { ensureHotcloneOperator, HOTCLONE_USERNAME } from "@/lib/hotclone/hotclone-operator"
 import { setOwnership } from "@/lib/range/range-ownership-store"
+import { liveSessionIsAdmin } from "@/lib/session/session-admin-check"
 import { clientIpFromRequest } from "@/lib/session/security-audit-log"
 import { logAppEvent } from "@/lib/logs/app-log"
 
@@ -39,9 +41,26 @@ export async function POST(request: NextRequest) {
   }
 
   const { apiKey: impersonateKey, ludusPrincipal } = await resolveAdminImpersonationFromRequest(session, request)
-  const effectiveApiKey = impersonateKey || session.apiKey
+  let effectiveApiKey = impersonateKey || session.apiKey
   /** Ludus `name` / login hint when GET /user returns multiple rows. */
-  const hint = ((impersonateKey ? ludusPrincipal : null) || session.username).trim()
+  let hint = ((impersonateKey ? ludusPrincipal : null) || session.username).trim()
+  const isHotcloneOwner = body.owner === "hotclone"
+  if (isHotcloneOwner) {
+    if (!(await liveSessionIsAdmin(session))) {
+      return NextResponse.json({ error: "Admin access required" }, { status: 403 })
+    }
+    try {
+      const operator = await ensureHotcloneOperator(session.apiKey)
+      effectiveApiKey = operator.apiKey
+      hint = HOTCLONE_USERNAME
+    } catch (err) {
+      return NextResponse.json(
+        { error: err instanceof Error ? err.message : "Could not use the hotclone user" },
+        { status: 502 },
+      )
+    }
+    delete body.owner
+  }
 
   const { rootApiKey } = getSettings()
   const createRangeApiKey = ludusRangeCreateApiKey(effectiveApiKey, rootApiKey)
@@ -102,19 +121,41 @@ export async function POST(request: NextRequest) {
 
     const data = createRes.data
 
-    const assignRes = await ludusRequest(
+    // `/ranges/assign/{userID}/{rangeID}` is admin-only on port 8080. When
+    // creating a range for a non-admin owner (such as `hotclone` or an
+    // impersonated user), call assign with the admin key rather than the
+    // non-admin target key so Ludus grants access instead of returning 403.
+    const primaryAssignKey =
+      isHotcloneOwner || (impersonateKey && session.isAdmin)
+        ? session.apiKey
+        : effectiveApiKey
+    let assignRes = await ludusRequest(
       `/ranges/assign/${encodeURIComponent(pbId)}/${encodeURIComponent(body.rangeID)}`,
-      { method: "POST", apiKey: effectiveApiKey },
+      { method: "POST", apiKey: primaryAssignKey },
     )
-    const alreadyOwned =
+    let alreadyOwned =
       typeof assignRes.error === "string" &&
       assignRes.error.toLowerCase().includes("already has access")
-
-    if (!assignRes.error || alreadyOwned) {
-      setOwnership(body.rangeID, pbId, session.username)
-      bustAdminCache()
-      revalidateLudusResource("ranges")
+    if (assignRes.error && !alreadyOwned && rootApiKey?.trim() && rootApiKey.trim() !== primaryAssignKey) {
+      assignRes = await ludusRequest(
+        `/ranges/assign/${encodeURIComponent(pbId)}/${encodeURIComponent(body.rangeID)}`,
+        { method: "POST", apiKey: rootApiKey.trim() },
+      )
+      alreadyOwned =
+        typeof assignRes.error === "string" &&
+        assignRes.error.toLowerCase().includes("already has access")
     }
+
+    if (assignRes.error && !alreadyOwned) {
+      // `/ranges/create` already grants the `userID` list access. A failed
+      // assign must not drop the ownership row that the dashboard relies on.
+      console.warn(
+        `[range/create] assign ${body.rangeID} to ${pbId} failed: ${assignRes.error.slice(0, 200)}`,
+      )
+    }
+    setOwnership(body.rangeID, pbId, session.username)
+    bustAdminCache()
+    revalidateLudusResource("ranges")
 
     logAppEvent("range_create", `rangeID=${body.rangeID}`, {
       username: session.username,

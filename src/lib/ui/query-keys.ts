@@ -125,6 +125,20 @@ export const queryKeys = {
   ludushoundStatusScoped: (scopeTag: string) => [...queryKeys.ludushoundStatus(), scopeTag] as const,
   ludushoundWorkspaces: () => ["ludushound", "workspaces"] as const,
   ludushoundWorkspacesList: (scopeTag: string) => [...queryKeys.ludushoundWorkspaces(), scopeTag] as const,
+
+  // ── Hot Clone ─────────────────────────────────────────────────────────────
+  hotclonePlugin: (scopeTag: string) => sc(scopeTag, ["hotclone", "plugin"]),
+  /** With `invalidateQueries(..., { exact: false })`, also invalidates every `hotcloneSource` key under this scope. */
+  hotcloneSources: (scopeTag: string) => sc(scopeTag, ["hotclone", "sources"]),
+  hotcloneSource: (scopeTag: string, id: string) => sc(scopeTag, ["hotclone", "sources", id]),
+  /** Prefix for invalidateQueries — matches every `hotcloneAvailable(scopeTag, *, *)` key. */
+  hotcloneAvailableRoot: (scopeTag: string) => sc(scopeTag, ["hotclone", "available"]),
+  /** `ref` is the blueprint ID, or `<lab>|<sorted extensions csv>` (`availabilityRef` in hotclone/client.ts). */
+  hotcloneAvailable: (scopeTag: string, kind: string, ref: string) => sc(scopeTag, ["hotclone", "available", kind, ref]),
+  hotcloneReady: (scopeTag: string) => sc(scopeTag, ["hotclone", "ready"]),
+  hotcloneDeploys: (scopeTag: string, targetRangeId?: string | null) =>
+    targetRangeId ? sc(scopeTag, ["hotclone", "deploys", targetRangeId]) : sc(scopeTag, ["hotclone", "deploys"]),
+  hotcloneJob: (scopeTag: string, id: string) => sc(scopeTag, ["hotclone", "jobs", id]),
 }
 
 /** Keys that change during deploy/build — do not persist to localStorage. */
@@ -147,6 +161,8 @@ export function isVolatileQueryKey(queryKey: readonly unknown[]): boolean {
   if (head === "lux") return true
   if (head === "ludus" && sub === "releases") return true
   if (head === "admin" && (sub === "range-vms" || sub === "shared-vms")) return true
+  // Sources, jobs, and plugin state are live host state. A reload must not show a stale copy.
+  if (head === "hotclone") return true
   if (queryKey[0] === "goad" && queryKey[1] === "tasks") return true
   return false
 }

@@ -4,6 +4,8 @@ import { NextRequest } from "next/server"
 const gate = vi.hoisted(() => ({
   tasks: [] as { status: string; instanceId?: string }[],
   order: [] as string[],
+  source: null as { id: string; goadInstanceId: string | null } | null,
+  writeError: null as string | null,
 }))
 
 vi.mock("@/lib/session/session", () => ({
@@ -24,6 +26,7 @@ vi.mock("@/lib/goad/goad-ssh", () => ({
     gate.order.push("chown")
   }),
   writeGoadRangeId: vi.fn(async () => {
+    if (gate.writeError) throw new Error(gate.writeError)
     gate.order.push("write")
   }),
   sshExecAsWorkspaceUser: vi.fn(async () => ({ stdout: "", stderr: "", code: 0 })),
@@ -34,6 +37,11 @@ vi.mock("@/lib/goad/goad-instance-range-store", () => ({
   setInstanceRangeLocal: vi.fn(() => {
     gate.order.push("sqlite")
   }),
+}))
+
+vi.mock("@/lib/hotclone/store", () => ({
+  getSourceByRangeId: vi.fn(() => gate.source),
+  updateSource: vi.fn(),
 }))
 
 vi.mock("@/lib/lux/lux-api-audit", () => ({
@@ -69,6 +77,7 @@ import { POST } from "./route"
 import { resolveSession } from "@/lib/session/session"
 import { chownGoadInstance, listGoadInstances } from "@/lib/goad/goad-ssh"
 import { setInstanceRangeLocal } from "@/lib/goad/goad-instance-range-store"
+import { updateSource } from "@/lib/hotclone/store"
 
 const originalGoadSshUser = process.env.GOAD_SSH_USER
 
@@ -83,6 +92,8 @@ function post(instanceIds: string[]) {
 beforeEach(() => {
   gate.tasks = []
   gate.order = []
+  gate.source = null
+  gate.writeError = null
   vi.clearAllMocks()
   delete process.env.GOAD_SSH_USER
   vi.mocked(resolveSession).mockResolvedValue({
@@ -102,21 +113,37 @@ afterEach(() => {
 })
 
 describe("POST /api/goad/instances/set-range", () => {
-  it("does not chown a host-owned workspace while a fresh install has no instance id", async () => {
+  it("keeps the SQLite mapping when a host-owned workspace is still being written", async () => {
     gate.tasks = [{ status: "running", instanceId: "" }]
     const res = await POST(post(["inst-1"]))
-    expect(res.status).toBe(207)
+    expect(res.status).toBe(200)
     const body = await res.json()
-    expect(body.results[0]).toMatchObject({ instanceId: "inst-1", ok: false })
+    expect(body.results[0]).toMatchObject({ instanceId: "inst-1", ok: true, deferred: true })
     expect(chownGoadInstance).not.toHaveBeenCalled()
-    expect(setInstanceRangeLocal).not.toHaveBeenCalled()
+    expect(setInstanceRangeLocal).toHaveBeenCalledWith("inst-1", "alice-range")
   })
 
-  it("chowns, writes the range file, then updates SQLite after that install exits", async () => {
+  it("saves SQLite first, then chowns and writes the range file", async () => {
     const res = await POST(post(["inst-1"]))
     expect(res.status).toBe(200)
-    expect(gate.order).toEqual(["chown", "write", "sqlite"])
+    expect(gate.order).toEqual(["sqlite", "chown", "write"])
     expect(chownGoadInstance).toHaveBeenCalledWith("inst-1", "alice")
     expect(setInstanceRangeLocal).toHaveBeenCalledWith("inst-1", "alice-range")
+  })
+
+  it("reports success and keeps the mapping when the host file write fails", async () => {
+    gate.writeError = "permission denied"
+    const res = await POST(post(["inst-1"]))
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.results[0]).toMatchObject({ instanceId: "inst-1", ok: true, deferred: true })
+    expect(setInstanceRangeLocal).toHaveBeenCalledWith("inst-1", "alice-range")
+  })
+
+  it("records the workspace on a Hot Clone source row", async () => {
+    gate.source = { id: "hcs_source", goadInstanceId: null }
+    const res = await POST(post(["inst-1"]))
+    expect(res.status).toBe(200)
+    expect(updateSource).toHaveBeenCalledWith("hcs_source", { goadInstanceId: "inst-1" })
   })
 })

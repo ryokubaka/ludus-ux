@@ -19,7 +19,7 @@ info:
     - `X-Ludus-Admin: true` — route to admin API port (8081)
     - `X-Ludus-User` — override Ludus user context
   # Keep in sync with package.json / APP_VERSION (src/lib/core/changelog.ts).
-  version: 1.7.2
+  version: 1.7.3
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -61,6 +61,8 @@ tags:
     description: LudusHound BloodHound→Ludus YAML generate and deploy
   - name: LUXAI
     description: In-app range assistant. Proposals wait for the operator to apply them.
+  - name: Hot Clones
+    description: pve-hotclone plugin management, warm source ranges, readiness catalog, and instant deploy jobs.
 
 # ---------------------------------------------------------------------------
 # Reusable components
@@ -4080,3 +4082,398 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+
+  /api/hotclone/plugin:
+    get:
+      tags: [Hot Clones]
+      summary: Read pve-hotclone host plugin status
+      operationId: getHotclonePluginStatus
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: refresh
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ['1']
+      responses:
+        '200':
+          description: Current host plugin readiness, version, and diagnostics (admin only).
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required.
+    post:
+      tags: [Hot Clones]
+      summary: Install, repair, or uninstall pve-hotclone on the Ludus host
+      operationId: manageHotclonePlugin
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                action:
+                  type: string
+                  enum: [install, repair, uninstall]
+                tag:
+                  type: string
+              required: [action]
+      responses:
+        '200':
+          description: Updated plugin status and command output.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required (blocked while impersonating).
+
+  /api/hotclone/sources:
+    get:
+      tags: [Hot Clones]
+      summary: List Hot Clone sources and host plugin readiness
+      operationId: listHotcloneSources
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: refresh
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ['1']
+      responses:
+        '200':
+          description: List of Hot Clone sources and `pluginReady` flag (admin only).
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required.
+    post:
+      tags: [Hot Clones]
+      summary: Create or adopt a Blueprint or GOAD Hot Clone source
+      operationId: createHotcloneSource
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                kind:
+                  type: string
+                  enum: [blueprint, goad]
+                blueprintId:
+                  type: string
+                lab:
+                  type: string
+                extensions:
+                  type: array
+                  items:
+                    type: string
+                rangeId:
+                  type: string
+                existingRangeId:
+                  type: string
+                label:
+                  type: string
+                publish:
+                  type: boolean
+                replacesSourceId:
+                  type: string
+              required: [kind]
+      responses:
+        '201':
+          description: Created or adopted source record and optional background job ID.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required (blocked while impersonating).
+
+  /api/hotclone/sources/{sourceId}:
+    get:
+      tags: [Hot Clones]
+      summary: Read one Hot Clone source with compatibility report, clones, and jobs
+      operationId: getHotcloneSource
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: sourceId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Detailed source record, live clones, and recent jobs (admin only).
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Source not found.
+    patch:
+      tags: [Hot Clones]
+      summary: Update a Hot Clone source label or publish state
+      operationId: patchHotcloneSource
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: sourceId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label:
+                  type: string
+                published:
+                  type: boolean
+      responses:
+        '200':
+          description: Updated source record.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required (blocked while impersonating).
+    delete:
+      tags: [Hot Clones]
+      summary: Queue deletion and backing-layer GC for a Hot Clone source
+      operationId: deleteHotcloneSource
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: sourceId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '202':
+          description: Deletion job queued.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Source still has dependent clones or an active job.
+
+  /api/hotclone/sources/{sourceId}/actions:
+    post:
+      tags: [Hot Clones]
+      summary: Run a lifecycle action on a Hot Clone source
+      operationId: runHotcloneSourceAction
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: sourceId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                action:
+                  type: string
+                  enum: [start, stop, recheck, heal, rebuild]
+              required: [action]
+      responses:
+        '200':
+          description: Updated source record (and optional successor/jobId for rebuild).
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required (blocked while impersonating).
+
+  /api/hotclone/available:
+    get:
+      tags: [Hot Clones]
+      summary: Check whether a specific Blueprint or GOAD lab + extension set has a ready Hot Clone
+      operationId: checkHotcloneAvailability
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: kind
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [blueprint, goad]
+        - name: blueprintId
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: lab
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: extensions
+          in: query
+          required: false
+          schema:
+            type: string
+            description: Comma-separated sorted GOAD extension names.
+      responses:
+        '200':
+          description: Availability match, `pluginReady`, and alternate GOAD extension sets.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/hotclone/ready:
+    get:
+      tags: [Hot Clones]
+      summary: List all Hot Clone Ready Blueprint and GOAD sources accessible to the caller
+      operationId: listHotcloneReadyCatalog
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Fast SQLite-backed ready catalog with VM, RAM, VLAN, and extension summaries.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/hotclone/deploys:
+    get:
+      tags: [Hot Clones]
+      summary: List recent Hot Clone deploy jobs visible to the caller
+      operationId: listHotcloneDeploys
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+        - name: targetRangeId
+          in: query
+          required: false
+          schema:
+            type: string
+            description: Filter deploy jobs to one target Ludus range ID.
+      responses:
+        '200':
+          description: Recent deploy job records.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Hot Clones]
+      summary: Start a Hot Clone deploy into a new or empty existing range
+      operationId: startHotcloneDeploy
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sourceId:
+                  type: string
+                target:
+                  type: object
+                entry:
+                  type: string
+                  enum: [blueprints, range-new, goad-new, range-builder, hotclone-ready]
+                networkRules:
+                  type: object
+                extraGoadExtensions:
+                  type: array
+                  items:
+                    type: string
+              required: [sourceId, target, entry]
+      responses:
+        '202':
+          description: Hot Clone deploy job queued.
+        '400':
+          description: Invalid deploy request or target range.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Source not found or inaccessible.
+        '409':
+          description: Target range already exists, is busy, or is not empty.
+
+  /api/hotclone/jobs/{jobId}:
+    get:
+      tags: [Hot Clones]
+      summary: Read a Hot Clone job status and recent output lines
+      operationId: getHotcloneJob
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Job status and log lines.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Job not found or not visible to caller.
+
+  /api/hotclone/jobs/{jobId}/stream:
+    get:
+      tags: [Hot Clones]
+      summary: Stream live and replayed Hot Clone job output over SSE
+      operationId: streamHotcloneJob
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: SSE stream of log lines and `[STEP]` / `[STATUS]` / `[EXIT]` control frames.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Job not found or not visible to caller.
+
+  /api/hotclone/jobs/{jobId}/cancel:
+    post:
+      tags: [Hot Clones]
+      summary: Request cancellation of an active Hot Clone job
+      operationId: cancelHotcloneJob
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Cancellation acknowledged.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Job not found or not visible to caller.

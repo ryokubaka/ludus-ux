@@ -14,7 +14,6 @@ import { VmOperationLogList } from "@/components/range/vm-operation-log-list"
 import { Activity, RefreshCw, Trash2, Download, History, ArrowLeft, ShieldAlert } from "lucide-react"
 import { ludusApi, getImpersonationHeaders, getVmOperationLog } from "@/lib/ui/api"
 import {
-  type GoadTaskForCorrelation,
   correlateHistoryEntries,
   aggregateDeployStatuses,
 } from "@/lib/goad/goad-deploy-history-correlation"
@@ -24,7 +23,7 @@ import { cn, extractArray } from "@/lib/core/utils"
 import { isBlankDeployLogLine, isDeployStreamHeartbeat, omitBlankLogLines } from "@/lib/logs/log-line-timestamp"
 import { stampHistoryWithRecordedClock } from "@/lib/logs/deploy-log-clock"
 import { splitLogText } from "@/lib/logs/strip-ansi"
-import { fetchGoadTaskLogLines } from "@/lib/goad/goad-task-lines"
+import { fetchGoadTaskLogLines, fetchGoadTasksForInstance } from "@/lib/goad/goad-task-lines"
 import { appendStreamLines, MAX_STREAM_LOG_LINES } from "@/lib/logs/log-buffer"
 import type { LogHistoryEntry } from "@/lib/core/types"
 import type { RangeLogMarkerEnrichment } from "@/lib/logs/range-log-marker-types"
@@ -74,14 +73,7 @@ export function LogsPageClient() {
 
   const { data: goadTasksForRange, isLoading: goadTasksListLoading } = useQuery({
     queryKey: queryKeys.goadTasksForInstance(scopeTag, goadInstanceForRange ?? ""),
-    queryFn: async () => {
-      const iid = goadInstanceForRange!
-      const res = await fetch("/api/goad/tasks", { headers: getImpersonationHeaders() })
-      if (!res.ok) return [] as GoadTaskForCorrelation[]
-      const data = (await res.json()) as { tasks?: GoadTaskForCorrelation[] }
-      const all = data.tasks ?? []
-      return all.filter((t) => t.instanceId === iid || t.command.includes(iid))
-    },
+    queryFn: () => fetchGoadTasksForInstance(goadInstanceForRange!, getImpersonationHeaders()),
     enabled: !!goadInstanceForRange,
     staleTime: STALE.short,
   })

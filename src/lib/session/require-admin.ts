@@ -64,13 +64,22 @@ export async function requireAdmin(
   return { ok: true, session }
 }
 
-/** Call after building a successful admin response when applyCookieRefresh is set. */
+/**
+ * Call after building a successful admin response when applyCookieRefresh is set.
+ * `sessionOverride` writes a session that changed after `requireAdmin` (for
+ * example impersonation fields) instead of the pre-change cookie refresh.
+ */
 export async function finishAdminResponse(
   response: NextResponse,
   admin: RequireAdminOk,
+  sessionOverride?: SessionData,
 ): Promise<NextResponse> {
   if (admin.applyCookieRefresh) {
-    await admin.applyCookieRefresh(response)
+    if (sessionOverride) {
+      await setSessionCookie(response, sessionOverride)
+    } else {
+      await admin.applyCookieRefresh(response)
+    }
   }
   return response
 }

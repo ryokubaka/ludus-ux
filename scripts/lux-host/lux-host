@@ -69,6 +69,24 @@
 #   release-refs <repo>              (vX.Y.Z heads and tags on this clone's remote)
 #   ludus-upgrade <version>          (GitLab package for that version, then --update)
 #   ludus-upgrade-log                (upgrade unit state and the last log lines)
+#   hotclone-status                  (pve-hotclone parts, source pin, host check JSON)
+#   hotclone-install pinned <tag>    (tag from HC_PINS, default repo, commit checked)
+#   hotclone-install signed <tag>    (HMAC line, then repo=, commit=, tag= lines, on stdin)
+#   hotclone-repair
+#   hotclone-uninstall
+#   hotclone-facts <rangeId>         (JSON: pool VMs, disks, NICs, storage, memory)
+#   hotclone-target-probe <rangeId> <rangeNumber>
+#   hotclone-clone-start <jobUuid> <srcRangeId> <tgtRangeId>  (plan draft JSON on stdin)
+#   hotclone-clone-status <jobUuid> <offset>
+#   hotclone-cleanup <tgtRangeId> <vmidCsv>                    (800000-899999 only)
+#   hotclone-guest-reboot <tgtRangeId> <vmid> <waitSeconds>
+#   hotclone-guest-exec <tgtRangeId> <vmid> <sh|powershell> <timeoutSeconds>  (script on stdin)
+#   hotclone-guest-addrs <tgtRangeId> <vmidCsv>
+#   hotclone-dependents <vmidCsv>
+#   hotclone-source-heal <srcRangeId>
+#   hotclone-source-gc <vmidCsv>
+#   goad-clone-workspace <goadPath> <srcInstance> <dstInstance> <dstUser> <srcRangeId> <dstRangeId> <srcOctet> <dstOctet> <jobUuid>
+#   goad-remove-workspace <goadPath> <instanceId> <jobUuid>
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "lux-host: must run as root via sudo" >&2
   exit 1
@@ -1526,12 +1544,925 @@ list_origin_release_refs() {
   printf 'ok=yes\n'
 }
 
+# ── Hot Clone (pve-hotclone) ─────────────────────────────────────────────────
+# Keep LUX_HOST_VERSION equal to what `version` prints.
+LUX_HOST_VERSION=10
+HC_BIN=/usr/local/bin/hotclone
+HC_PREFIX=/usr/local/lib/hotclone
+HC_SHARE=/usr/local/share/lux-hotclone
+HC_CHECKOUT="$HC_SHARE/checkout"
+HC_SOURCE_FILE="$HC_SHARE/SOURCE"
+HC_STATE=/var/lib/lux-hotclone
+HC_LOCK=/run/lock/lux-hotclone.lock
+HC_PM=/usr/share/perl5/PVE/API2/HotClone.pm
+HC_NODES_PM=/usr/share/perl5/PVE/API2/Nodes.pm
+HC_VMID_MIN=800000
+HC_VMID_MAX=899999
+HC_DEFAULT_REPO=https://github.com/ryokubaka/pve-hotclone
+# tag=commit pins for the default repo. A new plugin release adds a line here.
+HC_PINS="v0.1.0=d95a99500741e2bdf47cffe7cfcecfccfe1472b3"
+
+is_hc_tag() { [[ "$1" =~ ^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]]; }
+is_hc_commit() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
+is_hc_repo() { [[ "$1" =~ ^https://[A-Za-z0-9.-]{1,253}/[A-Za-z0-9._/-]{1,200}$ && "$1" != *..* ]]; }
+is_vmid_csv() { [[ "$1" =~ ^[1-9][0-9]{0,8}(,[1-9][0-9]{0,8}){0,63}$ ]]; }
+is_hc_band() { is_vmid "$1" && [[ "$1" -ge $HC_VMID_MIN && "$1" -le $HC_VMID_MAX ]]; }
+is_octet() { [[ "$1" =~ ^([1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])$ ]]; }
+is_range_number() { [[ "$1" =~ ^[1-9][0-9]{0,3}$ ]]; }
+is_goad_instance() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]]; }
+is_goad_root() { is_abs_path "$1" && [[ "$1" == /opt/* && "$1" != /opt/ludus && "$1" != /opt/ludus/* ]]; }
+hc_busy() { systemctl list-units --type=service --state=active,activating --no-legend 'lux-hotclone-*' 2>/dev/null | grep -q .; }
+# Install and repair restart pvedaemon and pveproxy. A Ludus deploy in flight would fail.
+hc_heavy_busy() { pgrep -x ansible-playbook >/dev/null 2>&1 || pgrep -x packer >/dev/null 2>&1; }
+
+hc_pin_commit() {
+  local pair
+  for pair in $HC_PINS; do
+    if [[ "${pair%%=*}" == "$1" ]]; then
+      printf '%s' "${pair#*=}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+hc_version() {
+  [[ -f "$HC_PREFIX/VERSION" ]] || return 0
+  head -c 64 "$HC_PREFIX/VERSION" | tr -cd 'A-Za-z0-9._+-'
+}
+
+hc_source_field() {
+  [[ -f "$HC_SOURCE_FILE" && ! -L "$HC_SOURCE_FILE" ]] || return 0
+  sed -n "s/^$1=//p" "$HC_SOURCE_FILE" | head -n 1
+}
+
+hc_conf_path() {
+  local f
+  for f in /etc/pve/nodes/*/qemu-server/"$1".conf; do
+    if [[ -f "$f" ]]; then
+      printf '%s' "$f"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Temp files are removed with unlink, not rm: the allowlist test stubs rm.
+HC_TMP_FILES=()
+HC_TMP_DIRS=()
+hc_cleanup_tmp() {
+  local f
+  for f in "${HC_TMP_FILES[@]}"; do
+    [[ -n "$f" ]] && unlink "$f" 2>/dev/null
+  done
+  for f in "${HC_TMP_DIRS[@]}"; do
+    [[ -n "$f" && -d "$f" ]] && rm -rf -- "$f"
+  done
+  return 0
+}
+hc_tmpfile() {
+  local f
+  f=$(mktemp) || die "mktemp"
+  HC_TMP_FILES+=("$f")
+  trap hc_cleanup_tmp EXIT
+  printf -v "$1" '%s' "$f"
+}
+hc_tmpdir() {
+  local d
+  d=$(mktemp -d) || die "mktemp"
+  HC_TMP_DIRS+=("$d")
+  trap hc_cleanup_tmp EXIT
+  printf -v "$1" '%s' "$d"
+}
+
+hc_fail() {
+  echo "lux-host: $*" >&2
+  exit 3
+}
+
+# One embedded Python program for the Hot Clone operations. It never runs a
+# shell and never reads a path the caller chose outside the checks above.
+hc_py() {
+  local src
+  IFS= read -r -d '' src <<'LUX_HC_PY' || true
+import glob, json, os, re, subprocess, sys, time
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+BRIDGE_RE = re.compile(r"^(vmbr[0-9]{4,5}|r[1-9][0-9]{0,3})$")
+MAC_RE = re.compile(r"^BC:24:11(:[0-9A-F]{2}){3}$")
+MODELS = ("virtio", "e1000", "e1000e", "rtl8139", "vmxnet3")
+NIC_EXTRA = ("firewall", "mtu", "queues", "link_down", "rate", "trunks")
+DISK_KEY = re.compile(r"^((ide|sata|scsi|virtio)[0-9]+|efidisk0|tpmstate0)$")
+UNUSED_KEY = re.compile(r"^unused[0-9]+$")
+SNAP_TYPES = ("dir", "lvmthin", "zfspool", "rbd", "btrfs")
+
+
+def fail(msg, code=2):
+    sys.stderr.write("lux-host: %s\n" % msg)
+    sys.exit(code)
+
+
+def run(argv, timeout=60, data=None):
+    try:
+        proc = subprocess.run(argv, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, "", str(exc)
+    return proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+
+
+def pvesh_json(path, *extra, timeout=60):
+    rc, out, _ = run(["pvesh", "get", path] + list(extra) + ["--output-format", "json"], timeout)
+    if rc != 0:
+        return None
+    try:
+        return json.loads(out)
+    except ValueError:
+        return None
+
+
+def node_name():
+    _, out, _ = run(["hostname", "-s"], 10)
+    return out.strip()
+
+
+def as_int(value, default=None):
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def pool_vmids(pool):
+    data = pvesh_json("/pools/" + pool)
+    if isinstance(data, list):
+        data = data[0] if data and isinstance(data[0], dict) else None
+    if not isinstance(data, dict):
+        return None
+    out = []
+    for member in data.get("members") or []:
+        if not isinstance(member, dict) or member.get("type") != "qemu":
+            continue
+        vmid = member.get("vmid")
+        if vmid is None:
+            ident = str(member.get("id") or "")
+            vmid = ident[5:] if ident.startswith("qemu/") else None
+        vmid = as_int(vmid)
+        if vmid and vmid > 0:
+            out.append(vmid)
+    return sorted(set(out))
+
+
+def vm_resources():
+    data = pvesh_json("/cluster/resources", "--type", "vm")
+    if not isinstance(data, list):
+        return None
+    out = {}
+    for row in data:
+        if isinstance(row, dict) and row.get("type") == "qemu":
+            vmid = as_int(row.get("vmid"))
+            if vmid:
+                out[vmid] = row
+    return out
+
+
+def storage_rows():
+    data = pvesh_json("/storage")
+    return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+
+
+def dir_storages():
+    out = {}
+    for row in storage_rows():
+        if row.get("type") == "dir" and row.get("path"):
+            out[str(row.get("storage"))] = str(row["path"]).rstrip("/") or "/"
+    return out
+
+
+def conf_files(kind="qemu-server"):
+    out = {}
+    for path in glob.glob("/etc/pve/nodes/*/%s/*.conf" % kind):
+        base = os.path.basename(path)[:-5]
+        if base.isdigit():
+            out[int(base)] = path
+    return out
+
+
+def conf_sections(path):
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return [{}]
+    sections = [{}]
+    for line in text.splitlines():
+        if line.startswith("["):
+            sections.append({})
+            continue
+        if line.startswith("#") or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        sections[-1][key.strip()] = value.strip()
+    return sections
+
+
+def mem_available_mb():
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+# Proxmox directory storage names a linked clone
+# `<basevmid>/base-<basevmid>-disk-N.qcow2/<vmid>/vm-<vmid>-disk-N.qcow2`
+# and stores the file at `images/<vmid>/vm-<vmid>-disk-N.qcow2`.
+LINKED_CLONE_VOL = re.compile(
+    r"^(?P<base>\d+)/base-(?P=base)-disk-\d+\.[A-Za-z0-9]+/(?P<owner>\d+)/vm-(?P=owner)-disk-\d+\.qcow2$"
+)
+
+
+def qcow_chain_path(store_root, rel):
+    """Path to pass to qemu-img for a directory-storage qcow2 volume.
+
+    A linked-clone volume is read at its real image file when that file exists.
+    Otherwise the literal `images/<volname>` path is returned so a missing or
+    unreadable chain still fails closed.
+    """
+    if not rel or rel.startswith("/") or "\\" in rel:
+        return None
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    match = LINKED_CLONE_VOL.match(rel)
+    if match:
+        linked = os.path.join(store_root, "images", match.group("owner"), os.path.basename(rel))
+        if os.path.isfile(linked) and not os.path.islink(linked):
+            return linked
+    return os.path.join(store_root, "images", rel)
+
+
+def backing_chain(path):
+    """Every file in the qcow2 chain, top first. None when qemu-img cannot read it."""
+    rc, out, _ = run(["qemu-img", "info", "-U", "--backing-chain", "--output=json", path], 60)
+    if rc != 0:
+        return None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        return None
+    return [row for row in data if isinstance(row, dict)]
+
+
+def size_to_bytes(text):
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)([KMGT]?)$", str(text or "").strip())
+    if not m:
+        return None
+    mult = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}[m.group(2)]
+    return int(float(m.group(1)) * mult)
+
+
+def parse_nic(index, value):
+    nic = {"index": index, "model": "", "bridge": "", "tag": None, "mac": None, "extraOptions": []}
+    for i, part in enumerate(value.split(",")):
+        key, _, val = part.partition("=")
+        key = key.strip()
+        if key == "model":
+            nic["model"] = val
+        elif key == "macaddr":
+            nic["mac"] = val or None
+        elif key == "bridge":
+            nic["bridge"] = val
+        elif key == "tag":
+            nic["tag"] = as_int(val)
+        elif key in NIC_EXTRA:
+            nic["extraOptions"].append(key)
+        elif i == 0:
+            nic["model"] = key
+            nic["mac"] = val or None
+    return nic
+
+
+def parse_disk(key, value, dirs):
+    parts = value.split(",")
+    volume = parts[0].strip()
+    opts = {}
+    for part in parts[1:]:
+        k, _, v = part.partition("=")
+        opts[k.strip()] = v.strip()
+    cdrom = opts.get("media") == "cdrom"
+    disk = {"key": key, "volume": None, "storage": None, "format": "unknown", "cdrom": cdrom,
+            "sizeBytes": size_to_bytes(opts.get("size")), "backingDepth": 0}
+    if not volume or volume == "none":
+        return disk
+    disk["volume"] = volume
+    rel = None
+    if ":" in volume:
+        disk["storage"], rel = volume.split(":", 1)
+    fmt = opts.get("format") or ""
+    if not fmt:
+        for ext, name in ((".qcow2", "qcow2"), (".raw", "raw"), (".iso", "iso")):
+            if volume.endswith(ext):
+                fmt = name
+    disk["format"] = fmt if fmt in ("qcow2", "raw", "iso") else "unknown"
+    if disk["format"] == "qcow2" and rel and disk["storage"] in dirs:
+        image = qcow_chain_path(dirs[disk["storage"]], rel)
+        chain = backing_chain(image) if image else None
+        if chain:
+            disk["backingDepth"] = len(chain) - 1
+            size = as_int(chain[0].get("virtual-size"))
+            if size is not None:
+                disk["sizeBytes"] = size
+    return disk
+
+
+def agent_enabled(value):
+    text = str(value or "").strip()
+    if not text:
+        return False
+    first = text.split(",")[0]
+    if "=" not in first:
+        return first == "1"
+    for part in text.split(","):
+        k, _, v = part.partition("=")
+        if k.strip() == "enabled":
+            return v.strip() == "1"
+    return False
+
+
+def memory_mb(value):
+    text = str(value if value is not None else "").strip()
+    m = re.search(r"(?:^|current=)([0-9]+)", text)
+    return int(m.group(1)) if m else 512
+
+
+def vm_facts(node, vmid, dirs):
+    base = "/nodes/%s/qemu/%d" % (node, vmid)
+    cfg = pvesh_json(base + "/config")
+    if not isinstance(cfg, dict):
+        fail("cannot read the config of VM %d" % vmid, 3)
+    st = pvesh_json(base + "/status/current")
+    st = st if isinstance(st, dict) else {}
+    snaps = pvesh_json(base + "/snapshot")
+    qmp = str(st.get("qmpstatus") or "")
+    raw = str(st.get("status") or "")
+    if qmp in ("paused", "suspended") or raw == "paused":
+        status = "paused"
+    elif raw in ("running", "stopped"):
+        status = raw
+    else:
+        status = "unknown"
+    nics = []
+    for key in cfg:
+        m = re.match(r"^net([0-9]+)$", key)
+        if m:
+            nics.append(parse_nic(int(m.group(1)), str(cfg[key])))
+    nics.sort(key=lambda n: n["index"])
+    disks = [parse_disk(key, str(cfg[key]), dirs) for key in sorted(cfg) if DISK_KEY.match(key)]
+    names = []
+    for snap in snaps if isinstance(snaps, list) else []:
+        name = str(snap.get("name") or "") if isinstance(snap, dict) else ""
+        if name and name != "current":
+            names.append(name)
+    return {
+        "vmid": vmid,
+        "name": str(cfg.get("name") or ""),
+        "status": status,
+        "template": str(cfg.get("template") or "0") == "1",
+        "lock": (str(cfg.get("lock") or st.get("lock") or "") or None),
+        "ostype": str(cfg.get("ostype") or ""),
+        "agentEnabled": agent_enabled(cfg.get("agent")),
+        "memoryMb": memory_mb(cfg.get("memory")),
+        "description": str(cfg.get("description") or ""),
+        "nics": nics,
+        "disks": disks,
+        "snapshots": names,
+    }
+
+
+def cmd_facts(range_id):
+    node = node_name()
+    vmids = pool_vmids(range_id)
+    if vmids is None:
+        fail("pool %s not found" % range_id)
+    status_rows = pvesh_json("/nodes/%s/storage" % node)
+    status_by = {}
+    for row in status_rows if isinstance(status_rows, list) else []:
+        if isinstance(row, dict):
+            status_by[str(row.get("storage"))] = row
+    storage = []
+    for row in storage_rows():
+        name = str(row.get("storage") or "")
+        if not name:
+            continue
+        typ = str(row.get("type") or "")
+        content = str(row.get("content") or "").split(",")
+        st = status_by.get(name, {})
+        active = str(st.get("active", "")) in ("1", "True", "true") or st.get("status") == "active"
+        storage.append({
+            "name": name, "type": typ, "path": (str(row.get("path")) if row.get("path") else None),
+            "active": active, "snapshotCapable": typ in SNAP_TYPES,
+            "supported": typ == "dir" and "images" in content,
+        })
+    dirs = dir_storages()
+    vms = [vm_facts(node, vmid, dirs) for vmid in vmids]
+    print(json.dumps({
+        "node": node, "rangeId": range_id, "pool": range_id, "vms": vms, "storage": storage,
+        "memAvailableMb": mem_available_mb(), "collectedAt": int(time.time() * 1000),
+    }, separators=(",", ":")))
+
+
+def cmd_pool_vmids(pool):
+    vmids = pool_vmids(pool)
+    if vmids is None:
+        sys.exit(1)
+    for vmid in vmids:
+        print(vmid)
+
+
+def cmd_pool_names(pool):
+    res = vm_resources() or {}
+    rows = []
+    for vmid in sorted(res):
+        row = res[vmid]
+        if str(row.get("pool") or "") == pool:
+            name = re.sub(r"[^A-Za-z0-9._-]", "", str(row.get("name") or ""))
+            rows.append("%s:%d" % (name, vmid))
+    print(",".join(rows))
+
+
+def cmd_vm_pools():
+    res = vm_resources()
+    if res is None:
+        sys.exit(1)
+    for vmid in sorted(res):
+        print("%d %s" % (vmid, str(res[vmid].get("pool") or "-")))
+
+
+def load_draft(path):
+    try:
+        return json.loads(open(path, "rb").read().decode("utf-8"))
+    except (OSError, ValueError):
+        fail("plan is not valid JSON")
+
+
+def cmd_validate_draft(path, src, tgt, node):
+    data = load_draft(path)
+    if not isinstance(data, dict) or set(data) != {"version", "node", "storage", "targets"}:
+        fail("plan keys must be version, node, storage, targets")
+    if type(data["version"]) is not int or data["version"] != 1:
+        fail("plan version must be 1")
+    if not isinstance(data["node"], str) or data["node"] != node:
+        fail("plan node does not match this host")
+    storage = data["storage"]
+    if not isinstance(storage, str) or not NAME_RE.match(storage):
+        fail("plan storage")
+    targets = data["targets"]
+    if not isinstance(targets, list) or not 1 <= len(targets) <= 64:
+        fail("plan needs 1 to 64 targets")
+    names, macs, sources, bridges = set(), set(), [], set()
+    for i, target in enumerate(targets):
+        where = "targets[%d]" % i
+        if not isinstance(target, dict) or set(target) != {"source_vmid", "name", "description", "net"}:
+            fail("%s keys must be source_vmid, name, description, net" % where)
+        vmid = target["source_vmid"]
+        if type(vmid) is not int or not 1 <= vmid <= 999999999:
+            fail("%s source_vmid" % where)
+        if vmid in sources:
+            fail("%s duplicate source_vmid %d" % (where, vmid))
+        sources.append(vmid)
+        name = target["name"]
+        if not isinstance(name, str) or not NAME_RE.match(name):
+            fail("%s name" % where)
+        if not name.startswith(tgt + "-") or len(name) <= len(tgt) + 1:
+            fail("%s name must start with %s-" % (where, tgt))
+        if name in names:
+            fail("%s duplicate name" % where)
+        names.add(name)
+        desc = target["description"]
+        if not isinstance(desc, str) or "\x00" in desc or len(desc.encode("utf-8")) > 8192:
+            fail("%s description" % where)
+        net = target["net"]
+        if not isinstance(net, list) or not 1 <= len(net) <= 8:
+            fail("%s needs 1 to 8 NICs" % where)
+        for j, nic in enumerate(net):
+            at = "%s.net[%d]" % (where, j)
+            if not isinstance(nic, dict) or not set(nic) <= {"model", "bridge", "tag", "mac"}:
+                fail("%s keys" % at)
+            if nic.get("model") not in MODELS:
+                fail("%s model" % at)
+            bridge = nic.get("bridge")
+            if not isinstance(bridge, str) or not BRIDGE_RE.match(bridge):
+                fail("%s bridge must be a Ludus range bridge" % at)
+            bridges.add(bridge)
+            if "tag" in nic and (type(nic["tag"]) is not int or not 1 <= nic["tag"] <= 4094):
+                fail("%s tag" % at)
+            mac = nic.get("mac")
+            if not isinstance(mac, str) or not MAC_RE.match(mac):
+                fail("%s mac must be BC:24:11:XX:XX:XX in upper case" % at)
+            if mac in macs:
+                fail("%s duplicate mac" % at)
+            macs.add(mac)
+    # Host checks only after the draft itself is well formed.
+    for bridge in sorted(bridges):
+        if not os.path.isdir("/sys/class/net/" + bridge):
+            fail("bridge %s does not exist" % bridge)
+    row = next((r for r in storage_rows() if str(r.get("storage")) == storage), None)
+    if not row or row.get("type") != "dir" or "images" not in str(row.get("content") or "").split(","):
+        fail("storage %s is not directory storage with images" % storage)
+    members = pool_vmids(src)
+    if members is None:
+        fail("source pool %s not found" % src)
+    if pool_vmids(tgt) is None:
+        fail("target pool %s not found" % tgt)
+    for vmid in sources:
+        if vmid not in members:
+            fail("VM %d is not in pool %s" % (vmid, src))
+        base = "/nodes/%s/qemu/%d" % (node, vmid)
+        cfg = pvesh_json(base + "/config")
+        if not isinstance(cfg, dict) or str(cfg.get("template") or "0") == "1":
+            fail("VM %d is a template or has no config" % vmid)
+        st = pvesh_json(base + "/status/current")
+        if not isinstance(st, dict) or st.get("status") != "running" or st.get("qmpstatus", "running") != "running":
+            fail("VM %d is not running" % vmid)
+
+
+def cmd_allocate(path, tgt, job_dir, vmin, vmax):
+    data = load_draft(path)
+    vmin, vmax = int(vmin), int(vmax)
+    used = set(conf_files("qemu-server")) | set(conf_files("lxc"))
+    res = vm_resources()
+    if res:
+        used |= set(res)
+    jobs = os.path.dirname(job_dir)
+    for name in os.listdir(jobs):
+        other = os.path.join(jobs, name)
+        if other == job_dir or os.path.exists(os.path.join(other, "exit")):
+            continue
+        try:
+            plan = json.load(open(os.path.join(other, "plan.json")))
+            for target in plan.get("targets", []):
+                used.add(int(target.get("target_vmid")))
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    dirs = list(dir_storages().values())
+    count = len(data["targets"])
+    picked = []
+    for vmid in range(vmin, vmax + 1):
+        if vmid in used or any(os.path.lexists(os.path.join(d, "images", str(vmid))) for d in dirs):
+            continue
+        picked.append(vmid)
+        if len(picked) == count:
+            break
+    if len(picked) < count:
+        fail("no free VMID in %d-%d" % (vmin, vmax), 3)
+    targets = []
+    for target, vmid in zip(data["targets"], picked):
+        targets.append({
+            "source_vmid": target["source_vmid"], "target_vmid": vmid, "name": target["name"],
+            "description": target["description"], "pool": tgt, "storage": data["storage"],
+            "net": target["net"],
+        })
+    plan = {"version": 1, "node": data["node"], "storage": data["storage"], "atomic": True,
+            "mode": "instant", "targets": targets}
+    fd = os.open(os.path.join(job_dir, "plan.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(json.dumps(plan, indent=2) + "\n")
+    print(",".join(str(v) for v in picked))
+
+
+def read_agent_json():
+    try:
+        data = json.loads(sys.stdin.read())
+    except ValueError:
+        sys.exit(1)
+    if isinstance(data, dict) and "result" in data:
+        data = data["result"]
+    if not isinstance(data, list):
+        sys.exit(1)
+    return [row for row in data if isinstance(row, dict)]
+
+
+def cmd_macs():
+    out = []
+    for iface in read_agent_json():
+        mac = str(iface.get("hardware-address") or "").lower()
+        if iface.get("name") == "lo" or not mac or mac == "00:00:00:00:00:00":
+            continue
+        if re.match(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", mac) and mac not in out:
+            out.append(mac)
+    print(",".join(out))
+
+
+def cmd_ipv4():
+    out = []
+    for iface in read_agent_json():
+        for addr in iface.get("ip-addresses") or []:
+            if not isinstance(addr, dict) or addr.get("ip-address-type") != "ipv4":
+                continue
+            ip = str(addr.get("ip-address") or "")
+            if not re.match(r"^[0-9]{1,3}(\.[0-9]{1,3}){3}$", ip):
+                continue
+            if ip.startswith("127.") or ip.startswith("169.254."):
+                continue
+            if ip not in out:
+                out.append(ip)
+    print(",".join(out))
+
+
+def cmd_exec_json(path):
+    try:
+        data = json.loads(open(path, encoding="utf-8", errors="replace").read())
+    except (OSError, ValueError):
+        fail("the guest agent returned no result", 3)
+    if not isinstance(data, dict):
+        fail("the guest agent returned no result", 3)
+    if not data.get("exited"):
+        code = 124
+    else:
+        code = as_int(data.get("exitcode"), 1)
+    text = str(data.get("out-data") or "") + str(data.get("err-data") or "")
+    raw = text.encode("utf-8")[:65536]
+    sys.stdout.write("exit=%d\n---\n" % code)
+    sys.stdout.write(raw.decode("utf-8", "ignore"))
+
+
+def strip_check_json():
+    try:
+        data = json.loads(sys.stdin.read())
+    except ValueError:
+        return
+    if isinstance(data, dict):
+        data.pop("vms", None)
+        print(json.dumps(data, separators=(",", ":")))
+
+
+def scan_dependents(sources):
+    """Map source vmid → dependents. Fails closed when a chain cannot be read."""
+    dirs = dir_storages()
+    prefixes = {}
+    for vmid in sources:
+        prefixes[vmid] = [os.path.realpath(os.path.join(p, "images", str(vmid))) + os.sep for p in dirs.values()]
+    res = vm_resources() or {}
+    hits = {vmid: [] for vmid in sources}
+    for vmid, path in sorted(conf_files().items()):
+        if vmid in sources:
+            continue
+        sections = conf_sections(path)
+        vols = set()
+        for section in sections:
+            for key, value in section.items():
+                if not (DISK_KEY.match(key) or UNUSED_KEY.match(key)):
+                    continue
+                vol = value.split(",")[0].strip()
+                if ":" not in vol:
+                    continue
+                store, rel = vol.split(":", 1)
+                if store in dirs and rel.endswith(".qcow2"):
+                    image = qcow_chain_path(dirs[store], rel)
+                    if image is None:
+                        fail("cannot read the disk chain of VM %d (%s)" % (vmid, vol), 3)
+                    vols.add(image)
+        matched = set()
+        for vol in sorted(vols):
+            chain = backing_chain(vol)
+            if chain is None:
+                fail("cannot read the disk chain of VM %d (%s)" % (vmid, vol), 3)
+            for layer in chain:
+                real = os.path.realpath(str(layer.get("filename") or ""))
+                for src, pre in prefixes.items():
+                    if any(real.startswith(p) for p in pre):
+                        matched.add(src)
+        if matched:
+            row = res.get(vmid, {})
+            dep = {"vmid": vmid, "name": str(sections[0].get("name") or row.get("name") or ""),
+                   "pool": (str(row.get("pool")) if row.get("pool") else None),
+                   "status": str(row.get("status") or "unknown")}
+            for src in matched:
+                hits[src].append(dep)
+    return hits, dirs
+
+
+def cmd_dependents(csv):
+    sources = [int(v) for v in csv.split(",")]
+    hits, dirs = scan_dependents(sources)
+    seen, deps = set(), []
+    for src in sources:
+        for dep in hits[src]:
+            if dep["vmid"] not in seen:
+                seen.add(dep["vmid"])
+                deps.append(dep)
+    total = 0
+    for vmid in sources:
+        for root in dirs.values():
+            d = os.path.join(root, "images", str(vmid))
+            if os.path.isdir(d) and not os.path.islink(d):
+                for entry in os.scandir(d):
+                    if entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+    print(json.dumps({"dependents": deps, "layer_bytes": total}, separators=(",", ":")))
+
+
+def cmd_gc(csv):
+    sources = [int(v) for v in csv.split(",")]
+    existing = set(conf_files("qemu-server")) | set(conf_files("lxc"))
+    hits, dirs = scan_dependents(sources)
+    freed, removed, skipped = 0, 0, []
+    for vmid in sources:
+        if vmid in existing:
+            skipped.append("%d:exists" % vmid)
+            continue
+        if hits[vmid]:
+            skipped.append("%d:dependents" % vmid)
+            continue
+        own = re.compile(r"^vm-%d-disk-[0-9]+(\.hotclone-[0-9]+-[0-9a-f]{8})?\.qcow2$" % vmid)
+        found, reason = [], None
+        for root in dirs.values():
+            d = os.path.join(root, "images", str(vmid))
+            if not os.path.lexists(d):
+                continue
+            if os.path.islink(d) or not os.path.isdir(d):
+                reason = "symlink"
+                break
+            real_root = os.path.realpath(root) + os.sep
+            if not os.path.realpath(d).startswith(real_root):
+                reason = "escapes"
+                break
+            found.append((root, d, sorted(os.listdir(d))))
+        if reason:
+            skipped.append("%d:%s" % (vmid, reason))
+            continue
+        # A deleted source often leaves vm-<vmid>-disk-N.qcow2. Proxmox names a
+        # linked clone <base>/base-.../<vmid>/vm-<vmid>-disk-N.qcow2 and then
+        # does not unlink the real file under images/<vmid>/.
+        if not any(own.match(name) for _, _, names in found for name in names):
+            skipped.append("%d:no_disks" % vmid)
+            continue
+        for root, d, names in found:
+            real_root = os.path.realpath(root) + os.sep
+            for name in names:
+                p = os.path.join(d, name)
+                if not own.match(name) or os.path.islink(p) or not os.path.isfile(p):
+                    continue
+                if not os.path.realpath(p).startswith(real_root):
+                    continue
+                size = os.lstat(p).st_size
+                os.unlink(p)
+                freed += size
+                removed += 1
+            try:
+                os.rmdir(d)
+            except OSError:
+                pass
+    print("freed_bytes=%d" % freed)
+    print("removed=%d" % removed)
+    print("skipped=%s" % ",".join(skipped))
+
+
+def cmd_unpatch_nodes(path):
+    blocks = (("# BEGIN hotclone-use\n", "# END hotclone-use\n"), ("# BEGIN hotclone-api\n", "# END hotclone-api\n"))
+    text = open(path, encoding="utf-8").read()
+    out = text
+    for begin, end in blocks:
+        while begin in out:
+            start = out.index(begin)
+            stop = out.find(end, start)
+            if stop < 0:
+                fail("unterminated %s" % begin.strip(), 3)
+            out = out[:start] + out[stop + len(end):]
+    if out == text:
+        print("unchanged")
+        return
+    tmp = os.path.join(os.path.dirname(path), ".Nodes.pm.lux-hotclone.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(out)
+    os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+    os.replace(tmp, path)
+    print("changed")
+
+
+def cmd_workspace_rewrite(dst, src_range, dst_range, src_inst, dst_inst, src_oct, dst_oct, job):
+    real_dst = os.path.realpath(dst)
+    for root, dirs, files in os.walk(dst):
+        for name in dirs + files:
+            p = os.path.join(root, name)
+            if os.path.islink(p):
+                target = os.path.realpath(p)
+                if target != real_dst and not target.startswith(real_dst + os.sep):
+                    fail("symlink %s leaves the workspace" % os.path.relpath(p, dst), 3)
+    ip_re = re.compile(r"(?<![0-9.])10\.%d\.(?=[0-9]{1,3}\.[0-9]{1,3}(?![0-9]))" % int(src_oct))
+    def token(text):
+        return re.compile(r"(?<![A-Za-z0-9])" + re.escape(text) + r"(?![A-Za-z0-9])")
+    range_re, inst_re = token(src_range), token(src_inst)
+    count = 0
+    for root, dirs, files in os.walk(dst):
+        for name in files:
+            p = os.path.join(root, name)
+            if os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) >= 2 * 1024 * 1024:
+                continue
+            try:
+                text = open(p, "rb").read().decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            new = ip_re.sub("10.%d." % int(dst_oct), text)
+            new = range_re.sub(lambda _m: dst_range, new)
+            new = inst_re.sub(lambda _m: dst_inst, new)
+            if new != text:
+                with open(p, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(new)
+                count += 1
+    inst_path = os.path.join(dst, "instance.json")
+    try:
+        data = json.load(open(inst_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        fail("instance.json is not valid JSON", 3)
+    if not isinstance(data, dict):
+        fail("instance.json is not an object", 3)
+    data["id"] = dst_inst
+    data["ip_range"] = "10.%d.10" % int(dst_oct)
+    for key in ("range_id", "ludus_range_id"):
+        if key in data:
+            data[key] = dst_range
+    data["is_default"] = False
+    with open(inst_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=4) + "\n")
+    with open(os.path.join(dst, ".goad_range_id"), "w", encoding="utf-8") as fh:
+        fh.write(dst_range)
+    with open(os.path.join(dst, ".lux-hotclone"), "w", encoding="utf-8") as fh:
+        fh.write(job)
+    print(count)
+
+
+COMMANDS = {
+    "facts": cmd_facts, "pool-vmids": cmd_pool_vmids, "pool-names": cmd_pool_names,
+    "vm-pools": cmd_vm_pools, "validate-draft": cmd_validate_draft, "allocate": cmd_allocate,
+    "macs": cmd_macs, "ipv4": cmd_ipv4, "exec-json": cmd_exec_json, "strip-check": strip_check_json,
+    "dependents": cmd_dependents, "gc": cmd_gc, "unpatch-nodes": cmd_unpatch_nodes,
+    "workspace-rewrite": cmd_workspace_rewrite,
+}
+
+if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+    fail("hotclone python command")
+COMMANDS[sys.argv[1]](*sys.argv[2:])
+LUX_HC_PY
+  python3 -c "$src" "$@"
+}
+
+hc_in_pool() {
+  local members
+  members=$(hc_py pool-vmids "$1") || return 1
+  grep -qx -- "$2" <<< "$members"
+}
+
+# Shared by both install forms (spec §1.3).
+hc_install() {
+  local repo="$1" commit="$2" tag="$3" tmp f rc head
+  hc_busy && die "busy"
+  hc_heavy_busy && die "busy"
+  command -v git >/dev/null 2>&1 || die "git is required"
+  command -v python3 >/dev/null 2>&1 || die "python3 is required"
+  command -v perl >/dev/null 2>&1 || die "perl is required"
+  hc_tmpdir tmp
+  GIT_TERMINAL_PROMPT=0 git -c protocol.file.allow=never -c core.hooksPath=/dev/null \
+    clone --quiet --depth 1 --branch "$tag" -- "$repo" "$tmp/src" || hc_fail "git clone failed"
+  head=$(git -C "$tmp/src" rev-parse HEAD) || hc_fail "git rev-parse failed"
+  [[ "$head" == "$commit" ]] || die "commit: $tag is $head, expected $commit"
+  for f in install.sh repair.sh uninstall.sh src/hotclone/__init__.py scripts/patch-nodes.py \
+    scripts/hotclone-start-incoming.pl perl/PVE/API2/HotClone.pm; do
+    [[ -f "$tmp/src/$f" && ! -L "$tmp/src/$f" ]] || die "checkout is missing $f"
+  done
+  chown -R root:root -- "$tmp/src" || hc_fail "chown"
+  chmod -R go-w -- "$tmp/src" || hc_fail "chmod"
+  install -d -o root -g root -m 700 "$HC_SHARE" || hc_fail "install -d"
+  assert_not_symlink "$HC_SHARE"
+  rm -rf -- "$HC_CHECKOUT.old"
+  if [[ -e "$HC_CHECKOUT" || -L "$HC_CHECKOUT" ]]; then
+    mv -- "$HC_CHECKOUT" "$HC_CHECKOUT.old" || hc_fail "mv"
+  fi
+  mv -- "$tmp/src" "$HC_CHECKOUT" || hc_fail "mv"
+  rm -rf -- "$HC_CHECKOUT.old"
+  (
+    umask 077
+    printf 'repo=%s\ntag=%s\ncommit=%s\ninstalled_at=%s\n' "$repo" "$tag" "$commit" "$(date +%s)" > "$HC_SOURCE_FILE"
+  ) || hc_fail "write $HC_SOURCE_FILE"
+  sh "$HC_CHECKOUT/install.sh"
+  rc=$?
+  [[ $rc -eq 0 ]] || exit "$rc"
+  install -d -o root -g root -m 700 "$HC_STATE" "$HC_STATE/jobs" || hc_fail "install -d"
+  echo "installed=yes"
+  echo "version=$(hc_version)"
+}
+
 op="${1:-}"
 shift || true
 
 case "$op" in
   version)
-    echo 9
+    echo 10
     ;;
   revision)
     [[ $# -eq 0 ]] || die "revision"
@@ -2712,6 +3643,441 @@ LUX_UPGRADE_EOF
     chmod 600 /etc/lux-host.update-key
     rm -rf "$stage"
     echo installed
+    ;;
+  hotclone-status)
+    [[ $# -eq 0 ]] || die "hotclone-status"
+    node=$(hostname -s)
+    is_node "$node" || hc_fail "hostname"
+    cli=missing; [[ -x "$HC_BIN" ]] && cli=ok
+    helper=missing; [[ -x "$HC_PREFIX/start-incoming.pl" ]] && helper=ok
+    module=missing; [[ -f "$HC_PM" ]] && module=ok
+    registered=no
+    if grep -qxF 'use PVE::API2::HotClone;' "$HC_NODES_PM" 2>/dev/null \
+      && grep -qF 'subclass => "PVE::API2::HotClone"' "$HC_NODES_PM" 2>/dev/null; then
+      registered=yes
+    fi
+    module_loads=no
+    if [[ "$module" == ok ]] && timeout 60 perl -MPVE::API2::HotClone -e1 >/dev/null 2>&1; then
+      module_loads=yes
+    fi
+    api=skipped
+    if [[ "$registered" == yes && "$module_loads" == yes ]]; then
+      if timeout 30 pvesh get "/nodes/$node/hotclone" --output-format json >/dev/null 2>&1; then api=ok; else api=fail; fi
+    fi
+    installed=no
+    if [[ "$cli" == ok || "$module" == ok || -f "$HC_SOURCE_FILE" ]]; then installed=yes; fi
+    needs_repair=no
+    if [[ "$installed" == yes ]]; then
+      if [[ "$cli" != ok || "$helper" != ok || "$module" != ok || "$registered" != yes || "$module_loads" != yes || "$api" == fail ]]; then
+        needs_repair=yes
+      fi
+    fi
+    source_repo=$(hc_source_field repo); is_hc_repo "$source_repo" || source_repo=""
+    source_tag=$(hc_source_field tag); is_hc_tag "$source_tag" || source_tag=""
+    source_commit=$(hc_source_field commit); is_hc_commit "$source_commit" || source_commit=""
+    busy=no; hc_busy && busy=yes
+    check_json=""
+    if [[ "$cli" == ok ]]; then
+      check_json=$(timeout 60 "$HC_BIN" check --json 2>/dev/null | hc_py strip-check 2>/dev/null)
+    fi
+    printf 'installed=%s\nversion=%s\ncli=%s\nhelper=%s\nmodule=%s\nregistered=%s\nmodule_loads=%s\napi=%s\nneeds_repair=%s\n' \
+      "$installed" "$(hc_version)" "$cli" "$helper" "$module" "$registered" "$module_loads" "$api" "$needs_repair"
+    printf 'source_repo=%s\nsource_tag=%s\nsource_commit=%s\nbusy=%s\nlux_host_version=%s\nnode=%s\n' \
+      "$source_repo" "$source_tag" "$source_commit" "$busy" "$LUX_HOST_VERSION" "$node"
+    printf 'check_json=%s\n' "${check_json//$'\n'/}"
+    ;;
+  hotclone-install)
+    # pinned <tag>: the tag must be in HC_PINS and is fetched from HC_DEFAULT_REPO.
+    # signed <tag>: stdin is an HMAC line made with /etc/lux-host.update-key, then
+    # exactly "repo=<url>\ncommit=<sha>\ntag=<tag>\n". Either way the checkout
+    # must be the expected commit before any of its scripts runs.
+    [[ $# -eq 2 ]] || die "hotclone-install"
+    [[ "$1" == pinned || "$1" == signed ]] || die "install form"
+    is_hc_tag "$2" || die "tag"
+    tag="$2"
+    if [[ "$1" == pinned ]]; then
+      commit=$(hc_pin_commit "$tag") || die "tag $tag is not pinned"
+      repo="$HC_DEFAULT_REPO"
+    else
+      hc_tmpfile raw
+      hc_tmpfile body
+      head -c 1025 > "$raw"
+      [[ -s "$raw" ]] || die "empty"
+      [[ "$(wc -c < "$raw")" -le 1024 ]] || die "too large"
+      verify_update_hmac "$raw" "$body"
+      [[ "$(wc -l < "$body")" -eq 3 ]] || die "body"
+      repo=$(sed -n '1s/^repo=//p' "$body")
+      commit=$(sed -n '2s/^commit=//p' "$body")
+      body_tag=$(sed -n '3s/^tag=//p' "$body")
+      is_hc_repo "$repo" || die "repo"
+      is_hc_commit "$commit" || die "commit"
+      [[ "$body_tag" == "$tag" ]] || die "tag"
+      printf 'repo=%s\ncommit=%s\ntag=%s\n' "$repo" "$commit" "$tag" | cmp -s - "$body" || die "body"
+    fi
+    hc_install "$repo" "$commit" "$tag"
+    ;;
+  hotclone-repair)
+    [[ $# -eq 0 ]] || die "hotclone-repair"
+    [[ -f "$HC_SOURCE_FILE" && -d "$HC_CHECKOUT" ]] || die "no recorded checkout; install again"
+    assert_not_symlink "$HC_SHARE"
+    assert_not_symlink "$HC_CHECKOUT"
+    want=$(hc_source_field commit)
+    is_hc_commit "$want" || die "recorded commit"
+    [[ "$(git -C "$HC_CHECKOUT" rev-parse HEAD 2>/dev/null)" == "$want" ]] || die "checkout does not match the recorded commit"
+    git -C "$HC_CHECKOUT" diff --quiet HEAD -- 2>/dev/null || die "checkout has local changes"
+    [[ -f "$HC_CHECKOUT/repair.sh" && ! -L "$HC_CHECKOUT/repair.sh" ]] || die "checkout is missing repair.sh"
+    hc_busy && die "busy"
+    hc_heavy_busy && die "busy"
+    sh "$HC_CHECKOUT/repair.sh"
+    rc=$?
+    [[ $rc -eq 0 ]] || exit "$rc"
+    install -d -o root -g root -m 700 "$HC_STATE" "$HC_STATE/jobs" || hc_fail "install -d"
+    echo "installed=yes"
+    echo "version=$(hc_version)"
+    ;;
+  hotclone-uninstall)
+    # Clone disks and job logs under HC_STATE are kept.
+    [[ $# -eq 0 ]] || die "hotclone-uninstall"
+    hc_busy && die "busy"
+    hc_heavy_busy && die "busy"
+    if [[ -f "$HC_CHECKOUT/uninstall.sh" && ! -L "$HC_CHECKOUT/uninstall.sh" && ! -L "$HC_CHECKOUT" ]]; then
+      sh "$HC_CHECKOUT/uninstall.sh"
+      rc=$?
+      [[ $rc -eq 0 ]] || exit "$rc"
+    else
+      # No checkout. Nodes.pm must stop loading the module before the module goes,
+      # or pvedaemon fails on its next start.
+      unpatched=yes
+      if grep -qF '# BEGIN hotclone-' "$HC_NODES_PM" 2>/dev/null; then
+        cp -p -- "$HC_NODES_PM" "$HC_NODES_PM.lux-hotclone.bak" || hc_fail "backup Nodes.pm"
+        if ! hc_py unpatch-nodes "$HC_NODES_PM" >/dev/null || ! perl -c "$HC_NODES_PM" >/dev/null 2>&1; then
+          mv -f -- "$HC_NODES_PM.lux-hotclone.bak" "$HC_NODES_PM"
+          unpatched=no
+        else
+          rm -f -- "$HC_NODES_PM.lux-hotclone.bak"
+        fi
+      elif grep -qF 'PVE::API2::HotClone' "$HC_NODES_PM" 2>/dev/null; then
+        unpatched=no
+      fi
+      rm -f -- "$HC_BIN"
+      rm -rf -- "$HC_PREFIX"
+      if [[ "$unpatched" == yes ]]; then
+        rm -f -- "$HC_PM"
+        systemctl restart pvedaemon pveproxy || hc_fail "could not restart pvedaemon and pveproxy"
+      else
+        echo "registered=left"
+      fi
+    fi
+    rm -rf -- "$HC_SHARE"
+    echo "installed=no"
+    ;;
+  hotclone-facts)
+    [[ $# -eq 1 ]] || die "hotclone-facts"
+    is_range_id "$1" || die "range"
+    hc_py facts "$1"
+    ;;
+  hotclone-target-probe)
+    [[ $# -eq 2 ]] || die "hotclone-target-probe"
+    is_range_id "$1" || die "range"
+    is_range_number "$2" || die "range number"
+    n=$((10#$2))
+    node=$(hostname -s)
+    pool=no
+    pool_vms=""
+    if pvesh get "/pools/$1" --output-format json >/dev/null 2>&1; then
+      pool=yes
+      pool_vms=$(hc_py pool-names "$1") || pool_vms=""
+    fi
+    bridge_vmbr=no; [[ -e "/sys/class/net/vmbr$((1000 + n))" ]] && bridge_vmbr=yes
+    bridge_sdn=no; [[ -e "/sys/class/net/r$n" ]] && bridge_sdn=yes
+    mem=$(awk '/^MemAvailable:/ { printf "%d", $2 / 1024 }' /proc/meminfo 2>/dev/null)
+    printf 'pool=%s\npool_vms=%s\nbridge_vmbr=%s\nbridge_sdn=%s\nmem_available_mb=%s\nnode=%s\n' \
+      "$pool" "$pool_vms" "$bridge_vmbr" "$bridge_sdn" "${mem:-0}" "$node"
+    ;;
+  hotclone-clone-start)
+    # stdin: the plan draft. The helper picks the target VMIDs, the pool, and the
+    # mode, then runs `hotclone clone` as a transient unit that outlives SSH.
+    [[ $# -eq 3 ]] || die "hotclone-clone-start"
+    is_uuid "$1" || die "uuid"
+    is_range_id "$2" || die "source range"
+    is_range_id "$3" || die "target range"
+    [[ "$2" != "$3" ]] || die "source and target must differ"
+    job="$1"
+    hc_tmpfile draft
+    head -c 262145 > "$draft"
+    [[ -s "$draft" ]] || die "empty plan"
+    [[ "$(wc -c < "$draft")" -le 262144 ]] || die "plan too large"
+    node=$(hostname -s)
+    is_node "$node" || hc_fail "hostname"
+    hc_py validate-draft "$draft" "$2" "$3" "$node" || exit 2
+    [[ -x "$HC_BIN" ]] || die "not installed"
+    dir="$HC_STATE/jobs/$job"
+    [[ ! -e "$dir" && ! -L "$dir" ]] || die "job exists"
+    umask 077
+    install -d -o root -g root -m 700 "$HC_STATE" "$HC_STATE/jobs" || hc_fail "install -d"
+    assert_not_symlink "$HC_STATE"
+    assert_not_symlink "$HC_STATE/jobs"
+    find "$HC_STATE/jobs" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf -- {} + 2>/dev/null
+    mkdir -m 700 -- "$dir" 2>/dev/null || die "job exists"
+    exec 8>"$HC_LOCK.alloc" || hc_fail "lock"
+    flock -w 60 8 || hc_fail "allocation lock"
+    vmids=$(hc_py allocate "$draft" "$3" "$dir" "$HC_VMID_MIN" "$HC_VMID_MAX") || { rm -rf -- "$dir"; exit 3; }
+    printf '%s\n' \
+      '#!/bin/bash' \
+      "dir=$dir" \
+      'exec >>"$dir/clone.out" 2>&1' \
+      "exec 9>$HC_LOCK" \
+      'if ! flock -n 9; then echo "waiting for the host clone lock"; flock 9; fi' \
+      "$HC_BIN"' clone --plan "$dir/plan.json" --mode instant --json' \
+      'rc=$?' \
+      'printf "%s\n" "$rc" > "$dir/exit.tmp" && mv -f "$dir/exit.tmp" "$dir/exit"' \
+      > "$dir/run.sh" || { rm -rf -- "$dir"; hc_fail "write run.sh"; }
+    chmod 700 "$dir/run.sh"
+    if ! systemd-run --quiet --unit="lux-hotclone-$job" --collect /bin/bash "$dir/run.sh"; then
+      rm -rf -- "$dir"
+      hc_fail "systemd-run"
+    fi
+    flock -u 8
+    echo "started"
+    echo "vmids=$vmids"
+    ;;
+  hotclone-clone-status)
+    [[ $# -eq 2 ]] || die "hotclone-clone-status"
+    is_uuid "$1" || die "uuid"
+    [[ "$2" =~ ^[0-9]{1,12}$ ]] || die "offset"
+    dir="$HC_STATE/jobs/$1"
+    if [[ ! -d "$dir" || -L "$dir" ]]; then
+      printf 'state=missing\nrc=-\nbytes=0\n---\n'
+      exit 0
+    fi
+    out="$dir/clone.out"
+    bytes=0
+    [[ -f "$out" ]] && bytes=$(stat -c %s -- "$out")
+    unit=$(systemctl show -p ActiveState --value "lux-hotclone-$1.service" 2>/dev/null)
+    rc=-
+    if [[ -f "$dir/exit" ]]; then
+      state=done
+    elif [[ "$unit" == active || "$unit" == activating || "$unit" == reloading || "$unit" == deactivating ]]; then
+      state=running
+      if [[ ! -s "$out" || "$(head -c 64 "$out")" == "waiting for the host clone lock" ]]; then
+        state=waiting
+      fi
+    elif [[ -f "$dir/exit" ]]; then
+      state=done
+    else
+      # The unit is gone and wrote no exit code.
+      state=done
+      rc=137
+    fi
+    if [[ "$state" == done && "$rc" == - ]]; then
+      rc=$(head -c 16 "$dir/exit" | tr -cd '0-9')
+      [[ -n "$rc" ]] || rc=1
+    fi
+    printf 'state=%s\nrc=%s\nbytes=%s\n---\n' "$state" "$rc" "$bytes"
+    off=$((10#$2))
+    if [[ -f "$out" && "$off" -lt "$bytes" ]]; then
+      tail -c +"$((off + 1))" -- "$out" | head -c 65536
+    fi
+    ;;
+  hotclone-cleanup)
+    [[ $# -eq 2 ]] || die "hotclone-cleanup"
+    is_range_id "$1" || die "range"
+    is_vmid_csv "$2" || die "vmids"
+    IFS=, read -r -a vmids <<< "$2"
+    for v in "${vmids[@]}"; do
+      is_hc_band "$v" || die "VMID $v is outside $HC_VMID_MIN-$HC_VMID_MAX"
+    done
+    hc_busy && die "busy"
+    [[ -x "$HC_BIN" ]] || die "not installed"
+    pools=$(hc_py vm-pools) || hc_fail "cannot read VM pools"
+    for v in "${vmids[@]}"; do
+      conf=$(hc_conf_path "$v") || continue
+      name=$(sed -n '/^\[/q; s/^name: *//p' "$conf" | head -n 1)
+      [[ "$name" == "$1-"* ]] || die "VM $v is not named $1-*"
+      vm_pool=$(awk -v id="$v" '$1 == id { print $2 }' <<< "$pools")
+      [[ -z "$vm_pool" || "$vm_pool" == "-" || "$vm_pool" == "$1" ]] || die "VM $v is in pool $vm_pool"
+    done
+    exec "$HC_BIN" cleanup --vmid "$2" --force --json
+    ;;
+  hotclone-guest-reboot)
+    [[ $# -eq 3 ]] || die "hotclone-guest-reboot"
+    is_range_id "$1" || die "range"
+    is_hc_band "$2" || die "vmid must be in $HC_VMID_MIN-$HC_VMID_MAX"
+    [[ "$3" =~ ^[0-9]{1,3}$ ]] || die "wait"
+    wait_s=$((10#$3))
+    [[ "$wait_s" -ge 30 && "$wait_s" -le 600 ]] || die "wait must be 30-600"
+    hc_in_pool "$1" "$2" || die "VM $2 is not in pool $1"
+    method=reboot
+    if ! qm reboot "$2" --timeout 120 >/dev/null 2>&1; then
+      method=stopstart
+      qm stop "$2" --timeout 60 >/dev/null 2>&1
+      qm start "$2" >/dev/null 2>&1 || hc_fail "qm start $2 failed"
+    fi
+    agent=timeout
+    deadline=$((SECONDS + wait_s))
+    while [[ $SECONDS -lt $deadline ]]; do
+      if timeout 10 qm guest cmd "$2" ping >/dev/null 2>&1; then
+        agent=ok
+        break
+      fi
+      sleep 3
+    done
+    macs=""
+    if [[ "$agent" == ok ]]; then
+      macs=$(timeout 15 qm guest cmd "$2" network-get-interfaces 2>/dev/null | hc_py macs 2>/dev/null)
+    fi
+    printf 'reboot=%s\nagent=%s\nmacs=%s\n' "$method" "$agent" "$macs"
+    ;;
+  hotclone-guest-exec)
+    # stdin: the script. Runs through the QEMU guest agent of a Hot Clone target
+    # only (band and pool), so it cannot reach a source VM.
+    [[ $# -eq 4 ]] || die "hotclone-guest-exec"
+    is_range_id "$1" || die "range"
+    is_hc_band "$2" || die "vmid must be in $HC_VMID_MIN-$HC_VMID_MAX"
+    [[ "$3" == sh || "$3" == powershell ]] || die "shell"
+    [[ "$4" =~ ^[0-9]{1,3}$ ]] || die "timeout"
+    t=$((10#$4))
+    [[ "$t" -ge 10 && "$t" -le 600 ]] || die "timeout must be 10-600"
+    hc_tmpfile script
+    hc_tmpfile result
+    hc_tmpfile errors
+    head -c 16385 > "$script"
+    [[ -s "$script" ]] || die "empty script"
+    size=$(wc -c < "$script")
+    [[ "$size" -le 16384 ]] || die "script too large"
+    [[ "$(tr -d '\000' < "$script" | wc -c)" -eq "$size" ]] || die "script contains NUL"
+    hc_in_pool "$1" "$2" || die "VM $2 is not in pool $1"
+    qm status "$2" 2>/dev/null | grep -qx 'status: running' || die "VM $2 is not running"
+    if [[ "$3" == sh ]]; then
+      guest=(sh -s)
+    else
+      # The whole script is read first and run as one script block. `-Command -`
+      # runs stdin line by line and stops at a multi-line statement.
+      guest=(powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command
+        '& ([scriptblock]::Create([Console]::In.ReadToEnd())); exit $LASTEXITCODE')
+    fi
+    timeout "$((t + 30))" qm guest exec "$2" --timeout "$t" --pass-stdin 1 -- "${guest[@]}" \
+      < "$script" > "$result" 2> "$errors"
+    rc=$?
+    if [[ $rc -ne 0 && ! -s "$result" ]]; then
+      head -c 2000 "$errors" >&2
+      hc_fail "qm guest exec $2 exited $rc"
+    fi
+    hc_py exec-json "$result"
+    ;;
+  hotclone-guest-addrs)
+    [[ $# -eq 2 ]] || die "hotclone-guest-addrs"
+    is_range_id "$1" || die "range"
+    is_vmid_csv "$2" || die "vmids"
+    IFS=, read -r -a vmids <<< "$2"
+    for v in "${vmids[@]}"; do
+      is_hc_band "$v" || die "VMID $v is outside $HC_VMID_MIN-$HC_VMID_MAX"
+    done
+    members=$(hc_py pool-vmids "$1") || die "pool $1 not found"
+    for v in "${vmids[@]}"; do
+      grep -qx -- "$v" <<< "$members" || die "VM $v is not in pool $1"
+    done
+    for v in "${vmids[@]}"; do
+      if json=$(timeout 15 qm guest cmd "$v" network-get-interfaces 2>/dev/null) \
+        && ips=$(printf '%s' "$json" | hc_py ipv4 2>/dev/null); then
+        printf 'vmid=%s agent=ok ips=%s\n' "$v" "$ips"
+      else
+        printf 'vmid=%s agent=timeout ips=\n' "$v"
+      fi
+    done
+    ;;
+  hotclone-dependents)
+    [[ $# -eq 1 ]] || die "hotclone-dependents"
+    is_vmid_csv "$1" || die "vmids"
+    hc_py dependents "$1"
+    ;;
+  hotclone-onboot)
+    [[ $# -eq 1 ]] || die "hotclone-onboot"
+    is_vmid_csv "$1" || die "vmids"
+    IFS=, read -r -a vmids <<< "$1"
+    for v in "${vmids[@]}"; do
+      qm config "$v" >/dev/null 2>&1 || die "VM $v"
+      qm set "$v" --onboot 1 >/dev/null || die "onboot $v"
+    done
+    echo "onboot=${#vmids[@]}"
+    ;;
+  hotclone-source-heal)
+    [[ $# -eq 1 ]] || die "hotclone-source-heal"
+    is_range_id "$1" || die "range"
+    hc_busy && die "busy"
+    members=$(hc_py pool-vmids "$1") || die "pool $1 not found"
+    while read -r v; do
+      is_vmid "$v" || continue
+      st=$(qm status "$v" --verbose 2>/dev/null | sed -n 's/^qmpstatus: *//p' | head -n 1 | tr -cd 'a-z-')
+      action=none
+      if [[ "$st" == paused ]]; then
+        if qm resume "$v" >/dev/null 2>&1; then action=resumed; else action=failed; fi
+      fi
+      printf 'vmid=%s status=%s action=%s\n' "$v" "${st:-unknown}" "$action"
+    done <<< "$members"
+    ;;
+  hotclone-source-gc)
+    # Deletes the leftover disk files of deleted source VMs. Refuses a VMID that
+    # still has a config, that a clone still depends on, or whose image directory
+    # holds none of that VM's qcow2 disks.
+    [[ $# -eq 1 ]] || die "hotclone-source-gc"
+    is_vmid_csv "$1" || die "vmids"
+    hc_py gc "$1"
+    ;;
+  goad-clone-workspace)
+    [[ $# -eq 9 ]] || die "goad-clone-workspace"
+    goad="$1"; src_inst="$2"; dst_inst="$3"; dst_user="$4"
+    src_range="$5"; dst_range="$6"; src_oct="$7"; dst_oct="$8"; job="$9"
+    is_goad_root "$goad" || die "goad path"
+    is_goad_instance "$src_inst" || die "source instance"
+    is_goad_instance "$dst_inst" || die "destination instance"
+    [[ "$src_inst" != "$dst_inst" ]] || die "instances must differ"
+    is_range_id "$src_range" || die "source range"
+    is_range_id "$dst_range" || die "destination range"
+    is_octet "$src_oct" || die "source octet"
+    is_octet "$dst_oct" || die "destination octet"
+    is_uuid "$job" || die "uuid"
+    reject_privileged_account "$dst_user"
+    ws="$goad/workspace"
+    src="$ws/$src_inst"
+    dst="$ws/$dst_inst"
+    [[ -d "$src" ]] || die "missing $src"
+    assert_not_symlink "$src"
+    [[ -f "$src/instance.json" && ! -L "$src/instance.json" ]] || die "no instance.json in $src"
+    realpath_under "$src" "$ws" >/dev/null
+    [[ ! -e "$dst" && ! -L "$dst" ]] || die "$dst exists"
+    realpath_under "$dst" "$ws" >/dev/null
+    if ! cp -a --no-dereference -- "$src" "$dst"; then
+      rm -rf -- "$dst"
+      hc_fail "copy failed"
+    fi
+    if ! rewritten=$(hc_py workspace-rewrite "$dst" "$src_range" "$dst_range" "$src_inst" "$dst_inst" "$src_oct" "$dst_oct" "$job"); then
+      rm -rf -- "$dst"
+      exit 3
+    fi
+    if ! chown -R "$dst_user:$dst_user" -- "$dst"; then
+      rm -rf -- "$dst"
+      hc_fail "chown failed"
+    fi
+    echo "instance=$dst_inst"
+    echo "files_rewritten=$rewritten"
+    ;;
+  goad-remove-workspace)
+    # Only a workspace this job created: .lux-hotclone must hold the job UUID.
+    [[ $# -eq 3 ]] || die "goad-remove-workspace"
+    is_goad_root "$1" || die "goad path"
+    is_goad_instance "$2" || die "instance"
+    is_uuid "$3" || die "uuid"
+    ws="$1/workspace"
+    dest="$ws/$2"
+    [[ -d "$dest" ]] || die "missing $dest"
+    assert_not_symlink "$dest"
+    marker="$dest/.lux-hotclone"
+    [[ -f "$marker" && ! -L "$marker" ]] || die "no Hot Clone marker in $dest"
+    [[ "$(head -c 64 "$marker")" == "$3" ]] || die "Hot Clone marker belongs to another job"
+    real=$(realpath_under "$dest" "$ws") || exit 2
+    rm -rf -- "$real"
+    echo "removed=yes"
     ;;
   "")
     die "missing operation"

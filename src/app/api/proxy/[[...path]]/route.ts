@@ -25,6 +25,7 @@ import {
   routerTemplateBlockMessage,
 } from "@/lib/ludus/ludus-router-template"
 import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patches"
+import { hotcloneGuardForLudusProxy } from "@/lib/hotclone/guard"
 import { serverTimingHeader } from "@/lib/lux/server-timing"
 import {
   ensureHubModeForPowerOn,
@@ -129,6 +130,12 @@ async function handler(
     const preflightStart = performance.now()
     const linuxUser = await resolveSessionLinuxUser(session, request)
     const basePath = path.split("?")[0]
+    // A Hot Clone source, or the target of a running Hot Clone deploy, is not changed from here.
+    const hotclone = hotcloneGuardForLudusProxy(request.method, basePath, request.nextUrl.searchParams)
+    if (!hotclone.allowed) {
+      mark("preflight", preflightStart)
+      return finish(NextResponse.json({ error: hotclone.error, code: hotclone.code }, { status: hotclone.status }))
+    }
     if (request.method === "POST" && basePath === "/range/deploy") {
       const router = await assertRouterTemplateReady(effectiveApiKey, {
         userOverride,

@@ -19,7 +19,7 @@ export function GoadInstanceHeader({ instance, loading, refreshing, onRefresh }:
       <div className="flex-1">
         <div className="flex items-center gap-2 flex-wrap">
           <h2 className="text-lg font-mono font-bold">{instance.instanceId}</h2>
-          <Badge variant="secondary">{instance.lab}</Badge>
+          {instance.lab ? <Badge variant="secondary">{instance.lab}</Badge> : null}
           <GoadInstanceStatusBadge status={instance.status} />
           {instance.isDefault && <Badge variant="cyan">Default</Badge>}
         </div>

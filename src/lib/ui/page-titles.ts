@@ -14,6 +14,7 @@ export const pageTitles: Record<string, { title: string; description: string }> 
   "/admin": { title: "Ranges Overview", description: "All ranges, shared services, and cross-range VM management (admin only)" },
   "/admin/performance": { title: "Ludus Performance", description: "Live Proxmox node metrics (admin only)" },
   "/admin/app-logs": { title: "Application Logs", description: "Live auth and application event log (admin only)" },
+  "/admin/hotclones": { title: "Hot Clones", description: "Running sources that ranges are cloned from (admin only)" },
   "/logs": { title: "Range Logs", description: "Live and historical range deployment logs" },
   "/console": { title: "Consoles", description: "VM console access" },
   "/goad": { title: "GOAD Management", description: "Manage Game of Active Directory lab instances" },

@@ -20,6 +20,8 @@ import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/core/utils"
+import { HotcloneReadyBadge, useHotcloneReadyCatalog } from "@/components/hotclone/hotclone-ready-catalog"
+import { findReadyBlueprintSource } from "@/lib/hotclone/ready-match"
 import type { GoadExtensionDef } from "@/lib/core/types"
 import type { BuilderGraph } from "@/lib/range/range-builder-document"
 import { GoadLabPicker, type GoadLabPick } from "./goad-lab-picker"
@@ -293,6 +295,7 @@ function BlueprintList({
   hasLudusSources: boolean
   onLoad: (blueprint: BlueprintPaletteItem) => void
 }) {
+  const { data: readyCatalog } = useHotcloneReadyCatalog(true)
   const groups = new Map<string, BlueprintPaletteItem[]>()
   for (const blueprint of blueprints) {
     const label = blueprint.sourceLabel || "On this host"
@@ -341,10 +344,20 @@ function BlueprintList({
                       : "border-border bg-card hover:border-primary/50",
                   )}
                 >
-                  <span className="flex items-center gap-1.5">
+                  <span className="flex items-center gap-1.5 flex-wrap">
                     {busy && <Loader2 className="h-3 w-3 shrink-0 animate-spin" />}
                     <span className="block truncate text-sm font-medium">{title}</span>
                   </span>
+                  {(() => {
+                    const hc =
+                      findReadyBlueprintSource(readyCatalog, blueprint.installedId) ??
+                      findReadyBlueprintSource(readyCatalog, blueprint.id)
+                    return hc ? (
+                      <span className="mt-1 block">
+                        <HotcloneReadyBadge detail={`${hc.vmCount} VMs`} />
+                      </span>
+                    ) : null
+                  })()}
                   {detail && (
                     <span className="mt-0.5 line-clamp-2 block text-[10px] text-muted-foreground">{detail}</span>
                   )}

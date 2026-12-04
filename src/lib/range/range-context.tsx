@@ -1,6 +1,6 @@
 "use client"
 
-import { createContext, useContext, useState, useEffect, useCallback, useMemo } from "react"
+import { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import type { RangeAccessEntry } from "@/lib/core/types"
 import { queryKeys } from "@/lib/ui/query-keys"
@@ -38,6 +38,13 @@ const RangeContext = createContext<RangeContextValue>({
 })
 
 const STORAGE_KEY = "lux_selected_range"
+
+/**
+ * How long an explicit `selectRange` of an id missing from the accessible list
+ * is kept while the list catches up (a range a deploy just created).
+ */
+const PENDING_SELECTION_MS = 60_000
+const PENDING_RETRY_MS = 2_000
 
 function readStoredRange(): string | null {
   try {
@@ -95,6 +102,9 @@ export function RangeProvider({ children }: { children: React.ReactNode }) {
     return () => document.removeEventListener("visibilitychange", onVisibility)
   }, [])
 
+  /** Explicit selection not yet in the accessible list; see PENDING_SELECTION_MS. */
+  const pendingSelectionRef = useRef<{ id: string; at: number } | null>(null)
+
   const { data: ranges = [], isLoading, isFetching: rangesFetching, status } = useQuery({
     queryKey: queryKeys.accessibleRangesList(rangesScopeTag),
     queryFn: fetchAccessibleRanges,
@@ -113,6 +123,20 @@ export function RangeProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (isLoading) return
 
+    // A range a deploy just created is selected before the list refetches.
+    // Keep that choice (and keep asking) instead of snapping to the first range.
+    const pending = pendingSelectionRef.current
+    if (pending && selectedRangeId === pending.id && !ranges.some((r) => r.rangeID === pending.id)) {
+      if (Date.now() - pending.at < PENDING_SELECTION_MS) {
+        if (rangesFetching) return
+        const t = window.setTimeout(() => {
+          void queryClient.invalidateQueries({ predicate: accessibleRangesPredicate })
+        }, PENDING_RETRY_MS)
+        return () => window.clearTimeout(t)
+      }
+      pendingSelectionRef.current = null
+    }
+
     if (ranges.length === 0) {
       if (status === "success") {
         setSelectedRangeId(null)
@@ -125,6 +149,7 @@ export function RangeProvider({ children }: { children: React.ReactNode }) {
     const saved = readStoredRange()
 
     if (selectedRangeId && ranges.some((r) => r.rangeID === selectedRangeId)) {
+      if (pendingSelectionRef.current?.id === selectedRangeId) pendingSelectionRef.current = null
       if (saved !== selectedRangeId) {
         writeStoredRange(selectedRangeId)
         syncSelectedRangeCookie(selectedRangeId)
@@ -142,11 +167,12 @@ export function RangeProvider({ children }: { children: React.ReactNode }) {
     setSelectedRangeId(first)
     writeStoredRange(first)
     syncSelectedRangeCookie(first)
-  }, [ranges, isLoading, status, selectedRangeId])
+  }, [ranges, isLoading, status, selectedRangeId, rangesFetching, queryClient])
 
   const selectRange = useCallback((rangeId: string) => {
     setSelectedRangeId((current) => {
       if (rangeSelectionLocked && rangeId !== current) return current
+      pendingSelectionRef.current = { id: rangeId, at: Date.now() }
       writeStoredRange(rangeId)
       syncSelectedRangeCookie(rangeId)
       window.dispatchEvent(new Event("range-changed"))
@@ -195,6 +221,7 @@ export function RangeProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const handler = () => {
+      pendingSelectionRef.current = null
       setSelectedRangeId(null)
       writeStoredRange(null)
       syncSelectedRangeCookie(null)

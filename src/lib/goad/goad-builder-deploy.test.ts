@@ -76,6 +76,21 @@ describe("parseGoadBuilderDeploy", () => {
     ).toMatchObject({ replacesConfig: true, networkRules: [] })
   })
 
+  it("keeps a valid Hot Clone source ID", () => {
+    expect(
+      parseGoadBuilderDeploy(
+        JSON.stringify({ rangeId: "user-range", lab: "GOAD", extensions: [], nonce: "abc", hotcloneSourceId: "hcs_A1b2C3d4" }),
+      ),
+    ).toEqual({ rangeId: "user-range", lab: "GOAD", extensions: [], nonce: "abc", hotcloneSourceId: "hcs_A1b2C3d4" })
+  })
+
+  it("rejects an invalid Hot Clone source ID", () => {
+    const base = { rangeId: "user-range", lab: "GOAD", extensions: [], nonce: "abc" }
+    for (const bad of ["", "hcs_short", "src_A1b2C3d4", "hcs_A1b2-C3d4", `hcs_${"a".repeat(41)}`, 42, "hcs_A1b2\nC3d4"]) {
+      expect(parseGoadBuilderDeploy(JSON.stringify({ ...base, hotcloneSourceId: bad }))).toBeNull()
+    }
+  })
+
   it("rejects a broken payload", () => {
     expect(parseGoadBuilderDeploy("nope")).toBeNull()
     expect(parseGoadBuilderDeploy(JSON.stringify({ rangeId: "a", lab: "b" }))).toBeNull()
@@ -117,5 +132,30 @@ describe("goad builder deploy handoff", () => {
     expect(claimGoadBuilderDeploy(written!.nonce)).toBe(true)
     expect(readGoadBuilderDeploy()).toBeNull()
     expect(claimGoadBuilderDeploy(written!.nonce)).toBe(false)
+  })
+
+  it("round-trips a Hot Clone source ID through session storage", () => {
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => memory.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        memory.set(key, value)
+      },
+      removeItem: (key: string) => {
+        memory.delete(key)
+      },
+    })
+
+    const written = writeGoadBuilderDeploy({
+      rangeId: "user-range",
+      lab: "GOAD-Mini",
+      extensions: [],
+      hotcloneSourceId: "hcs_Zz09Yy87Xx65",
+    })
+    expect(written?.hotcloneSourceId).toBe("hcs_Zz09Yy87Xx65")
+    expect(readGoadBuilderDeploy()).toMatchObject({ rangeId: "user-range", lab: "GOAD-Mini", hotcloneSourceId: "hcs_Zz09Yy87Xx65" })
+
+    memory.clear()
+    expect(writeGoadBuilderDeploy({ rangeId: "user-range", lab: "GOAD-Mini", extensions: [], hotcloneSourceId: "bogus" })).toBeNull()
+    expect(readGoadBuilderDeploy()).toBeNull()
   })
 })

@@ -97,6 +97,47 @@ function resolveBetterSqlite3NativePath(): string | undefined {
   return undefined
 }
 
+const UNSAFE_SQLITE_FS = new Set(["9p", "drvfs", "cifs", "nfs", "smb", "fuse"])
+
+/**
+ * WAL needs POSIX locks and a shared-memory file. 9p (WSL `drvfs`, `/mnt/e`)
+ * and other network mounts do not provide them, and a later write then makes
+ * SQLite report `database disk image is malformed`. Those paths use a rollback
+ * journal instead. `LUX_SQLITE_JOURNAL=wal|delete` overrides the check.
+ */
+export function sqliteNeedsDeleteJournal(dbPath: string, mounts: string): boolean {
+  const forced = (process.env.LUX_SQLITE_JOURNAL || "").trim().toLowerCase()
+  if (forced === "delete") return true
+  if (forced === "wal") return false
+  const dir = path.resolve(dbPath)
+  let best = -1
+  let fstype = ""
+  for (const line of mounts.split("\n")) {
+    const parts = line.split(" ")
+    if (parts.length < 3) continue
+    const target = parts[1]!.replace(/\\040/g, " ")
+    const type = parts[2]!
+    const prefix = target.endsWith("/") ? target : `${target}/`
+    if (dir === target || dir.startsWith(prefix)) {
+      if (target.length > best) {
+        best = target.length
+        fstype = type
+      }
+    }
+  }
+  return UNSAFE_SQLITE_FS.has(fstype) || fstype.startsWith("fuse.")
+}
+
+function readMounts(): string {
+  try {
+    return fs.readFileSync("/proc/mounts", "utf8")
+  } catch {
+    return ""
+  }
+}
+
+let loggedJournal = false
+
 /** Test-only: close singleton so a new DATA_DIR / fresh DB file can be opened. */
 export function resetDbForTests(): void {
   if (_db) {
@@ -121,10 +162,21 @@ export function getDb(): BetterSqlite3.Database {
   const nativePath = resolveBetterSqlite3NativePath()
   const db = new Sqlite(paths.db, nativePath ? { nativeBinding: nativePath } : {})
   try {
-    db.pragma("journal_mode = WAL")    // concurrent reads + crash-safe writes
+    const deleteJournal = sqliteNeedsDeleteJournal(paths.db, readMounts())
+    if (deleteJournal) {
+      db.pragma("journal_mode = DELETE")
+      db.pragma("synchronous = FULL")
+      db.pragma("mmap_size = 0")
+    } else {
+      db.pragma("journal_mode = WAL")
+      db.pragma("synchronous = NORMAL")
+    }
     db.pragma("foreign_keys = ON")
-    db.pragma("synchronous = NORMAL")  // safe with WAL, faster than FULL
-    db.pragma("busy_timeout = 8000")   // wait out a deploy's writes instead of failing the page
+    db.pragma("busy_timeout = 8000")
+    if (!loggedJournal) {
+      loggedJournal = true
+      console.info(`[db] journal ${deleteJournal ? "DELETE (this filesystem cannot lock WAL)" : "WAL"}`)
+    }
     runMigrations(db)
     // Belt-and-suspenders: ensure range_ops exists even if the migration system
     // hasn't caught up yet (e.g. first request to this route before any GOAD
@@ -568,6 +620,102 @@ function runMigrations(db: BetterSqlite3.Database): void {
           updated_at  INTEGER NOT NULL,
           PRIMARY KEY (range_id, username)
         );
+      `)
+    },
+
+    // v21 — Hot Clone: warm sources, durable jobs, and the clones that depend on a source.
+    (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS hotclone_sources (
+          id                 TEXT    PRIMARY KEY,
+          kind               TEXT    NOT NULL CHECK (kind IN ('blueprint','goad')),
+          blueprint_id       TEXT,
+          goad_lab           TEXT,
+          goad_extensions    TEXT    NOT NULL DEFAULT '[]',
+          match_key          TEXT    NOT NULL,
+          label              TEXT    NOT NULL,
+          range_id           TEXT    NOT NULL UNIQUE,
+          range_number       INTEGER,
+          goad_instance_id   TEXT,
+          owner_username     TEXT    NOT NULL,
+          owner_user_id      TEXT,
+          status             TEXT    NOT NULL DEFAULT 'deploying'
+                             CHECK (status IN ('deploying','verifying','ready','stopped','degraded','error','deleting')),
+          status_detail      TEXT,
+          published          INTEGER NOT NULL DEFAULT 0,
+          retired_at         INTEGER,
+          replaces_source_id TEXT,
+          generation         INTEGER NOT NULL DEFAULT 1,
+          config_yaml        TEXT,
+          content_hash       TEXT,
+          facts_json         TEXT,
+          dns_plan_json      TEXT,
+          compat_json        TEXT,
+          vm_count           INTEGER NOT NULL DEFAULT 0,
+          ram_mb             INTEGER NOT NULL DEFAULT 0,
+          plugin_version     TEXT,
+          clone_count        INTEGER NOT NULL DEFAULT 0,
+          created_at         INTEGER NOT NULL,
+          updated_at         INTEGER NOT NULL,
+          ready_at           INTEGER,
+          last_checked_at    INTEGER,
+          last_cloned_at     INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_hotclone_sources_match
+          ON hotclone_sources(match_key, published, status);
+        CREATE INDEX IF NOT EXISTS idx_hotclone_sources_status
+          ON hotclone_sources(status);
+
+        CREATE TABLE IF NOT EXISTS hotclone_jobs (
+          id               TEXT    PRIMARY KEY,
+          kind             TEXT    NOT NULL CHECK (kind IN ('source_create','source_delete','deploy')),
+          source_id        TEXT    NOT NULL,
+          status           TEXT    NOT NULL DEFAULT 'queued'
+                           CHECK (status IN ('queued','running','succeeded','failed',
+                                             'rolling_back','rolled_back','rollback_failed','cancelled')),
+          step             TEXT,
+          step_index       INTEGER NOT NULL DEFAULT 0,
+          step_total       INTEGER NOT NULL DEFAULT 0,
+          error            TEXT,
+          error_code       TEXT,
+          username         TEXT    NOT NULL,
+          actor_username   TEXT    NOT NULL,
+          target_range_id  TEXT,
+          payload_json     TEXT    NOT NULL,
+          state_json       TEXT    NOT NULL DEFAULT '{}',
+          api_key_enc      TEXT,
+          cancel_requested INTEGER NOT NULL DEFAULT 0,
+          line_count       INTEGER NOT NULL DEFAULT 0,
+          created_at       INTEGER NOT NULL,
+          started_at       INTEGER,
+          ended_at         INTEGER,
+          updated_at       INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hotclone_jobs_source
+          ON hotclone_jobs(source_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_hotclone_jobs_user
+          ON hotclone_jobs(username, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_hotclone_jobs_status
+          ON hotclone_jobs(status);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_hotclone_jobs_active_target
+          ON hotclone_jobs(target_range_id)
+          WHERE target_range_id IS NOT NULL
+            AND status IN ('queued','running','rolling_back');
+
+        CREATE TABLE IF NOT EXISTS hotclone_clones (
+          id                  TEXT    PRIMARY KEY,
+          source_id           TEXT    NOT NULL,
+          job_id              TEXT    NOT NULL,
+          target_range_id     TEXT    NOT NULL UNIQUE,
+          target_range_number INTEGER,
+          target_vmids        TEXT    NOT NULL,
+          owner_username      TEXT    NOT NULL,
+          goad_instance_id    TEXT,
+          created_at          INTEGER NOT NULL,
+          released_at         INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_hotclone_clones_source
+          ON hotclone_clones(source_id, released_at);
       `)
     },
   ]

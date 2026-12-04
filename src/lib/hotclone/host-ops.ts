@@ -1,0 +1,372 @@
+/**
+ * lux-host Hot Clone operations over SSH (spec §1.7).
+ *
+ * Every call goes through `sshExec(argv)` in `@/lib/goad/goad-ssh`, which
+ * single-quotes each argument and runs `[sudo -n] lux-host <op> …`. This file
+ * never builds a shell string, for root or for any other account.
+ */
+import "server-only"
+import { sshExec } from "@/lib/goad/goad-ssh"
+import { HOTCLONE_PINS, HOTCLONE_VMID_MAX, HOTCLONE_VMID_MIN } from "@/lib/hotclone/constants"
+import { HotcloneError, isHotcloneError } from "@/lib/hotclone/errors"
+import {
+  parseCleanup,
+  parseCloneStart,
+  parseCloneStatus,
+  parseDependents,
+  parseGuestAddresses,
+  parseGuestExec,
+  parseGuestReboot,
+  parseHostFacts,
+  parsePluginStatus,
+  parseSourceGc,
+  parseSourceHeal,
+  parseTargetProbe,
+} from "@/lib/hotclone/host-parse"
+import type {
+  HotcloneDependents,
+  HotcloneGuestAddresses,
+  HotcloneGuestExecResult,
+  HotcloneGuestShell,
+  HotcloneHostFacts,
+  HotcloneHostJobState,
+  HotcloneHostOps,
+  HotclonePlanDraft,
+  HotclonePluginStatus,
+  HotcloneTargetProbe,
+} from "@/lib/hotclone/types"
+import { luxHostSelfUpdateStdin } from "@/lib/lux/lux-host-install"
+import { ensureLuxHostCurrent } from "@/lib/lux/lux-host-sync"
+import { luxHostMissingOperation } from "@/lib/range/range-deploy-host-patches"
+import { getLuxHostUpdateKey } from "@/lib/settings/settings-store"
+
+export const HELPER_OUTDATED_MESSAGE =
+  "lux-host on the Ludus host is older than this LUX build. Open Settings → Auth and install lux-host."
+
+const DEFAULT_TIMEOUT_MS = 60_000
+const INSTALL_TIMEOUT_MS = 300_000
+const FACTS_TIMEOUT_MS = 120_000
+const DEPENDENTS_TIMEOUT_MS = 180_000
+const GUEST_EXEC_DEFAULT_S = 120
+const GUEST_SCRIPT_MAX_BYTES = 16_384
+const PLAN_MAX_BYTES = 262_144
+
+const TAG_RE = /^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$/
+const COMMIT_RE = /^[0-9a-f]{40}$/
+const REPO_RE = /^https:\/\/[A-Za-z0-9.-]{1,253}\/[A-Za-z0-9._/-]{1,200}$/
+const RANGE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
+
+/**
+ * Remove secrets from host text before it becomes an error message or a log:
+ * `X-API-KEY: …` headers, `LUDUS_API_KEY=…` assignments, and each value in `secrets`.
+ */
+export function redactHostText(text: string, secrets: readonly string[] = []): string {
+  let out = text
+    .replace(/(X-API-KEY:\s*)\S+/gi, "$1[redacted]")
+    .replace(/(LUDUS_API_KEY=)\S+/g, "$1[redacted]")
+  for (const secret of secrets) {
+    if (secret && secret.length >= 6) out = out.split(secret).join("[redacted]")
+  }
+  return out
+}
+
+let helperReady: Promise<void> | null = null
+
+/** Memoized per process on success. Throws `helper_outdated` when the sync fails. */
+async function ensureHelper(): Promise<void> {
+  if (!helperReady) {
+    const attempt = (async () => {
+      const sync = await ensureLuxHostCurrent()
+      if (!sync.ok) throw new HotcloneError("helper_outdated", HELPER_OUTDATED_MESSAGE)
+    })()
+    helperReady = attempt
+    attempt.catch(() => {
+      if (helperReady === attempt) helperReady = null
+    })
+  }
+  return helperReady
+}
+
+/** Tests only: forget the memoized helper check. */
+export function resetHostOpsForTests(): void {
+  helperReady = null
+}
+
+function tail(text: string, max = 600): string {
+  const t = text.trim()
+  return t.length > max ? `…${t.slice(-max)}` : t
+}
+
+type OpOptions = { stdin?: string; timeoutMs?: number; secrets?: readonly string[] }
+
+/**
+ * argv → sshExec. A non-zero exit is a HotcloneError: `helper_outdated` when
+ * lux-host does not know the operation, `plugin_busy` / `plugin_not_installed`
+ * for those two refusals, `host_op_failed` otherwise. A timeout rejects with
+ * `host_timeout` and leaves the remote process running.
+ */
+async function runOp(argv: readonly string[], opts: OpOptions = {}): Promise<{ stdout: string; stderr: string }> {
+  await ensureHelper()
+  const op = argv[0]
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const secrets = opts.secrets ?? []
+  const call = sshExec([...argv], undefined, opts.stdin != null ? { stdin: opts.stdin } : undefined)
+  call.catch(() => undefined)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new HotcloneError("host_timeout", `lux-host ${op} did not finish within ${Math.round(timeoutMs / 1000)} s.`)),
+      timeoutMs,
+    )
+  })
+  let result: { stdout: string; stderr: string; code: number }
+  try {
+    result = await Promise.race([call, timeout])
+  } catch (err) {
+    if (isHotcloneError(err)) throw err
+    const message = err instanceof Error ? err.message : String(err)
+    throw new HotcloneError("host_op_failed", `lux-host ${op}: ${redactHostText(message, secrets)}`)
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+  const stderr = redactHostText(result.stderr, secrets)
+  if (result.code !== 0) {
+    if (luxHostMissingOperation(stderr)) throw new HotcloneError("helper_outdated", HELPER_OUTDATED_MESSAGE)
+    const detail = tail(stderr) || tail(redactHostText(result.stdout, secrets)) || "no output"
+    if (result.code === 2 && /lux-host: busy\b/.test(stderr)) {
+      throw new HotcloneError("plugin_busy", "The Ludus host is running a Hot Clone, a Ludus deploy, or a Packer build. Try again when it finishes.")
+    }
+    if (result.code === 2 && /lux-host: not installed\b/.test(stderr)) {
+      throw new HotcloneError("plugin_not_installed", "pve-hotclone is not installed on the Ludus host.")
+    }
+    throw new HotcloneError("host_op_failed", `lux-host ${op} failed (exit ${result.code}): ${detail}`)
+  }
+  return { stdout: result.stdout, stderr }
+}
+
+async function runStdout(argv: readonly string[], opts?: OpOptions): Promise<string> {
+  return (await runOp(argv, opts)).stdout
+}
+
+/** Shape errors from a parser become `host_op_failed` with the parser's message. */
+function parsed<T>(op: string, parse: () => T): T {
+  try {
+    return parse()
+  } catch (err) {
+    throw new HotcloneError("host_op_failed", err instanceof Error ? err.message : `lux-host ${op} output is not readable`)
+  }
+}
+
+function opLog(out: { stdout: string; stderr: string }, secrets: readonly string[] = []): string {
+  return redactHostText([out.stdout.trim(), out.stderr.trim()].filter(Boolean).join("\n"), secrets)
+}
+
+function badRequest(message: string): HotcloneError {
+  return new HotcloneError("bad_request", message)
+}
+
+function checkRangeId(rangeId: string, label = "range ID"): string {
+  if (!RANGE_ID_RE.test(rangeId)) throw badRequest(`Invalid ${label}.`)
+  return rangeId
+}
+
+function checkVmid(vmid: number): string {
+  if (!Number.isInteger(vmid) || vmid < 1 || vmid > 999_999_999) throw badRequest(`Invalid VMID ${vmid}.`)
+  return String(vmid)
+}
+
+function checkBandVmid(vmid: number): string {
+  checkVmid(vmid)
+  if (vmid < HOTCLONE_VMID_MIN || vmid > HOTCLONE_VMID_MAX) {
+    throw badRequest(`VMID ${vmid} is outside the Hot Clone band ${HOTCLONE_VMID_MIN}-${HOTCLONE_VMID_MAX}.`)
+  }
+  return String(vmid)
+}
+
+function vmidCsv(vmids: readonly number[], band: boolean): string {
+  if (vmids.length === 0 || vmids.length > 64) throw badRequest("Between 1 and 64 VMIDs are required.")
+  return vmids.map(band ? checkBandVmid : checkVmid).join(",")
+}
+
+function checkUuid(uuid: string): string {
+  if (!UUID_RE.test(uuid)) throw badRequest("Invalid job ID.")
+  return uuid
+}
+
+function checkTag(tag: string): string {
+  if (!TAG_RE.test(tag)) throw badRequest("The tag must look like v1.2.3.")
+  return tag
+}
+
+export const hostOps: HotcloneHostOps = {
+  async status(): Promise<HotclonePluginStatus> {
+    const stdout = await runStdout(["hotclone-status"])
+    return parsed("hotclone-status", () => parsePluginStatus(stdout))
+  },
+
+  async installPinned(tag: string): Promise<string> {
+    checkTag(tag)
+    if (!HOTCLONE_PINS[tag]) throw badRequest(`Tag ${tag} is not pinned in this LUX build.`)
+    return opLog(await runOp(["hotclone-install", "pinned", tag], { timeoutMs: INSTALL_TIMEOUT_MS }))
+  },
+
+  async installSigned(source: { repo: string; tag: string; commit: string }): Promise<string> {
+    if (!REPO_RE.test(source.repo) || source.repo.includes("..")) throw badRequest("The repository must be an https:// URL.")
+    checkTag(source.tag)
+    if (!COMMIT_RE.test(source.commit)) throw badRequest("The commit must be a full 40-character SHA.")
+    const key = getLuxHostUpdateKey()
+    if (!key) {
+      throw new HotcloneError(
+        "update_key_missing",
+        "A custom pve-hotclone source needs the lux-host update key. Install lux-host from Settings → Auth first.",
+      )
+    }
+    const body = `repo=${source.repo}\ncommit=${source.commit}\ntag=${source.tag}\n`
+    const stdin = luxHostSelfUpdateStdin(body, key)
+    const secrets = [key]
+    return opLog(await runOp(["hotclone-install", "signed", source.tag], { stdin, timeoutMs: INSTALL_TIMEOUT_MS, secrets }), secrets)
+  },
+
+  async repair(): Promise<string> {
+    return opLog(await runOp(["hotclone-repair"], { timeoutMs: INSTALL_TIMEOUT_MS }))
+  },
+
+  async uninstall(): Promise<string> {
+    return opLog(await runOp(["hotclone-uninstall"], { timeoutMs: INSTALL_TIMEOUT_MS }))
+  },
+
+  async facts(rangeId: string): Promise<HotcloneHostFacts> {
+    const stdout = await runStdout(["hotclone-facts", checkRangeId(rangeId)], { timeoutMs: FACTS_TIMEOUT_MS })
+    return parsed("hotclone-facts", () => parseHostFacts(stdout))
+  },
+
+  async targetProbe(rangeId: string, rangeNumber: number): Promise<HotcloneTargetProbe> {
+    if (!Number.isInteger(rangeNumber) || rangeNumber < 1 || rangeNumber > 9999) throw badRequest("Invalid range number.")
+    const stdout = await runStdout(["hotclone-target-probe", checkRangeId(rangeId), String(rangeNumber)])
+    return parsed("hotclone-target-probe", () => parseTargetProbe(stdout))
+  },
+
+  async cloneStart(jobUuid: string, srcRangeId: string, tgtRangeId: string, draft: HotclonePlanDraft): Promise<{ vmids: number[] }> {
+    checkUuid(jobUuid)
+    checkRangeId(srcRangeId, "source range ID")
+    checkRangeId(tgtRangeId, "target range ID")
+    const stdin = JSON.stringify(draft)
+    if (Buffer.byteLength(stdin, "utf8") > PLAN_MAX_BYTES) throw badRequest("The clone plan is too large.")
+    const stdout = await runStdout(["hotclone-clone-start", jobUuid, srcRangeId, tgtRangeId], { stdin })
+    const result = parsed("hotclone-clone-start", () => parseCloneStart(stdout))
+    if (result.vmids.length !== draft.targets.length) {
+      throw new HotcloneError("host_op_failed", `lux-host allocated ${result.vmids.length} VMIDs for ${draft.targets.length} targets.`)
+    }
+    return result
+  },
+
+  async cloneStatus(jobUuid: string, offset: number): Promise<{ state: HotcloneHostJobState; rc: number | null; bytes: number; chunk: string }> {
+    if (!Number.isInteger(offset) || offset < 0) throw badRequest("Invalid log offset.")
+    const stdout = await runStdout(["hotclone-clone-status", checkUuid(jobUuid), String(offset)])
+    return parsed("hotclone-clone-status", () => parseCloneStatus(stdout))
+  },
+
+  async cleanup(tgtRangeId: string, vmids: number[]): Promise<void> {
+    if (vmids.length === 0) return
+    const stdout = await runStdout(["hotclone-cleanup", checkRangeId(tgtRangeId), vmidCsv(vmids, true)], {
+      timeoutMs: INSTALL_TIMEOUT_MS,
+    })
+    const rows = parsed("hotclone-cleanup", () => parseCleanup(stdout))
+    const failed = rows.filter((row) => row.status === "error").map((row) => row.vmid)
+    if (failed.length > 0) {
+      throw new HotcloneError("host_op_failed", `hotclone cleanup could not destroy VM ${failed.join(", ")}.`)
+    }
+  },
+
+  async guestReboot(tgtRangeId: string, vmid: number, waitSeconds: number): Promise<{ method: "reboot" | "stopstart"; agentOk: boolean; macs: string[] }> {
+    if (!Number.isInteger(waitSeconds) || waitSeconds < 30 || waitSeconds > 600) throw badRequest("The wait must be 30 to 600 seconds.")
+    const stdout = await runStdout(["hotclone-guest-reboot", checkRangeId(tgtRangeId), checkBandVmid(vmid), String(waitSeconds)], {
+      timeoutMs: waitSeconds * 1000 + 150_000,
+    })
+    return parsed("hotclone-guest-reboot", () => parseGuestReboot(stdout))
+  },
+
+  async dependents(sourceVmids: number[]): Promise<HotcloneDependents> {
+    if (sourceVmids.length === 0) return { dependents: [], layerBytes: 0 }
+    const stdout = await runStdout(["hotclone-dependents", vmidCsv(sourceVmids, false)], { timeoutMs: DEPENDENTS_TIMEOUT_MS })
+    return parsed("hotclone-dependents", () => parseDependents(stdout))
+  },
+
+  async sourceHeal(srcRangeId: string): Promise<Array<{ vmid: number; status: string; action: "none" | "resumed" | "failed" }>> {
+    const stdout = await runStdout(["hotclone-source-heal", checkRangeId(srcRangeId)], { timeoutMs: 120_000 })
+    return parseSourceHeal(stdout)
+  },
+
+  async sourceGc(sourceVmids: number[]): Promise<{ freedBytes: number; removed: number; skipped: string[] }> {
+    if (sourceVmids.length === 0) return { freedBytes: 0, removed: 0, skipped: [] }
+    const stdout = await runStdout(["hotclone-source-gc", vmidCsv(sourceVmids, false)], { timeoutMs: DEPENDENTS_TIMEOUT_MS })
+    return parsed("hotclone-source-gc", () => parseSourceGc(stdout))
+  },
+
+  async setOnboot(vmids: number[]): Promise<void> {
+    const ids = [...new Set(vmids.filter((vmid) => Number.isInteger(vmid) && vmid > 0))]
+    if (ids.length === 0) return
+    await runStdout(["hotclone-onboot", vmidCsv(ids, false)], { timeoutMs: 60_000 })
+  },
+
+  async goadCloneWorkspace(args: {
+    goadPath: string; srcInstance: string; dstInstance: string; dstUser: string
+    srcRangeId: string; dstRangeId: string; srcOctet: number; dstOctet: number; jobUuid: string
+  }): Promise<void> {
+    for (const octet of [args.srcOctet, args.dstOctet]) {
+      if (!Number.isInteger(octet) || octet < 1 || octet > 255) throw badRequest(`Invalid range octet ${octet}.`)
+    }
+    const stdout = await runStdout(
+      [
+        "goad-clone-workspace",
+        args.goadPath,
+        args.srcInstance,
+        args.dstInstance,
+        args.dstUser,
+        checkRangeId(args.srcRangeId, "source range ID"),
+        checkRangeId(args.dstRangeId, "target range ID"),
+        String(args.srcOctet),
+        String(args.dstOctet),
+        checkUuid(args.jobUuid),
+      ],
+      { timeoutMs: FACTS_TIMEOUT_MS },
+    )
+    if (!stdout.split("\n").some((line) => line.trim() === `instance=${args.dstInstance}`)) {
+      throw new HotcloneError("host_op_failed", "lux-host goad-clone-workspace did not report the new instance.")
+    }
+  },
+
+  async goadRemoveWorkspace(goadPath: string, instanceId: string, jobUuid: string): Promise<void> {
+    const stdout = await runStdout(["goad-remove-workspace", goadPath, instanceId, checkUuid(jobUuid)])
+    if (!/^removed=yes$/m.test(stdout)) {
+      throw new HotcloneError("host_op_failed", "lux-host goad-remove-workspace did not confirm the removal.")
+    }
+  },
+
+  async guestExec(
+    tgtRangeId: string, vmid: number, shell: HotcloneGuestShell, script: string, timeoutSeconds = GUEST_EXEC_DEFAULT_S,
+  ): Promise<HotcloneGuestExecResult> {
+    if (shell !== "sh" && shell !== "powershell") throw badRequest("The shell must be sh or powershell.")
+    if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 10 || timeoutSeconds > 600) {
+      throw badRequest("The guest timeout must be 10 to 600 seconds.")
+    }
+    const bytes = Buffer.byteLength(script, "utf8")
+    if (bytes === 0 || bytes > GUEST_SCRIPT_MAX_BYTES || script.includes("\0")) {
+      throw badRequest(`A guest script must be 1 to ${GUEST_SCRIPT_MAX_BYTES} bytes with no NUL.`)
+    }
+    const stdout = await runStdout(
+      ["hotclone-guest-exec", checkRangeId(tgtRangeId), checkBandVmid(vmid), shell, String(timeoutSeconds)],
+      { stdin: script, timeoutMs: (timeoutSeconds + 30) * 1000 },
+    )
+    return parsed("hotclone-guest-exec", () => parseGuestExec(stdout))
+  },
+
+  async guestAddresses(tgtRangeId: string, vmids: number[]): Promise<HotcloneGuestAddresses[]> {
+    if (vmids.length === 0) return []
+    const stdout = await runStdout(["hotclone-guest-addrs", checkRangeId(tgtRangeId), vmidCsv(vmids, true)], {
+      timeoutMs: vmids.length * 16_000 + 30_000,
+    })
+    return parsed("hotclone-guest-addrs", () => parseGuestAddresses(stdout))
+  },
+}

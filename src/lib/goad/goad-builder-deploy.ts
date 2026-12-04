@@ -18,7 +18,13 @@ export interface GoadBuilderDeployHandoff {
   networkRules?: NetworkRule[]
   /** The lab config replaces the range. Previous firewall rules are not kept. */
   replacesConfig?: boolean
+  /** Deploy from this Hot Clone source instead of running the GOAD install. */
+  hotcloneSourceId?: string
+  /** Extra GOAD extensions to install after cloning the Hot Clone base. */
+  hotcloneExtraExtensions?: string[]
 }
+
+const HOTCLONE_SOURCE_ID = /^hcs_[A-Za-z0-9]{8,40}$/
 
 function storage(): Storage | null {
   if (typeof sessionStorage === "undefined") return null
@@ -53,15 +59,29 @@ export function parseGoadBuilderDeploy(raw: string): GoadBuilderDeployHandoff | 
     if (!name || extensions.includes(name)) return null
     extensions.push(name)
   }
-  const replacesConfig = record.replacesConfig === true
-  if (record.networkRules == null) {
-    return replacesConfig ? { rangeId, lab, extensions, nonce, replacesConfig } : { rangeId, lab, extensions, nonce }
+  const handoff: GoadBuilderDeployHandoff = { rangeId, lab, extensions, nonce }
+  if (record.networkRules != null) {
+    const networkRules = parseHandoffRules(record.networkRules)
+    if (!networkRules) return null
+    handoff.networkRules = networkRules
   }
-  const networkRules = parseHandoffRules(record.networkRules)
-  if (!networkRules) return null
-  return replacesConfig
-    ? { rangeId, lab, extensions, nonce, networkRules, replacesConfig }
-    : { rangeId, lab, extensions, nonce, networkRules }
+  if (record.replacesConfig === true) handoff.replacesConfig = true
+  if (record.hotcloneSourceId != null) {
+    const sourceId = cleanToken(record.hotcloneSourceId, 60)
+    if (!sourceId || !HOTCLONE_SOURCE_ID.test(sourceId)) return null
+    handoff.hotcloneSourceId = sourceId
+  }
+  if (record.hotcloneExtraExtensions != null) {
+    if (!Array.isArray(record.hotcloneExtraExtensions) || record.hotcloneExtraExtensions.length > 20) return null
+    const extras: string[] = []
+    for (const entry of record.hotcloneExtraExtensions) {
+      const name = cleanToken(entry, 200)
+      if (!name || extras.includes(name)) return null
+      extras.push(name)
+    }
+    if (extras.length > 0) handoff.hotcloneExtraExtensions = extras
+  }
+  return handoff
 }
 
 function parseHandoffRules(value: unknown): NetworkRule[] | null {
@@ -137,6 +157,7 @@ export function writeGoadBuilderDeploy(input: {
   extensions: string[]
   networkRules?: NetworkRule[]
   replacesConfig?: boolean
+  hotcloneSourceId?: string
 }): GoadBuilderDeployHandoff | null {
   const store = storage()
   if (!store) return null
@@ -147,6 +168,7 @@ export function writeGoadBuilderDeploy(input: {
     nonce: crypto.randomUUID(),
     ...(input.networkRules != null ? { networkRules: input.networkRules } : {}),
     ...(input.replacesConfig ? { replacesConfig: true } : {}),
+    ...(input.hotcloneSourceId ? { hotcloneSourceId: input.hotcloneSourceId } : {}),
   }
   const parsed = parseGoadBuilderDeploy(JSON.stringify(handoff))
   if (!parsed) return null

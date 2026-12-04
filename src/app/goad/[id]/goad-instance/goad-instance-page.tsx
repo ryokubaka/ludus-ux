@@ -64,7 +64,7 @@ import { GoadInstanceHeader } from "@/components/goad/goad-instance-tabs/goad-in
 import { GoadInstanceActionBar } from "@/components/goad/goad-instance-tabs/goad-instance-action-bar"
 import { GoadReassignDialog } from "@/components/goad/goad-instance-tabs/goad-reassign-dialog"
 import { GoadInstanceTabTriggers } from "@/components/goad/goad-instance-tabs/goad-instance-tab-triggers"
-import { fetchGoadTaskLogLines } from "@/lib/goad/goad-task-lines"
+import { fetchGoadTaskLogLines, fetchGoadTaskSummary, fetchGoadTasksForInstance } from "@/lib/goad/goad-task-lines"
 import {
   mergeNetworkSection,
   networkSectionEqual,
@@ -636,15 +636,8 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
           .get("goadTaskId")
           ?.trim()
 
-        const loadTasks = async (): Promise<GoadTaskForCorrelation[]> => {
-          const res = await fetch("/api/goad/tasks", {
-            credentials: "include",
-            headers: impersonationHeaders(),
-          })
-          if (!res.ok) return []
-          const data = (await res.json()) as { tasks: GoadTaskForCorrelation[] }
-          return data.tasks ?? []
-        }
+        const headers = impersonationHeaders()
+        const loadTasks = () => fetchGoadTasksForInstance(instanceId, headers)
 
         const showTask = async (task: GoadTaskForCorrelation) => {
           resumedAsDeployRef.current = isDeployActionCommand(task.command)
@@ -662,12 +655,14 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
         while (Date.now() < deadline && !cancelled && !taskIdRef.current) {
           const tasks = await loadTasks()
           if (cancelled || taskIdRef.current) return
-          // The wizard puts the new task id in the URL before the row exists.
-          if (urlTaskId && !tasks.some((task) => task.id === urlTaskId)) {
-            await new Promise((r) => setTimeout(r, 500))
-            continue
+          let chosen = pickGoadTaskForLiveLog(tasks, instanceId, urlTaskId)
+          // The wizard names the task before it is linked, and a Hot Clone
+          // install is owned by the hotclone user so it is absent from the
+          // caller's own list. Read that id directly instead of waiting.
+          if (!chosen && urlTaskId && !tasks.some((task) => task.id === urlTaskId)) {
+            const direct = await fetchGoadTaskSummary(urlTaskId, headers)
+            if (direct) chosen = direct
           }
-          const chosen = pickGoadTaskForLiveLog(tasks, instanceId, urlTaskId)
           if (chosen) fallback = chosen
           if (chosen && (chosen.status === "running" || urlTaskId)) {
             await showTask(chosen)
@@ -896,8 +891,31 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
         }
         if (found && !found.ludusRangeId && rangeFromUrl) {
           setInstance({ ...found, ludusRangeId: rangeFromUrl })
+        } else if (found) {
+          setInstance(found)
         } else {
-          setInstance(found || null)
+          // The workspace stays owned by the host account until GOAD finishes,
+          // so an impersonated hotclone session does not see it in the list.
+          // Keep the deploy page up from the range we already know.
+          const rangeId = rangeFromUrl || selectedRangeId?.trim() || ""
+          setInstance((prev) => {
+            if (prev?.instanceId === instanceId) {
+              if (rangeId && !prev.ludusRangeId) return { ...prev, ludusRangeId: rangeId }
+              return prev
+            }
+            if (!rangeId) return null
+            return {
+              instanceId,
+              lab: "",
+              provider: "ludus",
+              provisioner: "ansible",
+              ipRange: "",
+              status: "CREATED",
+              isDefault: false,
+              extensions: [],
+              ludusRangeId: rangeId,
+            }
+          })
         }
         initialInstanceLoadDone.current = true
       }
@@ -908,10 +926,11 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
     else if (!silent) setRefreshing(false)
   }, [instanceId, impersonationHeaders, selectedRangeId, router])
 
-  // The workspace is often missing from the list until GOAD finishes creating it.
-  // Keep asking instead of leaving the not-found panel up for the whole deploy.
+  // The workspace is often missing from the list until GOAD finishes creating it,
+  // and a Hot Clone install stays owned by the host account until the end.
+  // Keep asking until the real record (with its lab name) is listed.
   useEffect(() => {
-    if (loading || instance) return
+    if (loading || instance?.lab) return
     const timer = window.setInterval(() => {
       void fetchInstances(true)
     }, 3_000)
@@ -975,12 +994,7 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
   const fetchTaskHistory = useCallback(async () => {
     setHistoryLoading(true)
     try {
-      const res = await fetch("/api/goad/tasks", { headers: impersonationHeaders() })
-      const data = await res.json()
-      const allTasks: GoadTaskForCorrelation[] = data.tasks ?? []
-      setTaskHistory(allTasks.filter((t) =>
-        t.instanceId === instanceId || (typeof t.command === "string" && t.command.includes(instanceId))
-      ))
+      setTaskHistory(await fetchGoadTasksForInstance(instanceId, impersonationHeaders()))
     } catch (err) {
       console.warn("[goad-instance] fetchTaskHistory failed:", (err as Error).message)
     }
@@ -1138,14 +1152,11 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
         setActiveTab("history")
         const [deployResult, tasksRes] = await Promise.all([
           ludusApi.getRangeLogHistory(rangeIdForDeepLink),
-          fetch("/api/goad/tasks", { headers: impersonationHeaders() }).then((r) => r.json()),
+          fetchGoadTasksForInstance(instanceId, impersonationHeaders()),
         ])
         if (cancelled) return
         const dh = extractArray<LogHistoryEntry>(deployResult.data as unknown)
-        const allTasks = (tasksRes.tasks ?? []) as GoadTaskForCorrelation[]
-        const th = allTasks.filter(
-          (t) => t.instanceId === instanceId || (typeof t.command === "string" && t.command.includes(instanceId)),
-        )
+        const th = tasksRes
         let entry: CorrelatedHistoryEntry | undefined = correlateHistoryEntries(dh, th).find(
           (c) =>
             c.deployEntry?.id === deployLogId ||

@@ -6,7 +6,9 @@
  * the newly created instance(s) with the pre-created dedicated Ludus range.
  * An admin chowns the workspace to its owner before the range file is written,
  * once a host-account GOAD process is no longer writing that directory.
- * SQLite is updated only after that file write succeeds.
+ * The SQLite mapping is written first so the dashboard can show the GOAD box
+ * while GOAD is still installing. The host file is written when the workspace
+ * is idle; a deferred write leaves the mapping in place.
  *
  * Body: { rangeId: string; instanceIds: string[] }
  */
@@ -21,6 +23,7 @@ import {
 } from "@/lib/goad/goad-deploy-link"
 import { chownGoadInstance, listGoadInstances, sshExecAsWorkspaceUser, workspaceOwnerLinuxUser, writeGoadRangeId } from "@/lib/goad/goad-ssh"
 import { setInstanceRangeLocal } from "@/lib/goad/goad-instance-range-store"
+import { getSourceByRangeId, updateSource } from "@/lib/hotclone/store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { assertGoadInstanceAccess } from "@/lib/goad/goad-instance-access"
 import { effectivePrivilegedSshUser } from "@/lib/ssh/root-ssh-preflight"
@@ -58,7 +61,8 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  const results: { instanceId: string; ok: boolean; error?: string }[] = []
+  const results: { instanceId: string; ok: boolean; deferred?: boolean; error?: string }[] = []
+  const source = getSourceByRangeId(rangeId)
 
   for (const instanceId of instanceIds) {
     // The wizard sends this alongside link-instance right after GOAD creates the
@@ -67,6 +71,19 @@ export async function POST(request: NextRequest) {
       results.push({ instanceId, ok: false, error: "Forbidden" })
       continue
     }
+
+    // Persist the mapping before any host write. The dashboard and GOAD source
+    // reconciliation read this row while the install is still running, and it
+    // survives a restart that loses the in-memory polling.
+    setInstanceRangeLocal(instanceId, rangeId)
+    if (source && source.goadInstanceId !== instanceId) {
+      try {
+        updateSource(source.id, { goadInstanceId: instanceId })
+      } catch (err) {
+        console.warn("[set-range] could not update the GOAD source:", (err as Error).message)
+      }
+    }
+
     const hostProcessActive = setRangeHostProcessActive(instanceId)
     if (
       shouldDeferHostWorkspaceChown({
@@ -76,18 +93,22 @@ export async function POST(request: NextRequest) {
         hostProcessActive,
       })
     ) {
-      results.push({ instanceId, ok: false, error: "GOAD is still writing this workspace" })
+      results.push({ instanceId, ok: true, deferred: true, error: "GOAD is still writing this workspace" })
       continue
     }
     try {
       if ((await liveSessionIsAdmin(session)) && owner && owner.toLowerCase() !== "root") {
-        await chownGoadInstance(instanceId, owner)
+        try {
+          await chownGoadInstance(instanceId, owner)
+        } catch (err) {
+          console.warn("[set-range] chown failed; the range file may still be writable:", (err as Error).message)
+        }
       }
       await writeGoadRangeId(instanceId, rangeId, runAsOwner)
-      setInstanceRangeLocal(instanceId, rangeId)
       results.push({ instanceId, ok: true })
     } catch (err) {
-      results.push({ instanceId, ok: false, error: (err as Error).message })
+      // The SQLite mapping is already saved, so the dashboard still works.
+      results.push({ instanceId, ok: true, deferred: true, error: (err as Error).message })
     }
   }
 

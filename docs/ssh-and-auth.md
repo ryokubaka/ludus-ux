@@ -88,6 +88,8 @@ Defaults!LUX_HOST !use_pty
 
 `sudo apt`, `sudo bash`, and every other command still ask for a password. LUX calls `sudo -n /usr/local/sbin/lux-host`. Root SSH does not use the helper.
 
+**Hot Clone operations (`lux-host` v10+):** `lux-host` exposes fixed, argument-validated operations for `pve-hotclone` plugin management (`hotclone-status`, `hotclone-install`, `hotclone-repair`, `hotclone-uninstall`), source/target inspection (`hotclone-facts`, `hotclone-target-probe`, `hotclone-dependents`, `hotclone-set-onboot`, `hotclone-source-heal`, `hotclone-source-gc`), detached cloning and cleanup (`hotclone-clone-start`, `hotclone-clone-status`, `hotclone-cleanup`), target-pool-only guest agent execution (`hotclone-guest-exec`, `hotclone-guest-addrs`), and GOAD workspace cloning (`goad-clone-workspace`, `goad-remove-workspace`). `hotclone-install pinned <tag>` accepts only pinned tags and verifies the git commit hash built into `lux-host`; `hotclone-install signed` verifies an HMAC-SHA256 signature made with `/etc/lux-host.update-key` before checking out a custom repo/commit. Destructive cleanup and guest-agent ops restrict VMIDs to the `800000–899999` Hot Clone band inside the target range pool so they can never touch source VMs.
+
 Install it in any of these ways when `PROXMOX_SSH_USER` is not root:
 
 - **Quickstart** asks whether host SSH is root or a non-root user, then copies and authorizes that account's key. A non-root user is offered lux-host after the key step. The same choice is individual action **2** (`bash scripts/quickstart.sh --menu`).

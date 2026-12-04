@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { NextRequest } from "next/server"
 import type { GoadTask } from "@/lib/goad/goad-task-store"
-import { assertGoadTaskAccess, toGoadTaskDetail, toPublicGoadTask } from "@/lib/goad/goad-task-api"
+import { assertGoadTaskAccess, goadTaskMatchesInstance, toGoadTaskDetail, toPublicGoadTask } from "@/lib/goad/goad-task-api"
 import type { ResolvedSession } from "@/lib/session/session"
 
 vi.mock("@/lib/admin/admin-impersonation-request", () => ({
@@ -25,6 +25,15 @@ function baseTask(overrides: Partial<GoadTask> = {}): GoadTask {
     ...overrides,
   }
 }
+
+describe("goadTaskMatchesInstance", () => {
+  it("matches a linked id and a command that names the workspace", () => {
+    expect(goadTaskMatchesInstance({ instanceId: "abc", command: "other" }, "abc")).toBe(true)
+    expect(goadTaskMatchesInstance({ command: "use abc; install" }, "abc")).toBe(true)
+    expect(goadTaskMatchesInstance({ command: "install" }, "abc")).toBe(false)
+    expect(goadTaskMatchesInstance({ command: "use abc" }, "  ")).toBe(false)
+  })
+})
 
 describe("goad-task-api", () => {
   it("toPublicGoadTask strips secrets and log lines", () => {

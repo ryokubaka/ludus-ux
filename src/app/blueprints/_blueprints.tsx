@@ -71,6 +71,13 @@ import { tryToastLudusSlowHttpError } from "@/lib/ludus/ludus-timeout-ui"
 import { BlueprintDependenciesPanel } from "@/components/blueprints/blueprint-dependencies-panel"
 import { YamlEditor } from "@/components/range/yaml-editor"
 import { applyBlueprintToRange } from "@/lib/blueprints/blueprint-apply"
+import { HotcloneDeployOption, useHotcloneAvailability } from "@/components/hotclone/hotclone-deploy-option"
+import { HotcloneDeployDialog } from "@/components/hotclone/hotclone-deploy-dialog"
+import { CreateHotCloneButton } from "@/components/hotclone/create-hot-clone-button"
+import { HotcloneReadyBadge, useHotcloneReadyCatalog } from "@/components/hotclone/hotclone-ready-catalog"
+import { findReadyBlueprintSource } from "@/lib/hotclone/ready-match"
+import { deployRequestForBlueprintDialog } from "@/lib/hotclone/deploy-request"
+import type { HotcloneDeployRequest } from "@/lib/hotclone/types"
 import { ExpandableCardTrigger } from "@/components/ui/expandable-card-trigger"
 import { ludusSourceRegistrant } from "@/lib/sources/ludus-source-ref"
 import {
@@ -618,6 +625,7 @@ export function BlueprintsPageClient() {
   const scopeTag = useEffectiveScopeTag()
   const shell = useShellSession()
   const { selectedRangeId, ranges: accessibleRanges, refreshRanges, selectRange } = useRange()
+  const { data: readyCatalog } = useHotcloneReadyCatalog(true)
   const [createDialog, setCreateDialog] = useState(false)
   const [viewDialog, setViewDialog] = useState<{ id: string; yaml: string } | null>(null)
   const [editDialog, setEditDialog] = useState<{ id: string; yaml: string } | null>(null)
@@ -636,6 +644,13 @@ export function BlueprintsPageClient() {
   const [applySubmitting, setApplySubmitting] = useState<"current" | "new" | null>(null)
   const [newRangeName, setNewRangeName] = useState("")
   const [newRangeId, setNewRangeId] = useState("")
+  const [hotcloneSelected, setHotcloneSelected] = useState(false)
+  const [hotcloneRequest, setHotcloneRequest] = useState<HotcloneDeployRequest | null>(null)
+  const hotcloneAvailability = useHotcloneAvailability(
+    applyDialogBpId ? { kind: "blueprint", blueprintId: applyDialogBpId } : null,
+  )
+  const hotcloneSource = hotcloneAvailability?.source ?? null
+  const hotcloneChosen = hotcloneSelected && hotcloneSource != null
   const [newBpId, setNewBpId] = useState("")
   const [newBpName, setNewBpName] = useState("")
   const [newBpDesc, setNewBpDesc] = useState("")
@@ -1012,8 +1027,35 @@ export function BlueprintsPageClient() {
     setApplySubmitting(null)
   }
 
+  const handleHotcloneSucceeded = useCallback(
+    async (rid: string) => {
+      setHotcloneRequest(null)
+      await refreshRanges()
+      selectRange(rid)
+      await queryClient.invalidateQueries({ queryKey: queryKeys.rangeStatus(scopeTag, rid) })
+      router.push("/")
+    },
+    [queryClient, refreshRanges, router, scopeTag, selectRange],
+  )
+
   const handleApplyToNewRange = async () => {
     if (!applyDialogBpId) return
+    if (hotcloneChosen && hotcloneSource) {
+      // Nothing is built or installed for a Hot Clone deploy, so the dependency gate does not apply.
+      const name = newRangeName.trim()
+      const rid = newRangeId.trim()
+      if (!name || !rid) {
+        toast({ variant: "destructive", title: "Name and Range ID required" })
+        return
+      }
+      setHotcloneRequest(deployRequestForBlueprintDialog({ sourceId: hotcloneSource.id, rangeId: rid, name }))
+      setApplyDialogBpId(null)
+      setNewRangeName("")
+      setNewRangeId("")
+      setBlueprintDepsReady(false)
+      setHotcloneSelected(false)
+      return
+    }
     if (!blueprintDepsReady) {
       toast({
         variant: "destructive",
@@ -1321,6 +1363,13 @@ export function BlueprintsPageClient() {
                       <div className="flex items-center gap-2 flex-wrap">
                         <code className="font-mono text-sm font-medium text-primary">{entry.typeKey}</code>
                         <span className="text-sm text-foreground">{entry.displayName}</span>
+                        {(() => {
+                          const hc =
+                            findReadyBlueprintSource(readyCatalog, bpId) ??
+                            entry.aliasIds.map((id) => findReadyBlueprintSource(readyCatalog, id)).find(Boolean) ??
+                            null
+                          return hc ? <HotcloneReadyBadge detail={`${hc.vmCount} VMs`} /> : null
+                        })()}
                         {entry.aliasCount > 0 && (
                           <Badge variant="outline" className="text-[10px]" title={entry.aliasIds.join(", ")}>
                             +{entry.aliasCount} duplicate install{entry.aliasCount === 1 ? "" : "s"}
@@ -1458,6 +1507,9 @@ export function BlueprintsPageClient() {
                       <Button size="icon-sm" variant="ghost" onClick={() => setApplyDialogBpId(bpId)} title="Apply to range">
                         <Play className="h-3.5 w-3.5 text-status-success" />
                       </Button>
+                      {blueprintGate?.isAdmin && (
+                        <CreateHotCloneButton kind="blueprint" blueprintId={bpId} size="icon-sm" variant="ghost" />
+                      )}
                       <Button
                         size="icon-sm"
                         variant="ghost"
@@ -1968,6 +2020,7 @@ export function BlueprintsPageClient() {
               setNewRangeName("")
               setNewRangeId("")
               setBlueprintDepsReady(false)
+              setHotcloneSelected(false)
             }
           }}
         >
@@ -1994,7 +2047,7 @@ export function BlueprintsPageClient() {
                 <Button
                   className="w-full gap-2"
                   onClick={() => void handleApplyToCurrentRange()}
-                  disabled={applySubmitting !== null || !selectedRangeId || !blueprintDepsReady}
+                  disabled={applySubmitting !== null || !selectedRangeId || !blueprintDepsReady || hotcloneChosen}
                 >
                   {applySubmitting === "current" ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -2036,7 +2089,7 @@ export function BlueprintsPageClient() {
                     applySubmitting !== null ||
                     !newRangeName.trim() ||
                     !newRangeId.trim() ||
-                    !blueprintDepsReady
+                    (!hotcloneChosen && !blueprintDepsReady)
                   }
                 >
                   {applySubmitting === "new" ? (
@@ -2044,9 +2097,14 @@ export function BlueprintsPageClient() {
                   ) : (
                     <Plus className="h-4 w-4" />
                   )}
-                  Create range and apply blueprint
+                  {hotcloneChosen ? "Deploy from Hot Clone" : "Create range and apply blueprint"}
                 </Button>
               </div>
+              <HotcloneDeployOption
+                query={{ kind: "blueprint", blueprintId: applyDialogBpId }}
+                selected={hotcloneSelected}
+                onSelectedChange={setHotcloneSelected}
+              />
             </div>
             <DialogFooter>
               <Button variant="ghost" onClick={() => setApplyDialogBpId(null)}>Cancel</Button>
@@ -2054,6 +2112,19 @@ export function BlueprintsPageClient() {
           </DialogContent>
         </Dialog>
       )}
+
+      <HotcloneDeployDialog
+        request={hotcloneRequest}
+        open={hotcloneRequest != null}
+        onOpenChange={(open) => {
+          if (!open) setHotcloneRequest(null)
+        }}
+        onSucceeded={(job) => {
+          const rid = job.targetRangeId ?? hotcloneRequest?.target.rangeId
+          if (rid) void handleHotcloneSucceeded(rid)
+          else setHotcloneRequest(null)
+        }}
+      />
     </div>
   )
 }

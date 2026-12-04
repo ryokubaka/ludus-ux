@@ -38,12 +38,23 @@ import { Separator } from "@/components/ui/separator"
 import { cn } from "@/lib/core/utils"
 import { ludusApi, getImpersonationHeaders, pruneKnownHosts } from "@/lib/ui/api"
 import { newRangeUid as createRangeUid } from "@/lib/range/range-uid"
+import { hotcloneSourceRangeId, sourceRangeTypeLabel } from "@/lib/hotclone/source-range-id"
 import { useToast } from "@/hooks/use-toast"
+import { ToastAction } from "@/components/ui/toast"
+import { HotcloneDeployOption, useHotcloneAvailability } from "@/components/hotclone/hotclone-deploy-option"
+import { HotcloneDeployProgress, describeDeployTarget } from "@/components/hotclone/hotclone-deploy-dialog"
+import { HotcloneReadyBadge, useHotcloneReadyCatalog } from "@/components/hotclone/hotclone-ready-catalog"
+import { describeReadyExtensionSets, findReadyGoadSourcesForLab, matchBestGoadHotclone } from "@/lib/hotclone/ready-match"
+import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
+import { useCanManageHotClones } from "@/components/hotclone/create-hot-clone-button"
+import { createSource } from "@/lib/hotclone/client"
+import { deployRequestForBuilder, deployRequestForGoadWizard } from "@/lib/hotclone/deploy-request"
+import type { HotcloneAvailabilityQuery, HotcloneDeployRequest, HotcloneJob } from "@/lib/hotclone/types"
 import { fetchDeployElapsedAnchorMs } from "@/lib/range/range-deploy-elapsed-anchor"
 import { goadChainDebug } from "@/lib/goad/goad-chain-debug"
 import { useDeployLogContext } from "@/lib/logs/deploy-log-context"
 import { useRange } from "@/lib/range/range-context"
-import { useImpersonation } from "@/lib/session/impersonation-context"
+import { impersonateHotcloneOperator, useImpersonation } from "@/lib/session/impersonation-context"
 import { useShellSession } from "@/components/providers/shell-session-provider"
 import { NetworkRulesEditor } from "@/components/range/network-rules-editor"
 import { type NetworkRule, injectNetworkRules, extractNetworkSection, extractNetworkRules, extractVlansFromConfig } from "@/lib/range/network-rules"
@@ -291,15 +302,85 @@ export function NewGoadInstancePageClient({
   // Existing GOAD instance that lives in the currently-selected existing range (if any)
   const [existingInstanceInSelectedRange, setExistingInstanceInSelectedRange] = useState<string | null>(null)
 
+  // Hot Clone. `?hotclone=source` turns this deploy into a source (admin only). Otherwise the
+  // review step may offer to clone a published source instead of running the install.
+  const [hotcloneSourceMode, setHotcloneSourceMode] = useState<{ replacesSourceId: string | null } | null>(null)
+  const [hotcloneSourceDeployStarted, setHotcloneSourceDeployStarted] = useState(false)
+  const canManageHotClones = useCanManageHotClones()
+  const [hotcloneSelected, setHotcloneSelected] = useState(false)
+  const [hotcloneRequest, setHotcloneRequest] = useState<HotcloneDeployRequest | null>(null)
+  const [networkRulesEdited, setNetworkRulesEdited] = useState(false)
+  const hotcloneQuery = useMemo<HotcloneAvailabilityQuery | null>(
+    () =>
+      !hotcloneSourceMode && selectedLab
+        ? { kind: "goad", lab: selectedLab, extensions: Array.from(selectedExtensions) }
+        : null,
+    [hotcloneSourceMode, selectedLab, selectedExtensions],
+  )
+  const hotcloneAvailability = useHotcloneAvailability(hotcloneQuery)
+  const { data: readyCatalog } = useHotcloneReadyCatalog(!hotcloneSourceMode)
+  const goadBestMatch = useMemo(
+    () =>
+      !hotcloneSourceMode && selectedLab
+        ? matchBestGoadHotclone(readyCatalog, selectedLab, selectedExtensions)
+        : null,
+    [hotcloneSourceMode, readyCatalog, selectedLab, selectedExtensions],
+  )
+  const labReadySources = useMemo(
+    () => (!hotcloneSourceMode && selectedLab ? findReadyGoadSourcesForLab(readyCatalog, selectedLab) : []),
+    [hotcloneSourceMode, readyCatalog, selectedLab],
+  )
+  const hotcloneSource = hotcloneAvailability?.source ?? goadBestMatch?.source ?? null
+  const hotcloneExtraExtensions = useMemo(
+    () => (hotcloneAvailability?.source ? [] : (goadBestMatch?.extraExtensions ?? [])),
+    [hotcloneAvailability?.source, goadBestMatch],
+  )
+  const hotcloneChosen = !hotcloneSourceMode && hotcloneSelected && hotcloneSource != null
+
   useEffect(() => {
     const id = new URLSearchParams(window.location.search).get("rangeId")?.trim() ?? ""
     setPresetRangeId(id)
   }, [])
 
+  useEffect(() => {
+    if (embedded) return
+    const params = new URLSearchParams(window.location.search)
+    if (params.get("hotclone") !== "source") return
+    const replaces = params.get("replaces")?.trim() ?? ""
+    setHotcloneSourceMode({ replacesSourceId: /^hcs_[A-Za-z0-9]{8,40}$/.test(replaces) ? replaces : null })
+    const lab = params.get("lab")?.trim()
+    if (lab) setSelectedLab(lab)
+    setRangeMode("new")
+    presetAppliedRef.current = true
+  }, [embedded])
+
   // Range Builder already chose the lab and extensions. Start the same install this page runs.
   useEffect(() => {
     const handoff = readGoadBuilderDeploy()
     if (!handoff) return
+    if (handoff.hotcloneSourceId) {
+      // Range Builder chose a Hot Clone: clone into its range instead of running the install.
+      if (!claimGoadBuilderDeploy(handoff.nonce)) return
+      setSelectedLab(handoff.lab)
+      setSelectedExtensions(new Set(handoff.extensions))
+      setRangeMode("existing")
+      setSelectedExistingRange(handoff.rangeId)
+      setPresetRangeId(handoff.rangeId)
+      presetAppliedRef.current = true
+      if (selectedRangeId !== handoff.rangeId) selectRange(handoff.rangeId)
+      setStep(4)
+      const snapshot = handoff.networkRules ? extractNetworkSection(injectNetworkRules("", handoff.networkRules)) : null
+      setHotcloneRequest(
+        deployRequestForBuilder({
+          sourceId: handoff.hotcloneSourceId,
+          rangeId: handoff.rangeId,
+          networkRules: snapshot,
+          rulesEdited: handoff.networkRules != null,
+          extraGoadExtensions: handoff.hotcloneExtraExtensions,
+        }),
+      )
+      return
+    }
     builderRulesRef.current = handoff.networkRules ?? null
     builderReplacesConfigRef.current = handoff.replacesConfig === true
     setSelectedLab(handoff.lab)
@@ -716,8 +797,9 @@ export function NewGoadInstancePageClient({
     const effective = impersonation?.username || currentUsername
     const user    = (effective || "user").toLowerCase().replace(/[^a-z0-9]/g, "")
     const labSlug = (selectedLab ?? "lab").replace(/\s+/g, "-").replace(/[^a-zA-Z0-9-]/g, "")
+    if (hotcloneSourceMode) return hotcloneSourceRangeId("goad", selectedLab, newRangeUid)
     return `${user}-${labSlug}-${newRangeUid}`
-  }, [impersonation?.username, currentUsername, selectedLab, newRangeUid])
+  }, [impersonation?.username, currentUsername, selectedLab, newRangeUid, hotcloneSourceMode])
 
   /**
    * Always creates a fresh dedicated Ludus range for this GOAD deployment.
@@ -739,7 +821,7 @@ export function NewGoadInstancePageClient({
     // Naming convention: <user>-<labname>-<uid>  e.g. "user1-GOAD-Mini-LDQ8"
     // Uses the stable newRangeUid so the preview shown in step 2 matches the actual ID.
     const candidateId = autoRangeId
-    const displayName = candidateId
+    const displayName = hotcloneSourceMode ? `Hot Clone source: ${selectedLab ?? "GOAD"}` : candidateId
 
     try {
       // Include impersonation headers so the route assigns the range to the
@@ -756,7 +838,10 @@ export function NewGoadInstancePageClient({
         body: JSON.stringify({
           rangeID: candidateId,
           name: displayName,
-          description: `Dedicated Ludus range for ${selectedLab} instance`,
+          description: hotcloneSourceMode
+            ? `Hot Clone source for ${selectedLab}`
+            : `Dedicated Ludus range for ${selectedLab} instance`,
+          ...(hotcloneSourceMode ? { owner: "hotclone" } : {}),
         }),
       })
       const data = (await res.json().catch(() => ({}))) as { error?: string }
@@ -776,8 +861,47 @@ export function NewGoadInstancePageClient({
     }
   }
 
+  const startHotcloneDeploy = (sourceId: string, lab: string) => {
+    const networkSnapshot = reviewConfigYaml.includes("network:")
+      ? extractNetworkSection(reviewConfigYaml)
+      : networkRules.length > 0
+        ? extractNetworkSection(injectNetworkRules("", networkRules))
+        : null
+    try {
+      setHotcloneRequest(
+        deployRequestForGoadWizard({
+          sourceId,
+          rangeMode,
+          rangeId: rangeMode === "existing" ? selectedExistingRange : autoRangeId,
+          name: autoRangeId,
+          description: `Dedicated Ludus range for ${lab} instance`,
+          networkRules: networkSnapshot,
+          rulesEdited: networkRulesEdited,
+          extraGoadExtensions: hotcloneExtraExtensions.length > 0 ? hotcloneExtraExtensions : undefined,
+        }),
+      )
+    } catch (err) {
+      toast({ variant: "destructive", title: "Cannot deploy from Hot Clone", description: (err as Error).message })
+    }
+  }
+
+  const handleHotcloneSucceeded = useCallback(
+    (job: HotcloneJob) => {
+      const rid = job.targetRangeId
+      if (rid) selectRange(rid)
+      void refreshRanges()
+      router.push(job.goadInstanceId ? `/goad/${encodeURIComponent(job.goadInstanceId)}` : "/goad")
+    },
+    [refreshRanges, router, selectRange],
+  )
+
   const handleDeploy = async () => {
     if (!selectedLab) return
+
+    if (hotcloneChosen && hotcloneSource) {
+      startHotcloneDeploy(hotcloneSource.id, selectedLab)
+      return
+    }
 
     const yamlCheck = validateGoadConfigYaml(reviewConfigYaml)
     if (!yamlCheck.valid) {
@@ -807,6 +931,51 @@ export function NewGoadInstancePageClient({
         description: `${required} must be Packer-built before any range deploy (Ludus router). Open Templates to add/build it.`,
       })
       return
+    }
+
+    if (hotcloneSourceMode) {
+      if (rangeMode === "existing" && !selectedExistingRange) {
+        toast({ variant: "destructive", title: "Choose the range to use as the source" })
+        return
+      }
+      try {
+        await createSource({
+          kind: "goad",
+          lab: selectedLab,
+          extensions: Array.from(selectedExtensions),
+          ...(rangeMode === "existing" ? { existingRangeId: selectedExistingRange } : { rangeId: autoRangeId }),
+          ...(hotcloneSourceMode.replacesSourceId ? { replacesSourceId: hotcloneSourceMode.replacesSourceId } : {}),
+        })
+      } catch (err) {
+        toast({
+          variant: "destructive",
+          title: "Could not create the Hot Clone source",
+          description: err instanceof Error ? err.message : String(err),
+        })
+        return
+      }
+      if (rangeMode === "existing") {
+        toast({
+          title: "Hot Clone source registered",
+          description: `${selectedExistingRange} is the source. Its VMs were left in place.`,
+          action: (
+            <ToastAction altText="Open Hot Clones" onClick={() => router.push("/admin/hotclones")}>
+              Open Hot Clones
+            </ToastAction>
+          ),
+        })
+        router.push("/admin/hotclones")
+        return
+      }
+      toast({
+        title: "Hot Clone source recorded",
+        description: "The GOAD install starts now. The source is ready when it finishes.",
+        action: (
+          <ToastAction altText="Open Hot Clones" onClick={() => router.push("/admin/hotclones")}>
+            Open Hot Clones
+          </ToastAction>
+        ),
+      })
     }
 
     const deployConfigYaml = stripRangeIdHostnames(reviewConfigYaml.trim())
@@ -885,6 +1054,35 @@ export function NewGoadInstancePageClient({
       return
     }
 
+    // The install runs as the hotclone user. Switch this session before GOAD
+    // starts (and before selecting the new range / calling deploy-handoff) so
+    // the instance page, range, headers, and logs are already scoped to hotclone.
+    let activeImpersonationUser: string | null = impersonation?.username ?? null
+    if (hotcloneSourceMode && impersonation?.username?.trim().toLowerCase() !== "hotclone") {
+      setHotcloneSourceDeployStarted(true)
+      try {
+        const switched = await impersonateHotcloneOperator()
+        activeImpersonationUser = switched.username
+      } catch (err) {
+        setHotcloneSourceDeployStarted(false)
+        toast({
+          variant: "destructive",
+          title: "Could not open the deploy as hotclone",
+          description: err instanceof Error ? err.message : String(err),
+        })
+        return
+      }
+      if (rangeId) {
+        selectRange(rangeId)
+        void refreshRanges()
+      }
+    }
+
+    // Re-read impersonation headers AFTER any hotclone session switch so
+    // deploy-handoff, set-range, and execute carry the active hotclone scope.
+    const liveImpHeaders = getImpersonationHeaders()
+    const liveImpersonateAs = activeImpersonationUser ? { username: activeImpersonationUser } : undefined
+
     // Review YAML already combines the existing range rules with extension rules.
     // It is copied onto the Ludus config at `range config set`, before deploy.
     if (networkRules.length > 0 && rangeId && !useWizardYaml) {
@@ -935,7 +1133,7 @@ export function NewGoadInstancePageClient({
         const hRes = await fetch("/api/goad/deploy-handoff", {
           method: "POST",
           credentials: "include",
-          headers: { "Content-Type": "application/json", ...impHeaders },
+          headers: { "Content-Type": "application/json", ...liveImpHeaders },
           body: JSON.stringify({ rangeId, instanceId: existingId, networkRules: networkRulesJson }),
         }).catch(() => null)
         if (hRes?.ok) handoffId = (await hRes.json()).handoffId ?? null
@@ -978,7 +1176,7 @@ export function NewGoadInstancePageClient({
         {
           method: "POST",
           credentials: "include",
-          headers: { "Content-Type": "application/json", ...impHeaders },
+          headers: { "Content-Type": "application/json", ...liveImpHeaders },
           body: JSON.stringify({ extensions: exts }),
         },
       )
@@ -1010,11 +1208,12 @@ export function NewGoadInstancePageClient({
       void run(
         args,
         existingId,
-        impersonation ? { username: impersonation.username } : undefined,
+        liveImpersonateAs,
         rangeId ?? undefined,
         ludusDeployTagsOpt,
         deployConfigYaml,
         ludusOnlyRolesOpt,
+        hotcloneSourceMode ? true : undefined,
       )
 
       const taskIdForRedirect = await waitForGoadTaskId()
@@ -1068,7 +1267,7 @@ export function NewGoadInstancePageClient({
         const hRes = await fetch("/api/goad/deploy-handoff", {
           method: "POST",
           credentials: "include",
-          headers: { "Content-Type": "application/json", ...impHeaders },
+          headers: { "Content-Type": "application/json", ...liveImpHeaders },
           body: JSON.stringify({ rangeId, networkRules: networkRulesJson }),
         }).catch(() => null)
         if (hRes?.ok) handoffId = (await hRes.json()).handoffId ?? null
@@ -1117,11 +1316,12 @@ export function NewGoadInstancePageClient({
       run(
         args,
         undefined,
-        impersonation ? { username: impersonation.username } : undefined,
+        liveImpersonateAs,
         rangeId ?? undefined,
         ludusDeployTagsOpt,
         deployConfigYaml,
         ludusOnlyRolesOpt,
+        hotcloneSourceMode ? true : undefined,
       )
 
       // Redirect from the deploy log as soon as GOAD names the instance.
@@ -1277,6 +1477,19 @@ export function NewGoadInstancePageClient({
 
   const showTerminal = step === 4 && (deployed || isRunning)
 
+  if (hotcloneSourceMode && !canManageHotClones && !hotcloneSourceDeployStarted && !deployed && !isRunning) {
+    return (
+      <div className="w-full max-w-3xl mx-auto space-y-3 px-1 sm:px-0">
+        <p className="text-sm text-foreground">
+          Only an administrator who is not impersonating can create a Hot Clone source.
+        </p>
+        <Link href="/goad" className="text-sm text-primary underline underline-offset-2">
+          Back to GOAD Management
+        </Link>
+      </div>
+    )
+  }
+
   return (
     <div className={cn(
       showTerminal
@@ -1328,6 +1541,12 @@ export function NewGoadInstancePageClient({
           </div>
         ))}
       </div>
+
+      {hotcloneSourceMode && (
+        <div className={cn("rounded-md border px-3 py-2 text-xs", statusSurface("info"), "text-foreground")}>
+          This deploy becomes a Hot Clone source. It runs the full GOAD install in your Ludus account and stays running.
+        </div>
+      )}
 
       {autoDeploy && !showTerminal && (
         <Alert>
@@ -1420,6 +1639,12 @@ export function NewGoadInstancePageClient({
                               <PackageCheck className="h-2.5 w-2.5" /> Ready
                             </Badge>
                           )}
+                          {!hotcloneSourceMode && (() => {
+                            const readyForLab = findReadyGoadSourcesForLab(readyCatalog, lab.name)
+                            return readyForLab.length > 0 ? (
+                              <HotcloneReadyBadge detail={describeReadyExtensionSets(readyForLab)} />
+                            ) : null
+                          })()}
                         </div>
                         {lab.description && (
                           <p className="text-xs text-muted-foreground mt-1 line-clamp-1">{lab.description}</p>
@@ -1467,6 +1692,36 @@ export function NewGoadInstancePageClient({
             <Badge variant="secondary">{selectedExtensions.size} selected</Badge>
           </div>
 
+          {!hotcloneSourceMode && labReadySources.length > 0 && (
+            <div
+              className={cn(
+                "flex items-start gap-2.5 rounded-md border p-3 text-xs",
+                hotcloneExtraExtensions.length > 0 ? statusSurface("warning") : statusSurface("info"),
+                "text-foreground",
+              )}
+            >
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                {hotcloneExtraExtensions.length > 0 ? (
+                  <>
+                    <p className="font-medium">Extra extensions will take longer to deploy</p>
+                    <p className="text-muted-foreground">
+                      {hotcloneExtraExtensions.join(", ")} {hotcloneExtraExtensions.length === 1 ? "is" : "are"} not included in the Hot Clone source ({goadBestMatch?.source.label}).
+                      LUX can still instant-clone the base lab first (~1 minute), then run GOAD to install the extra {hotcloneExtraExtensions.length === 1 ? "extension" : "extensions"}.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="font-medium">Hot Clone Ready for {selectedLab}</p>
+                    <p className="text-muted-foreground">
+                      Ready sets: {describeReadyExtensionSets(labReadySources)}. Extensions marked &ldquo;In Hot Clone&rdquo; deploy immediately; selecting other extensions will install them after the clone finishes.
+                    </p>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
           {compatExtensions.length === 0 ? (
             <div className="text-center py-8 text-muted-foreground text-sm">
               No extensions available for this lab
@@ -1511,6 +1766,28 @@ export function NewGoadInstancePageClient({
                             +{ext.machines.length} VM{ext.machines.length !== 1 ? "s" : ""}
                           </span>
                         )}
+                        {!hotcloneSourceMode && labReadySources.length > 0 && (() => {
+                          const inAnyHotclone = labReadySources.some((s) => s.goadExtensions.includes(ext.name))
+                          if (inAnyHotclone) {
+                            return (
+                              <Badge variant="outline" className={cn("text-[10px]", statusBadge("success"))}>
+                                In Hot Clone
+                              </Badge>
+                            )
+                          }
+                          if (isSelected) {
+                            return (
+                              <Badge variant="outline" className={cn("text-[10px]", statusBadge("warning"))}>
+                                Installs after clone (slower)
+                              </Badge>
+                            )
+                          }
+                          return (
+                            <Badge variant="outline" className={cn("text-[10px]", statusBadge("neutral"))}>
+                              Not in Hot Clone
+                            </Badge>
+                          )
+                        })()}
                         {!canEnable && !tpl.ready && (ext.requiredTemplates ?? []).length > 0 && (
                           <Badge variant="destructive" className="text-xs gap-1">
                             <PackageX className="h-2.5 w-2.5" /> Missing templates
@@ -1562,6 +1839,60 @@ export function NewGoadInstancePageClient({
         <div className="space-y-4">
           <Card>
             <CardHeader><CardTitle className="text-sm">Target Range</CardTitle></CardHeader>
+            {hotcloneSourceMode ? (
+            <CardContent className="space-y-4">
+              <div className="flex gap-2">
+                <Button variant={rangeMode === "new" ? "default" : "outline"} size="sm"
+                  onClick={() => setRangeMode("new")}>
+                  Deploy a new range
+                </Button>
+                <Button variant={rangeMode === "existing" ? "default" : "outline"} size="sm"
+                  onClick={() => setRangeMode("existing")}>
+                  Use an existing range
+                </Button>
+              </div>
+              {rangeMode === "new" ? (
+                <div className="space-y-3">
+                  <p className="text-xs text-muted-foreground">
+                    A new {sourceRangeTypeLabel("goad", selectedLab)} source range is deployed and kept running.
+                    The two letters after HC name the lab.
+                  </p>
+                  <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2">
+                    <Server className="h-3.5 w-3.5 text-muted-foreground flex-shrink-0" />
+                    <code className="text-sm font-mono text-primary">{autoRangeId}</code>
+                    <span className="text-xs text-muted-foreground">{sourceRangeTypeLabel("goad", selectedLab)}</span>
+                    <Badge variant="secondary" className="ml-auto text-[10px]">new</Badge>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <p className="text-xs text-muted-foreground">
+                    Register a range that is already deployed. Its VMs stay in place, and the GOAD install does not run again.
+                  </p>
+                  {accessibleRanges.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">No accessible ranges found. Deploy a new source range instead.</p>
+                  ) : (
+                    <div className="grid gap-2">
+                      {accessibleRanges.map((r) => (
+                        <button key={r.rangeID} type="button" onClick={() => setSelectedExistingRange(r.rangeID)}
+                          className={cn(
+                            "text-left p-3 rounded-lg border-2 transition-all",
+                            selectedExistingRange === r.rangeID
+                              ? "border-primary bg-primary/10"
+                              : "border-border hover:border-primary/50"
+                          )}>
+                          <div className="flex items-center justify-between">
+                            <code className="font-mono font-bold text-primary text-sm">{r.rangeID}</code>
+                            {selectedExistingRange === r.rangeID && <Check className="h-4 w-4 text-primary" />}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </CardContent>
+            ) : (
             <CardContent className="space-y-4">
               <div className="flex gap-2">
                 <Button variant={rangeMode === "new" ? "default" : "outline"} size="sm"
@@ -1629,6 +1960,7 @@ export function NewGoadInstancePageClient({
                 </div>
               )}
             </CardContent>
+            )}
           </Card>
 
           <div className="flex justify-between">
@@ -1636,7 +1968,7 @@ export function NewGoadInstancePageClient({
               <ChevronLeft className="h-4 w-4" /> Back
             </Button>
             <Button
-              onClick={() => setStep(3)}
+              onClick={() => setStep(hotcloneSourceMode ? 4 : 3)}
               disabled={rangeMode === "existing" && !selectedExistingRange}
             >
               Next <ChevronRight className="h-4 w-4" />
@@ -1667,7 +1999,10 @@ export function NewGoadInstancePageClient({
               ) : (
                 <NetworkRulesEditor
                   rules={networkRules}
-                  onChange={setNetworkRules}
+                  onChange={(rules) => {
+                    setNetworkRulesEdited(true)
+                    setNetworkRules(rules)
+                  }}
                   availableVlans={wizardVlans}
                   emptyMessage="No firewall rules in this list. An empty list keeps the existing range's other network settings, including inter_vlan_default, and does not accept all inter-VLAN traffic."
                 />
@@ -1694,7 +2029,23 @@ export function NewGoadInstancePageClient({
       )}
 
       {/* Step 4: Review & Deploy */}
-      {step === 4 && !showTerminal && (
+      {step === 4 && hotcloneRequest && (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base">Deploying from Hot Clone</CardTitle>
+            <p className="text-xs text-muted-foreground">{describeDeployTarget(hotcloneRequest)}</p>
+          </CardHeader>
+          <CardContent>
+            <HotcloneDeployProgress
+              request={hotcloneRequest}
+              onSucceeded={handleHotcloneSucceeded}
+              onClose={() => setHotcloneRequest(null)}
+            />
+          </CardContent>
+        </Card>
+      )}
+
+      {step === 4 && !showTerminal && !hotcloneRequest && (
         <div className="space-y-4">
           <Card>
             <CardHeader className="pb-3">
@@ -1898,7 +2249,42 @@ export function NewGoadInstancePageClient({
             )
           })()}
 
-          {rangeMode === "existing" ? (
+          {hotcloneQuery && hotcloneAvailability?.source ? (
+            <HotcloneDeployOption query={hotcloneQuery} selected={hotcloneSelected} onSelectedChange={setHotcloneSelected} />
+          ) : !hotcloneSourceMode && goadBestMatch ? (
+            <div className={cn("rounded-lg border p-3.5 space-y-2", statusSurface(hotcloneSelected ? "warning" : "info"), "text-foreground")}>
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <Checkbox
+                  checked={hotcloneSelected}
+                  onCheckedChange={(v) => setHotcloneSelected(Boolean(v))}
+                  className="mt-0.5"
+                />
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium">
+                      Deploy from Hot Clone ({goadBestMatch.source.label}) + extra extensions
+                    </span>
+                    <HotcloneReadyBadge detail={`${goadBestMatch.source.vmCount} VMs`} />
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Instant-clones the base lab in about a minute, then runs GOAD to install{" "}
+                    <span className="font-mono">{hotcloneExtraExtensions.join(", ")}</span>. Adding extra extensions takes longer than a pure Hot Clone deploy.
+                  </p>
+                </div>
+              </label>
+            </div>
+          ) : hotcloneQuery ? (
+            <HotcloneDeployOption query={hotcloneQuery} selected={hotcloneSelected} onSelectedChange={setHotcloneSelected} />
+          ) : null}
+
+          {hotcloneSourceMode && rangeMode === "existing" ? (
+            <Alert>
+              <AlertDescription className="text-xs">
+                Range <code className="font-mono">{selectedExistingRange}</code> is registered as the Hot Clone source.
+                Its VMs stay in place, and the GOAD install does not run.
+              </AlertDescription>
+            </Alert>
+          ) : rangeMode === "existing" ? (
             <Alert variant="destructive">
               <AlertTriangle className="h-4 w-4" />
               <AlertDescription className="text-xs space-y-1">
@@ -1930,7 +2316,7 @@ export function NewGoadInstancePageClient({
           )}
 
           <div className="flex justify-between">
-            <Button variant="ghost" onClick={() => setStep(3)}>
+            <Button variant="ghost" onClick={() => setStep(hotcloneSourceMode ? 2 : 3)}>
               <ChevronLeft className="h-4 w-4" /> Back
             </Button>
             <Button
@@ -1940,12 +2326,14 @@ export function NewGoadInstancePageClient({
                 isRunning ||
                 creatingRange ||
                 clearingRange ||
-                configPreviewLoading ||
-                !!configPreviewError ||
-                !yamlValidation.valid ||
-                !reviewConfigYaml.trim() ||
-                !ansibleDepsReady ||
-                !routerTemplateReady
+                (!hotcloneChosen &&
+                  !(hotcloneSourceMode && rangeMode === "existing") &&
+                  (configPreviewLoading ||
+                    !!configPreviewError ||
+                    !yamlValidation.valid ||
+                    !reviewConfigYaml.trim() ||
+                    !ansibleDepsReady ||
+                    !routerTemplateReady))
               }
               className="min-w-36"
             >
@@ -1953,6 +2341,10 @@ export function NewGoadInstancePageClient({
                 ? <><Loader2 className="h-4 w-4 animate-spin" /> Creating range...</>
                 : clearingRange
                 ? <><Loader2 className="h-4 w-4 animate-spin" /> Clearing VMs...</>
+                : hotcloneChosen
+                ? <><Play className="h-4 w-4" /> Deploy from Hot Clone</>
+                : hotcloneSourceMode && rangeMode === "existing"
+                ? "Register source"
                 : <><Play className="h-4 w-4" /> Deploy Instance</>}
             </Button>
           </div>

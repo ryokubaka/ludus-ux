@@ -96,6 +96,14 @@ import { goadPickCanDeploy, type GoadPickReadiness } from "@/components/range/bu
 import type { GoadLabPick } from "@/components/range/builder/goad-lab-picker"
 import { writeGoadBuilderDeploy } from "@/lib/goad/goad-builder-deploy"
 import { DeployApprovalDialog } from "@/components/range/builder/deploy-approval-dialog"
+import { HotcloneDeployOption, useHotcloneAvailability } from "@/components/hotclone/hotclone-deploy-option"
+import { HotcloneDeployDialog } from "@/components/hotclone/hotclone-deploy-dialog"
+import { useHotcloneReadyCatalog } from "@/components/hotclone/hotclone-ready-catalog"
+import { matchBestGoadHotclone } from "@/lib/hotclone/ready-match"
+import { availabilityRef, getAvailability } from "@/lib/hotclone/client"
+import { deployRequestForBuilder } from "@/lib/hotclone/deploy-request"
+import type { HotcloneAvailabilityQuery, HotcloneDeployRequest } from "@/lib/hotclone/types"
+import { statusSurface } from "@/lib/ui/status-colors"
 
 function LoadingRange() {
   return (
@@ -222,6 +230,11 @@ export function RangeBuilderPageClient() {
     run: () => void
   } | null>(null)
   const [goadEnabled, setGoadEnabled] = useState(true)
+  // Hot Clone (composer surface only): a blueprint offer shown beside the replace confirm,
+  // the GOAD lab choice, and the request the progress dialog runs.
+  const [hotcloneOffer, setHotcloneOffer] = useState<{ label: string; sourceId: string } | null>(null)
+  const [goadHotcloneSelected, setGoadHotcloneSelected] = useState(false)
+  const [hotcloneRequest, setHotcloneRequest] = useState<HotcloneDeployRequest | null>(null)
   const [layout, setLayout] = useState<RangeBuilderLayout>({})
   const [layoutRangeId, setLayoutRangeId] = useState<string | null>(null)
   const loadedRangeRef = useRef<string | null>(null)
@@ -846,10 +859,26 @@ export function RangeBuilderPageClient() {
       if (!selectedRangeId || isGoad) return
       const needsInstall = Boolean(blueprint.sourceId && blueprint.installName && !blueprint.installedId)
       const sourceName = blueprint.sourceLabel ?? "its Ludus source"
+      const confirmLabel = needsInstall
+        ? `Install "${blueprint.name}" from ${sourceName} and replace this range configuration? Unsaved edits are discarded.`
+        : `Replace this range configuration with blueprint "${blueprint.name}"? Unsaved edits are discarded.`
+      setHotcloneOffer(null)
+      // A blueprint that still needs installing from a Ludus source has no Hot Clone action.
+      if (!needsInstall && builderSurface(rangeStatus) === "composer") {
+        const query: HotcloneAvailabilityQuery = { kind: "blueprint", blueprintId: blueprint.installedId ?? blueprint.id }
+        void queryClient
+          .fetchQuery({
+            queryKey: queryKeys.hotcloneAvailable(scopeTag, query.kind, availabilityRef(query)),
+            queryFn: () => getAvailability(query),
+            staleTime: 30_000,
+          })
+          .then((availability) => {
+            if (availability.source) setHotcloneOffer({ label: confirmLabel, sourceId: availability.source.id })
+          })
+          .catch(() => {})
+      }
       confirm(
-        needsInstall
-          ? `Install "${blueprint.name}" from ${sourceName} and replace this range configuration? Unsaved edits are discarded.`
-          : `Replace this range configuration with blueprint "${blueprint.name}"? Unsaved edits are discarded.`,
+        confirmLabel,
         () => {
           void (async () => {
             setBlueprintBusyId(blueprint.id)
@@ -930,7 +959,7 @@ export function RangeBuilderPageClient() {
         },
       )
     },
-    [confirm, isGoad, persistLayout, queryClient, scopeTag, selectedRangeId, toast],
+    [confirm, isGoad, persistLayout, queryClient, rangeStatus, scopeTag, selectedRangeId, toast],
   )
 
   const apply = useCallback((fn: (d: RangeDocument) => RangeDocument) => {
@@ -1180,6 +1209,41 @@ export function RangeBuilderPageClient() {
     toggleGoadExtension,
   ])
 
+  const goadHotcloneQuery = useMemo<HotcloneAvailabilityQuery | null>(
+    () =>
+      surface === "composer" && pickingGoadLab && goadLabPick
+        ? { kind: "goad", lab: goadLabPick, extensions: goadExtPick }
+        : null,
+    [goadExtPick, goadLabPick, pickingGoadLab, surface],
+  )
+  const readyCatalogQuery = useHotcloneReadyCatalog(surface === "composer" && pickingGoadLab && !!goadLabPick)
+  const goadHotcloneExact = useHotcloneAvailability(goadHotcloneQuery)?.source ?? null
+  const goadHotcloneSubset = useMemo(
+    () =>
+      surface === "composer" && pickingGoadLab && goadLabPick && !goadHotcloneExact
+        ? matchBestGoadHotclone(readyCatalogQuery.data, goadLabPick, goadExtPick)
+        : null,
+    [goadExtPick, goadHotcloneExact, goadLabPick, pickingGoadLab, readyCatalogQuery.data, surface],
+  )
+  const goadHotcloneSourceId = goadHotcloneExact?.id ?? goadHotcloneSubset?.source.id ?? null
+  const goadHotcloneExtraExts = useMemo(
+    () => (goadHotcloneExact ? [] : (goadHotcloneSubset?.extraExtensions ?? [])),
+    [goadHotcloneExact, goadHotcloneSubset],
+  )
+  const goadHotcloneId = goadHotcloneSelected && goadHotcloneSourceId ? goadHotcloneSourceId : null
+
+  const handleHotcloneSucceeded = useCallback(
+    (rangeId: string) => {
+      setHotcloneRequest(null)
+      clearRangeBuilderDraft(rangeBuilderDraftKey(scopeTag, rangeId))
+      void queryClient.invalidateQueries({ queryKey: queryKeys.rangeStatus(scopeTag, rangeId) })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.rangeConfig(scopeTag, rangeId) })
+      setResetNonce((n) => n + 1)
+      toast({ title: "Hot Clone deployed", description: `Range ${rangeId} is running.` })
+    },
+    [queryClient, scopeTag, toast],
+  )
+
   const openDeployApproval = useCallback((approval: {
     title: string
     note: string
@@ -1210,10 +1274,14 @@ export function RangeBuilderPageClient() {
         ? " Unsaved Ludus builder edits are left out of this configuration."
         : ""
       openDeployApproval({
-        title: `Deploy ${pickedGoadLab.name}`,
-        note: `This deploys the Ludus range, then applies the GOAD configuration.${leftOut}`,
+        title: goadHotcloneId ? `Deploy ${pickedGoadLab.name} from Hot Clone` : `Deploy ${pickedGoadLab.name}`,
+        note: goadHotcloneId
+          ? goadHotcloneExtraExts.length > 0
+            ? `This clones the running Hot Clone of ${pickedGoadLab.name} first (~1 minute), then runs GOAD to install the extra ${goadHotcloneExtraExts.length === 1 ? "extension" : "extensions"} (${goadHotcloneExtraExts.join(", ")}). The firewall rules below are applied.`
+            : "This clones the running Hot Clone of this lab into the range. The VMs use the configuration the Hot Clone was built with. The firewall rules below are applied."
+          : `This deploys the Ludus range, then applies the GOAD configuration.${leftOut}`,
         yaml,
-        confirmLabel: "Deploy",
+        confirmLabel: goadHotcloneId ? "Deploy from Hot Clone" : "Deploy",
         run: () => {
           const handoff = writeGoadBuilderDeploy({
             rangeId: selectedRangeId,
@@ -1221,6 +1289,10 @@ export function RangeBuilderPageClient() {
             extensions: names,
             networkRules: goadRules,
             replacesConfig: true,
+            ...(goadHotcloneId ? { hotcloneSourceId: goadHotcloneId } : {}),
+            ...(goadHotcloneId && goadHotcloneExtraExts.length > 0
+              ? { hotcloneExtraExtensions: goadHotcloneExtraExts }
+              : {}),
           })
           if (!handoff) {
             toast({
@@ -1264,6 +1336,8 @@ export function RangeBuilderPageClient() {
     goadCatalogQuery.data?.extensions,
     goadDeployReason,
     goadExtPick,
+    goadHotcloneExtraExts,
+    goadHotcloneId,
     goadState.pendingExtensions,
     isGoad,
     openDeployApproval,
@@ -1344,7 +1418,75 @@ export function RangeBuilderPageClient() {
     <div className="flex h-[calc(100vh-7rem)] flex-col gap-3">
       <Card className="flex-shrink-0">
         <CardContent className="space-y-2 p-3">
-          <ConfirmBar pending={pendingAction} onConfirm={commitConfirm} onCancel={cancelConfirm} />
+          <ConfirmBar
+            pending={pendingAction}
+            onConfirm={() => {
+              setHotcloneOffer(null)
+              commitConfirm()
+            }}
+            onCancel={() => {
+              setHotcloneOffer(null)
+              cancelConfirm()
+            }}
+          />
+          {pendingAction && hotcloneOffer && hotcloneOffer.label === pendingAction.label && selectedRangeId && (
+            <div className={cn("flex flex-wrap items-center gap-3 rounded-md border px-3 py-2", statusSurface("info"), "text-foreground")}>
+              <span className="min-w-0 flex-1 text-xs">
+                A Hot Clone of this blueprint is ready. Deploy from Hot Clone clones its running VMs into this range instead of
+                replacing the configuration.
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  const sourceId = hotcloneOffer.sourceId
+                  setHotcloneOffer(null)
+                  cancelConfirm()
+                  setHotcloneRequest(deployRequestForBuilder({ sourceId, rangeId: selectedRangeId }))
+                }}
+              >
+                Deploy from Hot Clone
+              </Button>
+            </div>
+          )}
+          <HotcloneDeployDialog
+            request={hotcloneRequest}
+            open={hotcloneRequest != null}
+            onOpenChange={(open) => {
+              if (!open) setHotcloneRequest(null)
+            }}
+            onSucceeded={(job) => handleHotcloneSucceeded(job.targetRangeId ?? selectedRangeId)}
+          />
+          {goadHotcloneQuery && !goadHotcloneSubset && (
+            <HotcloneDeployOption
+              query={goadHotcloneQuery}
+              selected={goadHotcloneSelected}
+              onSelectedChange={setGoadHotcloneSelected}
+            />
+          )}
+          {goadHotcloneSubset && (
+            <div className="rounded-lg border border-primary/30 bg-primary/5 p-3 space-y-2">
+              <div className="flex items-start justify-between gap-3">
+                <label className="flex items-start gap-2.5 cursor-pointer text-sm">
+                  <Checkbox
+                    checked={goadHotcloneSelected}
+                    onCheckedChange={(checked) => setGoadHotcloneSelected(checked === true)}
+                    className="mt-0.5"
+                  />
+                  <span className="space-y-0.5">
+                    <span className="font-medium block">
+                      Deploy base from Hot Clone ({goadHotcloneSubset.source.label}), then install{" "}
+                      {goadHotcloneSubset.extraExtensions.join(", ")}
+                    </span>
+                    <span className="text-xs text-muted-foreground block">
+                      Clones the running base lab immediately, then queues GOAD to install the extra{" "}
+                      {goadHotcloneSubset.extraExtensions.length === 1 ? "extension" : "extensions"} (takes longer than a base-only clone).
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </div>
+          )}
           <DeployApprovalDialog
             open={deployApproval != null}
             title={deployApproval?.title ?? ""}
@@ -1427,7 +1569,15 @@ export function RangeBuilderPageClient() {
               variant={deployBusy || deployBlockedByTesting || (pickingGoadLab && goadDeployReason != null) ? "secondary" : "default"}
             >
               {deployBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-              {deployBusy ? "Deploying…" : extensionPending ? "Deploy extension" : isGoad ? "Deploy Firewall" : pickingGoadLab ? "Deploy GOAD" : "Deploy"}
+              {deployBusy
+                ? "Deploying…"
+                : extensionPending
+                  ? "Deploy extension"
+                  : isGoad
+                    ? "Deploy Firewall"
+                    : pickingGoadLab
+                      ? goadHotcloneId ? "Deploy from Hot Clone" : "Deploy GOAD"
+                      : "Deploy"}
             </Button>
             {missingBuilderTemplates.map((name) => (
               <TemplateBuildHelp

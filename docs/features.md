@@ -56,7 +56,7 @@
 
 ### Hot Clones
 
-- **Host Tools plugin** — Admins check, install, repair, or uninstall [`pve-hotclone`](https://github.com/ryokubaka/pve-hotclone) directly onto the Proxmox host from **Settings → Host Tools** (`/settings?tab=host-tools`).
+- **Host Tools plugin** — Admins check, install, repair, or uninstall [`pve-hotclone`](https://github.com/ryokubaka/pve-hotclone) directly onto the Proxmox host from **Settings → Host Tools** (`/settings?tab=host-tools`). A stock Proxmox disk store (lvm-thin, with directory storage that has no VM disk images) is named in the check. pve-hotclone 0.1.0 cannot clone it.
 - **Administration → Hot Clones** — Checks host plugin readiness (linking straight to **Settings → Host Tools** when missing) and manages warm Blueprint and GOAD source ranges (`/admin/hotclones`), with publish, rebuild/retire, heal, and dependent-aware delete/GC.
 - **Instant deploy & Hot Clone Ready UX** — Published sources show **Hot Clone Ready** badges across **Deploy New Range → Hot Clone Ready**, **Blueprints**, **GOAD → Deploy New Instance** (including base clone + extra extensions), and **Range Builder**. Once cloning starts, LUX redirects to the new range dashboard with a live elapsed timer and refresh-safe progress panel. See [Hot Clones](hotclones.md).
 

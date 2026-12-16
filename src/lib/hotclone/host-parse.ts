@@ -68,6 +68,64 @@ const PROBLEM_HOST_CHECK = "The Ludus host failed the pve-hotclone host check."
 const PROBLEM_NO_INSTANT = "The incoming-migration helper is missing. Run Repair."
 const PROBLEM_NO_STORAGE = "No directory storage with VM images is available."
 
+/** `images`, `iso`, `rootdir`, … Proxmox sends a comma list, a list, or a flag map. Tokens are trimmed. */
+export function contentTypes(value: unknown): string[] {
+  const raw: string[] = []
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string") raw.push(item)
+    }
+  } else if (value && typeof value === "object") {
+    for (const [key, flag] of Object.entries(value as Record<string, unknown>)) {
+      if (flag === true || flag === 1 || flag === "1") raw.push(key)
+    }
+  } else if (typeof value === "string") {
+    raw.push(...value.split(/[,;]/))
+  }
+  const out: string[] = []
+  for (const part of raw) {
+    const token = part.trim().toLowerCase()
+    if (token && !out.includes(token)) out.push(token)
+  }
+  return out
+}
+
+function joinNames(names: string[]): string {
+  if (names.length <= 1) return names[0] ?? ""
+  if (names.length === 2) return `${names[0]} and ${names[1]}`
+  return `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`
+}
+
+function storageTypeName(type: string): string {
+  if (type === "lvmthin") return "lvm-thin"
+  return type || "unknown"
+}
+
+function storageHasImages(storage: HotcloneStorageInfo): boolean | null {
+  if (storage.content == null) return null
+  return storage.content.includes("images")
+}
+
+/** Short label for one storage row on Settings → Host Tools. */
+export function storageListNote(storage: HotcloneStorageInfo): string {
+  if (storage.supported && storage.active) return "Supported"
+  if (storage.supported) return "Inactive"
+  const images = storageHasImages(storage)
+  if (storage.type === "dir" && images === false) return "dir, no disk images"
+  if (images) return `${storageTypeName(storage.type)}, disk images`
+  return storage.type || "unknown"
+}
+
+/** pve-hotclone's per-storage warning. The host-check sentence replaces these when it can name the gap. */
+export function isPluginStorageWarning(warning: string): boolean {
+  return /^storage \S+ is \S+; v\d+\.\d+\.\d+ supports directory storage$/.test(warning)
+}
+
+/** True when `problem` already explains which stores lack VM disk images. */
+export function storageProblemReplacesWarnings(problem: string | null): boolean {
+  return !!problem && problem !== PROBLEM_NO_STORAGE && problem.includes("disk images")
+}
+
 export const PLUGIN_PROBLEMS = {
   helperOutdated: PROBLEM_HELPER_OUTDATED,
   notInstalled: PROBLEM_NOT_INSTALLED,
@@ -90,8 +148,48 @@ export function pluginProblem(status: Omit<HotclonePluginStatus, "ready" | "prob
   if (!status.host) return PROBLEM_HOST_CHECK
   if (!status.host.ok) return status.host.warnings[0] || PROBLEM_HOST_CHECK
   if (!status.host.instantAvailable) return PROBLEM_NO_INSTANT
-  if (!status.host.storage.some((s) => s.supported && s.active)) return PROBLEM_NO_STORAGE
+  if (!status.host.storage.some((s) => s.supported && s.active)) return noStorageProblem(status.host.storage)
   return null
+}
+
+/**
+ * Why no store is both supported and active.
+ * A stock Proxmox has directory storage (`local`) whose content is iso, vztmpl,
+ * and backup, and keeps VM disks on lvm-thin. pve-hotclone 0.1.0 marks every
+ * such row unsupported. Name that gap when the check included content types.
+ */
+function noStorageProblem(storage: HotcloneStorageInfo[]): string {
+  const supported = storage.filter((row) => row.supported)
+  if (supported.length > 0) {
+    const names = joinNames(supported.map((row) => row.name))
+    return `Directory storage with VM disk images is present (${names}) but it is not active.`
+  }
+  if (!storage.some((row) => row.content != null)) return PROBLEM_NO_STORAGE
+
+  const dirs = storage.filter((row) => row.type === "dir")
+  const dirsWithImages = dirs.filter((row) => row.content?.includes("images"))
+  if (dirsWithImages.length > 0) {
+    const names = joinNames(dirsWithImages.map((row) => row.name))
+    const verb = dirsWithImages.length === 1 ? "allows" : "allow"
+    return `${names} ${verb} VM disk images, but pve-hotclone 0.1.0 did not accept that directory storage.`
+  }
+
+  const imageHosts = storage.filter((row) => row.type !== "dir" && row.content?.includes("images"))
+  const imageWhere = joinNames(imageHosts.map((row) => `${row.name} (${storageTypeName(row.type)})`))
+  if (dirs.length > 0 && imageHosts.length > 0) {
+    const dirNames = joinNames(dirs.map((row) => row.name))
+    const verb = dirs.length === 1 ? "is directory storage with no disk images" : "are directory storage with no disk images"
+    return `pve-hotclone 0.1.0 clones qcow2 only on directory storage whose content includes VM disk images. ${dirNames} ${verb}. Disk images on this host are on ${imageWhere}, which 0.1.0 cannot clone.`
+  }
+  if (dirs.length > 0) {
+    const dirNames = joinNames(dirs.map((row) => row.name))
+    const verb = dirs.length === 1 ? "is" : "are"
+    return `${dirNames} ${verb} directory storage with no VM disk images. pve-hotclone 0.1.0 needs a directory storage whose content includes images.`
+  }
+  if (imageHosts.length > 0) {
+    return `No directory storage is configured. pve-hotclone 0.1.0 clones qcow2 only on directory storage with VM disk images. Disk images on this host are on ${imageWhere}, which 0.1.0 cannot clone.`
+  }
+  return PROBLEM_NO_STORAGE
 }
 
 /** Sets `problem` and `ready` from the other fields. `ready` is true only when there is no problem. */
@@ -104,7 +202,7 @@ function parseStorageRow(row: unknown): HotcloneStorageInfo | null {
   if (!row || typeof row !== "object") return null
   const r = row as Record<string, unknown>
   if (typeof r.name !== "string" || !r.name) return null
-  return {
+  const info: HotcloneStorageInfo = {
     name: r.name,
     type: typeof r.type === "string" ? r.type : "",
     path: typeof r.path === "string" && r.path ? r.path : null,
@@ -112,6 +210,8 @@ function parseStorageRow(row: unknown): HotcloneStorageInfo | null {
     snapshotCapable: r.snapshot_capable === true || r.snapshotCapable === true,
     supported: r.supported === true,
   }
+  if ("content" in r) info.content = contentTypes(r.content)
+  return info
 }
 
 function parseCheckJson(text: string | undefined): HotclonePluginStatus["host"] {
@@ -261,7 +361,7 @@ function parseVm(raw: unknown, where: string): HotcloneVmFacts {
 
 function parseFactsStorage(raw: unknown, where: string): HotcloneStorageInfo {
   const o = req(isObj(raw), raw as Obj, where)
-  return {
+  const info: HotcloneStorageInfo = {
     name: str(o, "name", where),
     type: str(o, "type", where),
     path: strOrNull(o, "path", where),
@@ -269,6 +369,8 @@ function parseFactsStorage(raw: unknown, where: string): HotcloneStorageInfo {
     snapshotCapable: bool(o, "snapshotCapable", where),
     supported: bool(o, "supported", where),
   }
+  if ("content" in o) info.content = contentTypes(o.content)
+  return info
 }
 
 /** `hotclone-facts`. Descriptions arrive decoded (§0.5 observation 1). Throws on a shape error. */

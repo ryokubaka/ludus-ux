@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
   PLUGIN_PROBLEMS,
+  contentTypes,
   parseCleanup,
   parseCloneOutput,
   parseCloneStart,
@@ -15,6 +16,7 @@ import {
   parseSourceGc,
   parseSourceHeal,
   parseTargetProbe,
+  storageListNote,
 } from "@/lib/hotclone/host-parse"
 
 const CHECK_JSON = JSON.stringify({
@@ -103,7 +105,72 @@ describe("parsePluginStatus", () => {
       checkedAt: 42,
     })
     expect(status.host).toMatchObject({ ok: true, node: "ludus", qemuVersion: "QEMU emulator version 11.0.0", instantAvailable: true })
-    expect(status.host?.storage[0]).toEqual({ name: "local", type: "dir", path: "/var/lib/vz", active: true, snapshotCapable: true, supported: true })
+    expect(status.host?.storage[0]).toEqual({
+      name: "local", type: "dir", path: "/var/lib/vz", active: true, snapshotCapable: true, supported: true,
+      content: ["images", "iso"],
+    })
+  })
+
+  it("names a stock Proxmox layout instead of saying directory storage is missing", () => {
+    const check = JSON.stringify({
+      ok: true,
+      node: "ludus",
+      proxmox_version: "pve-manager/9.2.26/41a0e2e09b9e6f9d",
+      qemu_version: "QEMU emulator version 11.1.3 (pve-qemu-kvm_11.1.3-1)",
+      instant_available: true,
+      storage: [
+        { name: "local", type: "dir", path: "/var/lib/vz", content: "iso,vztmpl,backup", active: true, snapshot_capable: false, supported: false },
+        { name: "vm-storage", type: "lvm", path: null, content: "images", active: true, snapshot_capable: false, supported: false },
+        { name: "local-lvm", type: "lvmthin", path: null, content: "images,rootdir", active: true, snapshot_capable: true, supported: false },
+        { name: "iso-store", type: "dir", path: "/mnt/iso", content: "iso", active: true, snapshot_capable: false, supported: false },
+        { name: "ludus", type: "cifs", path: "/mnt/pve/ludus", content: "iso,vztmpl", active: true, snapshot_capable: false, supported: false },
+      ],
+      warnings: [
+        "storage local is dir; v0.1.0 supports directory storage",
+        "storage vm-storage is lvm; v0.1.0 supports directory storage",
+        "storage local-lvm is lvmthin; v0.1.0 supports directory storage",
+        "storage iso-store is dir; v0.1.0 supports directory storage",
+        "storage ludus is cifs; v0.1.0 supports directory storage",
+      ],
+    })
+    const status = parsePluginStatus(statusText({ check_json: check }))
+    expect(status.ready).toBe(false)
+    expect(status.problem).toBe(
+      "pve-hotclone 0.1.0 clones qcow2 only on directory storage whose content includes VM disk images. local and iso-store are directory storage with no disk images. Disk images on this host are on vm-storage (lvm) and local-lvm (lvm-thin), which 0.1.0 cannot clone.",
+    )
+    expect(status.host?.storage.map((s) => [s.name, s.content, storageListNote(s)])).toEqual([
+      ["local", ["iso", "vztmpl", "backup"], "dir, no disk images"],
+      ["vm-storage", ["images"], "lvm, disk images"],
+      ["local-lvm", ["images", "rootdir"], "lvm-thin, disk images"],
+      ["iso-store", ["iso"], "dir, no disk images"],
+      ["ludus", ["iso", "vztmpl"], "cifs"],
+    ])
+    expect(contentTypes([" images ", "iso"])).toEqual(["images", "iso"])
+    expect(contentTypes({ images: 1, rootdir: 1, iso: 0 })).toEqual(["images", "rootdir"])
+  })
+
+  it("keeps the short sentence when the check omits content, and trims a spaced images token", () => {
+    const omitted = parsePluginStatus(statusText({
+      check_json: JSON.stringify({
+        ok: true, node: "ludus", proxmox_version: "pve-manager/9.2.26", qemu_version: "QEMU emulator version 11.1.3",
+        instant_available: true,
+        storage: [{ name: "local", type: "dir", active: true, supported: false }],
+        warnings: [],
+      }),
+    }))
+    expect(omitted.problem).toBe(PLUGIN_PROBLEMS.noStorage)
+    expect(omitted.host?.storage[0].content).toBeUndefined()
+
+    const spaced = parsePluginStatus(statusText({
+      check_json: JSON.stringify({
+        ok: true, node: "ludus", proxmox_version: "pve-manager/9.2.26", qemu_version: "QEMU emulator version 11.1.3",
+        instant_available: true,
+        storage: [{ name: "local", type: "dir", content: "iso, images", active: true, supported: false }],
+        warnings: [],
+      }),
+    }))
+    expect(spaced.problem).toBe("local allows VM disk images, but pve-hotclone 0.1.0 did not accept that directory storage.")
+    expect(spaced.host?.storage[0].content).toEqual(["iso", "images"])
   })
 
   it("reads a host without the plugin and a skipped API probe", () => {

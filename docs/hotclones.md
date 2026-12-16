@@ -14,7 +14,7 @@ LUX does not clone VMs itself. It orchestrates **[pve-hotclone](https://github.c
 
 - **Proxmox VE 9.x** with **QEMU 11** and the incoming-migration helper required by `pve-hotclone`
 - **Single Proxmox node** (source and target VMs run on the same node)
-- **`qcow2` disks on Proxmox `dir` storage** (for example `local` at `/var/lib/vz`)
+- **`qcow2` disks on Proxmox `dir` storage whose content includes VM disk images.** A new Proxmox host does not meet this. `local` is directory storage for ISO, template, and backup files, and VM disks sit on `local-lvm` (lvm-thin). pve-hotclone 0.1.0 cannot clone lvm-thin. Settings → Host Tools names those stores.
 - **QEMU guest agent** installed and enabled on every source VM
 - **Supported guest OS types:** Linux (`l26`) and Windows (`win10`, `win11`, `w2k*`)
 - **Not supported on source VMs:** TPM state, active VM snapshots, mounted CD-ROM/ISO media, or locked/template VMs (`qcow2` EFI disks emit a warning but remain cloneable)

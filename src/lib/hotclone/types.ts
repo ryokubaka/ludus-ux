@@ -45,6 +45,11 @@ export type HotcloneEntryPoint = "blueprints" | "range-new" | "goad-new" | "rang
 export interface HotcloneStorageInfo {
   name: string; type: string; path: string | null; active: boolean
   snapshotCapable: boolean; supported: boolean
+  /**
+   * Content types (`images`, `iso`, `rootdir`, …) when the host check reported
+   * them. Absent when that check omitted the field.
+   */
+  content?: string[]
 }
 export interface HotclonePluginStatus {
   installed: boolean

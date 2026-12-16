@@ -12,10 +12,8 @@ import { mapWithConcurrency } from "@/lib/core/concurrency"
 import { getDb } from "@/lib/core/db"
 import { resolveGoadPath } from "@/lib/core/runtime-paths"
 import { applyMemberDomains, buildGoadDirectory, learnGoadDomains } from "@/lib/goad/goad-domain-map"
-import { getInstanceIdForRange, setInstanceRangeLocal } from "@/lib/goad/goad-instance-range-store"
-import { invalidateGoadInstanceCache, isGoadConfigured, listGoadInstances, readGoadDomainSources, sshExec } from "@/lib/goad/goad-ssh"
-import { rootPasswordCredsIfSet } from "@/lib/ssh/root-ssh-auth"
-import { getSettings } from "@/lib/settings/settings-store"
+import { getInstanceIdForRange } from "@/lib/goad/goad-instance-range-store"
+import { invalidateGoadInstanceCache, isGoadConfigured, readGoadDomainSources, sshExec } from "@/lib/goad/goad-ssh"
 import { getLatestTaskForInstance, listTasks, subscribeToTaskStatusEvents } from "@/lib/goad/goad-task-store"
 import { isGoadCatalogName } from "@/lib/goad/goad-wizard-args"
 import {
@@ -27,12 +25,17 @@ import {
 } from "@/lib/hotclone/access"
 import { TtlCache } from "@/lib/core/server-cache"
 import { evaluateSourceCompatibility, sourceStatusFromReport } from "@/lib/hotclone/compat"
-import { HOTCLONE_SOURCE_RANGE_ID, HOTCLONE_STATUS_TTL_MS, HOTCLONE_TARGET_RANGE_ID } from "@/lib/hotclone/constants"
+import { HOTCLONE_SOURCE_RANGE_ID, HOTCLONE_STATUS_TTL_MS } from "@/lib/hotclone/constants"
 import { ensureHotcloneOperator, HOTCLONE_USERNAME } from "@/lib/hotclone/hotclone-operator"
 import { hotcloneSourceRangeId } from "@/lib/hotclone/source-range-id"
 import { HotcloneError, isHotcloneError } from "@/lib/hotclone/errors"
 import { hostOps } from "@/lib/hotclone/host-ops"
-import { kickJobs, registerJobHandler, type HotcloneJobContext } from "@/lib/hotclone/job-runner"
+import { kickJobs, registerJobHandler, registerRollbackHandler, type HotcloneJobContext } from "@/lib/hotclone/job-runner"
+import {
+  rollbackSourceConvert,
+  runSourceConvertJob,
+  startSourceConversion,
+} from "@/lib/hotclone/source-convert"
 import {
   createRangeForOwner,
   deleteRangeAndWait,
@@ -197,32 +200,6 @@ async function newSourceRangeId(apiKey: string, kind: "blueprint" | "goad", lab?
   throw new HotcloneError("target_exists", "Could not find a free range ID for the source. Try again.")
 }
 
-/**
- * Registers a range that is already deployed. No new range is created and Ludus
- * is not asked to deploy. Readiness decides whether the source is ready.
- */
-async function adoptExistingSource(
-  caller: HotcloneCaller,
-  rangeId: string,
-  row: Parameters<typeof insertSource>[0],
-  publish: boolean,
-): Promise<HotcloneSourceCreateResponse> {
-  const id = rangeId.trim()
-  if (!HOTCLONE_TARGET_RANGE_ID.test(id) && !HOTCLONE_SOURCE_RANGE_ID.test(id)) {
-    throw new HotcloneError("target_invalid", "That range ID is not valid.")
-  }
-  if (getSourceByRangeId(id)) throw new HotcloneError("target_exists", `A Hot Clone source already uses range ${id}.`)
-  if (!(await rangeExists(caller.apiKey, id))) {
-    throw new HotcloneError("target_invalid", `Range ${id} does not exist.`, 404)
-  }
-  const source = insertSource({ ...row, rangeId: id, status: "verifying", published: false })
-  const checked = await runReadiness(source.id, caller.apiKey)
-  if (publish && checked.status === "ready") {
-    return { source: publishSourceExclusive(source.id), jobId: null }
-  }
-  return { source: getSource(source.id) ?? checked, jobId: null }
-}
-
 async function readBlueprintConfig(apiKey: string, blueprintId: string): Promise<string> {
   const res = await ludusRequest<unknown>(ludusBlueprintPath(blueprintId, "config"), { apiKey })
   if (res.error || res.status >= 400) {
@@ -256,27 +233,18 @@ async function createBlueprintSource(
   if (!(await callerCanUseBlueprint(caller, blueprintId, { fresh: true }))) {
     throw new HotcloneError("source_not_found", "That blueprint is not in your Ludus account.")
   }
-  const blueprintYaml = await readBlueprintConfig(caller.apiKey, blueprintId)
   if (typeof req.existingRangeId === "string" && req.existingRangeId.trim()) {
-    return adoptExistingSource(
-      caller,
-      req.existingRangeId,
-      {
-        kind: "blueprint",
-        blueprintId,
-        matchKey: sourceMatchKey({ kind: "blueprint", blueprintId }),
-        label,
-        rangeId: req.existingRangeId.trim(),
-        ownerUsername: caller.actorUsername,
-        status: "verifying",
-        published: false,
-        replacesSourceId: pred?.id ?? null,
-        generation: pred ? pred.generation + 1 : 1,
-        contentHash: hashConfig(blueprintYaml),
-      },
-      req.publish === true,
-    )
+    return startSourceConversion(caller, {
+      kind: "blueprint",
+      rangeId: req.existingRangeId.trim(),
+      blueprintId,
+      label,
+      publish: req.publish === true,
+      replacesSourceId: pred?.id ?? null,
+      generation: pred ? pred.generation + 1 : 1,
+    })
   }
+  const blueprintYaml = await readBlueprintConfig(caller.apiKey, blueprintId)
   const operator = await ensureHotcloneOperator(caller.apiKey)
   const rangeId = await newSourceRangeId(operator.apiKey, "blueprint")
   const normalized = normalizeSourceConfig(blueprintYaml, rangeId)
@@ -326,10 +294,29 @@ async function createGoadSource(
   const extensions = sortedExtensions(rawExt as string[])
   const existingRangeId = typeof req.existingRangeId === "string" ? req.existingRangeId.trim() : ""
   const rangeId = existingRangeId || (typeof req.rangeId === "string" ? req.rangeId.trim() : "")
+  if (existingRangeId) {
+    if ((lab && !isGoadCatalogName(lab)) || extensions.some((e) => !isGoadCatalogName(e))) {
+      throw new HotcloneError("bad_request", "Invalid GOAD lab or extension name.")
+    }
+    const label = cleanLabel(req.label, lab ? (extensions.length ? `${lab} + ${extensions.join(", ")}` : lab) : existingRangeId)
+    const pred = predecessorFor(req.replacesSourceId, (p) => p.kind === "goad" && (!lab || p.goadLab === lab))
+    await assertPluginReady()
+    if (!isGoadConfigured()) throw new HotcloneError("bad_request", "GOAD is not configured on this LUX server.")
+    return startSourceConversion(caller, {
+      kind: "goad",
+      rangeId: existingRangeId,
+      ...(lab ? { lab } : {}),
+      extensions,
+      label,
+      publish: req.publish === true,
+      replacesSourceId: pred?.id ?? null,
+      generation: pred ? pred.generation + 1 : 1,
+    })
+  }
   if (!lab || !isGoadCatalogName(lab) || extensions.some((e) => !isGoadCatalogName(e))) {
     throw new HotcloneError("bad_request", "Invalid GOAD lab or extension name.")
   }
-  if (!existingRangeId && !HOTCLONE_SOURCE_RANGE_ID.test(rangeId)) {
+  if (!HOTCLONE_SOURCE_RANGE_ID.test(rangeId)) {
     throw new HotcloneError("target_invalid", "A Hot Clone source range ID is HC followed by six letters or digits.")
   }
   const label = cleanLabel(req.label, extensions.length ? `${lab} + ${extensions.join(", ")}` : lab)
@@ -337,59 +324,6 @@ async function createGoadSource(
 
   await assertPluginReady()
   if (!isGoadConfigured()) throw new HotcloneError("bad_request", "GOAD is not configured on this LUX server.")
-  if (existingRangeId) {
-    let instanceId = getInstanceIdForRange(existingRangeId)
-    if (!instanceId) {
-      try {
-        const rootCreds = rootPasswordCredsIfSet(getSettings())
-        const instances = await listGoadInstances(rootCreds)
-        const byRangeId = instances.find((i) => i.ludusRangeId === existingRangeId)
-        if (byRangeId) {
-          instanceId = byRangeId.instanceId
-        } else {
-          const range = await getRange(caller.apiKey, existingRangeId).catch(() => null)
-          if (range?.rangeNumber != null) {
-            const byIp = instances.find((i) => i.ipRange && i.ipRange.split(".")[1] === String(range.rangeNumber))
-            if (byIp) instanceId = byIp.instanceId
-          }
-        }
-        if (instanceId) {
-          try {
-            setInstanceRangeLocal(instanceId, existingRangeId)
-          } catch {
-            // Best effort cache fill
-          }
-        }
-      } catch {
-        // Host GOAD list unavailable; fall through to the missing-workspace check below.
-      }
-    }
-    if (!instanceId) {
-      throw new HotcloneError(
-        "source_incompatible",
-        `No GOAD workspace is linked to range ${existingRangeId}. Open GOAD Management and link that range before adopting it as a Hot Clone source.`,
-      )
-    }
-    return adoptExistingSource(
-      caller,
-      existingRangeId,
-      {
-        kind: "goad",
-        goadLab: lab,
-        goadExtensions: extensions,
-        matchKey: sourceMatchKey({ kind: "goad", lab, extensions }),
-        label,
-        rangeId: existingRangeId,
-        goadInstanceId: instanceId,
-        ownerUsername: caller.actorUsername,
-        status: "verifying",
-        published: false,
-        replacesSourceId: pred?.id ?? null,
-        generation: pred ? pred.generation + 1 : 1,
-      },
-      req.publish === true,
-    )
-  }
   if (getSourceByRangeId(rangeId)) throw new HotcloneError("target_exists", `A Hot Clone source already uses range ${rangeId}.`)
   await ensureHotcloneOperator(caller.apiKey)
 
@@ -983,6 +917,17 @@ async function sourceCreateJobHandler(ctx: HotcloneJobContext): Promise<void> {
 /** Registers the source job handlers and the GOAD task subscription. Idempotent. */
 export function registerSourceJobHandlers(): void {
   registerJobHandler("source_create", sourceCreateJobHandler)
+  registerJobHandler("source_convert", (ctx) =>
+    runSourceConvertJob(ctx, async (sourceId, apiKey) => {
+      await runReadiness(sourceId, apiKey)
+    }),
+  )
+  registerRollbackHandler("source_convert", (ctx) =>
+    rollbackSourceConvert(
+      ctx,
+      new HotcloneError(ctx.job.errorCode ?? "clone_failed", ctx.job.error ?? "Source conversion failed."),
+    ),
+  )
   registerJobHandler("source_delete", sourceDeleteJobHandler)
   if (gs.__luxHotcloneGoadSub) return
   gs.__luxHotcloneGoadSub = true

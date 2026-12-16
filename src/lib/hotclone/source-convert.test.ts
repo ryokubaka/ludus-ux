@@ -1,0 +1,553 @@
+import { mkdtempSync, rmSync } from "fs"
+import os from "os"
+import path from "path"
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
+import type { HotcloneHostFacts, HotclonePluginStatus, HotcloneSourceConvertPayload } from "@/lib/hotclone/types"
+
+const m = vi.hoisted(() => ({
+  plugin: {
+    installed: true,
+    version: "0.2.0",
+    parts: { cli: true, helper: true, module: true, registered: true, moduleLoads: true, api: true },
+    needsRepair: false,
+    busy: false,
+    source: { repo: null, tag: "v0.2.0", commit: null },
+    host: {
+      ok: true,
+      node: "pve1",
+      proxmoxVersion: "9.0",
+      qemuVersion: "11.0",
+      instantAvailable: true,
+      storage: [{ name: "local", type: "dir", path: "/var/lib/vz", active: true, snapshotCapable: true, supported: true }],
+      warnings: [],
+    },
+    ready: true,
+    problem: null,
+    luxHostVersion: 12,
+    checkedAt: 1,
+  } as HotclonePluginStatus,
+  adminData: { ranges: [] as Record<string, unknown>[], users: [] as Record<string, unknown>[], ownership: {} as Record<string, string>, ts: 1 },
+  goadInstances: [] as Record<string, unknown>[],
+  blueprintYaml: "",
+  rangeConfigYaml: "",
+  rangeState: "SUCCESS",
+  testingEnabled: false,
+  rangeNumber: 12,
+  targetRangeNumber: 44,
+  facts: null as HotcloneHostFacts | null,
+  probeBridgeVmbr: true,
+  cloneFail: false,
+  readdressFail: false,
+  guestIpsAfterReaddress: ["10.44.10.10"],
+  calls: [] as string[],
+}))
+
+const BP_YAML = `ludus:
+  - vm_name: "{{ range_id }}-dc01"
+    hostname: dc01
+    template: win2022-server-x64-template
+    vlan: 10
+    ip_last_octet: 10
+    ram_gb: 4
+    domain:
+      fqdn: lab.local
+      role: primary-dc
+  - vm_name: "{{ range_id }}-kali"
+    hostname: kali
+    template: kali-x64-desktop-template
+    vlan: 10
+    ip_last_octet: 20
+    ram_gb: 2
+    linux: true
+`
+
+function makeFacts(rangeId: string, rangeNumber = 12): HotcloneHostFacts {
+  return {
+    node: "pve1",
+    rangeId,
+    pool: rangeId,
+    vms: [
+      {
+        vmid: 200,
+        name: `${rangeId}-router-debian11-x64`,
+        status: "running",
+        template: false,
+        lock: null,
+        ostype: "l26",
+        agentEnabled: true,
+        memoryMb: 512,
+        description: "",
+        nics: [{ index: 0, model: "virtio", bridge: `vmbr${1000 + rangeNumber}`, tag: null, mac: "BC:24:11:00:00:01", extraOptions: [] }],
+        disks: [{ key: "scsi0", volume: "local:200/vm-200-disk-0.qcow2", storage: "local", format: "qcow2", cdrom: false, sizeBytes: 1e9, backingDepth: 0 }],
+        snapshots: [],
+      },
+      {
+        vmid: 201,
+        name: `${rangeId}-dc01`,
+        status: "running",
+        template: false,
+        lock: null,
+        ostype: "win10",
+        agentEnabled: true,
+        memoryMb: 4096,
+        description: `${rangeId}-dc01`,
+        nics: [{ index: 0, model: "virtio", bridge: `vmbr${1000 + rangeNumber}`, tag: 10, mac: "BC:24:11:00:00:02", extraOptions: [] }],
+        disks: [{ key: "scsi0", volume: "local:201/vm-201-disk-0.qcow2", storage: "local", format: "qcow2", cdrom: false, sizeBytes: 2e10, backingDepth: 0 }],
+        snapshots: [],
+      },
+      {
+        vmid: 202,
+        name: `${rangeId}-kali`,
+        status: "stopped",
+        template: false,
+        lock: null,
+        ostype: "l26",
+        agentEnabled: true,
+        memoryMb: 2048,
+        description: `${rangeId}-kali`,
+        nics: [{ index: 0, model: "virtio", bridge: `vmbr${1000 + rangeNumber}`, tag: 10, mac: "BC:24:11:00:00:03", extraOptions: [] }],
+        disks: [{ key: "scsi0", volume: "local:202/vm-202-disk-0.qcow2", storage: "local", format: "qcow2", cdrom: false, sizeBytes: 1e10, backingDepth: 0 }],
+        snapshots: [],
+      },
+    ],
+    storage: [{ name: "local", type: "dir", path: "/var/lib/vz", active: true, snapshotCapable: true, supported: true }],
+    memAvailableMb: 64000,
+    collectedAt: 1,
+  }
+}
+
+vi.mock("@/lib/admin/admin-data", () => ({
+  getAdminData: vi.fn(async () => m.adminData),
+}))
+vi.mock("@/lib/hotclone/plugin-service", () => ({
+  getPluginStatus: vi.fn(async () => m.plugin),
+}))
+vi.mock("@/lib/hotclone/access", () => ({
+  callerCanUseBlueprint: vi.fn(async () => true),
+}))
+vi.mock("@/lib/hotclone/hotclone-operator", () => ({
+  HOTCLONE_USERNAME: "hotclone",
+  ensureHotcloneOperator: vi.fn(async () => ({ userId: "HCUSER", linuxUser: "hotclone", apiKey: "hc-key-123456" })),
+}))
+vi.mock("@/lib/ludus/ludus-client", () => ({
+  ludusRequest: vi.fn(async (p: string) => {
+    if (p.endsWith("/config")) return { status: 200, data: { result: m.blueprintYaml } }
+    return { status: 404, error: "nope" }
+  }),
+}))
+vi.mock("@/lib/goad/goad-ssh", () => ({
+  isGoadConfigured: () => true,
+  listGoadInstances: vi.fn(async () => m.goadInstances),
+  invalidateGoadInstanceCache: vi.fn(),
+  readGoadDomainSources: vi.fn(async () => ({ hosts: [], domains: [], joins: [], vms: [], plays: [], inventory: [], groups: [] })),
+}))
+vi.mock("@/lib/hotclone/ludus-range", () => ({
+  createRangeForOwner: vi.fn(async (args: { rangeId: string }) => {
+    m.calls.push(`createRange:${args.rangeId}`)
+    return { userId: "HCUSER", rangeNumber: m.targetRangeNumber }
+  }),
+  getRange: vi.fn(async (_k: string, rangeId: string) => ({
+    rangeID: rangeId,
+    rangeNumber: m.rangeNumber,
+    rangeState: m.rangeState,
+    testingEnabled: m.testingEnabled,
+    VMs: [],
+  })),
+  getRangeConfigYaml: vi.fn(async () => m.rangeConfigYaml),
+  putRangeConfigYaml: vi.fn(async (_k: string, rangeId: string) => {
+    m.calls.push(`putConfig:${rangeId}`)
+  }),
+  deployRange: vi.fn(async (_k: string, rangeId: string, tags: string | null) => {
+    m.calls.push(`deploy:${rangeId}:${tags}`)
+    return { requestedAt: 1000 }
+  }),
+  waitRangeSettled: vi.fn(async () => "SUCCESS"),
+  deleteRangeAndWait: vi.fn(async (_k: string, rangeId: string) => {
+    m.calls.push(`deleteRange:${rangeId}`)
+  }),
+  rangeExists: vi.fn(async () => false),
+}))
+vi.mock("@/lib/hotclone/host-ops", () => ({
+  hostOps: {
+    facts: vi.fn(async (rangeId: string) => m.facts ?? makeFacts(rangeId, m.rangeNumber)),
+    targetProbe: vi.fn(async (rangeId: string) => ({
+      poolExists: true,
+      poolVms: [{ name: `${rangeId}-router-debian11-x64`, vmid: 300 }],
+      bridgeVmbr: m.probeBridgeVmbr,
+      bridgeSdn: false,
+      memAvailableMb: 64000,
+      node: "pve1",
+    })),
+    sourceCloneStart: vi.fn(async (_uuid: string, src: string, tgt: string) => {
+      m.calls.push(`sourceCloneStart:${src}->${tgt}`)
+      return { vmids: [301, 302] }
+    }),
+    cloneStatus: vi.fn(async () => ({
+      state: "done" as const,
+      rc: m.cloneFail ? 1 : 0,
+      bytes: 200,
+      chunk: JSON.stringify([
+        { source_vmid: 201, target_vmid: 301, name: "HCBP1234-dc01", ok: !m.cloneFail, elapsed_ms: 1000, error: m.cloneFail ? "disk full" : null },
+        { source_vmid: 202, target_vmid: 302, name: "HCBP1234-kali", ok: !m.cloneFail, elapsed_ms: 1000, error: null },
+      ]),
+    })),
+    sourceGuestExec: vi.fn(async (_uuid: string, _tgt: string, vmid: number, shell: string) => {
+      m.calls.push(`sourceGuestExec:${vmid}:${shell}`)
+      if (m.readdressFail) return { exitCode: 1, output: "failed" }
+      return { exitCode: 0, output: "LUX_HOTCLONE_READDRESS_OK\nLUX_HOTCLONE_CLEANUP_OK\n" }
+    }),
+    sourceGuestAddresses: vi.fn(async (_uuid: string, _tgt: string, vmids: number[]) =>
+      vmids.map((vmid) => ({ vmid, agentOk: true, ips: m.guestIpsAfterReaddress })),
+    ),
+    sourceCleanup: vi.fn(async (_uuid: string, tgt: string, vmids: number[]) => {
+      m.calls.push(`sourceCleanup:${tgt}:${vmids.join(",")}`)
+    }),
+    sourceFinalize: vi.fn(async (_uuid: string, tgt: string) => {
+      m.calls.push(`sourceFinalize:${tgt}`)
+    }),
+    setOnboot: vi.fn(async (vmids: number[]) => {
+      m.calls.push(`setOnboot:${vmids.join(",")}`)
+    }),
+    goadCloneWorkspace: vi.fn(async (args: { srcInstance: string; dstInstance: string; dstUser: string }) => {
+      m.calls.push(`goadCloneWorkspace:${args.srcInstance}->${args.dstInstance}:${args.dstUser}`)
+    }),
+    goadRemoveWorkspace: vi.fn(async (_p: string, inst: string) => {
+      m.calls.push(`goadRemoveWorkspace:${inst}`)
+    }),
+  },
+}))
+vi.mock("@/lib/ludus/ludus-router-template-assert", () => ({ assertRouterTemplateReady: vi.fn(async () => ({ ok: true })) }))
+vi.mock("@/lib/range/range-deploy-host-patches", () => ({ ensureRangeDeployHostPatches: vi.fn(async () => ({})) }))
+vi.mock("@/lib/goad/goad-ludus-reconcile", () => ({ reconcilePbAfterFollowOnLudusDeploy: vi.fn(async () => {}) }))
+vi.mock("@/lib/range/range-ownership-store", () => ({
+  setOwnership: vi.fn(),
+  removeOwnership: vi.fn((r: string) => {
+    m.calls.push(`removeOwnership:${r}`)
+  }),
+}))
+
+const prevData = process.env.DATA_DIR
+const dirs: string[] = []
+process.env.APP_SECRET = "test-secret-for-source-convert-tests"
+
+import { resetDbForTests } from "@/lib/core/db"
+import { getJob, getJobInternal, getSource, insertClone, insertJob, insertSource, updateSource } from "@/lib/hotclone/store"
+import {
+  listConversionCandidates,
+  preflightSourceConversion,
+  runSourceConvertJob,
+  sourceConvertTiming,
+  startSourceConversion,
+} from "@/lib/hotclone/source-convert"
+
+const adminCaller = {
+  actorUsername: "admin",
+  ownerUsername: "admin",
+  linuxUser: "admin",
+  apiKey: "admin-key-123456",
+  isAdmin: true,
+  impersonating: false,
+}
+
+afterAll(() => {
+  resetDbForTests()
+  if (prevData === undefined) delete process.env.DATA_DIR
+  else process.env.DATA_DIR = prevData
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+})
+
+beforeEach(() => {
+  resetDbForTests()
+  const dir = mkdtempSync(path.join(os.tmpdir(), "lux-hc-convert-"))
+  dirs.push(dir)
+  process.env.DATA_DIR = dir
+  vi.clearAllMocks()
+  m.calls = []
+  m.blueprintYaml = BP_YAML
+  m.rangeConfigYaml = BP_YAML.replace(/\{\{\s*range_id\s*\}\}/g, "ALICE")
+  m.rangeState = "SUCCESS"
+  m.testingEnabled = false
+  m.rangeNumber = 12
+  m.targetRangeNumber = 44
+  m.facts = makeFacts("ALICE", 12)
+  m.probeBridgeVmbr = true
+  m.cloneFail = false
+  m.readdressFail = false
+  m.guestIpsAfterReaddress = ["10.44.10.10"]
+  m.goadInstances = []
+  sourceConvertTiming.hostJobPollMs = 1
+  sourceConvertTiming.readdressRetryMs = 1
+  sourceConvertTiming.gateRetryMs = 1
+  sourceConvertTiming.cleanupRetryMs = 1
+  sourceConvertTiming.probeRetryMs = 1
+})
+
+describe("listConversionCandidates", () => {
+  it("lists ranges across all users, allows default ranges and prior Hot Clones, and reports clear ineligibility reasons", async () => {
+    const existingSrc = insertSource({
+      kind: "blueprint",
+      blueprintId: "bp-1",
+      matchKey: "bp:bp-1",
+      label: "Existing source",
+      rangeId: "HCBP0001",
+      ownerUsername: "hotclone",
+      status: "ready",
+    })
+    insertClone({
+      sourceId: existingSrc.id,
+      jobId: "hcj_1",
+      targetRangeId: "BOB-CLONE",
+      targetRangeNumber: 15,
+      targetVmids: [800001],
+      ownerUsername: "bob",
+    })
+    m.goadInstances = [
+      {
+        instanceId: "abc123-goad-mini",
+        lab: "GOAD-Mini",
+        provider: "ludus",
+        provisioner: "ansible",
+        ipRange: "10.18.10",
+        status: "running",
+        isDefault: false,
+        extensions: ["elk"],
+        ludusRangeId: "CAROL-GOAD",
+      },
+    ]
+    m.adminData = {
+      users: [
+        { userID: "ALICE", name: "Alice", proxmoxUsername: "alice" },
+        { userID: "BOB", name: "Bob", proxmoxUsername: "bob" },
+        { userID: "CAROL", name: "Carol", proxmoxUsername: "carol" },
+      ],
+      ownership: {
+        ALICE: "ALICE",
+        "BOB-CLONE": "BOB",
+        "BOB-TEST": "BOB",
+        "CAROL-GOAD": "CAROL",
+        HCBP0001: "hotclone",
+      },
+      ranges: [
+        { rangeID: "HCBP0001", rangeNumber: 10, rangeState: "SUCCESS", testingEnabled: false, VMs: [{ name: "HCBP0001-dc01", poweredOn: true }] },
+        { rangeID: "ALICE", rangeNumber: 12, rangeState: "SUCCESS", testingEnabled: false, VMs: [{ name: "ALICE-dc01", poweredOn: true }] },
+        { rangeID: "BOB-CLONE", rangeNumber: 15, rangeState: "SUCCESS", testingEnabled: false, VMs: [{ name: "BOB-CLONE-dc01", poweredOn: true }] },
+        { rangeID: "BOB-TEST", rangeNumber: 16, rangeState: "ERROR", testingEnabled: true, VMs: [] },
+        { rangeID: "CAROL-GOAD", rangeNumber: 18, rangeState: "SUCCESS", testingEnabled: false, VMs: [{ name: "CAROL-GOAD-dc01", poweredOn: true }] },
+      ],
+      ts: 1,
+    }
+
+    const bpList = await listConversionCandidates(adminCaller, { kind: "blueprint" })
+    // Existing Hot Clone source HCBP0001 is omitted from candidates.
+    expect(bpList.candidates.map((c) => c.rangeId)).not.toContain("HCBP0001")
+    const alice = bpList.candidates.find((c) => c.rangeId === "ALICE")!
+    expect(alice).toMatchObject({ eligible: true, isDefaultRange: true, isPriorHotclone: false, ownerUsername: "alice" })
+    const bobClone = bpList.candidates.find((c) => c.rangeId === "BOB-CLONE")!
+    expect(bobClone).toMatchObject({ eligible: true, isDefaultRange: false, isPriorHotclone: true, ownerUsername: "bob" })
+    const bobTest = bpList.candidates.find((c) => c.rangeId === "BOB-TEST")!
+    expect(bobTest.eligible).toBe(false)
+    expect(bobTest.reasons.join(" ")).toContain("Testing mode is enabled")
+    const carolGoad = bpList.candidates.find((c) => c.rangeId === "CAROL-GOAD")!
+    expect(carolGoad.eligible).toBe(false)
+    expect(carolGoad.reasons.join(" ")).toContain("GOAD range")
+
+    const goadList = await listConversionCandidates(adminCaller, { kind: "goad" })
+    expect(goadList.candidates.find((c) => c.rangeId === "CAROL-GOAD")).toMatchObject({
+      eligible: true,
+      goadLab: "GOAD-Mini",
+      goadExtensions: ["elk"],
+    })
+    expect(goadList.candidates.find((c) => c.rangeId === "ALICE")?.eligible).toBe(false)
+  })
+})
+
+describe("preflightSourceConversion & startSourceConversion", () => {
+  it("blocks a custom non-Blueprint range upfront without creating any source or job", async () => {
+    m.rangeConfigYaml = `ludus:\n  - vm_name: "ALICE-handbuilt"\n    hostname: handbuilt\n    template: debian-12-x64-server-template\n    vlan: 10\n    ip_last_octet: 50\n`
+    const pre = await preflightSourceConversion(adminCaller, { kind: "blueprint", rangeId: "ALICE", blueprintId: "bp-1" })
+    expect(pre.eligible).toBe(false)
+    expect(pre.blockers.map((b) => b.code)).toContain("blueprint_mismatch")
+
+    await expect(
+      startSourceConversion(adminCaller, {
+        kind: "blueprint",
+        rangeId: "ALICE",
+        blueprintId: "bp-1",
+        label: "Test",
+        publish: true,
+        replacesSourceId: null,
+        generation: 1,
+      }),
+    ).rejects.toMatchObject({ code: "source_incompatible" })
+  })
+})
+
+describe("runSourceConvertJob & rollbackSourceConvert", () => {
+  function makeCtx(jobId: string) {
+    const internal = getJobInternal(jobId)!
+    const logs: string[] = []
+    return {
+      logs,
+      ctx: {
+        job: internal,
+        log: (line: string) => { logs.push(line) },
+        step: async <S extends string>(_name: S, _idx: number, _total: number, fn: () => Promise<void>) => { await fn() },
+        cancelled: () => false,
+        apiKey: () => internal.apiKey ?? "hc-key-123456",
+      },
+    }
+  }
+
+  it("runs all 9 steps for a GOAD range conversion: full clone, readdress, Ludus network, Windows cleanup, GOAD workspace, onboot, readiness, finalize", async () => {
+    const source = insertSource({
+      kind: "goad",
+      goadLab: "GOAD-Mini",
+      goadExtensions: ["elk"],
+      matchKey: "goad:GOAD-Mini|elk",
+      label: "GOAD-Mini + elk",
+      rangeId: "HCGM1234",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    const payload: HotcloneSourceConvertPayload = {
+      kind: "goad",
+      sourceRangeId: "ALICE",
+      sourceRangeNumber: 12,
+      targetRangeId: "HCGM1234",
+      sourceConfigYaml: m.rangeConfigYaml,
+      dnsPlan: [{ vmName: "ALICE-dc01", role: "dc", via: { kind: "self" } }],
+      targetStorage: "local",
+      operatorLinuxUser: "hotclone",
+      blueprintId: null,
+      goadLab: "GOAD-Mini",
+      goadExtensions: ["elk"],
+      sourceGoadInstanceId: "abc123-goad-mini",
+      publish: true,
+      replacesSourceId: null,
+    }
+    const job = insertJob({
+      kind: "source_convert",
+      sourceId: source.id,
+      username: "hotclone",
+      actorUsername: "admin",
+      targetRangeId: "HCGM1234",
+      payload,
+      apiKey: "hc-key-123456",
+      stepTotal: 9,
+    })
+
+    const { ctx } = makeCtx(job.id)
+    await runSourceConvertJob(ctx, async (sid) => {
+      updateSource(sid, { status: "ready", readyAt: Date.now() })
+    })
+
+    expect(m.calls).toContain("createRange:HCGM1234")
+    expect(m.calls).toContain("putConfig:HCGM1234")
+    expect(m.calls).toContain("sourceCloneStart:ALICE->HCGM1234")
+    expect(m.calls).toContain("sourceGuestExec:301:powershell")
+    expect(m.calls).toContain("sourceGuestExec:302:sh")
+    expect(m.calls).toContain("deploy:HCGM1234:network,assign-ip,dns-rewrites")
+    expect(m.calls.some((c) => c.startsWith("goadCloneWorkspace:abc123-goad-mini->") && c.endsWith(":hotclone"))).toBe(true)
+    expect(m.calls).toContain("setOnboot:301,302")
+    expect(m.calls).toContain("sourceFinalize:HCGM1234")
+    expect(m.calls).not.toContain("deleteRange:ALICE")
+    expect(getSource(source.id)).toMatchObject({ status: "ready", published: true, ownerUsername: "hotclone" })
+  })
+
+  it("rolls back partial VMs, seals handle, deletes the new HC* range on failure, and leaves the original range untouched", async () => {
+    m.readdressFail = true
+    const source = insertSource({
+      kind: "blueprint",
+      blueprintId: "bp-1",
+      matchKey: "bp:bp-1",
+      label: "BP 1",
+      rangeId: "HCBP5678",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    const payload: HotcloneSourceConvertPayload = {
+      kind: "blueprint",
+      sourceRangeId: "ALICE",
+      sourceRangeNumber: 12,
+      targetRangeId: "HCBP5678",
+      sourceConfigYaml: m.rangeConfigYaml,
+      dnsPlan: [],
+      targetStorage: "local",
+      operatorLinuxUser: "hotclone",
+      blueprintId: "bp-1",
+      goadLab: null,
+      goadExtensions: [],
+      sourceGoadInstanceId: null,
+      publish: true,
+      replacesSourceId: null,
+    }
+    const job = insertJob({
+      kind: "source_convert",
+      sourceId: source.id,
+      username: "hotclone",
+      actorUsername: "admin",
+      targetRangeId: "HCBP5678",
+      payload,
+      apiKey: "hc-key-123456",
+      stepTotal: 9,
+    })
+
+    const { ctx } = makeCtx(job.id)
+    await runSourceConvertJob(ctx, async () => {})
+
+    expect(m.calls).toContain("sourceCleanup:HCBP5678:301,302")
+    expect(m.calls).toContain("sourceFinalize:HCBP5678")
+    expect(m.calls).toContain("deleteRange:HCBP5678")
+    expect(m.calls).toContain("removeOwnership:HCBP5678")
+    expect(m.calls).not.toContain("deleteRange:ALICE")
+    expect(getJob(job.id)?.status).toBe("rolled_back")
+    expect(getSource(source.id)?.status).toBe("error")
+  })
+
+  it("blocks Ludus network deploy when a converted VM still holds a source-range IP (H9 gate)", async () => {
+    m.guestIpsAfterReaddress = ["10.12.10.10"]
+    const source = insertSource({
+      kind: "blueprint",
+      blueprintId: "bp-1",
+      matchKey: "bp:bp-1",
+      label: "BP 1",
+      rangeId: "HCBP9999",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    const payload: HotcloneSourceConvertPayload = {
+      kind: "blueprint",
+      sourceRangeId: "ALICE",
+      sourceRangeNumber: 12,
+      targetRangeId: "HCBP9999",
+      sourceConfigYaml: m.rangeConfigYaml,
+      dnsPlan: [],
+      targetStorage: "local",
+      operatorLinuxUser: "hotclone",
+      blueprintId: "bp-1",
+      goadLab: null,
+      goadExtensions: [],
+      sourceGoadInstanceId: null,
+      publish: true,
+      replacesSourceId: null,
+    }
+    const job = insertJob({
+      kind: "source_convert",
+      sourceId: source.id,
+      username: "hotclone",
+      actorUsername: "admin",
+      targetRangeId: "HCBP9999",
+      payload,
+      apiKey: "hc-key-123456",
+      stepTotal: 9,
+    })
+
+    const { ctx } = makeCtx(job.id)
+    await runSourceConvertJob(ctx, async () => {})
+
+    expect(m.calls.some((c) => c.startsWith("deploy:HCBP9999:"))).toBe(false)
+    expect(m.calls).toContain("sourceCleanup:HCBP9999:301,302")
+    expect(m.calls).toContain("deleteRange:HCBP9999")
+    expect(getJob(job.id)).toMatchObject({ status: "rolled_back", errorCode: "guest_readdress_failed" })
+  })
+})

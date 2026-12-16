@@ -66,6 +66,9 @@ vi.mock("@/lib/hotclone/range-config", () => ({
   hashConfig: vi.fn((yaml: string) => `hash:${yaml}`),
   deriveDnsPlanFromLudusConfig: vi.fn(() => []),
   deriveDnsPlanFromGoadDirectory: vi.fn(() => []),
+  blueprintMatchesExistingConfig: vi.fn(() => ({ ok: true, reason: null })),
+  buildTargetRangeConfig: vi.fn(() => "target config yaml"),
+  isRouterVmName: vi.fn((name: string) => name.includes("router")),
   cloneMembersFromConfig: vi.fn(() => ({
     members: [
       { sourceVmName: "src-dc", sourceVmid: 101, os: "windows", vlan: 10, ipLastOctet: 11, hostname: "DC", isDc: true },
@@ -76,6 +79,14 @@ vi.mock("@/lib/hotclone/range-config", () => ({
 }))
 vi.mock("@/lib/hotclone/compat", () => ({
   evaluateSourceCompatibility: vi.fn(() => m.report),
+  evaluateConversionCompatibility: vi.fn(() => ({
+    ...m.report,
+    targetStorage: "local",
+    migratesStorage: false,
+    vmCount: 2,
+    runningVmCount: 2,
+    stoppedVmCount: 0,
+  })),
   sourceStatusFromReport: vi.fn(() => m.status),
 }))
 vi.mock("@/lib/hotclone/ludus-range", () => ({
@@ -119,9 +130,9 @@ vi.mock("@/lib/ludus/ludus-router-template-assert", () => ({ assertRouterTemplat
 vi.mock("@/lib/range/range-deploy-host-patches", () => ({ ensureRangeDeployHostPatches: vi.fn(async () => ({})) }))
 vi.mock("@/lib/goad/goad-ssh", () => ({
   isGoadConfigured: () => m.goadConfigured,
+  listGoadInstances: vi.fn(async () => []),
   readGoadDomainSources: vi.fn(async () => ({ hosts: [], domains: [], joins: [], vms: [], plays: [], inventory: [], groups: [] })),
   invalidateGoadInstanceCache: vi.fn(),
-  listGoadInstances: vi.fn(async () => []),
   sshExec: vi.fn(async () => ({ stdout: "", stderr: "", code: 0 })),
 }))
 vi.mock("@/lib/goad/goad-task-store", () => ({
@@ -274,15 +285,16 @@ describe("source_create (GOAD)", () => {
     await expect(createSource(admin, { kind: "goad", lab: "GOAD-Mini", extensions: [], rangeId: "LAB7" })).rejects.toMatchObject({ code: "target_invalid" })
   })
 
-  it("adopts an existing range without deploying", async () => {
+  it("converts an existing eligible range into a fresh HC* source owned by hotclone", async () => {
     m.existingRanges = ["LAB7"]
     const blueprint = await createSource(admin, { kind: "blueprint", blueprintId: "bp-1", existingRangeId: "LAB7", publish: true })
-    expect(blueprint.jobId).toBeNull()
-    expect(blueprint.source).toMatchObject({ rangeId: "LAB7", status: "ready", published: true })
-    expect(m.calls).toEqual(["facts:LAB7"])
+    expect(blueprint.jobId).toMatch(/^hcj_/)
+    expect(blueprint.source.rangeId).toMatch(/^HCBP[0-9A-Z]{4}$/)
+    expect(blueprint.source).toMatchObject({ ownerUsername: "hotclone", status: "deploying", published: false })
+    expect(m.calls).toContain("facts:LAB7")
 
     m.existingRanges = ["HCQ402EC", "HCNOINST"]
-    // Adopting a GOAD range with no linked workspace is refused before creating a source.
+    // Converting a GOAD range with no linked workspace is refused before creating a source.
     await expect(
       createSource(admin, {
         kind: "goad",
@@ -292,6 +304,20 @@ describe("source_create (GOAD)", () => {
       }),
     ).rejects.toMatchObject({ code: "source_incompatible" })
 
+    const { listGoadInstances } = await import("@/lib/goad/goad-ssh")
+    vi.mocked(listGoadInstances).mockResolvedValueOnce([
+      {
+        instanceId: "q402ec-goad-mini",
+        lab: "GOAD-Mini",
+        provider: "ludus",
+        provisioner: "ansible",
+        ipRange: "10.5.10",
+        status: "running",
+        isDefault: false,
+        extensions: ["w11-25h2"],
+        ludusRangeId: "HCQ402EC",
+      } as never,
+    ])
     getDb()
       .prepare("INSERT INTO goad_instance_ranges (instance_id, range_id, updated_at) VALUES (?, ?, 1)")
       .run("q402ec-goad-mini", "HCQ402EC")
@@ -301,15 +327,18 @@ describe("source_create (GOAD)", () => {
       extensions: ["w11-25h2"],
       existingRangeId: "HCQ402EC",
     })
-    expect(goad.jobId).toBeNull()
+    expect(goad.jobId).toMatch(/^hcj_/)
+    expect(goad.source.rangeId).toMatch(/^HCGM[0-9A-Z]{4}$/)
     expect(goad.source).toMatchObject({
       kind: "goad",
-      rangeId: "HCQ402EC",
-      goadInstanceId: "q402ec-goad-mini",
-      status: "ready",
+      ownerUsername: "hotclone",
+      status: "deploying",
       published: false,
     })
-    await expect(createSource(admin, { kind: "blueprint", blueprintId: "bp-1", existingRangeId: "MISSING" })).rejects.toMatchObject({ code: "target_invalid" })
+
+    m.rangeMissing = true
+    await expect(createSource(admin, { kind: "blueprint", blueprintId: "bp-1", existingRangeId: "MISSING" })).rejects.toMatchObject({ code: "source_incompatible" })
+    m.rangeMissing = false
   })
 
   it("retires a published GOAD predecessor and transfers published when the successor reaches ready", async () => {

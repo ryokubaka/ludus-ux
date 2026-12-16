@@ -4276,7 +4276,7 @@ paths:
           description: Admin privileges required.
     post:
       tags: [Hot Clones]
-      summary: Create or adopt a Blueprint or GOAD Hot Clone source
+      summary: Create a Blueprint or GOAD Hot Clone source (fresh or converted from an existing range)
       operationId: createHotcloneSource
       security:
         - sessionCookie: []
@@ -4311,11 +4311,79 @@ paths:
               required: [kind]
       responses:
         '201':
-          description: Created or adopted source record and optional background job ID.
+          description: Created or converting source record and background job ID (`source_create` or `source_convert`).
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           description: Admin privileges required (blocked while impersonating).
+
+  /api/hotclone/sources/candidates:
+    get:
+      tags: [Hot Clones]
+      summary: List all users' deployed ranges with eligibility reasons for Hot Clone source conversion
+      operationId: listHotcloneConversionCandidates
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: kind
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [blueprint, goad]
+        - name: lab
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Candidate ranges across all users with fast eligibility flags and reasons (admin only).
+        '400':
+          description: Missing or invalid `kind` parameter.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required.
+
+  /api/hotclone/sources/preflight:
+    get:
+      tags: [Hot Clones]
+      summary: Run full host, config, and Blueprint/GOAD preflight before converting an existing range
+      operationId: preflightHotcloneConversion
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: kind
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [blueprint, goad]
+        - name: rangeId
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: blueprintId
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: lab
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Full eligibility report including blockers, warnings, target storage, and VM counts (admin only).
+        '400':
+          description: Missing or invalid parameters.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required.
 
   /api/hotclone/sources/{sourceId}:
     get:

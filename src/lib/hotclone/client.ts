@@ -9,6 +9,8 @@ import type { HotcloneErrorCode } from "@/lib/hotclone/errors"
 import type {
   HotcloneAvailability,
   HotcloneAvailabilityQuery,
+  HotcloneConversionCandidatesResponse,
+  HotcloneConversionPreflightResponse,
   HotcloneDeployRequest,
   HotcloneDeployResponse,
   HotcloneDeploysResponse,
@@ -24,6 +26,7 @@ import type {
   HotcloneSourceCreateRequest,
   HotcloneSourceCreateResponse,
   HotcloneSourceDetailResponse,
+  HotcloneSourceKind,
   HotcloneSourcePatchRequest,
   HotcloneSourcesResponse,
 } from "@/lib/hotclone/types"
@@ -111,6 +114,27 @@ export function deleteSource(id: string): Promise<{ jobId: string }> {
 
 export function runSourceAction(id: string, action: HotcloneSourceAction): Promise<HotcloneSourceActionResponse> {
   return request("POST", `/sources/${seg(id)}/actions`, { action })
+}
+
+export function listConversionCandidates(opts: {
+  kind: HotcloneSourceKind
+  lab?: string
+}): Promise<HotcloneConversionCandidatesResponse> {
+  const params = new URLSearchParams({ kind: opts.kind })
+  if (opts.lab?.trim()) params.set("lab", opts.lab.trim())
+  return request("GET", `/sources/candidates?${params.toString()}`)
+}
+
+export function preflightSourceConversion(opts: {
+  kind: HotcloneSourceKind
+  rangeId: string
+  blueprintId?: string
+  lab?: string
+}): Promise<HotcloneConversionPreflightResponse> {
+  const params = new URLSearchParams({ kind: opts.kind, rangeId: opts.rangeId })
+  if (opts.blueprintId?.trim()) params.set("blueprintId", opts.blueprintId.trim())
+  if (opts.lab?.trim()) params.set("lab", opts.lab.trim())
+  return request("GET", `/sources/preflight?${params.toString()}`)
 }
 
 // ── Availability ─────────────────────────────────────────────────────────────

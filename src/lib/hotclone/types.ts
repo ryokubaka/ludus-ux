@@ -10,7 +10,7 @@ import type { HotcloneErrorCode } from "@/lib/hotclone/errors"
 export type HotcloneSourceKind = "blueprint" | "goad"
 export type HotcloneSourceStatus =
   | "deploying" | "verifying" | "ready" | "stopped" | "degraded" | "error" | "deleting"
-export type HotcloneJobKind = "source_create" | "source_delete" | "deploy"
+export type HotcloneJobKind = "source_create" | "source_convert" | "source_delete" | "deploy"
 export type HotcloneJobStatus =
   | "queued" | "running" | "succeeded" | "failed"
   | "rolling_back" | "rolled_back" | "rollback_failed" | "cancelled"
@@ -33,6 +33,12 @@ export const HOTCLONE_SOURCE_CREATE_STEPS = [
   "create_range", "set_config", "ludus_deploy", "wait_deploy", "readiness",
 ] as const
 export type HotcloneSourceCreateStep = (typeof HOTCLONE_SOURCE_CREATE_STEPS)[number]
+
+export const HOTCLONE_SOURCE_CONVERT_STEPS = [
+  "create_range", "set_config", "probe_target", "clone", "readdress_guests",
+  "ludus_network", "windows_cleanup", "goad_workspace", "readiness",
+] as const
+export type HotcloneSourceConvertStep = (typeof HOTCLONE_SOURCE_CONVERT_STEPS)[number]
 
 export const HOTCLONE_SOURCE_DELETE_STEPS = [
   "check_dependents", "remove_goad_workspace", "delete_range", "collect_layers", "forget",
@@ -323,6 +329,59 @@ export interface HotcloneDeployState {
 export interface HotcloneSourceCreateState {
   createdRange?: boolean; deployRequestedAt?: number; completedSteps?: HotcloneSourceCreateStep[]
 }
+export interface HotcloneSourceConvertState {
+  createRangeStartedAt?: number
+  createdRange?: boolean
+  targetRangeNumber?: number
+  targetUserId?: string
+  bridgeKind?: "vmbr" | "sdn"
+  hostJobUuid?: string
+  hostLogOffset?: number
+  targetVmids?: number[]
+  members?: Array<{ sourceVmid: number; targetVmid: number; name: string; os: "linux" | "windows" | "other"; macs: string[]; isDc: boolean }>
+  cloneDone?: boolean
+  ludusDeployRequestedAt?: number
+  goadInstanceId?: string
+  completedSteps?: HotcloneSourceConvertStep[]
+}
+
+// ── Conversion discovery & preflight ─────────────────────────────────────────
+export interface HotcloneConversionCandidate {
+  rangeId: string
+  rangeName: string
+  rangeNumber: number | null
+  rangeState: string
+  testingEnabled: boolean
+  ownerUsername: string
+  ownerUserId: string
+  isDefaultRange: boolean
+  isPriorHotclone: boolean
+  vmCount: number
+  runningVmCount: number
+  goadInstanceId: string | null
+  goadLab: string | null
+  goadExtensions: string[]
+  eligible: boolean
+  reasons: string[]
+}
+export interface HotcloneConversionCandidatesResponse {
+  candidates: HotcloneConversionCandidate[]
+}
+export interface HotcloneConversionPreflightResponse {
+  rangeId: string
+  kind: HotcloneSourceKind
+  eligible: boolean
+  blockers: HotcloneCompatIssue[]
+  warnings: HotcloneCompatIssue[]
+  targetStorage: string | null
+  migratesStorage: boolean
+  vmCount: number
+  runningVmCount: number
+  stoppedVmCount: number
+  goadInstanceId: string | null
+  goadLab: string | null
+  goadExtensions: string[]
+}
 
 // ── Host op interface (implemented in host-ops.ts) ───────────────────────────
 export interface HotcloneHostOps {
@@ -357,6 +416,14 @@ export interface HotcloneHostOps {
   ): Promise<HotcloneGuestExecResult>
   /** Addresses the guest agents report. Read-only. The gate before `ludus_network`. */
   guestAddresses(tgtRangeId: string, vmids: number[]): Promise<HotcloneGuestAddresses[]>
+  /** Source conversion ops: full-clone into non-band VMIDs (100..799999) in an `HC*` source pool. */
+  sourceCloneStart(jobUuid: string, srcRangeId: string, tgtRangeId: string, draft: HotclonePlanDraft): Promise<{ vmids: number[] }>
+  sourceCleanup(jobUuid: string, tgtRangeId: string, vmids: number[]): Promise<void>
+  sourceGuestExec(
+    jobUuid: string, tgtRangeId: string, vmid: number, shell: HotcloneGuestShell, script: string, timeoutSeconds?: number,
+  ): Promise<HotcloneGuestExecResult>
+  sourceGuestAddresses(jobUuid: string, tgtRangeId: string, vmids: number[]): Promise<HotcloneGuestAddresses[]>
+  sourceFinalize(jobUuid: string, tgtRangeId: string): Promise<void>
 }
 
 // ── Route responses (§4.1) ───────────────────────────────────────────────────
@@ -454,9 +521,33 @@ export interface HotcloneSourceCreatePayload {
   publish: boolean
   replacesSourceId: string | null
 }
+export interface HotcloneSourceConvertPayload {
+  kind: HotcloneSourceKind
+  sourceRangeId: string
+  sourceRangeNumber: number
+  targetRangeId: string
+  sourceConfigYaml: string
+  dnsPlan: HotcloneDnsPlan
+  targetStorage: string
+  operatorLinuxUser: string
+  blueprintId: string | null
+  goadLab: string | null
+  goadExtensions: string[]
+  sourceGoadInstanceId: string | null
+  publish: boolean
+  replacesSourceId: string | null
+}
 export type HotcloneSourceDeletePayload = Record<string, never>
-export type HotcloneJobPayload = HotcloneDeployPayload | HotcloneSourceCreatePayload | HotcloneSourceDeletePayload
-export type HotcloneJobState = HotcloneDeployState | HotcloneSourceCreateState | Record<string, unknown>
+export type HotcloneJobPayload =
+  | HotcloneDeployPayload
+  | HotcloneSourceCreatePayload
+  | HotcloneSourceConvertPayload
+  | HotcloneSourceDeletePayload
+export type HotcloneJobState =
+  | HotcloneDeployState
+  | HotcloneSourceCreateState
+  | HotcloneSourceConvertState
+  | Record<string, unknown>
 
 /** A job with its payload, durable state, and decrypted API key. */
 export interface HotcloneJobInternal<P = HotcloneJobPayload, S = HotcloneJobState> extends HotcloneJob {

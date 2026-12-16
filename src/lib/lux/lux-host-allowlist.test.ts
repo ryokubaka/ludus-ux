@@ -92,7 +92,7 @@ describe("lux-host allowlist", () => {
   })
 
   it("settings and credential probe", () => {
-    expect(run(["version"]).stdout.trim()).toBe("11")
+    expect(run(["version"]).stdout.trim()).toBe("12")
     denied(["ludus-upgrade"])
     denied(["ludus-upgrade", "v2.3.10"])
     denied(["ludus-upgrade", "2.3.10;id"])

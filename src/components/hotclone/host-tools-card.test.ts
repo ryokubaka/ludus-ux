@@ -23,9 +23,9 @@ describe("luxHostOutdated", () => {
     expect(luxHostOutdated(statusWithVersion(null))).toBe(true)
   })
 
-  it("treats versions below v11 as outdated and v11+ as current", () => {
-    expect(luxHostOutdated(statusWithVersion(10))).toBe(true)
-    expect(luxHostOutdated(statusWithVersion(11))).toBe(false)
+  it("treats versions below v12 as outdated and v12+ as current", () => {
+    expect(luxHostOutdated(statusWithVersion(11))).toBe(true)
     expect(luxHostOutdated(statusWithVersion(12))).toBe(false)
+    expect(luxHostOutdated(statusWithVersion(13))).toBe(false)
   })
 })

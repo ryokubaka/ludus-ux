@@ -117,15 +117,15 @@ afterAll(() => {
 })
 
 describe("lux-host Hot Clone operations", () => {
-  it("is version 11 and reports a host without the plugin", () => {
-    expect(run(["version"]).stdout.trim()).toBe("11")
+  it("is version 12 and reports a host without the plugin", () => {
+    expect(run(["version"]).stdout.trim()).toBe("12")
     const out = run(["hotclone-status"])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stdout).toMatch(/^installed=no$/m)
     expect(out.stdout).toMatch(/^cli=missing$/m)
     expect(out.stdout).toMatch(/^api=skipped$/m)
     expect(out.stdout).toMatch(/^needs_repair=no$/m)
-    expect(out.stdout).toMatch(/^lux_host_version=11$/m)
+    expect(out.stdout).toMatch(/^lux_host_version=12$/m)
     expect(out.stdout).toMatch(/^check_json=$/m)
   })
 
@@ -172,6 +172,30 @@ describe("lux-host Hot Clone operations", () => {
     denied(["hotclone-guest-exec", "TGT1", "800001", "sh", "60"], "a".repeat(16385), /too large/)
     denied(["hotclone-guest-exec", "TGT1", "800001", "sh", "60"], "echo a\0b\n", /NUL/)
     denied(["hotclone-guest-addrs", "TGT1", "150"])
+    // Source conversion ops: target must be HC[0-9A-Z]{6}, VMIDs must be non-band (100..799999), UUID required.
+    denied(["hotclone-source-clone-start", "not-a-uuid", "SRC1", "HCBP1234"], draft())
+    denied(["hotclone-source-clone-start", JOB, "SRC1", "TGT1"], draft(), /target source range/)
+    denied(["hotclone-source-clone-start", JOB, "HCBP1234", "HCBP1234"], draft(), /differ/)
+    denied(["hotclone-source-clone-start", JOB, "SRC;1", "HCBP1234"], draft())
+    denied(["hotclone-source-clone-start", JOB, "SRC1", "HCBP1234"], "", /empty plan/)
+    denied(["hotclone-source-clone-start", JOB, "SRC1", "HCBP1234"], "x".repeat(262145), /too large/)
+    denied(["hotclone-source-cleanup", "bad", "HCBP1234", "150"])
+    denied(["hotclone-source-cleanup", JOB, "LAB7", "150"], "", /target source range/)
+    denied(["hotclone-source-cleanup", JOB, "HCBP1234", "800000"], "", /100-799999/)
+    denied(["hotclone-source-cleanup", JOB, "HCBP1234", "99"], "", /100-799999/)
+    denied(["hotclone-source-guest-exec", "bad", "HCBP1234", "150", "sh", "60"], "echo hi\n")
+    denied(["hotclone-source-guest-exec", JOB, "LAB7", "150", "sh", "60"], "echo hi\n", /target source range/)
+    denied(["hotclone-source-guest-exec", JOB, "HCBP1234", "800001", "sh", "60"], "echo hi\n", /100-799999/)
+    denied(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "bash", "60"], "echo hi\n", /shell/)
+    denied(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "sh", "5"], "echo hi\n", /timeout/)
+    denied(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "sh", "60"], "", /empty/)
+    denied(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "sh", "60"], "a".repeat(16385), /too large/)
+    denied(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "sh", "60"], "echo a\0b\n", /NUL/)
+    denied(["hotclone-source-guest-addrs", "bad", "HCBP1234", "150"])
+    denied(["hotclone-source-guest-addrs", JOB, "LAB7", "150"], "", /target source range/)
+    denied(["hotclone-source-guest-addrs", JOB, "HCBP1234", "800001"], "", /100-799999/)
+    denied(["hotclone-source-finalize", "bad", "HCBP1234"])
+    denied(["hotclone-source-finalize", JOB, "LAB7"], "", /target source range/)
     denied(["hotclone-guest-addrs", "TGT1", "800001,150"])
     denied(["hotclone-dependents", "0"])
     denied(["hotclone-dependents", "212;id"])
@@ -296,6 +320,38 @@ exit 0
     expect(good.status).toBe(2)
     expect(good.stderr).toMatch(/bridge vmbr1005 does not exist/)
     expect(good.log).not.toContain("systemd-run")
+  })
+
+  it("validates the source-conversion draft and refuses unverified source-conversion handles", () => {
+    const start = (stdin: string) => run(["hotclone-source-clone-start", JOB, "SRC1", "HCBP1234"], stdin, hostStubs())
+    const badDraft = draft({ target: { name: "TGT1-elk" } })
+    const badName = start(badDraft)
+    expect(badName.status).toBe(2)
+    expect(badName.stderr).toMatch(/targets\[0\] name must start with HCBP1234-/)
+    expect(badName.log).not.toContain("systemd-run")
+
+    const okDraft = draft({ target: { name: "HCBP1234-elk" } })
+    const reachesHost = start(okDraft)
+    expect(reachesHost.status).toBe(2)
+    expect(reachesHost.stderr).toMatch(/bridge vmbr1005 does not exist/)
+    expect(reachesHost.log).not.toContain("systemd-run")
+
+    // Without a matching conversion plan.json, non-band guest/cleanup/finalize ops are refused.
+    const unverifiedExec = run(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "sh", "60"], "echo hi\n", hostStubs())
+    expect(unverifiedExec.status).toBe(2)
+    expect(unverifiedExec.stderr).toMatch(/source conversion job not found/)
+
+    const unverifiedCleanup = run(["hotclone-source-cleanup", JOB, "HCBP1234", "150"], "", hostStubs())
+    expect(unverifiedCleanup.status).toBe(2)
+    expect(unverifiedCleanup.stderr).toMatch(/source conversion job not found/)
+
+    const unverifiedAddrs = run(["hotclone-source-guest-addrs", JOB, "HCBP1234", "150"], "", hostStubs())
+    expect(unverifiedAddrs.status).toBe(2)
+    expect(unverifiedAddrs.stderr).toMatch(/source conversion job not found/)
+
+    const unverifiedFinalize = run(["hotclone-source-finalize", JOB, "HCBP1234"], "", hostStubs())
+    expect(unverifiedFinalize.status).toBe(0)
+    expect(unverifiedFinalize.stdout.trim()).toBe("finalized=yes")
   })
 
   it("collects facts with decoded descriptions in the shape parseHostFacts reads", () => {

@@ -217,7 +217,26 @@ describe("hostOps", () => {
     await hostOps.cleanup("LAB7", [])
     expect(await hostOps.guestAddresses("LAB7", [])).toEqual([])
     expect(await hostOps.dependents([])).toEqual({ dependents: [], layerBytes: 0 })
+
+    // Source conversion ops: reject non-HC* target range, band VMIDs, and same source/target.
+    const uuid = "11111111-1111-4111-8111-111111111111"
+    expect(await codeOf(hostOps.sourceCloneStart(uuid, "LAB7", "LAB8", DRAFT))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceCloneStart(uuid, "HCBP1234", "HCBP1234", DRAFT))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceCleanup(uuid, "LAB7", [150]))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceCleanup(uuid, "HCBP1234", [800000]))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceGuestExec(uuid, "LAB7", 150, "sh", "echo ok"))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceGuestExec(uuid, "HCBP1234", 800000, "sh", "echo ok"))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceGuestAddresses(uuid, "HCBP1234", [800000]))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceFinalize(uuid, "LAB7"))).toBe("bad_request")
     expect(ssh).not.toHaveBeenCalled()
+
+    reply("started\nvmids=150,151\n")
+    expect(await hostOps.sourceCloneStart(uuid, "LAB7", "HCBP1234", DRAFT)).toEqual({ vmids: [150, 151] })
+    expect(ssh.mock.calls.at(-1)?.[0]).toEqual(["hotclone-source-clone-start", uuid, "LAB7", "HCBP1234"])
+
+    reply("finalized=yes\n")
+    await hostOps.sourceFinalize(uuid, "HCBP1234")
+    expect(ssh.mock.calls.at(-1)?.[0]).toEqual(["hotclone-source-finalize", uuid, "HCBP1234"])
   })
 
   it("fails a cleanup that left a VM and a clone start with the wrong VMID count", async () => {

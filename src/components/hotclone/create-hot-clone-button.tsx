@@ -57,6 +57,7 @@ function BlueprintSourceDialog({
   const [publish, setPublish] = useState(true)
   const [origin, setOrigin] = useState<"new" | "existing">("new")
   const [existingRangeId, setExistingRangeId] = useState("")
+  const [conversionEligible, setConversionEligible] = useState(false)
   const [depsReady, setDepsReady] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -77,8 +78,11 @@ function BlueprintSourceDialog({
       void queryClient.invalidateQueries({ queryKey: queryKeys.hotcloneReady(scopeTag) })
       void queryClient.invalidateQueries({ queryKey: queryKeys.hotcloneAvailableRoot(scopeTag), exact: false })
       toast({
-        title: "Hot Clone source started",
-        description: "Follow it under Administration → Hot Clones.",
+        title: origin === "existing" ? "Hot Clone conversion started" : "Hot Clone source started",
+        description:
+          origin === "existing"
+            ? `Full-cloning ${existingRangeId} into a new HC* source owned by hotclone. Follow progress under Administration → Hot Clones.`
+            : "Follow it under Administration → Hot Clones.",
       })
       onOpenChange(false)
     } catch (err) {
@@ -90,7 +94,7 @@ function BlueprintSourceDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl">
+      <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Create Hot Clone</DialogTitle>
           <DialogDescription>
@@ -111,20 +115,35 @@ function BlueprintSourceDialog({
           </div>
           <div className="space-y-2">
             <Label htmlFor="hotclone-source-origin">Range</Label>
-            <Select value={origin} onValueChange={(v) => setOrigin(v as "new" | "existing")}>
+            <Select
+              value={origin}
+              onValueChange={(v) => {
+                setOrigin(v as "new" | "existing")
+                setExistingRangeId("")
+                setConversionEligible(false)
+              }}
+            >
               <SelectTrigger id="hotclone-source-origin">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="new">Deploy a new range</SelectItem>
-                <SelectItem value="existing">Use an existing range</SelectItem>
+                <SelectItem value="existing">Convert an existing range</SelectItem>
               </SelectContent>
             </Select>
           </div>
           {origin === "existing" ? (
-            <ExistingRangePicker id="hotclone-blueprint-range" value={existingRangeId} onChange={setExistingRangeId} />
-          ) : null}
-          <BlueprintDependenciesPanel blueprintId={blueprintId} onReadyChange={setDepsReady} compact />
+            <ExistingRangePicker
+              id="hotclone-blueprint-range"
+              kind="blueprint"
+              blueprintId={blueprintId}
+              value={existingRangeId}
+              onChange={setExistingRangeId}
+              onEligibleChange={setConversionEligible}
+            />
+          ) : (
+            <BlueprintDependenciesPanel blueprintId={blueprintId} onReadyChange={setDepsReady} compact />
+          )}
           <label className="flex cursor-pointer items-start gap-3">
             <Checkbox className="mt-0.5" checked={publish} onCheckedChange={(v) => setPublish(v === true)} />
             <span className="space-y-0.5">
@@ -136,7 +155,7 @@ function BlueprintSourceDialog({
           </label>
           <p className="text-xs text-muted-foreground">
             {origin === "existing"
-              ? "The existing range is registered as the source. Nothing is deployed or deleted."
+              ? `This full-clones the selected range into a fresh ${sourceRangeTypeLabel("blueprint")} source owned by hotclone and re-addresses its VMs. The original range is left untouched.`
               : `This creates a ${sourceRangeTypeLabel("blueprint")} source range (an ID like HCBP plus four characters), deploys the blueprint, and keeps it running.`}
           </p>
           {error && <p className="text-sm text-destructive">{error}</p>}
@@ -145,9 +164,12 @@ function BlueprintSourceDialog({
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={submitting}>
             Close
           </Button>
-          <Button onClick={() => void handleCreate()} disabled={!depsReady || submitting || (origin === "existing" && !existingRangeId)}>
+          <Button
+            onClick={() => void handleCreate()}
+            disabled={submitting || (origin === "new" ? !depsReady : !existingRangeId || !conversionEligible)}
+          >
             {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden />}
-            Create source
+            {origin === "existing" ? "Convert to source" : "Create source"}
           </Button>
         </DialogFooter>
       </DialogContent>

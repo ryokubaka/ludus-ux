@@ -1659,7 +1659,7 @@ list_origin_release_refs() {
 
 # ── Hot Clone (pve-hotclone) ─────────────────────────────────────────────────
 # Keep LUX_HOST_VERSION equal to what `version` prints.
-LUX_HOST_VERSION=11
+LUX_HOST_VERSION=12
 HC_BIN=/usr/local/bin/hotclone
 HC_PREFIX=/usr/local/lib/hotclone
 HC_SHARE=/usr/local/share/lux-hotclone
@@ -1683,6 +1683,8 @@ is_hc_commit() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
 is_hc_repo() { [[ "$1" =~ ^https://[A-Za-z0-9.-]{1,253}/[A-Za-z0-9._/-]{1,200}$ && "$1" != *..* ]]; }
 is_vmid_csv() { [[ "$1" =~ ^[1-9][0-9]{0,8}(,[1-9][0-9]{0,8}){0,63}$ ]]; }
 is_hc_band() { is_vmid "$1" && [[ "$1" -ge $HC_VMID_MIN && "$1" -le $HC_VMID_MAX ]]; }
+is_hc_source_range_id() { [[ "$1" =~ ^HC[0-9A-Z]{6}$ ]]; }
+is_non_band_vmid() { is_vmid "$1" && [[ "$1" -ge 100 && "$1" -lt $HC_VMID_MIN ]]; }
 is_octet() { [[ "$1" =~ ^([1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])$ ]]; }
 is_range_number() { [[ "$1" =~ ^[1-9][0-9]{0,3}$ ]]; }
 is_goad_instance() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]]; }
@@ -1776,9 +1778,12 @@ hc_py() {
 import glob, json, os, re, subprocess, sys, time
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SOURCE_RANGE_RE = re.compile(r"^HC[0-9A-Z]{6}$")
+ROUTER_RE = re.compile(r"-router-", re.IGNORECASE)
 BRIDGE_RE = re.compile(r"^(vmbr[0-9]{4,5}|r[1-9][0-9]{0,3})$")
 MAC_RE = re.compile(r"^BC:24:11(:[0-9A-F]{2}){3}$")
 MODELS = ("virtio", "e1000", "e1000e", "rtl8139", "vmxnet3")
+FILE_STORAGE_TYPES = ("dir", "cifs", "nfs")
 NIC_EXTRA = ("firewall", "mtu", "queues", "link_down", "rate", "trunks")
 DISK_KEY = re.compile(r"^((ide|sata|scsi|virtio)[0-9]+|efidisk0|tpmstate0)$")
 UNUSED_KEY = re.compile(r"^unused[0-9]+$")
@@ -2180,8 +2185,7 @@ def load_draft(path):
         fail("plan is not valid JSON")
 
 
-def cmd_validate_draft(path, src, tgt, node):
-    data = load_draft(path)
+def validate_draft_shape(data, tgt, node):
     if not isinstance(data, dict) or set(data) != {"version", "node", "storage", "targets"}:
         fail("plan keys must be version, node, storage, targets")
     if type(data["version"]) is not int or data["version"] != 1:
@@ -2237,6 +2241,12 @@ def cmd_validate_draft(path, src, tgt, node):
             if mac in macs:
                 fail("%s duplicate mac" % at)
             macs.add(mac)
+    return storage, sources, bridges
+
+
+def cmd_validate_draft(path, src, tgt, node):
+    data = load_draft(path)
+    storage, sources, bridges = validate_draft_shape(data, tgt, node)
     # Host checks only after the draft itself is well formed.
     for bridge in sorted(bridges):
         if not os.path.isdir("/sys/class/net/" + bridge):
@@ -2261,9 +2271,64 @@ def cmd_validate_draft(path, src, tgt, node):
             fail("VM %d is not running" % vmid)
 
 
-def cmd_allocate(path, tgt, job_dir, vmin, vmax):
+def cmd_validate_source_draft(path, src, tgt, node):
+    if not SOURCE_RANGE_RE.match(tgt):
+        fail("target range %s must be an HC source range" % tgt)
     data = load_draft(path)
-    vmin, vmax = int(vmin), int(vmax)
+    storage, sources, bridges = validate_draft_shape(data, tgt, node)
+    for bridge in sorted(bridges):
+        if not os.path.isdir("/sys/class/net/" + bridge):
+            fail("bridge %s does not exist" % bridge)
+    row = next((r for r in storage_rows() if str(r.get("storage")) == storage), None)
+    if not row or not storage_supported(row):
+        fail("storage %s cannot be used for a Hot Clone source" % storage)
+    storage_type = str(row.get("type") or "")
+    members = pool_vmids(src)
+    if members is None:
+        fail("source pool %s not found" % src)
+    tgt_members = pool_vmids(tgt)
+    if tgt_members is None:
+        fail("target pool %s not found" % tgt)
+    res = vm_resources() or {}
+    for tv in tgt_members:
+        tname = str((res.get(tv) or {}).get("name") or "")
+        if not ROUTER_RE.search(tname):
+            fail("target pool %s already has non-router VM %d" % (tgt, tv))
+    dirs = dir_storages()
+    for vmid in sources:
+        if vmid not in members:
+            fail("VM %d is not in pool %s" % (vmid, src))
+        base = "/nodes/%s/qemu/%d" % (node, vmid)
+        cfg = pvesh_json(base + "/config")
+        if not isinstance(cfg, dict) or str(cfg.get("template") or "0") == "1":
+            fail("VM %d is a template or has no config" % vmid)
+        st = pvesh_json(base + "/status/current")
+        st = st if isinstance(st, dict) else {}
+        if cfg.get("lock") or st.get("lock"):
+            fail("VM %d is locked" % vmid)
+        qmp = str(st.get("qmpstatus") or "")
+        raw = str(st.get("status") or "")
+        if qmp in ("paused", "suspended") or raw not in ("running", "stopped"):
+            fail("VM %d must be running or stopped" % vmid)
+        if not agent_enabled(cfg.get("agent")):
+            fail("VM %d has QEMU guest agent disabled" % vmid)
+        snaps = pvesh_json(base + "/snapshot")
+        for snap in snaps if isinstance(snaps, list) else []:
+            sname = str(snap.get("name") or "") if isinstance(snap, dict) else ""
+            if sname and sname != "current":
+                fail("VM %d has snapshots" % vmid)
+        for key in cfg:
+            if re.match(r"^tpmstate\d*$", key):
+                fail("VM %d has TPM state" % vmid)
+            if DISK_KEY.match(key):
+                disk = parse_disk(key, str(cfg[key]), dirs)
+                if disk["cdrom"] and disk["volume"]:
+                    fail("VM %d has a mounted ISO" % vmid)
+                if key.startswith("efidisk") and storage_type not in FILE_STORAGE_TYPES:
+                    fail("storage %s cannot hold qcow2 EFI disks for VM %d" % (storage, vmid))
+
+
+def used_vmids(job_dir):
     used = set(conf_files("qemu-server")) | set(conf_files("lxc"))
     res = vm_resources()
     if res:
@@ -2279,6 +2344,13 @@ def cmd_allocate(path, tgt, job_dir, vmin, vmax):
                 used.add(int(target.get("target_vmid")))
         except (OSError, ValueError, TypeError, AttributeError):
             continue
+    return used
+
+
+def cmd_allocate(path, tgt, job_dir, vmin, vmax):
+    data = load_draft(path)
+    vmin, vmax = int(vmin), int(vmax)
+    used = used_vmids(job_dir)
     dirs = list(dir_storages().values())
     count = len(data["targets"])
     picked = []
@@ -2303,6 +2375,126 @@ def cmd_allocate(path, tgt, job_dir, vmin, vmax):
     with os.fdopen(fd, "w") as fh:
         fh.write(json.dumps(plan, indent=2) + "\n")
     print(",".join(str(v) for v in picked))
+
+
+def cmd_allocate_source(path, src, tgt, job_dir, vmax_excl):
+    if not SOURCE_RANGE_RE.match(tgt):
+        fail("target range %s must be an HC source range" % tgt)
+    data = load_draft(path)
+    vmax_excl = int(vmax_excl)
+    if vmax_excl <= 100:
+        fail("invalid non-band upper bound", 3)
+    used = used_vmids(job_dir)
+    dirs = list(dir_storages().values())
+    row = next((r for r in storage_rows() if str(r.get("storage")) == data["storage"]), None)
+    if not row or not storage_supported(row):
+        fail("storage %s cannot be used for a Hot Clone source" % data["storage"], 3)
+    storage_type = str(row.get("type") or "")
+    nxt = as_int(pvesh_json("/cluster/nextid"))
+    start = nxt if (nxt is not None and 100 <= nxt < vmax_excl) else 100
+    count = len(data["targets"])
+    picked = []
+    def try_range(lo, hi):
+        for vmid in range(lo, hi):
+            if vmid in used or any(os.path.lexists(os.path.join(d, "images", str(vmid))) for d in dirs):
+                continue
+            picked.append(vmid)
+            if len(picked) == count:
+                return True
+        return False
+    if not try_range(start, vmax_excl):
+        try_range(100, start)
+    if len(picked) < count:
+        fail("no free VMID in 100-%d" % (vmax_excl - 1), 3)
+    targets = []
+    for target, vmid in zip(data["targets"], picked):
+        targets.append({
+            "source_vmid": target["source_vmid"], "target_vmid": vmid, "name": target["name"],
+            "description": target["description"], "pool": tgt, "storage": data["storage"],
+            "net": target["net"],
+        })
+    plan = {
+        "version": 1, "kind": "source_convert", "node": data["node"], "storage": data["storage"],
+        "storage_type": storage_type, "source_range": src, "target_range": tgt,
+        "mode": "full", "targets": targets,
+    }
+    fd = os.open(os.path.join(job_dir, "plan.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(json.dumps(plan, indent=2) + "\n")
+    print(",".join(str(v) for v in picked))
+
+
+def cmd_verify_source_job(job_dir, tgt, vmids_csv, vmax_excl):
+    if not SOURCE_RANGE_RE.match(tgt):
+        fail("target range %s must be an HC source range" % tgt)
+    vmax_excl = int(vmax_excl)
+    if not os.path.isdir(job_dir) or os.path.islink(job_dir):
+        fail("source conversion job not found")
+    if os.path.lexists(os.path.join(job_dir, "finalized")):
+        fail("source conversion job is finalized")
+    plan_path = os.path.join(job_dir, "plan.json")
+    if not os.path.isfile(plan_path) or os.path.islink(plan_path):
+        fail("source conversion plan missing")
+    try:
+        plan = json.load(open(plan_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        fail("source conversion plan unreadable")
+    if not isinstance(plan, dict) or plan.get("kind") != "source_convert" or plan.get("target_range") != tgt:
+        fail("source conversion job does not match target range %s" % tgt)
+    allowed = set()
+    for target in plan.get("targets") or []:
+        if isinstance(target, dict) and type(target.get("target_vmid")) is int:
+            allowed.add(target["target_vmid"])
+    for tok in vmids_csv.split(","):
+        if not tok.isdigit():
+            fail("invalid vmid %s" % tok)
+        v = int(tok)
+        if not (100 <= v < vmax_excl):
+            fail("vmid %d is outside non-band range" % v)
+        if v not in allowed:
+            fail("vmid %d does not belong to source conversion job" % v)
+
+
+def cmd_finalize_source_job(job_dir, tgt):
+    if not SOURCE_RANGE_RE.match(tgt):
+        fail("target range %s must be an HC source range" % tgt)
+    if not os.path.isdir(job_dir) or os.path.islink(job_dir):
+        print("finalized=yes")
+        return
+    plan_path = os.path.join(job_dir, "plan.json")
+    if not os.path.isfile(plan_path) or os.path.islink(plan_path):
+        print("finalized=yes")
+        return
+    try:
+        plan = json.load(open(plan_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        fail("source conversion plan unreadable")
+    if not isinstance(plan, dict) or plan.get("kind") != "source_convert" or plan.get("target_range") != tgt:
+        fail("source conversion job does not match target range %s" % tgt)
+    fin = os.path.join(job_dir, "finalized")
+    if os.path.islink(fin):
+        fail("finalized marker is a symlink")
+    if not os.path.exists(fin):
+        fd = os.open(fin, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+    print("finalized=yes")
+
+
+def cmd_source_cleanup(vmids_csv):
+    out = []
+    confs = conf_files("qemu-server")
+    for tok in vmids_csv.split(","):
+        vmid = int(tok)
+        if vmid not in confs:
+            out.append({"vmid": vmid, "status": "missing"})
+            continue
+        run(["qm", "stop", str(vmid), "--timeout", "30"], 60)
+        rc, _, err = run(["qm", "destroy", str(vmid), "--purge", "--destroy-unreferenced-disks", "1"], 180)
+        if rc == 0:
+            out.append({"vmid": vmid, "status": "destroyed"})
+        else:
+            out.append({"vmid": vmid, "status": "error", "error": (err.strip() or ("exit %d" % rc))[:300]})
+    print(json.dumps(out))
 
 
 def read_agent_json():
@@ -2638,7 +2830,11 @@ def cmd_workspace_rewrite(dst, src_range, dst_range, src_inst, dst_inst, src_oct
 
 COMMANDS = {
     "facts": cmd_facts, "pool-vmids": cmd_pool_vmids, "pool-names": cmd_pool_names,
-    "vm-pools": cmd_vm_pools, "validate-draft": cmd_validate_draft, "allocate": cmd_allocate,
+    "vm-pools": cmd_vm_pools, "validate-draft": cmd_validate_draft,
+    "validate-source-draft": cmd_validate_source_draft,
+    "allocate": cmd_allocate, "allocate-source": cmd_allocate_source,
+    "verify-source-job": cmd_verify_source_job, "finalize-source-job": cmd_finalize_source_job,
+    "source-cleanup": cmd_source_cleanup,
     "macs": cmd_macs, "ipv4": cmd_ipv4, "exec-json": cmd_exec_json, "strip-check": strip_check_json,
     "dependents": cmd_dependents, "gc": cmd_gc, "unpatch-nodes": cmd_unpatch_nodes,
     "workspace-rewrite": cmd_workspace_rewrite,
@@ -2703,7 +2899,7 @@ shift || true
 
 case "$op" in
   version)
-    echo 11
+    echo 12
     ;;
   revision)
     [[ $# -eq 0 ]] || die "revision"
@@ -4125,6 +4321,267 @@ LUX_UPGRADE_EOF
     if [[ -f "$out" && "$off" -lt "$bytes" ]]; then
       tail -c +"$((off + 1))" -- "$out" | head -c 65536
     fi
+    ;;
+  hotclone-source-clone-start)
+    # Full-clones eligible VMs from an existing range into non-band VMIDs (100..799999)
+    # in a fresh HC* source pool. Never uses instant mode so the new source has no
+    # backing chain back to the original range.
+    [[ $# -eq 3 ]] || die "hotclone-source-clone-start"
+    is_uuid "$1" || die "uuid"
+    is_range_id "$2" || die "source range"
+    is_hc_source_range_id "$3" || die "target source range"
+    [[ "$2" != "$3" ]] || die "source and target must differ"
+    job="$1"
+    hc_tmpfile draft
+    head -c 262145 > "$draft"
+    [[ -s "$draft" ]] || die "empty plan"
+    [[ "$(wc -c < "$draft")" -le 262144 ]] || die "plan too large"
+    node=$(hostname -s)
+    hc_py validate-source-draft "$draft" "$2" "$3" "$node" || exit 2
+    hc_state_init
+    dir="$HC_STATE/jobs/$job"
+    mkdir -m 700 -- "$dir" 2>/dev/null || die "job exists"
+    exec 8>"$HC_LOCK.alloc" || hc_fail "lock"
+    flock -w 60 8 || hc_fail "allocation lock"
+    vmids=$(hc_py allocate-source "$draft" "$2" "$3" "$dir" "$HC_VMID_MIN") || { rm -rf -- "$dir"; exit 3; }
+    cat >"$dir/source-clone.py" <<'LUX_SC_PY'
+import json, re, subprocess, sys, time
+
+FILE_STORAGE_TYPES = ("dir", "cifs", "nfs")
+SOURCE_RANGE_RE = re.compile(r"^HC[0-9A-Z]{6}$")
+
+def run(argv, timeout):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "command timed out"
+
+def destroy_all(vmids):
+    for vmid in reversed(vmids):
+        run(["qm", "stop", str(vmid), "--timeout", "30"], 60)
+        run(["qm", "destroy", str(vmid), "--purge", "--destroy-unreferenced-disks", "1"], 180)
+
+def format_nic(nic):
+    parts = ["%s=%s" % (nic["model"], nic["mac"]), "bridge=%s" % nic["bridge"]]
+    if "tag" in nic:
+        parts.append("tag=%d" % int(nic["tag"]))
+    return ",".join(parts)
+
+def main():
+    plan = json.load(open(sys.argv[1], encoding="utf-8"))
+    if plan.get("kind") != "source_convert" or not SOURCE_RANGE_RE.match(str(plan.get("target_range") or "")):
+        print("invalid source conversion plan", flush=True)
+        sys.exit(2)
+    storage_type = str(plan.get("storage_type") or "")
+    targets = plan.get("targets") or []
+    created, results = [], []
+    failed = False
+    for target in targets:
+        src = int(target["source_vmid"])
+        tgt = int(target["target_vmid"])
+        if not (100 <= tgt < 800000):
+            print("target VMID %d outside non-band range" % tgt, flush=True)
+            failed = True
+            break
+        name = str(target["name"])
+        pool = str(target["pool"])
+        storage = str(target["storage"])
+        desc = str(target.get("description") or "")
+        nets = target.get("net") or []
+        t0 = time.monotonic()
+        print("Full-cloning VM %d -> %d (%s) onto %s..." % (src, tgt, name, storage), flush=True)
+        clone_argv = [
+            "qm", "clone", str(src), str(tgt),
+            "--full", "1", "--name", name, "--pool", pool, "--storage", storage,
+        ]
+        if storage_type in FILE_STORAGE_TYPES:
+            clone_argv.extend(["--format", "qcow2"])
+        rc, _, err = run(clone_argv, 3600)
+        if rc != 0:
+            msg = (err.strip() or ("qm clone exited %d" % rc))[:300]
+            print("Failed to clone VM %d -> %d: %s" % (src, tgt, msg), flush=True)
+            results.append({"source_vmid": src, "target_vmid": tgt, "name": name, "ok": False,
+                            "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": msg})
+            failed = True
+            break
+        created.append(tgt)
+        set_argv = ["qm", "set", str(tgt), "--onboot", "1"]
+        if desc:
+            set_argv.append("--description=" + desc)
+        for idx, nic in enumerate(nets):
+            set_argv.extend(["--net%d" % idx, format_nic(nic)])
+        # Remove any extra NICs present on the source that are not in the plan.
+        rc_cfg, cfg_out, _ = run(["qm", "config", str(tgt)], 30)
+        if rc_cfg == 0:
+            extra = []
+            for line in cfg_out.splitlines():
+                m = re.match(r"^net([0-9]+):", line)
+                if m and int(m.group(1)) >= len(nets):
+                    extra.append("net" + m.group(1))
+            if extra:
+                set_argv.extend(["--delete", ",".join(sorted(extra))])
+        rc, _, err = run(set_argv, 120)
+        if rc != 0:
+            msg = (err.strip() or ("qm set exited %d" % rc))[:300]
+            print("Failed to configure VM %d: %s" % (tgt, msg), flush=True)
+            results.append({"source_vmid": src, "target_vmid": tgt, "name": name, "ok": False,
+                            "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": msg})
+            failed = True
+            break
+        rc, _, err = run(["qm", "start", str(tgt)], 180)
+        if rc != 0:
+            msg = (err.strip() or ("qm start exited %d" % rc))[:300]
+            print("Failed to start VM %d: %s" % (tgt, msg), flush=True)
+            results.append({"source_vmid": src, "target_vmid": tgt, "name": name, "ok": False,
+                            "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": msg})
+            failed = True
+            break
+        elapsed = int((time.monotonic() - t0) * 1000)
+        print("Cloned and started VM %d (%s) in %dms." % (tgt, name, elapsed), flush=True)
+        results.append({"source_vmid": src, "target_vmid": tgt, "name": name, "ok": True,
+                        "elapsed_ms": elapsed, "error": None})
+
+    if not failed and created:
+        print("Waiting for QEMU guest agent on %d cloned VM(s)..." % len(created), flush=True)
+        pending = {r["target_vmid"]: r for r in results if r["ok"]}
+        deadline = time.monotonic() + 360
+        while pending and time.monotonic() < deadline:
+            for tgt in list(pending):
+                rc, _, _ = run(["qm", "guest", "cmd", str(tgt), "ping"], 10)
+                if rc == 0:
+                    print("Guest agent ready on VM %d (%s)." % (tgt, pending[tgt]["name"]), flush=True)
+                    del pending[tgt]
+            if pending:
+                time.sleep(3)
+        if pending:
+            failed = True
+            for tgt, row in pending.items():
+                row["ok"] = False
+                row["error"] = "QEMU guest agent did not respond within 360s"
+                print("Timed out waiting for guest agent on VM %d (%s)." % (tgt, row["name"]), flush=True)
+
+    if failed:
+        if created:
+            print("Rolling back %d cloned VM(s)..." % len(created), flush=True)
+            destroy_all(created)
+        print(json.dumps(results, indent=2), flush=True)
+        sys.exit(1)
+
+    print(json.dumps(results, indent=2), flush=True)
+
+if __name__ == "__main__":
+    main()
+LUX_SC_PY
+    chmod 600 "$dir/source-clone.py"
+    printf '%s\n' \
+      '#!/bin/bash' \
+      "dir=$dir" \
+      'exec >>"$dir/clone.out" 2>&1' \
+      "exec 9>$HC_LOCK" \
+      'if ! flock -n 9; then echo "waiting for the host clone lock"; flock 9; fi' \
+      'python3 "$dir/source-clone.py" "$dir/plan.json"' \
+      'rc=$?' \
+      'printf "%s\n" "$rc" > "$dir/exit.tmp" && mv -f "$dir/exit.tmp" "$dir/exit"' \
+      > "$dir/run.sh" || { rm -rf -- "$dir"; hc_fail "write run.sh"; }
+    chmod 700 "$dir/run.sh"
+    if ! systemd-run --quiet --unit="lux-hotclone-$job" --collect /bin/bash "$dir/run.sh"; then
+      rm -rf -- "$dir"
+      hc_fail "systemd-run"
+    fi
+    flock -u 8
+    echo "started"
+    echo "vmids=$vmids"
+    ;;
+  hotclone-source-cleanup)
+    [[ $# -eq 3 ]] || die "hotclone-source-cleanup"
+    is_uuid "$1" || die "uuid"
+    is_hc_source_range_id "$2" || die "target source range"
+    is_vmid_csv "$3" || die "vmids"
+    IFS=, read -r -a vmids <<< "$3"
+    for v in "${vmids[@]}"; do
+      is_non_band_vmid "$v" || die "VMID $v must be in 100-$((HC_VMID_MIN - 1))"
+    done
+    hc_busy && die "busy"
+    hc_py verify-source-job "$HC_STATE/jobs/$1" "$2" "$3" "$HC_VMID_MIN" || exit 2
+    pools=$(hc_py vm-pools) || hc_fail "cannot read VM pools"
+    for v in "${vmids[@]}"; do
+      conf=$(hc_conf_path "$v") || continue
+      name=$(sed -n '/^\[/q; s/^name: *//p' "$conf" | head -n 1)
+      [[ "$name" == "$2-"* ]] || die "VM $v is not named $2-*"
+      vm_pool=$(awk -v id="$v" '$1 == id { print $2 }' <<< "$pools")
+      [[ -z "$vm_pool" || "$vm_pool" == "-" || "$vm_pool" == "$2" ]] || die "VM $v is in pool $vm_pool"
+    done
+    hc_py source-cleanup "$3"
+    ;;
+  hotclone-source-guest-exec)
+    # stdin: the script. Runs through the QEMU guest agent only for an active,
+    # unfinalized source conversion job targeting an HC* range's non-band VMs.
+    [[ $# -eq 5 ]] || die "hotclone-source-guest-exec"
+    is_uuid "$1" || die "uuid"
+    is_hc_source_range_id "$2" || die "target source range"
+    is_non_band_vmid "$3" || die "vmid must be in 100-$((HC_VMID_MIN - 1))"
+    [[ "$4" == sh || "$4" == powershell ]] || die "shell"
+    [[ "$5" =~ ^[0-9]{1,3}$ ]] || die "timeout"
+    t=$((10#$5))
+    [[ "$t" -ge 10 && "$t" -le 600 ]] || die "timeout must be 10-600"
+    hc_tmpfile script
+    hc_tmpfile result
+    hc_tmpfile errors
+    head -c 16385 > "$script"
+    [[ -s "$script" ]] || die "empty script"
+    size=$(wc -c < "$script")
+    [[ "$size" -le 16384 ]] || die "script too large"
+    [[ "$(tr -d '\000' < "$script" | wc -c)" -eq "$size" ]] || die "script contains NUL"
+    hc_py verify-source-job "$HC_STATE/jobs/$1" "$2" "$3" "$HC_VMID_MIN" || exit 2
+    hc_in_pool "$2" "$3" || die "VM $3 is not in pool $2"
+    conf=$(hc_conf_path "$3") || die "VM $3 config not found"
+    name=$(sed -n '/^\[/q; s/^name: *//p' "$conf" | head -n 1)
+    [[ "$name" == "$2-"* ]] || die "VM $3 is not named $2-*"
+    qm status "$3" 2>/dev/null | grep -qx 'status: running' || die "VM $3 is not running"
+    if [[ "$4" == sh ]]; then
+      guest=(sh -s)
+    else
+      guest=(powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command
+        '& ([scriptblock]::Create([Console]::In.ReadToEnd())); exit $LASTEXITCODE')
+    fi
+    timeout "$((t + 30))" qm guest exec "$3" --timeout "$t" --pass-stdin 1 -- "${guest[@]}" \
+      < "$script" > "$result" 2> "$errors"
+    rc=$?
+    if [[ $rc -ne 0 && ! -s "$result" ]]; then
+      head -c 2000 "$errors" >&2
+      hc_fail "qm guest exec $3 exited $rc"
+    fi
+    hc_py exec-json "$result"
+    ;;
+  hotclone-source-guest-addrs)
+    [[ $# -eq 3 ]] || die "hotclone-source-guest-addrs"
+    is_uuid "$1" || die "uuid"
+    is_hc_source_range_id "$2" || die "target source range"
+    is_vmid_csv "$3" || die "vmids"
+    IFS=, read -r -a vmids <<< "$3"
+    for v in "${vmids[@]}"; do
+      is_non_band_vmid "$v" || die "VMID $v must be in 100-$((HC_VMID_MIN - 1))"
+    done
+    hc_py verify-source-job "$HC_STATE/jobs/$1" "$2" "$3" "$HC_VMID_MIN" || exit 2
+    members=$(hc_py pool-vmids "$2") || die "pool $2 not found"
+    for v in "${vmids[@]}"; do
+      grep -qx -- "$v" <<< "$members" || die "VM $v is not in pool $2"
+    done
+    for v in "${vmids[@]}"; do
+      if json=$(timeout 15 qm guest cmd "$v" network-get-interfaces 2>/dev/null) \
+        && ips=$(printf '%s' "$json" | hc_py ipv4 2>/dev/null); then
+        printf 'vmid=%s agent=ok ips=%s\n' "$v" "$ips"
+      else
+        printf 'vmid=%s agent=timeout ips=\n' "$v"
+      fi
+    done
+    ;;
+  hotclone-source-finalize)
+    [[ $# -eq 2 ]] || die "hotclone-source-finalize"
+    is_uuid "$1" || die "uuid"
+    is_hc_source_range_id "$2" || die "target source range"
+    hc_py finalize-source-job "$HC_STATE/jobs/$1" "$2" || exit 2
     ;;
   hotclone-cleanup)
     [[ $# -eq 2 ]] || die "hotclone-cleanup"

@@ -2,6 +2,7 @@ import yaml from "js-yaml"
 import { describe, expect, it } from "vitest"
 import type { GoadDirectory } from "@/lib/goad/goad-domain-map"
 import {
+  blueprintMatchesExistingConfig,
   buildTargetRangeConfig,
   cloneMembersFromConfig,
   deriveDnsPlanFromGoadDirectory,
@@ -458,5 +459,54 @@ describe("hashConfig", () => {
     expect(a).toMatch(/^[0-9a-f]{64}$/)
     expect(hashConfig(`ludus:\n    - vm_name: a\n      vlan: 10\n`)).toBe(a)
     expect(hashConfig(`ludus:\n  - vm_name: a\n    vlan: 11\n`)).not.toBe(a)
+  })
+})
+
+describe("blueprintMatchesExistingConfig", () => {
+  const bp = `ludus:
+  - vm_name: "{{ range_id }}-dc01"
+    hostname: dc01
+    template: win2022-server-x64-template
+    vlan: 10
+    ip_last_octet: 10
+    ram_gb: 4
+  - vm_name: "{{ range_id }}-kali"
+    hostname: kali
+    template: kali-x64-desktop-template
+    vlan: 99
+    ip_last_octet: 1
+    ram_gb: 4
+`
+  it("accepts a deployed range from the same blueprint even with customized RAM or network rules", () => {
+    const deployed = `ludus:
+  - vm_name: "ALICE-dc01"
+    hostname: dc01
+    template: win2022-server-x64-template
+    vlan: 10
+    ip_last_octet: 10
+    ram_gb: 8
+  - vm_name: "ALICE-kali"
+    hostname: kali
+    template: kali-x64-desktop-template
+    vlan: 99
+    ip_last_octet: 1
+    ram_gb: 6
+network:
+  inter_vlan_default: REJECT
+`
+    expect(blueprintMatchesExistingConfig(bp, deployed, "ALICE")).toEqual({ ok: true, reason: null })
+  })
+
+  it("rejects a custom non-Blueprint range with extra or different VMs", () => {
+    const custom = `ludus:
+  - vm_name: "ALICE-custom-box"
+    hostname: custom
+    template: debian-12-x64-server-template
+    vlan: 10
+    ip_last_octet: 50
+`
+    const res = blueprintMatchesExistingConfig(bp, custom, "ALICE")
+    expect(res.ok).toBe(false)
+    expect(res.reason).toContain("Custom ranges")
   })
 })

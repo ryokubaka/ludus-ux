@@ -424,3 +424,58 @@ export function hashConfig(yaml: string): string {
 export function vmNameHasRangeId(vmName: string, sourceRangeId: string): boolean {
   return containsRangeToken(resolveRangeIdTemplate(vmName, sourceRangeId), sourceRangeId)
 }
+
+function normalizedVmSuffix(resolvedName: string, rangeId: string): string {
+  const lower = resolvedName.trim().toLowerCase()
+  const prefix = `${rangeId.trim().toLowerCase()}-`
+  return prefix.length > 1 && lower.startsWith(prefix) ? lower.slice(prefix.length) : lower
+}
+
+/**
+ * Verifies that an existing deployed range's `range-config.yml` matches the VM topology
+ * of a selected Ludus blueprint, blocking custom non-Blueprint ranges and wrong-blueprint picks
+ * while tolerating minor edits like RAM, CPUs, or network rules.
+ */
+export function blueprintMatchesExistingConfig(
+  blueprintYaml: string,
+  existingConfigYaml: string,
+  existingRangeId: string,
+): { ok: boolean; reason: string | null } {
+  const bp = parseHotcloneConfig(blueprintYaml, existingRangeId)
+  const ex = parseHotcloneConfig(existingConfigYaml, existingRangeId)
+  if (bp.errors.length > 0 || bp.vms.length === 0) {
+    return { ok: false, reason: "The selected blueprint config could not be parsed." }
+  }
+  if (ex.errors.length > 0 || ex.vms.length === 0) {
+    return { ok: false, reason: "This range has no valid `ludus:` VM entries." }
+  }
+  if (bp.vms.length !== ex.vms.length) {
+    return {
+      ok: false,
+      reason: `Range ${existingRangeId} has ${ex.vms.length} VM${ex.vms.length === 1 ? "" : "s"}, but the selected blueprint defines ${bp.vms.length}. Custom ranges cannot be converted as a Blueprint source.`,
+    }
+  }
+  const remaining = ex.vms.map((vm, idx) => ({
+    idx,
+    suffix: normalizedVmSuffix(vm.resolvedName, existingRangeId),
+    template: vm.template.trim().toLowerCase(),
+    vlan: vm.vlan,
+    ipLastOctet: vm.ipLastOctet,
+  }))
+  const matched = new Set<number>()
+  for (const want of bp.vms) {
+    const wantSuffix = normalizedVmSuffix(want.resolvedName, existingRangeId)
+    const wantTemplate = want.template.trim().toLowerCase()
+    const hit =
+      remaining.find((r) => !matched.has(r.idx) && r.suffix === wantSuffix && (!wantTemplate || r.template === wantTemplate)) ??
+      remaining.find((r) => !matched.has(r.idx) && wantTemplate && r.template === wantTemplate && r.vlan === want.vlan && r.ipLastOctet === want.ipLastOctet)
+    if (!hit) {
+      return {
+        ok: false,
+        reason: `Range ${existingRangeId} does not match the selected blueprint (missing VM "${wantSuffix}"). Only deployed Blueprint or GOAD ranges can be converted.`,
+      }
+    }
+    matched.add(hit.idx)
+  }
+  return { ok: true, reason: null }
+}

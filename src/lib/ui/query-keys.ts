@@ -133,6 +133,10 @@ export const queryKeys = {
   /** With `invalidateQueries(..., { exact: false })`, also invalidates every `hotcloneSource` key under this scope. */
   hotcloneSources: (scopeTag: string) => sc(scopeTag, ["hotclone", "sources"]),
   hotcloneSource: (scopeTag: string, id: string) => sc(scopeTag, ["hotclone", "sources", id]),
+  hotcloneConversionCandidates: (scopeTag: string, kind: string, lab = "") =>
+    sc(scopeTag, ["hotclone", "sources", "candidates", kind, lab]),
+  hotcloneConversionPreflight: (scopeTag: string, kind: string, rangeId: string, ref = "") =>
+    sc(scopeTag, ["hotclone", "sources", "preflight", kind, rangeId, ref]),
   /** Prefix for invalidateQueries — matches every `hotcloneAvailable(scopeTag, *, *)` key. */
   hotcloneAvailableRoot: (scopeTag: string) => sc(scopeTag, ["hotclone", "available"]),
   /** `ref` is the blueprint ID, or `<lab>|<sorted extensions csv>` (`availabilityRef` in hotclone/client.ts). */

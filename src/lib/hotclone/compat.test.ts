@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest"
-import { evaluateSourceCompatibility, sourceStatusFromReport } from "@/lib/hotclone/compat"
+import {
+  chooseConversionTargetStorage,
+  evaluateConversionCompatibility,
+  evaluateSourceCompatibility,
+  sourceStatusFromReport,
+} from "@/lib/hotclone/compat"
 import type {
   HotcloneCompatReport,
   HotcloneDisk,
@@ -364,5 +369,87 @@ describe("sourceStatusFromReport", () => {
 
   it("is not stopped for a range with no members", () => {
     expect(sourceStatusFromReport(blocked, facts([]))).toBe("degraded")
+  })
+})
+
+describe("evaluateConversionCompatibility & chooseConversionTargetStorage", () => {
+  it("allows stopped VMs (emitting a warning) and migrates disks from unsupported storage onto active file storage", () => {
+    const f = facts(
+      baseVms().map((v) =>
+        v.vmid === 102
+          ? {
+              ...v,
+              status: "stopped" as const,
+              disks: [
+                disk({ storage: "zfs-pool", format: "raw" }),
+                disk({ key: "efidisk0", storage: "zfs-pool", format: "raw" }),
+              ],
+            }
+          : v,
+      ),
+    )
+    f.storage = [
+      { name: "zfs-pool", type: "zfspool", path: null, active: true, snapshotCapable: true, supported: false },
+      { name: "local", type: "dir", path: "/var/lib/vz", active: true, snapshotCapable: true, supported: true },
+    ]
+    const res = evaluateConversionCompatibility(input({ facts: f }))
+    expect(res.ok).toBe(true)
+    expect(res.targetStorage).toBe("local")
+    expect(res.migratesStorage).toBe(true)
+    expect(res.stoppedVmCount).toBe(1)
+    expect(res.warnings.map((w) => w.code)).toContain("storage_migration")
+    expect(res.warnings.map((w) => w.code)).toContain("vms_stopped")
+    expect(res.warnings.map((w) => w.code)).toContain("efi_disk_converted")
+  })
+
+  it("blocks conversion when EFI disks exist and only block storage (lvmthin) is active", () => {
+    const f = facts(
+      baseVms().map((v) =>
+        v.vmid === 102
+          ? { ...v, disks: [disk({ storage: "local-lvm", format: "raw" }), disk({ key: "efidisk0", storage: "local-lvm", format: "raw" })] }
+          : v,
+      ),
+    )
+    f.storage = [
+      { name: "local-lvm", type: "lvmthin", path: null, active: true, snapshotCapable: true, supported: true },
+    ]
+    const choice = chooseConversionTargetStorage(f, f.vms.filter((v) => v.vmid !== 100))
+    expect(choice.targetStorage).toBeNull()
+    const res = evaluateConversionCompatibility(input({ facts: f }))
+    expect(res.ok).toBe(false)
+    expect(res.blockers.map((b) => b.code)).toContain("no_compatible_storage")
+  })
+
+  it("enforces hostname_has_range_id, agent_disabled, tpm_state, snapshots_present, cdrom_media, and os_unsupported blockers", () => {
+    const bad = evaluateConversionCompatibility(
+      input({
+        configYaml: CONFIG.replace("hostname: WS01", `hostname: ${SRC}-WS01`),
+        facts: facts(
+          baseVms().map((v) =>
+            v.vmid === 101
+              ? {
+                  ...v,
+                  agentEnabled: false,
+                  ostype: "other",
+                  snapshots: ["snap1"],
+                  disks: [
+                    disk(),
+                    disk({ key: "tpmstate0" }),
+                    disk({ key: "ide2", cdrom: true, volume: "local:iso/win.iso", format: "iso" }),
+                  ],
+                }
+              : v,
+          ),
+        ),
+      }),
+    )
+    expect(bad.ok).toBe(false)
+    const codes = new Set(bad.blockers.map((b) => b.code))
+    expect(codes.has("hostname_has_range_id")).toBe(true)
+    expect(codes.has("agent_disabled")).toBe(true)
+    expect(codes.has("os_unsupported")).toBe(true)
+    expect(codes.has("snapshots_present")).toBe(true)
+    expect(codes.has("tpm_state")).toBe(true)
+    expect(codes.has("cdrom_media")).toBe(true)
   })
 })

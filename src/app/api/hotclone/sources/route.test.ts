@@ -42,10 +42,29 @@ vi.mock("@/lib/settings/settings-store", () => ({ getSettings: () => ({ goadEnab
 vi.mock("@/lib/lux/lux-api-audit", () => ({ logLuxRouteAction: vi.fn() }))
 vi.mock("@/lib/hotclone/plugin-service", () => ({ getPluginStatus: vi.fn(async () => ({ ready: true })) }))
 vi.mock("@/lib/hotclone/source-service", () => m.service)
+vi.mock("@/lib/hotclone/source-convert", () => ({
+  listConversionCandidates: vi.fn(async () => ({ candidates: [] })),
+  preflightSourceConversion: vi.fn(async () => ({
+    rangeId: "ALICE",
+    kind: "blueprint",
+    eligible: true,
+    blockers: [],
+    warnings: [],
+    targetStorage: "local",
+    migratesStorage: false,
+    stoppedVmCount: 0,
+    vmCount: 2,
+    rangeNumber: 12,
+    goadLab: null,
+    goadExtensions: [],
+  })),
+}))
 vi.mock("@/lib/hotclone/store", () => ({ listSources: vi.fn(() => [{ id: "hcs_aaaaaaaaaaaa" }]) }))
 
 import { HotcloneError } from "@/lib/hotclone/errors"
 import { GET as listGET, POST as createPOST } from "./route"
+import { GET as candidatesGET } from "./candidates/route"
+import { GET as preflightGET } from "./preflight/route"
 import { DELETE as sourceDELETE, GET as sourceGET, PATCH as sourcePATCH } from "./[sourceId]/route"
 import { POST as actionPOST } from "./[sourceId]/actions/route"
 
@@ -62,6 +81,8 @@ function req(method: string, path: string, body?: unknown): NextRequest {
 
 const calls = {
   list: () => listGET(req("GET", "")),
+  candidates: () => candidatesGET(req("GET", "/candidates?kind=blueprint")),
+  preflight: () => preflightGET(req("GET", "/preflight?kind=blueprint&rangeId=ALICE&blueprintId=bp-1")),
   create: () => createPOST(req("POST", "", { kind: "blueprint", blueprintId: "bp-1" })),
   detail: () => sourceGET(req("GET", `/${SID}`), ctx),
   patch: () => sourcePATCH(req("PATCH", `/${SID}`, { published: true }), ctx),

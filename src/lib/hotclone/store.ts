@@ -724,6 +724,13 @@ export function getCloneByTargetRange(rangeId: string): HotcloneClone | null {
   return row ? rowToClone(row) : null
 }
 
+export function listAllCloneRangeIds(): Set<string> {
+  const rows = getDb()
+    .prepare("SELECT DISTINCT target_range_id FROM hotclone_clones")
+    .all() as Array<{ target_range_id: string }>
+  return new Set(rows.map((r) => r.target_range_id))
+}
+
 export function markCloneReleased(id: string): void {
   getDb().prepare("UPDATE hotclone_clones SET released_at = ? WHERE id = ? AND released_at IS NULL").run(Date.now(), id)
 }

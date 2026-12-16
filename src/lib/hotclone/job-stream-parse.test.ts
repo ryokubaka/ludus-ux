@@ -115,6 +115,7 @@ describe("step rows", () => {
     expect(rows.map((r) => r.step)).toEqual([...HOTCLONE_DEPLOY_STEPS])
     expect(rows.every((r) => r.state === "pending")).toBe(true)
     expect(initialStepRows("source_create")).toHaveLength(stepsForJobKind("source_create").length)
+    expect(initialStepRows("source_convert")).toHaveLength(stepsForJobKind("source_convert").length)
     expect(initialStepRows("source_delete")).toHaveLength(stepsForJobKind("source_delete").length)
     expect(initialStepRows(null)).toEqual([])
   })

@@ -8,7 +8,7 @@ Hot Clones depend on **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)
 
 ## Dependency: `pve-hotclone`
 
-LUX does not clone VMs itself. It orchestrates **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)** on the Proxmox host over SSH through `/usr/local/sbin/lux-host` v11+ (directly as `root`, or via `sudo -n` for non-root SSH accounts). **Settings → Host Tools** manages both `lux-host` (status, version, update key, Sync/Reinstall) and `pve-hotclone`.
+LUX does not clone VMs itself. It orchestrates **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)** on the Proxmox host over SSH through `/usr/local/sbin/lux-host` v12+ (directly as `root`, or via `sudo -n` for non-root SSH accounts). **Settings → Host Tools** manages both `lux-host` (status, version, update key, Sync/Reinstall) and `pve-hotclone`.
 
 ### Host requirements
 
@@ -37,7 +37,7 @@ Install, update, repair, and uninstall refuse to run while an Ansible deploy, Pa
 A **Hot Clone source** is a running Ludus range kept warm on Proxmox so its memory and disk state can be cloned on demand:
 
 - **Fresh source:** Deploying a new source from **Administration → Hot Clones** (or the **Create Hot Clone** action on **Blueprints** or **GOAD Management**) creates an `HC*` range (for example `HCBP…` for blueprints, `HCGM…` for GOAD-Mini, `HCGD…` for GOAD, `HCGL…` for GOAD-Light) owned by a dedicated `hotclone` Ludus user.
-- **Adopted source:** Admins can also adopt an already-deployed compatible Blueprint or GOAD range without rebuilding its VMs.
+- **Converted source (from an existing range):** Admins can convert any user's eligible deployed Blueprint or GOAD range (including default user ranges and prior Hot Clones) into a fresh, independent `HC*` source owned by `hotclone`. LUX runs upfront preflight checks (range state, testing mode, Blueprint/GOAD match, QEMU guest agent, snapshots, TPM, mounted ISOs, OS type, VM naming/hostname rules, and target storage compatibility), then runs a 9-step durable conversion job: creates the fresh `HC*` range, writes adapted `range-config.yml`, full-clones VMs into non-band VMIDs (`100–799999`, migrating disks onto `pve-hotclone`-compatible storage when needed and never using linked/instant backing chains), re-addresses guests, runs Ludus `network,assign-ip,dns-rewrites`, cleans up stale Windows network state, clones the GOAD workspace for GOAD ranges, sets `onboot`, and runs readiness checks. Any failure or cancellation rolls back the new `HC*` range while leaving the user's original range untouched.
 - **Start on boot & protection:** Source VMs are marked `onboot=1` so they come back up after a Proxmox reboot. LUX blocks accidental range deletion, VM destruction, config edits, redeploys, and testing mode on active sources through the Ludus proxy and GOAD routes.
 - **Publish & rebuild:** Only **Published** sources in the `ready` state are offered to non-admin users (at most one published source per blueprint or GOAD lab + extension set). **Rebuild** deploys a successor generation and transfers publication once ready without invalidating existing clones.
 - **Safe deletion & GC:** Deleting a source is refused while any dependent clone still references its `qcow2` backing chain on disk. Once dependents are gone, LUX deletes the source range and garbage-collects leftover frozen `.hotclone-` backing layers.
@@ -77,5 +77,5 @@ Published sources show **Hot Clone Ready** badges across LUX:
 
 - Non-root SSH accounts execute only fixed, argument-validated `lux-host` operations (`scripts/lux-host/lux-host`).
 - `hotclone-install pinned` accepts only pinned tags and verifies the commit hash embedded in `lux-host`; custom sources require an HMAC-SHA256 signature verified against `/etc/lux-host.update-key`.
-- Guest execution and cleanup operations restrict VMIDs to the `800000–899999` Hot Clone band inside the target range pool and can never reach source VMs.
+- Guest execution and cleanup operations for deploys restrict VMIDs to the `800000–899999` Hot Clone band inside the target range pool and can never reach source VMs. Source conversion uses dedicated `hotclone-source-*` operations scoped to an active, unfinalized conversion job UUID, non-band VMIDs (`100–799999`), and `HC*` target pools, then seals the job handle with `hotclone-source-finalize`.
 - Non-admin users only see published sources they have permission to deploy, and source range IDs, configs, and host facts are never exposed to non-admins.

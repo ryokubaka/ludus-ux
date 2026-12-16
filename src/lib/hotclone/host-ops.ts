@@ -7,7 +7,12 @@
  */
 import "server-only"
 import { sshExec } from "@/lib/goad/goad-ssh"
-import { HOTCLONE_PINS, HOTCLONE_VMID_MAX, HOTCLONE_VMID_MIN } from "@/lib/hotclone/constants"
+import {
+  HOTCLONE_PINS,
+  HOTCLONE_SOURCE_RANGE_ID,
+  HOTCLONE_VMID_MAX,
+  HOTCLONE_VMID_MIN,
+} from "@/lib/hotclone/constants"
 import { HotcloneError, isHotcloneError } from "@/lib/hotclone/errors"
 import {
   parseCleanup,
@@ -171,6 +176,13 @@ function checkRangeId(rangeId: string, label = "range ID"): string {
   return rangeId
 }
 
+function checkSourceRangeId(rangeId: string): string {
+  if (!HOTCLONE_SOURCE_RANGE_ID.test(rangeId)) {
+    throw badRequest("Target range ID must be an HC* Hot Clone source range.")
+  }
+  return rangeId
+}
+
 function checkVmid(vmid: number): string {
   if (!Number.isInteger(vmid) || vmid < 1 || vmid > 999_999_999) throw badRequest(`Invalid VMID ${vmid}.`)
   return String(vmid)
@@ -184,9 +196,18 @@ function checkBandVmid(vmid: number): string {
   return String(vmid)
 }
 
-function vmidCsv(vmids: readonly number[], band: boolean): string {
+function checkNonBandVmid(vmid: number): string {
+  checkVmid(vmid)
+  if (vmid < 100 || vmid >= HOTCLONE_VMID_MIN) {
+    throw badRequest(`VMID ${vmid} must be between 100 and ${HOTCLONE_VMID_MIN - 1}.`)
+  }
+  return String(vmid)
+}
+
+function vmidCsv(vmids: readonly number[], mode: "band" | "non-band" | "any"): string {
   if (vmids.length === 0 || vmids.length > 64) throw badRequest("Between 1 and 64 VMIDs are required.")
-  return vmids.map(band ? checkBandVmid : checkVmid).join(",")
+  const check = mode === "band" ? checkBandVmid : mode === "non-band" ? checkNonBandVmid : checkVmid
+  return vmids.map(check).join(",")
 }
 
 function checkUuid(uuid: string): string {
@@ -269,7 +290,7 @@ export const hostOps: HotcloneHostOps = {
 
   async cleanup(tgtRangeId: string, vmids: number[]): Promise<void> {
     if (vmids.length === 0) return
-    const stdout = await runStdout(["hotclone-cleanup", checkRangeId(tgtRangeId), vmidCsv(vmids, true)], {
+    const stdout = await runStdout(["hotclone-cleanup", checkRangeId(tgtRangeId), vmidCsv(vmids, "band")], {
       timeoutMs: INSTALL_TIMEOUT_MS,
     })
     const rows = parsed("hotclone-cleanup", () => parseCleanup(stdout))
@@ -289,7 +310,7 @@ export const hostOps: HotcloneHostOps = {
 
   async dependents(sourceVmids: number[]): Promise<HotcloneDependents> {
     if (sourceVmids.length === 0) return { dependents: [], layerBytes: 0 }
-    const stdout = await runStdout(["hotclone-dependents", vmidCsv(sourceVmids, false)], { timeoutMs: DEPENDENTS_TIMEOUT_MS })
+    const stdout = await runStdout(["hotclone-dependents", vmidCsv(sourceVmids, "any")], { timeoutMs: DEPENDENTS_TIMEOUT_MS })
     return parsed("hotclone-dependents", () => parseDependents(stdout))
   },
 
@@ -300,14 +321,14 @@ export const hostOps: HotcloneHostOps = {
 
   async sourceGc(sourceVmids: number[]): Promise<{ freedBytes: number; removed: number; skipped: string[] }> {
     if (sourceVmids.length === 0) return { freedBytes: 0, removed: 0, skipped: [] }
-    const stdout = await runStdout(["hotclone-source-gc", vmidCsv(sourceVmids, false)], { timeoutMs: DEPENDENTS_TIMEOUT_MS })
+    const stdout = await runStdout(["hotclone-source-gc", vmidCsv(sourceVmids, "any")], { timeoutMs: DEPENDENTS_TIMEOUT_MS })
     return parsed("hotclone-source-gc", () => parseSourceGc(stdout))
   },
 
   async setOnboot(vmids: number[]): Promise<void> {
     const ids = [...new Set(vmids.filter((vmid) => Number.isInteger(vmid) && vmid > 0))]
     if (ids.length === 0) return
-    await runStdout(["hotclone-onboot", vmidCsv(ids, false)], { timeoutMs: 60_000 })
+    await runStdout(["hotclone-onboot", vmidCsv(ids, "any")], { timeoutMs: 60_000 })
   },
 
   async goadCloneWorkspace(args: {
@@ -364,9 +385,73 @@ export const hostOps: HotcloneHostOps = {
 
   async guestAddresses(tgtRangeId: string, vmids: number[]): Promise<HotcloneGuestAddresses[]> {
     if (vmids.length === 0) return []
-    const stdout = await runStdout(["hotclone-guest-addrs", checkRangeId(tgtRangeId), vmidCsv(vmids, true)], {
+    const stdout = await runStdout(["hotclone-guest-addrs", checkRangeId(tgtRangeId), vmidCsv(vmids, "band")], {
       timeoutMs: vmids.length * 16_000 + 30_000,
     })
     return parsed("hotclone-guest-addrs", () => parseGuestAddresses(stdout))
+  },
+
+  async sourceCloneStart(
+    jobUuid: string, srcRangeId: string, tgtRangeId: string, draft: HotclonePlanDraft,
+  ): Promise<{ vmids: number[] }> {
+    checkUuid(jobUuid)
+    checkRangeId(srcRangeId, "source range ID")
+    checkSourceRangeId(tgtRangeId)
+    if (srcRangeId === tgtRangeId) throw badRequest("Source and target range IDs must differ.")
+    const stdin = JSON.stringify(draft)
+    if (Buffer.byteLength(stdin, "utf8") > PLAN_MAX_BYTES) throw badRequest("The clone plan is too large.")
+    const stdout = await runStdout(["hotclone-source-clone-start", jobUuid, srcRangeId, tgtRangeId], { stdin })
+    const result = parsed("hotclone-source-clone-start", () => parseCloneStart(stdout))
+    if (result.vmids.length !== draft.targets.length) {
+      throw new HotcloneError("host_op_failed", `lux-host allocated ${result.vmids.length} VMIDs for ${draft.targets.length} targets.`)
+    }
+    return result
+  },
+
+  async sourceCleanup(jobUuid: string, tgtRangeId: string, vmids: number[]): Promise<void> {
+    if (vmids.length === 0) return
+    const stdout = await runStdout(
+      ["hotclone-source-cleanup", checkUuid(jobUuid), checkSourceRangeId(tgtRangeId), vmidCsv(vmids, "non-band")],
+      { timeoutMs: INSTALL_TIMEOUT_MS },
+    )
+    const rows = parsed("hotclone-source-cleanup", () => parseCleanup(stdout))
+    const failed = rows.filter((row) => row.status === "error").map((row) => row.vmid)
+    if (failed.length > 0) {
+      throw new HotcloneError("host_op_failed", `source conversion cleanup could not destroy VM ${failed.join(", ")}.`)
+    }
+  },
+
+  async sourceGuestExec(
+    jobUuid: string, tgtRangeId: string, vmid: number, shell: HotcloneGuestShell, script: string, timeoutSeconds = GUEST_EXEC_DEFAULT_S,
+  ): Promise<HotcloneGuestExecResult> {
+    if (shell !== "sh" && shell !== "powershell") throw badRequest("The shell must be sh or powershell.")
+    if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 10 || timeoutSeconds > 600) {
+      throw badRequest("The guest timeout must be 10 to 600 seconds.")
+    }
+    const bytes = Buffer.byteLength(script, "utf8")
+    if (bytes === 0 || bytes > GUEST_SCRIPT_MAX_BYTES || script.includes("\0")) {
+      throw badRequest(`A guest script must be 1 to ${GUEST_SCRIPT_MAX_BYTES} bytes with no NUL.`)
+    }
+    const stdout = await runStdout(
+      ["hotclone-source-guest-exec", checkUuid(jobUuid), checkSourceRangeId(tgtRangeId), checkNonBandVmid(vmid), shell, String(timeoutSeconds)],
+      { stdin: script, timeoutMs: (timeoutSeconds + 30) * 1000 },
+    )
+    return parsed("hotclone-source-guest-exec", () => parseGuestExec(stdout))
+  },
+
+  async sourceGuestAddresses(jobUuid: string, tgtRangeId: string, vmids: number[]): Promise<HotcloneGuestAddresses[]> {
+    if (vmids.length === 0) return []
+    const stdout = await runStdout(
+      ["hotclone-source-guest-addrs", checkUuid(jobUuid), checkSourceRangeId(tgtRangeId), vmidCsv(vmids, "non-band")],
+      { timeoutMs: vmids.length * 16_000 + 30_000 },
+    )
+    return parsed("hotclone-source-guest-addrs", () => parseGuestAddresses(stdout))
+  },
+
+  async sourceFinalize(jobUuid: string, tgtRangeId: string): Promise<void> {
+    const stdout = await runStdout(["hotclone-source-finalize", checkUuid(jobUuid), checkSourceRangeId(tgtRangeId)])
+    if (!/^finalized=yes$/m.test(stdout)) {
+      throw new HotcloneError("host_op_failed", "lux-host hotclone-source-finalize did not confirm finalization.")
+    }
   },
 }

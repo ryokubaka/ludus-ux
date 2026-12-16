@@ -133,14 +133,21 @@ export function evaluateSourceCompatibility(input: {
     if (vm.disks.some((d) => d.cdrom && hasVolume(d.volume))) {
       block("cdrom_media", name, `Eject the ISO from \`${name}\`.`)
     }
+    const effectiveDiskFormat = (d: HotcloneVmFacts["disks"][number]): HotcloneVmFacts["disks"][number]["format"] => {
+      if (d.format !== "unknown") return d.format
+      const store = d.storage ? storageInfo.get(d.storage) : undefined
+      if (store && isBlockStorageType(store.type)) return "raw"
+      return d.format
+    }
     const notCloneable = vm.disks.filter((d) => {
       if (d.cdrom || !hasVolume(d.volume)) return false
-      if (d.format === "qcow2") return false
-      if (d.format === "raw" && !isEfiDisk(d.key) && !isTpmDisk(d.key)) return false
+      const fmt = effectiveDiskFormat(d)
+      if (fmt === "qcow2") return false
+      if (fmt === "raw" && !isEfiDisk(d.key) && !isTpmDisk(d.key)) return false
       return true
     })
     if (notCloneable.length > 0) {
-      block("disk_not_qcow2", name, `\`${name}\` has disks Hot Clone cannot clone: ${notCloneable.map((d) => `${d.key} (${d.format})`).join(", ")}. Raw VM disks are cloned. EFI and TPM disks must be qcow2.`)
+      block("disk_not_qcow2", name, `\`${name}\` has disks Hot Clone cannot clone: ${notCloneable.map((d) => `${d.key} (${effectiveDiskFormat(d)})`).join(", ")}. Raw VM disks are cloned. EFI and TPM disks must be qcow2.`)
     }
     const badStorage = new Set<string>()
     for (const d of vm.disks) {
@@ -184,9 +191,14 @@ export function evaluateSourceCompatibility(input: {
 }
 
 const FILE_STORAGE_TYPES = new Set(["dir", "cifs", "nfs"])
+const BLOCK_STORAGE_TYPES = new Set(["lvm", "lvmthin", "zfspool", "rbd", "iscsi", "iscsidirect"])
 
 export function isFileStorageType(type: string | null | undefined): boolean {
   return !!type && FILE_STORAGE_TYPES.has(type.trim().toLowerCase())
+}
+
+export function isBlockStorageType(type: string | null | undefined): boolean {
+  return !!type && BLOCK_STORAGE_TYPES.has(type.trim().toLowerCase())
 }
 
 export interface ConversionStorageChoice {

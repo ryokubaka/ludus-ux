@@ -1785,6 +1785,7 @@ BRIDGE_RE = re.compile(r"^(vmbr[0-9]{4,5}|r[1-9][0-9]{0,3})$")
 MAC_RE = re.compile(r"^BC:24:11(:[0-9A-F]{2}){3}$")
 MODELS = ("virtio", "e1000", "e1000e", "rtl8139", "vmxnet3")
 FILE_STORAGE_TYPES = ("dir", "cifs", "nfs")
+BLOCK_STORAGE_TYPES = ("lvm", "lvmthin", "zfspool", "rbd", "iscsi", "iscsidirect")
 NIC_EXTRA = ("firewall", "mtu", "queues", "link_down", "rate", "trunks")
 DISK_KEY = re.compile(r"^((ide|sata|scsi|virtio)[0-9]+|efidisk0|tpmstate0)$")
 UNUSED_KEY = re.compile(r"^unused[0-9]+$")
@@ -2024,7 +2025,7 @@ def parse_nic(index, value):
     return nic
 
 
-def parse_disk(key, value, dirs):
+def parse_disk(key, value, dirs, storage_types=None):
     parts = value.split(",")
     volume = parts[0].strip()
     opts = {}
@@ -2045,6 +2046,14 @@ def parse_disk(key, value, dirs):
         for ext, name in ((".qcow2", "qcow2"), (".raw", "raw"), (".iso", "iso")):
             if volume.endswith(ext):
                 fmt = name
+    if (
+        not fmt
+        and not cdrom
+        and storage_types
+        and disk["storage"]
+        and storage_types.get(disk["storage"]) in BLOCK_STORAGE_TYPES
+    ):
+        fmt = "raw"
     disk["format"] = fmt if fmt in ("qcow2", "raw", "iso") else "unknown"
     if disk["format"] == "qcow2" and rel and disk["storage"] in dirs:
         image = qcow_chain_path(dirs[disk["storage"]], rel)
@@ -2077,7 +2086,7 @@ def memory_mb(value):
     return int(m.group(1)) if m else 512
 
 
-def vm_facts(node, vmid, dirs):
+def vm_facts(node, vmid, dirs, storage_types=None):
     base = "/nodes/%s/qemu/%d" % (node, vmid)
     cfg = pvesh_json(base + "/config")
     if not isinstance(cfg, dict):
@@ -2099,7 +2108,7 @@ def vm_facts(node, vmid, dirs):
         if m:
             nics.append(parse_nic(int(m.group(1)), str(cfg[key])))
     nics.sort(key=lambda n: n["index"])
-    disks = [parse_disk(key, str(cfg[key]), dirs) for key in sorted(cfg) if DISK_KEY.match(key)]
+    disks = [parse_disk(key, str(cfg[key]), dirs, storage_types) for key in sorted(cfg) if DISK_KEY.match(key)]
     names = []
     for snap in snaps if isinstance(snaps, list) else []:
         name = str(snap.get("name") or "") if isinstance(snap, dict) else ""
@@ -2144,8 +2153,9 @@ def cmd_facts(range_id):
             "active": active, "snapshotCapable": typ in SNAP_TYPES,
             "supported": storage_supported(row),
         })
+    storage_types = {s["name"]: s["type"] for s in storage}
     dirs = dir_storages()
-    vms = [vm_facts(node, vmid, dirs) for vmid in vmids]
+    vms = [vm_facts(node, vmid, dirs, storage_types) for vmid in vmids]
     print(json.dumps({
         "node": node, "rangeId": range_id, "pool": range_id, "vms": vms, "storage": storage,
         "memAvailableMb": mem_available_mb(), "collectedAt": int(time.time() * 1000),

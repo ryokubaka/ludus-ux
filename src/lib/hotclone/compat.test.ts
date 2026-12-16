@@ -283,6 +283,36 @@ describe("compatibility details", () => {
     expect(report.blockers).toEqual([])
   })
 
+  it("treats unknown-format VM disks on block storage (lvmthin) as raw, while still blocking EFI disks", () => {
+    const storage = [
+      { name: "local", type: "dir", path: "/var/lib/vz", active: true, snapshotCapable: true, supported: true },
+      { name: "local-lvm", type: "lvmthin", path: null, active: true, snapshotCapable: true, supported: true },
+    ]
+    const vms = baseVms().map((v) =>
+      v.vmid === 102
+        ? { ...v, disks: [disk({ storage: "local-lvm", volume: "local-lvm:vm-102-disk-0", format: "unknown" })] }
+        : v,
+    )
+    const okReport = evaluateSourceCompatibility(input({ facts: { ...facts(vms), storage } }))
+    expect(okReport.ok).toBe(true)
+    expect(okReport.blockers).toEqual([])
+
+    const efiVms = baseVms().map((v) =>
+      v.vmid === 102
+        ? {
+            ...v,
+            disks: [
+              disk({ storage: "local-lvm", volume: "local-lvm:vm-102-disk-0", format: "unknown" }),
+              disk({ key: "efidisk0", storage: "local-lvm", volume: "local-lvm:vm-102-disk-1", format: "unknown" }),
+            ],
+          }
+        : v,
+    )
+    const efiReport = evaluateSourceCompatibility(input({ facts: { ...facts(efiVms), storage } }))
+    expect(efiReport.blockers.map((b) => b.code)).toEqual(["disk_not_qcow2"])
+    expect(efiReport.blockers[0]!.message).toContain("efidisk0 (raw)")
+  })
+
   it("keeps a qcow2 efidisk0 a warning and blocks a raw one with disk_not_qcow2", () => {
     const qcow = evaluateSourceCompatibility(withVm(102, { disks: [disk(), disk({ key: "efidisk0" })] }))
     expect(qcow.ok).toBe(true)

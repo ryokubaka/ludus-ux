@@ -632,6 +632,46 @@ printf 'ludus dir active 100 10 90 10.00%%\\n'
     expect(out.log).toContain("pveum acl modify /storage/ludus --tokens hotclone@pam!ludus --roles PVEDatastoreUser")
     expect(out.log).not.toContain("/storage/local-lvm --users")
   })
+
+  it("hotclone-facts infers raw format for block-storage disks without format= or extension", () => {
+    const pveshStub = `#!/bin/sh
+case "$2" in
+  /nodes)
+    printf '[{"node":"pve"}]'
+    ;;
+  /pools/HCBP10V4)
+    printf '{"members":[{"type":"qemu","vmid":110}]}'
+    ;;
+  /storage)
+    printf '[{"storage":"local-lvm","type":"lvmthin","vgname":"pve","thinpool":"data","content":"images,rootdir"}]'
+    ;;
+  /nodes/*/storage)
+    printf '[{"storage":"local-lvm","active":1,"status":"active"}]'
+    ;;
+  /nodes/*/qemu/110/config)
+    printf '{"name":"HCBP10V4-win2019-srv","ostype":"win10","memory":8192,"agent":"1","virtio0":"local-lvm:vm-110-disk-0,iothread=1,size=64G","ide2":"none,media=cdrom","net0":"virtio=BC:24:11:AA:BB:CC,bridge=vmbr1004,tag=10"}'
+    ;;
+  /nodes/*/qemu/110/status/current)
+    printf '{"status":"running","qmpstatus":"running"}'
+    ;;
+  /nodes/*/qemu/110/snapshot)
+    printf '[]'
+    ;;
+  *)
+    printf '[]'
+    ;;
+esac
+`
+    const out = run(["hotclone-facts", "HCBP10V4"], "", { python3: REAL_PYTHON, pvesh: pveshStub })
+    expect(out.status, out.stderr).toBe(0)
+    const parsed = JSON.parse(out.stdout) as {
+      vms: Array<{ name: string; disks: Array<{ key: string; format: string; storage: string | null }> }>
+    }
+    const vm = parsed.vms.find((v) => v.name === "HCBP10V4-win2019-srv")
+    expect(vm).toBeDefined()
+    expect(vm?.disks.find((d) => d.key === "virtio0")).toMatchObject({ storage: "local-lvm", format: "raw" })
+    expect(vm?.disks.find((d) => d.key === "ide2")).toMatchObject({ format: "unknown" })
+  })
 })
 
 /** Run with a real /etc/lux-host.update-key inside a user namespace (tmpfs over /etc). */

@@ -59,6 +59,7 @@ vi.mock("@/lib/hotclone/host-ops", () => ({
     }),
     sourceHeal: vi.fn(async () => []),
     setOnboot: vi.fn(async () => {}),
+    ensureStorageAcl: vi.fn(async () => ({ status: "ok" as const, checked: ["ludus"], granted: [] })),
   },
 }))
 vi.mock("@/lib/hotclone/range-config", () => ({

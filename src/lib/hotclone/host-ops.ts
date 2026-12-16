@@ -26,6 +26,7 @@ import {
   parsePluginStatus,
   parseSourceGc,
   parseSourceHeal,
+  parseStorageAcl,
   parseTargetProbe,
 } from "@/lib/hotclone/host-parse"
 import type {
@@ -38,6 +39,7 @@ import type {
   HotcloneHostOps,
   HotclonePlanDraft,
   HotclonePluginStatus,
+  HotcloneStorageAclResult,
   HotcloneTargetProbe,
 } from "@/lib/hotclone/types"
 import { luxHostSelfUpdateStdin } from "@/lib/lux/lux-host-install"
@@ -453,5 +455,17 @@ export const hostOps: HotcloneHostOps = {
     if (!/^finalized=yes$/m.test(stdout)) {
       throw new HotcloneError("host_op_failed", "lux-host hotclone-source-finalize did not confirm finalization.")
     }
+  },
+
+  async ensureStorageAcl(linuxUser: string, storageId?: string): Promise<HotcloneStorageAclResult> {
+    if (linuxUser !== "hotclone") throw badRequest("Storage ACL sync only applies to the hotclone operator user.")
+    const argv = ["hotclone-ensure-storage-acl", linuxUser]
+    if (storageId?.trim()) {
+      const s = storageId.trim()
+      if (!/^[A-Za-z][A-Za-z0-9._-]{0,63}$/.test(s)) throw badRequest("Invalid Proxmox storage ID.")
+      argv.push(s)
+    }
+    const stdout = await runStdout(argv)
+    return parsed("hotclone-ensure-storage-acl", () => parseStorageAcl(stdout))
   },
 }

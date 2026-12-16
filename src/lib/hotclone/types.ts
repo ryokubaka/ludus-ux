@@ -428,6 +428,14 @@ export interface HotcloneHostOps {
   ): Promise<HotcloneGuestExecResult>
   sourceGuestAddresses(jobUuid: string, tgtRangeId: string, vmids: number[]): Promise<HotcloneGuestAddresses[]>
   sourceFinalize(jobUuid: string, tgtRangeId: string): Promise<void>
+  /** Ensures `hotclone@pam` has `Datastore.AllocateSpace` (`PVEDatastoreUser`) on Proxmox VM storage. */
+  ensureStorageAcl(linuxUser: string, storageId?: string): Promise<HotcloneStorageAclResult>
+}
+
+export interface HotcloneStorageAclResult {
+  status: "ok" | "missing_user"
+  checked: string[]
+  granted: string[]
 }
 
 // ── Route responses (§4.1) ───────────────────────────────────────────────────

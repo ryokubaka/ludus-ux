@@ -17,7 +17,7 @@ export const HOTCLONE_PINS: Readonly<Record<string, string>> = {
 export const HOTCLONE_PIN_REFS: Readonly<Record<string, string>> = {
   "v0.2.0": "cursor/release-0.2.0-8a24",
 }
-export const HOTCLONE_MIN_LUX_HOST_VERSION = 12
+export const HOTCLONE_MIN_LUX_HOST_VERSION = 13
 export const HOTCLONE_VMID_MIN = 800000
 export const HOTCLONE_VMID_MAX = 899999
 export const HOTCLONE_SOURCE_RANGE_ID = /^HC[0-9A-Z]{6}$/

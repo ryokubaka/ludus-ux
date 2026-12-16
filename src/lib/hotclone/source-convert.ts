@@ -1005,6 +1005,23 @@ export async function rollbackSourceConvert(ctx: HotcloneJobContext, cause: Hotc
 }
 
 const MISSING_ROLE_LOG_RE = /the role ['"]?[^'"]+['"]? was not found|role .* not found|couldn't resolve module\/action/i
+const STORAGE_ACL_LOG_RE = /Permission check failed\s*\(\/storage\/([A-Za-z][A-Za-z0-9._-]{0,63}),\s*Datastore\.AllocateSpace\)/i
+
+async function ensureHotcloneStorageAcl(ctx: HotcloneJobContext, storageId?: string): Promise<boolean> {
+  try {
+    const res = await hostOps.ensureStorageAcl(HOTCLONE_USERNAME, storageId)
+    if (res.granted.length > 0) {
+      ctx.log(
+        `Auto-fixed Proxmox storage permissions for ${HOTCLONE_USERNAME}@pam (granted PVEDatastoreUser / Datastore.AllocateSpace on: ${res.granted.join(", ")}).`,
+      )
+      return true
+    }
+    return false
+  } catch (err) {
+    ctx.log(`Proxmox storage ACL check warning for ${HOTCLONE_USERNAME}@pam: ${errorText(err)}`)
+    return false
+  }
+}
 
 async function ensureHotcloneAnsibleDeps(
   ctx: HotcloneJobContext,
@@ -1109,6 +1126,7 @@ async function runLudusDeployWithRecovery(
     rangeId: string
     tags: string
     configText: string
+    storageId?: string
     initialRequestedAt?: number
     onRequestedAt?: (requestedAt: number) => void
   },
@@ -1118,6 +1136,7 @@ async function runLudusDeployWithRecovery(
 
   for (let attempt = 1; attempt <= 2; attempt++) {
     if (!requestedAt) {
+      await ensureHotcloneStorageAcl(ctx, opts.storageId)
       configText = await ensureHotcloneAnsibleDeps(ctx, opts.apiKey, opts.sourceId, opts.rangeId, configText)
       await ensureRangeDeployHostPatches({ tags: opts.tags }, { configText })
       requestedAt = (await deployRange(opts.apiKey, opts.rangeId, opts.tags, HOTCLONE_USERNAME)).requestedAt
@@ -1142,9 +1161,18 @@ async function runLudusDeployWithRecovery(
       return { ok: false, result, summary: tail.summary }
     }
 
-    // Attempt automatic remediation before failing: strip unresolved user roles if mentioned,
-    // or wait briefly and retry once for transient router/SSH/WinRM startup timing.
+    // Attempt automatic remediation before failing: grant Proxmox Datastore.AllocateSpace
+    // on the denied storage pool, strip unresolved user roles if mentioned, or wait briefly
+    // and retry once for transient router/SSH/WinRM startup timing.
     const combinedLog = tail.lines.join("\n")
+    const storageMatch = STORAGE_ACL_LOG_RE.exec(combinedLog)
+    if (storageMatch?.[1]) {
+      const deniedPool = storageMatch[1]
+      ctx.log(`Auto-recovery: Proxmox denied Datastore.AllocateSpace on /storage/${deniedPool}; granting PVEDatastoreUser to ${HOTCLONE_USERNAME}@pam and retrying.`)
+      await ensureHotcloneStorageAcl(ctx, deniedPool)
+      requestedAt = undefined
+      continue
+    }
     if (MISSING_ROLE_LOG_RE.test(combinedLog)) {
       const stripped = stripRolesFromRangeConfig(configText)
       if (stripped.removed.length > 0) {
@@ -1272,6 +1300,7 @@ export async function runSourceConvertJob(
           rangeId: tgt,
           tags: "network",
           configText,
+          storageId: payload.targetStorage,
         })
         if (!outcome.ok) {
           throw new HotcloneError(
@@ -1363,6 +1392,7 @@ export async function runSourceConvertJob(
         rangeId: tgt,
         tags: HOTCLONE_DEPLOY_TAGS,
         configText,
+        storageId: payload.targetStorage,
         initialRequestedAt: requestedAt,
         onRequestedAt: (ts) => patchState(ctx, { ludusDeployRequestedAt: ts }),
       })

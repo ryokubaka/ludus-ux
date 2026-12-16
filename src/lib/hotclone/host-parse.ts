@@ -16,6 +16,7 @@ import type {
   HotcloneHostJobState,
   HotcloneNic,
   HotclonePluginStatus,
+  HotcloneStorageAclResult,
   HotcloneStorageInfo,
   HotcloneTargetProbe,
   HotcloneVmFacts,
@@ -611,4 +612,18 @@ export function parseCleanup(stdout: string): Array<{ vmid: number; status: stri
     }
     return { vmid: raw.vmid, status: raw.status }
   })
+}
+
+/** `hotclone-ensure-storage-acl`. */
+export function parseStorageAcl(stdout: string): HotcloneStorageAclResult {
+  const kv = parseKeyValues(stdout)
+  const status = kv.status
+  if (status !== "ok" && status !== "missing_user") {
+    throw shapeError("hotclone-ensure-storage-acl", `unexpected status=${status ?? "missing"}`)
+  }
+  return {
+    status,
+    checked: csv(kv.checked),
+    granted: csv(kv.granted),
+  }
 }

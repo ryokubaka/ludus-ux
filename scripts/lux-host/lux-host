@@ -86,6 +86,7 @@
 #   hotclone-dependents <vmidCsv>
 #   hotclone-source-heal <srcRangeId>
 #   hotclone-source-gc <vmidCsv>
+#   hotclone-ensure-storage-acl <hotclone> [storageId]         (grant PVEDatastoreUser to hotclone@pam on VM storage)
 #   goad-clone-workspace <goadPath> <srcInstance> <dstInstance> <dstUser> <srcRangeId> <dstRangeId> <srcOctet> <dstOctet> <jobUuid>
 #   goad-remove-workspace <goadPath> <instanceId> <jobUuid>
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -1659,7 +1660,7 @@ list_origin_release_refs() {
 
 # ── Hot Clone (pve-hotclone) ─────────────────────────────────────────────────
 # Keep LUX_HOST_VERSION equal to what `version` prints.
-LUX_HOST_VERSION=12
+LUX_HOST_VERSION=13
 HC_BIN=/usr/local/bin/hotclone
 HC_PREFIX=/usr/local/lib/hotclone
 HC_SHARE=/usr/local/share/lux-hotclone
@@ -2899,7 +2900,7 @@ shift || true
 
 case "$op" in
   version)
-    echo 12
+    echo 13
     ;;
   revision)
     [[ $# -eq 0 ]] || die "revision"
@@ -4582,6 +4583,128 @@ LUX_SC_PY
     is_uuid "$1" || die "uuid"
     is_hc_source_range_id "$2" || die "target source range"
     hc_py finalize-source-job "$HC_STATE/jobs/$1" "$2" || exit 2
+    ;;
+  hotclone-ensure-storage-acl)
+    # Checks and grants PVEDatastoreUser (Datastore.AllocateSpace + Datastore.Audit)
+    # to hotclone@pam (and any privsep=1 API tokens) on Ludus/Proxmox VM storage pools
+    # so Ludus deploys owned by `hotclone` never fail with 403 Datastore.AllocateSpace.
+    [[ $# -eq 1 || $# -eq 2 ]] || die "hotclone-ensure-storage-acl"
+    [[ "$1" == "hotclone" ]] || die "only hotclone is permitted"
+    extra_storage="${2:-}"
+    if [[ -n "$extra_storage" ]]; then
+      [[ "$extra_storage" =~ ^[A-Za-z][A-Za-z0-9._-]{0,63}$ ]] || die "invalid storage id"
+    fi
+    python3 - "$extra_storage" <<'LUX_ACL_PY'
+import json, os, re, subprocess, sys
+
+STORAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
+USERID = "hotclone@pam"
+
+def run(argv):
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    return r.returncode, r.stdout, r.stderr
+
+def run_json(argv):
+    rc, out, _ = run(argv)
+    if rc != 0 or not out.strip():
+        return None
+    try:
+        return json.loads(out)
+    except Exception:
+        return None
+
+def has_allocate_space(principal, pool):
+    path = f"/storage/{pool}"
+    data = run_json(["pveum", "user", "permissions", principal, "--path", path, "--output-format", "json"])
+    if not isinstance(data, dict):
+        return False
+    perms = data.get(path)
+    return isinstance(perms, dict) and bool(perms.get("Datastore.AllocateSpace"))
+
+def collect_storages(extra):
+    pools = []
+    seen = set()
+    def add(name):
+        s = (name or "").strip().strip("'\"")
+        if s and STORAGE_RE.match(s) and s not in seen:
+            seen.add(s)
+            pools.append(s)
+
+    if extra:
+        add(extra)
+
+    cfg = "/opt/ludus/config.yml"
+    if os.path.isfile(cfg) and not os.path.islink(cfg):
+        try:
+            with open(cfg, encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    m = re.match(r"^\s*proxmox_(?:vm|iso)_storage_pool\s*:\s*([^\s#]+)", line)
+                    if m:
+                        add(m.group(1))
+        except Exception:
+            pass
+
+    rc, out, _ = run(["pvesm", "status", "--content", "images"])
+    if rc == 0:
+        for line in out.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 3 and parts[2].lower() == "active":
+                add(parts[0])
+
+    return pools
+
+def main():
+    extra = sys.argv[1] if len(sys.argv) > 1 else ""
+    users = run_json(["pveum", "user", "list", "--output-format", "json"])
+    if not isinstance(users, list):
+        print("pveum user list failed", file=sys.stderr)
+        sys.exit(1)
+    user_row = next((u for u in users if isinstance(u, dict) and u.get("userid") == USERID), None)
+    if not user_row:
+        print("status=missing_user\nchecked=\ngranted=")
+        return
+
+    groups = run_json(["pveum", "group", "list", "--output-format", "json"])
+    if isinstance(groups, list) and any(isinstance(g, dict) and g.get("groupid") == "ludus_users" for g in groups):
+        existing_groups = str(user_row.get("groups") or "").split(",")
+        if "ludus_users" not in existing_groups:
+            run(["pveum", "user", "modify", USERID, "--groups", "ludus_users", "--append"])
+
+    privsep_tokens = []
+    tokens = run_json(["pveum", "user", "token", "list", USERID, "--output-format", "json"])
+    if isinstance(tokens, list):
+        for tok in tokens:
+            if isinstance(tok, dict) and tok.get("privsep") and tok.get("tokenid"):
+                tid = str(tok["tokenid"]).strip()
+                if re.match(r"^[A-Za-z0-9._-]{1,64}$", tid):
+                    privsep_tokens.append(f"{USERID}!{tid}")
+
+    pools = collect_storages(extra)
+    granted = []
+    for pool in pools:
+        path = f"/storage/{pool}"
+        pool_granted = False
+        if not has_allocate_space(USERID, pool):
+            rc, _, err = run(["pveum", "acl", "modify", path, "--users", USERID, "--roles", "PVEDatastoreUser"])
+            if rc != 0:
+                print(f"pveum acl modify {path} for {USERID} failed: {err.strip()}", file=sys.stderr)
+                sys.exit(1)
+            pool_granted = True
+        for tok in privsep_tokens:
+            if not has_allocate_space(tok, pool):
+                rc, _, err = run(["pveum", "acl", "modify", path, "--tokens", tok, "--roles", "PVEDatastoreUser"])
+                if rc != 0:
+                    print(f"pveum acl modify {path} for {tok} failed: {err.strip()}", file=sys.stderr)
+                    sys.exit(1)
+                pool_granted = True
+        if pool_granted:
+            granted.append(pool)
+
+    print(f"status=ok\nchecked={','.join(pools)}\ngranted={','.join(granted)}")
+
+if __name__ == "__main__":
+    main()
+LUX_ACL_PY
     ;;
   hotclone-cleanup)
     [[ $# -eq 2 ]] || die "hotclone-cleanup"

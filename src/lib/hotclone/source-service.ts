@@ -877,6 +877,16 @@ async function sourceCreateJobHandler(ctx: HotcloneJobContext): Promise<void> {
       const router = await assertRouterTemplateReady(apiKey, { configYaml: source.configYaml ?? undefined })
       if (!router.ok) throw new HotcloneError("ludus_deploy_failed", router.error ?? "The router template is not ready.")
       try {
+        const acl = await hostOps.ensureStorageAcl(source.ownerUsername)
+        if (acl.granted.length > 0) {
+          ctx.log(
+            `Auto-fixed Proxmox storage permissions for ${source.ownerUsername}@pam (granted PVEDatastoreUser on: ${acl.granted.join(", ")}).`,
+          )
+        }
+      } catch (err) {
+        ctx.log(`Proxmox storage ACL check warning for ${source.ownerUsername}@pam: ${err instanceof Error ? err.message : String(err)}`)
+      }
+      try {
         const deps = await ensureLudusPlatformAnsibleRequirements(
           apiKey,
           undefined,

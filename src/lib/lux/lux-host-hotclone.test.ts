@@ -117,15 +117,15 @@ afterAll(() => {
 })
 
 describe("lux-host Hot Clone operations", () => {
-  it("is version 12 and reports a host without the plugin", () => {
-    expect(run(["version"]).stdout.trim()).toBe("12")
+  it("is version 13 and reports a host without the plugin", () => {
+    expect(run(["version"]).stdout.trim()).toBe("13")
     const out = run(["hotclone-status"])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stdout).toMatch(/^installed=no$/m)
     expect(out.stdout).toMatch(/^cli=missing$/m)
     expect(out.stdout).toMatch(/^api=skipped$/m)
     expect(out.stdout).toMatch(/^needs_repair=no$/m)
-    expect(out.stdout).toMatch(/^lux_host_version=12$/m)
+    expect(out.stdout).toMatch(/^lux_host_version=13$/m)
     expect(out.stdout).toMatch(/^check_json=$/m)
   })
 
@@ -572,6 +572,65 @@ print(json.dumps([qcow_chain_path(${JSON.stringify(root)}, rel) for rel, _ in ca
     )
     expect(again.status).toBe(2)
     expect(again.stderr).toMatch(/exists/)
+  })
+
+  it("hotclone-ensure-storage-acl rejects non-hotclone users or bad storage ids and grants PVEDatastoreUser when Datastore.AllocateSpace is missing", () => {
+    denied(["hotclone-ensure-storage-acl"])
+    denied(["hotclone-ensure-storage-acl", "root"])
+    denied(["hotclone-ensure-storage-acl", "alice"])
+    denied(["hotclone-ensure-storage-acl", "hotclone", "../ludus"])
+    denied(["hotclone-ensure-storage-acl", "hotclone", "ludus;id"])
+    denied(["hotclone-ensure-storage-acl", "hotclone", "ludus", "extra"])
+
+    const pveumStub = `#!/bin/sh
+printf 'pveum %s\\n' "$*" >> "$LUX_HOST_STUB_LOG"
+case "$*" in
+  "user list --output-format json")
+    printf '[{"userid":"hotclone@pam","groups":"ludus_users"}]'
+    ;;
+  "group list --output-format json")
+    printf '[{"groupid":"ludus_users"}]'
+    ;;
+  "user token list hotclone@pam --output-format json")
+    printf '[{"tokenid":"ludus","privsep":1}]'
+    ;;
+  "user permissions hotclone@pam --path /storage/ludus --output-format json")
+    printf '{"/storage/ludus":{"Datastore.Audit":1}}'
+    ;;
+  "user permissions hotclone@pam!ludus --path /storage/ludus --output-format json")
+    printf '{"/storage/ludus":{}}'
+    ;;
+  "user permissions hotclone@pam --path /storage/local-lvm --output-format json")
+    printf '{"/storage/local-lvm":{"Datastore.AllocateSpace":1}}'
+    ;;
+  "user permissions hotclone@pam!ludus --path /storage/local-lvm --output-format json")
+    printf '{"/storage/local-lvm":{"Datastore.AllocateSpace":1}}'
+    ;;
+  "acl modify "*)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`
+    const pvesmStub = `#!/bin/sh
+printf 'Name Type Status Total Used Available %%\\n'
+printf 'local-lvm lvmthin active 100 10 90 10.00%%\\n'
+printf 'ludus dir active 100 10 90 10.00%%\\n'
+`
+    const out = run(
+      ["hotclone-ensure-storage-acl", "hotclone", "ludus"],
+      "",
+      { python3: REAL_PYTHON, pveum: pveumStub, pvesm: pvesmStub },
+    )
+    expect(out.status, out.stderr).toBe(0)
+    expect(out.stdout).toMatch(/^status=ok$/m)
+    expect(out.stdout).toMatch(/^checked=ludus,local-lvm$/m)
+    expect(out.stdout).toMatch(/^granted=ludus$/m)
+    expect(out.log).toContain("pveum acl modify /storage/ludus --users hotclone@pam --roles PVEDatastoreUser")
+    expect(out.log).toContain("pveum acl modify /storage/ludus --tokens hotclone@pam!ludus --roles PVEDatastoreUser")
+    expect(out.log).not.toContain("/storage/local-lvm --users")
   })
 })
 

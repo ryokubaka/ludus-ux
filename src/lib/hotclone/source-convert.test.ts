@@ -23,7 +23,7 @@ const m = vi.hoisted(() => ({
     },
     ready: true,
     problem: null,
-    luxHostVersion: 12,
+    luxHostVersion: 13,
     checkedAt: 1,
   } as HotclonePluginStatus,
   adminData: { ranges: [] as Record<string, unknown>[], users: [] as Record<string, unknown>[], ownership: {} as Record<string, string>, ts: 1 },
@@ -228,6 +228,10 @@ vi.mock("@/lib/hotclone/host-ops", () => ({
     }),
     goadRemoveWorkspace: vi.fn(async (_p: string, inst: string) => {
       m.calls.push(`goadRemoveWorkspace:${inst}`)
+    }),
+    ensureStorageAcl: vi.fn(async (user: string, storage?: string) => {
+      m.calls.push(`ensureStorageAcl:${user}:${storage ?? ""}`)
+      return { status: "ok" as const, checked: storage ? [storage] : ["ludus"], granted: storage ? [storage] : [] }
     }),
   },
 }))
@@ -750,5 +754,65 @@ describe("runSourceConvertJob & rollbackSourceConvert", () => {
     expect(m.rangeConfigYaml).not.toContain("private-custom-role")
     expect(logs.some((l) => l.includes("removed them from HCBP8888's range-config.yml"))).toBe(true)
     expect(logs.some((l) => l.includes("Auto-recovery:"))).toBe(true)
+  })
+
+  it("auto-fixes 403 Datastore.AllocateSpace on /storage/ludus and retries Ludus network build to succeed", async () => {
+    m.probeBridgeVmbr = true
+    m.probeHasRouter = false
+    // First probe_target `tags=network` hits 403 Datastore.AllocateSpace; auto-fix grants ACL and retry succeeds;
+    // then Step 6 `network,assign-ip,dns-rewrites` succeeds.
+    m.settleSequence = ["ERROR", "SUCCESS", "SUCCESS"]
+    m.logTail = {
+      lines: [
+        'fatal: [localhost]: FAILED! => {"changed": false, "msg": "Unable to clone vm HCBPIE0L-router-debian13-x64 from vmid 109=403 Forbidden: Permission check failed (/storage/ludus, Datastore.AllocateSpace)", "vmid": 109}',
+      ],
+      summary: 'fatal: [localhost]: FAILED! => {"msg": "403 Forbidden: Permission check failed (/storage/ludus, Datastore.AllocateSpace)"}',
+    }
+
+    const source = insertSource({
+      kind: "blueprint",
+      blueprintId: null,
+      matchKey: "range:HCBPIE0L",
+      label: "Storage ACL Recovery",
+      rangeId: "HCBPIE0L",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    const payload: HotcloneSourceConvertPayload = {
+      kind: "blueprint",
+      sourceRangeId: "ALICE",
+      sourceRangeNumber: 12,
+      targetRangeId: "HCBPIE0L",
+      sourceConfigYaml: m.rangeConfigYaml,
+      dnsPlan: [],
+      targetStorage: "local-lvm",
+      operatorLinuxUser: "hotclone",
+      blueprintId: null,
+      goadLab: null,
+      goadExtensions: [],
+      sourceGoadInstanceId: null,
+      publish: false,
+      replacesSourceId: null,
+    }
+    const job = insertJob({
+      kind: "source_convert",
+      sourceId: source.id,
+      username: "hotclone",
+      actorUsername: "admin",
+      targetRangeId: "HCBPIE0L",
+      payload,
+      apiKey: "hc-key-123456",
+      stepTotal: 9,
+    })
+
+    const { ctx, logs } = makeCtx(job.id)
+    await runSourceConvertJob(ctx, async (sid) => {
+      updateSource(sid, { status: "ready" })
+    })
+
+    expect(getSource(source.id)?.status).toBe("ready")
+    expect(m.calls).toContain("ensureStorageAcl:hotclone:ludus")
+    expect(m.calls.filter((c) => c === "deploy:HCBPIE0L:network")).toHaveLength(2)
+    expect(logs.some((l) => l.includes("Proxmox denied Datastore.AllocateSpace on /storage/ludus"))).toBe(true)
   })
 })

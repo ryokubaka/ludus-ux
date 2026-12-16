@@ -50,6 +50,7 @@ import {
   getRangeConfigYaml,
   putRangeConfigYaml,
   rangeExists,
+  readRangeLogsTail,
   waitRangeSettled,
 } from "@/lib/hotclone/ludus-range"
 import { buildPlanDraft, rangeBridgeKind } from "@/lib/hotclone/plan"
@@ -98,6 +99,7 @@ import {
 } from "@/lib/hotclone/types"
 import { reconcilePbAfterFollowOnLudusDeploy } from "@/lib/goad/goad-ludus-reconcile"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
+import { ensureLudusPlatformAnsibleRequirements } from "@/lib/ludus/ludus-platform-ansible-requirements"
 import { isLudusRangeRouterVmName } from "@/lib/ludus/ludus-range-router-vm"
 import { routerTemplateBlockMessage } from "@/lib/ludus/ludus-router-template"
 import { assertRouterTemplateReady } from "@/lib/ludus/ludus-router-template-assert"
@@ -810,7 +812,14 @@ async function runHostSourceClone(
       logBuf = lines.pop() ?? ""
       for (const line of lines) {
         const trimmed = line.trim()
-        if (trimmed && !trimmed.startsWith("{") && !trimmed.startsWith("[") && !trimmed.startsWith("]") && !trimmed.startsWith("\"")) {
+        if (
+          trimmed &&
+          !trimmed.startsWith("{") &&
+          !trimmed.startsWith("}") &&
+          !trimmed.startsWith("[") &&
+          !trimmed.startsWith("]") &&
+          !trimmed.startsWith("\"")
+        ) {
           ctx.log(trimmed)
         }
       }
@@ -954,6 +963,36 @@ export async function rollbackSourceConvert(ctx: HotcloneJobContext, cause: Hotc
   })
 }
 
+async function ensureHotclonePlatformDeps(ctx: HotcloneJobContext, apiKey: string): Promise<void> {
+  try {
+    const res = await ensureLudusPlatformAnsibleRequirements(
+      apiKey,
+      undefined,
+      (line) => {
+        if (line.includes("Installing") || line.includes("Reinstalling") || line.includes("Failed")) {
+          ctx.log(line)
+        }
+      },
+      undefined,
+      HOTCLONE_USERNAME,
+    )
+    if (!res.ok && res.error) {
+      ctx.log(`Platform Ansible dependency check warning for ${HOTCLONE_USERNAME}: ${res.error}`)
+    }
+  } catch (err) {
+    ctx.log(`Platform Ansible dependency check warning for ${HOTCLONE_USERNAME}: ${errorText(err)}`)
+  }
+}
+
+async function captureLudusDeployFailure(ctx: HotcloneJobContext, apiKey: string, rangeId: string): Promise<string | null> {
+  const { lines, summary } = await readRangeLogsTail(apiKey, rangeId)
+  if (lines.length > 0) {
+    ctx.log(`Last ${lines.length} line(s) of Ludus deploy log for ${rangeId}:`)
+    for (const line of lines) ctx.log(`Ludus: ${line}`)
+  }
+  return summary
+}
+
 export async function runSourceConvertJob(
   ctx: HotcloneJobContext,
   runReadiness: (sourceId: string, apiKey: string) => Promise<void>,
@@ -1030,6 +1069,8 @@ export async function runSourceConvertJob(
       const bridgeKind = (firstNic && rangeBridgeKind(firstNic.bridge, payload.sourceRangeNumber)) || "vmbr"
       patchState(ctx, { bridgeKind })
       const hasBridge = (p: { bridgeVmbr: boolean; bridgeSdn: boolean }) => (bridgeKind === "sdn" ? p.bridgeSdn : p.bridgeVmbr)
+      const hasRouter = (p: { poolVms: Array<{ name: string }> }) =>
+        p.poolVms.some((vm) => isRouterVmName(vm.name, null))
 
       let probe = await hostOps.targetProbe(tgt, tgtOctet)
       for (let attempt = 1; !probe.poolExists && attempt < sourceConvertTiming.probeAttempts; attempt++) {
@@ -1044,16 +1085,25 @@ export async function runSourceConvertJob(
       if (extra.length > 0) {
         throw new HotcloneError("target_not_empty", `Target pool ${tgt} already has VMs (${extra.map((vm) => vm.name).join(", ")}).`)
       }
-      if (!hasBridge(probe)) {
-        ctx.log("The new source range network is not on the host yet. Asking Ludus to build it.")
+      if (!hasBridge(probe) || !hasRouter(probe)) {
+        ctx.log(
+          !hasBridge(probe)
+            ? "The new source range network is not on the host yet. Asking Ludus to build it."
+            : "The new source range has no router VM yet. Asking Ludus to build the network and router.",
+        )
         const configText = await getRangeConfigYaml(apiKey, tgt)
         const router = await assertRouterTemplateReady(apiKey, { configYaml: configText })
         if (!router.ok) throw new HotcloneError("ludus_deploy_failed", routerTemplateBlockMessage(router))
+        await ensureHotclonePlatformDeps(ctx, apiKey)
         await ensureRangeDeployHostPatches({ tags: "network" }, { configText })
         const { requestedAt } = await deployRange(apiKey, tgt, "network", HOTCLONE_USERNAME)
         const result = await waitRangeSettled(apiKey, tgt, { requestedAt })
         if (result !== "SUCCESS") {
-          throw new HotcloneError("ludus_deploy_failed", `Ludus could not build the network for ${tgt} (${result}).`)
+          const detail = await captureLudusDeployFailure(ctx, apiKey, tgt)
+          throw new HotcloneError(
+            "ludus_deploy_failed",
+            `Ludus could not build the network for ${tgt} (${result}).${detail ? ` ${detail}` : ""}`,
+          )
         }
         probe = await hostOps.targetProbe(tgt, tgtOctet)
         if (!hasBridge(probe)) {
@@ -1128,6 +1178,7 @@ export async function runSourceConvertJob(
           const configText = await getRangeConfigYaml(apiKey, tgt)
           const router = await assertRouterTemplateReady(apiKey, { configYaml: configText })
           if (!router.ok) throw new HotcloneError("ludus_deploy_failed", routerTemplateBlockMessage(router))
+          await ensureHotclonePlatformDeps(ctx, apiKey)
           await ensureRangeDeployHostPatches({ tags: HOTCLONE_DEPLOY_TAGS }, { configText })
           requestedAt = (await deployRange(apiKey, tgt, HOTCLONE_DEPLOY_TAGS, HOTCLONE_USERNAME)).requestedAt
           ctx.log(`Started Ludus ${HOTCLONE_DEPLOY_TAGS} on ${tgt}.`)
@@ -1148,7 +1199,11 @@ export async function runSourceConvertJob(
       })
       ctx.log(`Ludus network deploy ended: ${result}`)
       if (result !== "SUCCESS") {
-        throw new HotcloneError("ludus_deploy_failed", `Ludus network deploy for ${tgt} ended ${result}.`)
+        const detail = await captureLudusDeployFailure(ctx, apiKey, tgt)
+        throw new HotcloneError(
+          "ludus_deploy_failed",
+          `Ludus network deploy for ${tgt} ended ${result}.${detail ? ` ${detail}` : ""}`,
+        )
       }
       try {
         await reconcilePbAfterFollowOnLudusDeploy(tgt, apiKey)

@@ -342,10 +342,27 @@ function rewriteScalars(value: unknown, rewrite: (s: string) => string): unknown
   return out
 }
 
+const IP_ONLY_VM_KEYS = new Set([
+  "template",
+  "domain",
+  "roles",
+  "collections",
+  "os",
+  "package_manager",
+  "testing",
+  "windows",
+  "linux",
+  "dns_rewrites",
+])
+
+const IP_ONLY_TOP_LEVEL_KEYS = new Set(["defaults", "network"])
+
 /**
  * Source config → target config (§5.5 "Target range config"). Hostnames are copied, `vm_name` takes
- * the target range ID, `primary_dns_server` follows the DNS plan, and every other string scalar gets
- * the range ID and IPv4 prefix rewrites. `{{ range_id }}` and `{{ range_second_octet }}` stay for Ludus.
+ * the target range ID, `primary_dns_server` follows the DNS plan, and IPv4 prefixes move from
+ * `10.<srcOctet>.` to `10.<tgtOctet>.`. Metadata fields (`template`, `domain`, `roles`, `defaults`,
+ * `network`, etc.) only rewrite IP prefixes so a common range ID like `test` never corrupts them.
+ * `{{ range_id }}` and `{{ range_second_octet }}` stay for Ludus.
  */
 export function buildTargetRangeConfig(input: {
   sourceConfigYaml: string; sourceRangeId: string; targetRangeId: string
@@ -358,6 +375,7 @@ export function buildTargetRangeConfig(input: {
   const root = loadRoot(sourceConfigYaml)
   if (!root) throw new Error("The source range config is not a valid YAML mapping.")
 
+  const rewriteIp = (s: string) => rewriteRangeIpPrefix(s, srcOctet, tgtOctet)
   const rewrite = (s: string) => rewriteRangeIpPrefix(rewriteRangeToken(s, sourceRangeId, targetRangeId), srcOctet, tgtOctet)
 
   // Address of each config VM in the target range, by resolved source name.
@@ -380,6 +398,7 @@ export function buildTargetRangeConfig(input: {
     for (const [key, value] of Object.entries(entry)) {
       if (key === "hostname") out[key] = value
       else if (key === "vm_name" && typeof value === "string") out[key] = rewriteRangeToken(value, sourceRangeId, targetRangeId)
+      else if (IP_ONLY_VM_KEYS.has(key)) out[key] = rewriteScalars(value, rewriteIp)
       else out[key] = rewriteScalars(value, rewrite)
     }
     return out
@@ -405,6 +424,8 @@ export function buildTargetRangeConfig(input: {
       })
     } else if (key === "router" && asRecord(value)) {
       next[key] = rewriteVmEntry(value as YamlRecord)
+    } else if (IP_ONLY_TOP_LEVEL_KEYS.has(key)) {
+      next[key] = rewriteScalars(value, rewriteIp)
     } else {
       next[key] = rewriteScalars(value, rewrite)
     }

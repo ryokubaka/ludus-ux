@@ -448,6 +448,55 @@ defaults:
     expect(text).toContain(`note: talks to 10.7.10.10 and 10.30.1.1 in LAB7`)
   })
 
+  it("preserves template, domain, roles, defaults, and network rule names when sourceRangeId is a common word like test", () => {
+    const testRangeYaml = `
+ludus:
+  - vm_name: "test-win2019-srv"
+    hostname: win2019-srv
+    template: win2019-test-x64-template
+    vlan: 10
+    ip_last_octet: 11
+    domain:
+      fqdn: test.local
+      role: member
+    roles:
+      - my-test-role
+    role_vars:
+      api_url: "http://10.2.10.10:8080"
+network:
+  inter_vlan_default: REJECT
+  rules:
+    - name: allow test vlan
+      vlan_src: 10
+      vlan_dst: 20
+      protocol: tcp
+      ports: 443
+      action: ACCEPT
+defaults:
+  ad_domain_admin: testadmin
+  ad_domain_functional_level: Win2016
+`
+    const doc = load(
+      buildTargetRangeConfig({
+        sourceConfigYaml: testRangeYaml,
+        sourceRangeId: "test",
+        targetRangeId: "HCBPDESD",
+        srcOctet: 2,
+        tgtOctet: 4,
+        dnsPlan: [],
+      }),
+    )
+    const vm = doc.ludus[0]!
+    expect(vm.vm_name).toBe("HCBPDESD-win2019-srv")
+    expect(vm.hostname).toBe("win2019-srv")
+    expect(vm.template).toBe("win2019-test-x64-template")
+    expect(vm.domain).toEqual({ fqdn: "test.local", role: "member" })
+    expect(vm.roles).toEqual(["my-test-role"])
+    expect((vm.role_vars as Record<string, string>).api_url).toBe("http://10.4.10.10:8080")
+    expect((doc.network as { rules: Array<{ name: string }> }).rules[0]!.name).toBe("allow test vlan")
+    expect(doc.defaults).toEqual({ ad_domain_admin: "testadmin", ad_domain_functional_level: "Win2016" })
+  })
+
   it("throws on a config that is not a mapping", () => {
     expect(() => buildTargetRangeConfig({ sourceConfigYaml: "- a", sourceRangeId: SRC, targetRangeId: TGT, srcOctet: 3, tgtOctet: 7, dnsPlan: [] })).toThrow()
   })

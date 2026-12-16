@@ -36,6 +36,9 @@ const m = vi.hoisted(() => ({
   targetRangeNumber: 44,
   facts: null as HotcloneHostFacts | null,
   probeBridgeVmbr: true,
+  probeHasRouter: true,
+  settleResult: "SUCCESS" as "SUCCESS" | "ERROR" | "ABORTED" | "TIMEOUT",
+  logTail: { lines: [] as string[], summary: null as string | null },
   cloneFail: false,
   readdressFail: false,
   guestIpsAfterReaddress: ["10.44.10.10"],
@@ -161,7 +164,11 @@ vi.mock("@/lib/hotclone/ludus-range", () => ({
     m.calls.push(`deploy:${rangeId}:${tags}`)
     return { requestedAt: 1000 }
   }),
-  waitRangeSettled: vi.fn(async () => "SUCCESS"),
+  waitRangeSettled: vi.fn(async () => m.settleResult),
+  readRangeLogsTail: vi.fn(async (_k: string, rangeId: string) => {
+    m.calls.push(`readLogs:${rangeId}`)
+    return m.logTail
+  }),
   deleteRangeAndWait: vi.fn(async (_k: string, rangeId: string) => {
     m.calls.push(`deleteRange:${rangeId}`)
   }),
@@ -172,7 +179,7 @@ vi.mock("@/lib/hotclone/host-ops", () => ({
     facts: vi.fn(async (rangeId: string) => m.facts ?? makeFacts(rangeId, m.rangeNumber)),
     targetProbe: vi.fn(async (rangeId: string) => ({
       poolExists: true,
-      poolVms: [{ name: `${rangeId}-router-debian11-x64`, vmid: 300 }],
+      poolVms: m.probeHasRouter ? [{ name: `${rangeId}-router-debian11-x64`, vmid: 300 }] : [],
       bridgeVmbr: m.probeBridgeVmbr,
       bridgeSdn: false,
       memAvailableMb: 64000,
@@ -217,6 +224,9 @@ vi.mock("@/lib/hotclone/host-ops", () => ({
   },
 }))
 vi.mock("@/lib/ludus/ludus-router-template-assert", () => ({ assertRouterTemplateReady: vi.fn(async () => ({ ok: true })) }))
+vi.mock("@/lib/ludus/ludus-platform-ansible-requirements", () => ({
+  ensureLudusPlatformAnsibleRequirements: vi.fn(async () => ({ ok: true })),
+}))
 vi.mock("@/lib/range/range-deploy-host-patches", () => ({ ensureRangeDeployHostPatches: vi.fn(async () => ({})) }))
 vi.mock("@/lib/goad/goad-ludus-reconcile", () => ({ reconcilePbAfterFollowOnLudusDeploy: vi.fn(async () => {}) }))
 vi.mock("@/lib/range/range-ownership-store", () => ({
@@ -271,6 +281,9 @@ beforeEach(() => {
   m.targetRangeNumber = 44
   m.facts = makeFacts("ALICE", 12)
   m.probeBridgeVmbr = true
+  m.probeHasRouter = true
+  m.settleResult = "SUCCESS"
+  m.logTail = { lines: [], summary: null }
   m.cloneFail = false
   m.readdressFail = false
   m.guestIpsAfterReaddress = ["10.44.10.10"]
@@ -582,5 +595,61 @@ describe("runSourceConvertJob & rollbackSourceConvert", () => {
     expect(m.calls).toContain("sourceCleanup:HCBP9999:301,302")
     expect(m.calls).toContain("deleteRange:HCBP9999")
     expect(getJob(job.id)).toMatchObject({ status: "rolled_back", errorCode: "guest_readdress_failed" })
+  })
+
+  it("builds the router via tags=network in probe_target when the bridge exists but no router VM is in the pool, and captures Ludus logs before rollback on error", async () => {
+    m.probeBridgeVmbr = true
+    m.probeHasRouter = false
+    m.settleResult = "ERROR"
+    m.logTail = {
+      lines: ["PLAY [Configure range network]", "fatal: [HCBP7777-router]: FAILED! => missing role"],
+      summary: "fatal: [HCBP7777-router]: FAILED! => missing role",
+    }
+    const source = insertSource({
+      kind: "blueprint",
+      blueprintId: null,
+      matchKey: "range:HCBP7777",
+      label: "Custom",
+      rangeId: "HCBP7777",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    const payload: HotcloneSourceConvertPayload = {
+      kind: "blueprint",
+      sourceRangeId: "ALICE",
+      sourceRangeNumber: 12,
+      targetRangeId: "HCBP7777",
+      sourceConfigYaml: m.rangeConfigYaml,
+      dnsPlan: [],
+      targetStorage: "local",
+      operatorLinuxUser: "hotclone",
+      blueprintId: null,
+      goadLab: null,
+      goadExtensions: [],
+      sourceGoadInstanceId: null,
+      publish: false,
+      replacesSourceId: null,
+    }
+    const job = insertJob({
+      kind: "source_convert",
+      sourceId: source.id,
+      username: "hotclone",
+      actorUsername: "admin",
+      targetRangeId: "HCBP7777",
+      payload,
+      apiKey: "hc-key-123456",
+      stepTotal: 9,
+    })
+
+    const { ctx, logs } = makeCtx(job.id)
+    await runSourceConvertJob(ctx, async () => {})
+
+    // Failed fast in probe_target before cloning disks, and read Ludus logs BEFORE deleting the range.
+    expect(m.calls).toContain("deploy:HCBP7777:network")
+    expect(m.calls.some((c) => c.startsWith("sourceCloneStart:"))).toBe(false)
+    expect(m.calls.indexOf("readLogs:HCBP7777")).toBeGreaterThan(-1)
+    expect(m.calls.indexOf("readLogs:HCBP7777")).toBeLessThan(m.calls.indexOf("deleteRange:HCBP7777"))
+    expect(logs.some((l) => l.includes("fatal: [HCBP7777-router]: FAILED! => missing role"))).toBe(true)
+    expect(getJob(job.id)?.error).toContain("fatal: [HCBP7777-router]: FAILED! => missing role")
   })
 })

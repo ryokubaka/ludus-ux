@@ -196,18 +196,10 @@ function SourceCreateForm({
     }
   }
 
-  const defaultLabelPlaceholder = (() => {
-    if (sourceType === "existing") {
-      if (selectedCandidate?.detectedKind === "goad" && selectedCandidate.goadLab) {
-        return selectedCandidate.goadExtensions.length > 0
-          ? `${selectedCandidate.goadLab} + ${selectedCandidate.goadExtensions.join(", ")}`
-          : selectedCandidate.goadLab
-      }
-      if (selectedCandidate) return selectedCandidate.rangeName || selectedCandidate.rangeId
-      return "Defaults to the range or lab name"
-    }
-    return blueprintId || "Defaults to the blueprint ID"
-  })()
+  const defaultLabelPlaceholder =
+    sourceType === "existing"
+      ? "Optional display name"
+      : blueprintId || "Optional display name"
 
   const publishDescription =
     sourceType === "existing"

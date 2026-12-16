@@ -46,6 +46,7 @@ import {
   powerRange,
   putRangeConfigYaml,
   rangeExists,
+  readRangeLogsTail,
   waitRangeSettled,
 } from "@/lib/hotclone/ludus-range"
 import { getPluginStatus } from "@/lib/hotclone/plugin-service"
@@ -104,6 +105,7 @@ import type {
   HotcloneSourceStatus,
 } from "@/lib/hotclone/types"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
+import { ensureLudusPlatformAnsibleRequirements } from "@/lib/ludus/ludus-platform-ansible-requirements"
 import { revalidateLudusResource } from "@/lib/ludus/ludus-cache-revalidate"
 import { assertRouterTemplateReady } from "@/lib/ludus/ludus-router-template-assert"
 import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patches"
@@ -874,6 +876,24 @@ async function sourceCreateJobHandler(ctx: HotcloneJobContext): Promise<void> {
       const apiKey = ctx.apiKey()
       const router = await assertRouterTemplateReady(apiKey, { configYaml: source.configYaml ?? undefined })
       if (!router.ok) throw new HotcloneError("ludus_deploy_failed", router.error ?? "The router template is not ready.")
+      try {
+        const deps = await ensureLudusPlatformAnsibleRequirements(
+          apiKey,
+          undefined,
+          (line) => {
+            if (line.includes("Installing") || line.includes("Reinstalling") || line.includes("Failed")) {
+              ctx.log(line)
+            }
+          },
+          undefined,
+          source.ownerUsername,
+        )
+        if (!deps.ok && deps.error) {
+          ctx.log(`Platform Ansible dependency check warning for ${source.ownerUsername}: ${deps.error}`)
+        }
+      } catch (err) {
+        ctx.log(`Platform Ansible dependency check warning for ${source.ownerUsername}: ${err instanceof Error ? err.message : String(err)}`)
+      }
       await ensureRangeDeployHostPatches({}, { configText: source.configYaml })
       const { requestedAt } = await deployRange(apiKey, source.rangeId, null, source.ownerUsername)
       saveJobState<HotcloneSourceCreateState>(ctx.job.id, (s) => ({ ...s, deployRequestedAt: requestedAt }))
@@ -895,8 +915,19 @@ async function sourceCreateJobHandler(ctx: HotcloneJobContext): Promise<void> {
       })
       ctx.log(`Ludus deploy ended: ${result}`)
       if (result !== "SUCCESS") {
-        updateSource(id, { status: "error", statusDetail: `Ludus deploy failed. Open Range Logs for ${source.rangeId}.` })
-        throw new HotcloneError("ludus_deploy_failed", `Ludus deploy failed (${result}). Open Range Logs for ${source.rangeId}.`)
+        const { lines, summary } = await readRangeLogsTail(ctx.apiKey(), source.rangeId)
+        if (lines.length > 0) {
+          ctx.log(`Last ${lines.length} line(s) of Ludus deploy log for ${source.rangeId}:`)
+          for (const line of lines) ctx.log(`Ludus: ${line}`)
+        }
+        const detail = summary
+          ? `Ludus deploy failed: ${summary}`
+          : `Ludus deploy failed. Open Range Logs for ${source.rangeId}.`
+        updateSource(id, { status: "error", statusDetail: detail })
+        throw new HotcloneError(
+          "ludus_deploy_failed",
+          `Ludus deploy failed (${result}).${summary ? ` ${summary}` : ` Open Range Logs for ${source.rangeId}.`}`,
+        )
       }
     })
     await ctx.step("readiness", 5, total, async () => {

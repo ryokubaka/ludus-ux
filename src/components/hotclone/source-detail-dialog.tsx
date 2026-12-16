@@ -145,8 +145,12 @@ function SourceDetailBody({ sourceId }: { sourceId: string }) {
           ) : null}
         </DialogTitle>
         <DialogDescription>
-          {source.kind === "blueprint" ? "Blueprint" : "GOAD"} {sourceSubtitle(source)} · range{" "}
-          <span className="font-mono">{source.rangeId}</span>
+          {source.kind === "goad"
+            ? `GOAD ${sourceSubtitle(source)}`
+            : source.blueprintId
+              ? `Blueprint ${source.blueprintId}`
+              : "Ludus Range"}{" "}
+          · range <span className="font-mono">{source.rangeId}</span>
           {source.generation > 1 ? ` · gen ${source.generation}` : ""}
         </DialogDescription>
       </DialogHeader>

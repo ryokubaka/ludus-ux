@@ -29,12 +29,14 @@ import {
   createRangeForOwner,
   deleteRangeAndWait,
   deployRange,
+  extractLudusLogFailureTail,
   getRange,
   getRangeConfigYaml,
   isLudusNotFound,
   ludusRangeTiming,
   powerRange,
   putRangeConfigYaml,
+  readRangeLogsTail,
   waitRangeSettled,
 } from "@/lib/hotclone/ludus-range"
 import { HotcloneError } from "@/lib/hotclone/errors"
@@ -190,5 +192,27 @@ describe("powerRange and deleteRangeAndWait", () => {
     await deleteRangeAndWait("k", "LAB7")
     expect(deleted).toBe(true)
     expect(mocks.removeOwnership).toHaveBeenCalledWith("LAB7")
+  })
+})
+
+describe("extractLudusLogFailureTail and readRangeLogsTail", () => {
+  it("strips ANSI escapes and picks the fatal Ansible error line", () => {
+    const raw = [
+      "PLAY [Configure range network] ****",
+      "\x1b[0;31mfatal: [HCBPDESD-router]: FAILED! => {\"msg\": \"role missing\"}\x1b[0m",
+      "PLAY RECAP ****",
+    ].join("\n")
+    const out = extractLudusLogFailureTail(raw, 5)
+    expect(out.lines).toHaveLength(3)
+    expect(out.summary).toBe('fatal: [HCBPDESD-router]: FAILED! => {"msg": "role missing"}')
+  })
+
+  it("reads /range/logs?rangeID=… and returns empty on failure", async () => {
+    route([["GET /range/logs?", () => ({ status: 200, data: { result: "TASK [x]\nERROR! the role 'foo' was not found\n" } })]])
+    const ok = await readRangeLogsTail("k", "HCBPDESD")
+    expect(ok.summary).toBe("ERROR! the role 'foo' was not found")
+
+    route([["GET /range/logs?", () => ({ status: 500, error: "boom" })]])
+    expect(await readRangeLogsTail("k", "HCBPDESD")).toEqual({ lines: [], summary: null })
   })
 })

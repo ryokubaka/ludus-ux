@@ -110,6 +110,7 @@ vi.mock("@/lib/hotclone/ludus-range", () => ({
     m.calls.push("wait")
     return m.settle
   }),
+  readRangeLogsTail: vi.fn(async () => ({ lines: [], summary: null })),
   powerRange: vi.fn(async (_k: string, _r: string, on: boolean) => {
     m.calls.push(`power:${on}`)
   }),
@@ -127,6 +128,9 @@ vi.mock("@/lib/ludus/ludus-client", () => ({
   }),
 }))
 vi.mock("@/lib/ludus/ludus-router-template-assert", () => ({ assertRouterTemplateReady: vi.fn(async () => ({ ok: true })) }))
+vi.mock("@/lib/ludus/ludus-platform-ansible-requirements", () => ({
+  ensureLudusPlatformAnsibleRequirements: vi.fn(async () => ({ ok: true })),
+}))
 vi.mock("@/lib/range/range-deploy-host-patches", () => ({ ensureRangeDeployHostPatches: vi.fn(async () => ({})) }))
 vi.mock("@/lib/goad/goad-ssh", () => ({
   isGoadConfigured: () => m.goadConfigured,

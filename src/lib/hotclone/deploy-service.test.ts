@@ -222,6 +222,7 @@ vi.mock("@/lib/hotclone/ludus-range", () => ({
     m.calls.push(`wait:${rangeId}`)
     return m.settle
   }),
+  readRangeLogsTail: vi.fn(async () => ({ lines: [], summary: null })),
   deleteRangeAndWait: vi.fn(async (_k: string, rangeId: string) => {
     m.calls.push(`deleteRange:${rangeId}`)
     boom("deleteRange")

@@ -53,6 +53,7 @@ import {
   isLudusNotFound,
   putRangeConfigYaml,
   rangeExists,
+  readRangeLogsTail,
   waitRangeSettled,
 } from "@/lib/hotclone/ludus-range"
 import { buildPlanDraft, rangeBridgeKind } from "@/lib/hotclone/plan"
@@ -802,7 +803,17 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
       await ensureRangeDeployHostPatches({ tags: "network" }, { configText })
       const { requestedAt } = await deployRange(apiKey, tgt, "network", ctx.job.username)
       const result = await waitRangeSettled(apiKey, tgt, { requestedAt })
-      if (result !== "SUCCESS") throw new HotcloneError("ludus_deploy_failed", `Ludus could not build the range network (${result}).`)
+      if (result !== "SUCCESS") {
+        const { lines, summary } = await readRangeLogsTail(apiKey, tgt)
+        if (lines.length > 0) {
+          ctx.log(`Last ${lines.length} line(s) of Ludus deploy log for ${tgt}:`)
+          for (const line of lines) ctx.log(`Ludus: ${line}`)
+        }
+        throw new HotcloneError(
+          "ludus_deploy_failed",
+          `Ludus could not build the range network (${result}).${summary ? ` ${summary}` : ""}`,
+        )
+      }
       probe = await hostOps.targetProbe(tgt, o.tgtN)
       if (!hasBridge(probe)) throw new HotcloneError("target_invalid", `The network bridge for ${tgt} is still missing on the host.`)
     }
@@ -918,7 +929,15 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
     })
     ctx.log(`Ludus network deploy ended: ${result}`)
     if (result !== "SUCCESS") {
-      throw new HotcloneError("ludus_deploy_failed", `The Ludus network deploy for ${tgt} ended ${result}.`)
+      const { lines, summary } = await readRangeLogsTail(apiKey, tgt)
+      if (lines.length > 0) {
+        ctx.log(`Last ${lines.length} line(s) of Ludus deploy log for ${tgt}:`)
+        for (const line of lines) ctx.log(`Ludus: ${line}`)
+      }
+      throw new HotcloneError(
+        "ludus_deploy_failed",
+        `The Ludus network deploy for ${tgt} ended ${result}.${summary ? ` ${summary}` : ""}`,
+      )
     }
     try {
       await reconcilePbAfterFollowOnLudusDeploy(tgt, apiKey)

@@ -233,6 +233,59 @@ export async function waitRangeSettled(
   return "TIMEOUT"
 }
 
+const ANSI_ESCAPE = /\x1b\[[0-9;]*[A-Za-z]/g
+const LUDUS_ERROR_LINE = /\b(?:fatal|ERROR!|FAILED!|UNREACHABLE!)\b|^\s*"?(?:msg|stderr)"?\s*:/i
+
+export function extractLudusLogFailureTail(
+  rawText: string,
+  maxLines = 20,
+): { lines: string[]; summary: string | null } {
+  const cleaned = rawText
+    .replace(ANSI_ESCAPE, "")
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0)
+  if (cleaned.length === 0) return { lines: [], summary: null }
+  const lines = cleaned.slice(-Math.max(1, maxLines))
+  let summary: string | null = null
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i]!.trim()
+    if (LUDUS_ERROR_LINE.test(trimmed)) {
+      summary = trimmed
+      break
+    }
+  }
+  if (!summary) summary = lines[lines.length - 1]!.trim()
+  return { lines, summary: summary ? summary.slice(0, 240) : null }
+}
+
+/**
+ * Best-effort read of the tail of `GET /range/logs?rangeID=…` before rollback deletes the range.
+ * Never throws so callers can always proceed with cleanup.
+ */
+export async function readRangeLogsTail(
+  apiKey: string,
+  rangeId: string,
+  maxLines = 20,
+): Promise<{ lines: string[]; summary: string | null }> {
+  try {
+    const res = await ludusRequest<unknown>(`/range/logs?${rangeQuery(rangeId)}`, {
+      apiKey,
+      timeout: 15_000,
+    })
+    if (res.error || res.status >= 400 || res.data == null) return { lines: [], summary: null }
+    const raw =
+      typeof res.data === "string"
+        ? res.data
+        : typeof (res.data as { result?: unknown }).result === "string"
+          ? (res.data as { result: string }).result
+          : ""
+    return extractLudusLogFailureTail(raw, maxLines)
+  } catch {
+    return { lines: [], summary: null }
+  }
+}
+
 /** Powers every VM in the range on or off. */
 export async function powerRange(apiKey: string, rangeId: string, on: boolean): Promise<void> {
   const range = await getRange(apiKey, rangeId)

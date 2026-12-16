@@ -169,7 +169,7 @@ LUX builds the binary and installs `bagelByt3s.ludushound` from the local collec
 
 1. Ensure `pve-hotclone` is installed and **Ready** under **Settings → Host Tools** (the **Administration → Hot Clones** page checks for the plugin and links there if it needs installation or repair).
 2. Open **Administration → Hot Clones** (or click **Create Hot Clone** from **Blueprints** or **GOAD Management**).
-3. Choose a Blueprint or GOAD lab (and optional GOAD extensions). You can either deploy a fresh `HC*` source range (run under the dedicated `hotclone` Ludus user) or convert any user's eligible deployed Blueprint or GOAD range into an independent `hotclone`-owned `HC*` source via full clone and re-addressing (leaving the user's original range untouched).
+3. Choose a **Source type**: **Ludus Range** (deploy directly from a Blueprint or choose **Deploy a new range** to open the LUX range wizard), **GOAD** (continue in the GOAD wizard), or **From Existing Range** (pick any user's eligible deployed Ludus or GOAD range and full-clone + re-address it into an independent `hotclone`-owned `HC*` source while leaving the original range untouched).
 4. Once readiness checks pass, toggle **Published** so operators with access to that blueprint or GOAD can deploy from it.
 5. Source ranges are protected from normal delete, VM destroy, redeploy, and testing mode. Use **Rebuild** to roll a new generation without breaking existing clones, and **Delete** (once no dependent clones remain) to remove the range and garbage-collect frozen backing layers.
 

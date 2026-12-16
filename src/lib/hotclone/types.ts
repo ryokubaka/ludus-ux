@@ -346,6 +346,8 @@ export interface HotcloneSourceConvertState {
 }
 
 // ── Conversion discovery & preflight ─────────────────────────────────────────
+export type HotcloneConversionCandidateFilter = HotcloneSourceKind | "all"
+
 export interface HotcloneConversionCandidate {
   rangeId: string
   rangeName: string
@@ -356,6 +358,7 @@ export interface HotcloneConversionCandidate {
   ownerUserId: string
   isDefaultRange: boolean
   isPriorHotclone: boolean
+  detectedKind: HotcloneSourceKind
   vmCount: number
   runningVmCount: number
   goadInstanceId: string | null

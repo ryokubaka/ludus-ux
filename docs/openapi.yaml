@@ -4327,10 +4327,12 @@ paths:
       parameters:
         - name: kind
           in: query
-          required: true
+          required: false
+          description: Filter candidate ranges by kind (`all` lists both Ludus/Blueprint and GOAD ranges with `detectedKind`). Defaults to `all`.
           schema:
             type: string
-            enum: [blueprint, goad]
+            enum: [all, blueprint, goad]
+            default: all
         - name: lab
           in: query
           required: false

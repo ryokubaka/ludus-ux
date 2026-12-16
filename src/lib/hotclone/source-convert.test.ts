@@ -354,10 +354,24 @@ describe("listConversionCandidates", () => {
     const goadList = await listConversionCandidates(adminCaller, { kind: "goad" })
     expect(goadList.candidates.find((c) => c.rangeId === "CAROL-GOAD")).toMatchObject({
       eligible: true,
+      detectedKind: "goad",
       goadLab: "GOAD-Mini",
       goadExtensions: ["elk"],
     })
     expect(goadList.candidates.find((c) => c.rangeId === "ALICE")?.eligible).toBe(false)
+
+    // Unified "all" mode (From Existing Range) includes both Blueprint and GOAD ranges with detectedKind.
+    const allList = await listConversionCandidates(adminCaller, { kind: "all" })
+    expect(allList.candidates.find((c) => c.rangeId === "ALICE")).toMatchObject({
+      eligible: true,
+      detectedKind: "blueprint",
+    })
+    expect(allList.candidates.find((c) => c.rangeId === "CAROL-GOAD")).toMatchObject({
+      eligible: true,
+      detectedKind: "goad",
+      goadLab: "GOAD-Mini",
+    })
+    expect(allList.candidates.find((c) => c.rangeId === "BOB-TEST")?.eligible).toBe(false)
   })
 })
 

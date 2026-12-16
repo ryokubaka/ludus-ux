@@ -147,6 +147,14 @@ describe("responses", () => {
     expect(await res.json()).toMatchObject({ code: "bad_request" })
   })
 
+  it("GET /candidates accepts kind=all, omitted kind, and rejects invalid kind", async () => {
+    expect((await candidatesGET(req("GET", "/candidates"))).status).toBe(200)
+    expect((await candidatesGET(req("GET", "/candidates?kind=all"))).status).toBe(200)
+    const bad = await candidatesGET(req("GET", "/candidates?kind=bogus"))
+    expect(bad.status).toBe(400)
+    expect(await bad.json()).toMatchObject({ code: "bad_request" })
+  })
+
   it("DELETE answers 202 with the job, or 409 with dependents", async () => {
     expect((await calls.delete()).status).toBe(202)
     m.service.startSourceDelete.mockRejectedValue(

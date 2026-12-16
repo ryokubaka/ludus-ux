@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useState, type ReactNode } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { AlertTriangle, Check, CheckCircle2, Loader2, Search, XCircle } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -9,19 +9,25 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { cn } from "@/lib/core/utils"
 import { listConversionCandidates, preflightSourceConversion } from "@/lib/hotclone/client"
-import type { HotcloneConversionCandidate, HotcloneSourceKind } from "@/lib/hotclone/types"
+import type {
+  HotcloneConversionCandidate,
+  HotcloneConversionCandidateFilter,
+  HotcloneSourceKind,
+} from "@/lib/hotclone/types"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
 import { queryKeys } from "@/lib/ui/query-keys"
 
 interface ExistingRangePickerProps {
   id: string
-  kind: HotcloneSourceKind
+  kind: HotcloneConversionCandidateFilter
   blueprintId?: string
   lab?: string
   value: string
   onChange: (rangeId: string) => void
   onEligibleChange?: (eligible: boolean) => void
   onCandidateSelect?: (candidate: HotcloneConversionCandidate | null) => void
+  /** Optional controls rendered between the range list and the live preflight status banner. */
+  extraControls?: ReactNode
 }
 
 /**
@@ -37,6 +43,7 @@ export function ExistingRangePicker({
   onChange,
   onEligibleChange,
   onCandidateSelect,
+  extraControls,
 }: ExistingRangePickerProps) {
   const scopeTag = useEffectiveScopeTag()
   const [search, setSearch] = useState("")
@@ -72,18 +79,25 @@ export function ExistingRangePicker({
     onCandidateSelect?.(selectedCandidate)
   }, [onCandidateSelect, selectedCandidate])
 
-  const needsBlueprint = kind === "blueprint" && !blueprintId?.trim()
-  const preflightRef = kind === "blueprint" ? (blueprintId?.trim() ?? "") : (lab?.trim() ?? selectedCandidate?.goadLab ?? "")
+  const effectiveKind: HotcloneSourceKind =
+    kind === "all" ? (selectedCandidate?.detectedKind ?? "blueprint") : kind
+  const needsBlueprint = effectiveKind === "blueprint" && !blueprintId?.trim()
+  const preflightRef =
+    effectiveKind === "blueprint"
+      ? (blueprintId?.trim() ?? "")
+      : (lab?.trim() ?? selectedCandidate?.goadLab ?? "")
   const preflightEnabled = !!value && !!selectedCandidate?.eligible && !needsBlueprint
 
   const preflightQuery = useQuery({
-    queryKey: queryKeys.hotcloneConversionPreflight(scopeTag, kind, value, preflightRef),
+    queryKey: queryKeys.hotcloneConversionPreflight(scopeTag, effectiveKind, value, preflightRef),
     queryFn: () =>
       preflightSourceConversion({
-        kind,
+        kind: effectiveKind,
         rangeId: value,
-        ...(kind === "blueprint" && blueprintId ? { blueprintId } : {}),
-        ...(kind === "goad" && (lab || selectedCandidate?.goadLab) ? { lab: lab || selectedCandidate?.goadLab || undefined } : {}),
+        ...(effectiveKind === "blueprint" && blueprintId ? { blueprintId } : {}),
+        ...(effectiveKind === "goad" && (lab || selectedCandidate?.goadLab)
+          ? { lab: lab || selectedCandidate?.goadLab || undefined }
+          : {}),
       }),
     enabled: preflightEnabled,
     staleTime: 10_000,
@@ -135,7 +149,7 @@ export function ExistingRangePicker({
       ) : eligibleCandidates.length === 0 ? (
         <div className="rounded-md border border-border bg-muted/20 px-3 py-3 text-xs text-muted-foreground space-y-1">
           <p>
-            No eligible {kind === "goad" ? "GOAD" : "Blueprint"} ranges found across any user account.
+            No eligible {kind === "goad" ? "GOAD" : kind === "blueprint" ? "Blueprint" : "Ludus or GOAD"} ranges found across any user account.
           </p>
           <p>
             Ranges must be in <span className="font-mono">SUCCESS</span> state, have testing mode disabled, and have deployed VMs.
@@ -174,8 +188,12 @@ export function ExistingRangePicker({
                 <div className="mt-1 flex flex-wrap items-center gap-1.5">
                   {c.goadLab ? (
                     <Badge variant="secondary" className="text-[10px]">
-                      {c.goadLab}
+                      {kind === "all" ? `GOAD · ${c.goadLab}` : c.goadLab}
                       {c.goadExtensions.length > 0 ? ` + ${c.goadExtensions.join(", ")}` : ""}
+                    </Badge>
+                  ) : kind === "all" ? (
+                    <Badge variant="secondary" className="text-[10px]">
+                      Ludus Range
                     </Badge>
                   ) : null}
                   {c.isDefaultRange ? (
@@ -228,9 +246,11 @@ export function ExistingRangePicker({
         </div>
       ) : null}
 
+      {extraControls}
+
       {value && needsBlueprint ? (
         <p className="text-xs text-muted-foreground">
-          Choose the matching Blueprint below to run full VM, disk, and config compatibility checks on <span className="font-mono">{value}</span>.
+          Choose the matching Blueprint to run full VM, disk, and config compatibility checks on <span className="font-mono">{value}</span>.
         </p>
       ) : null}
 

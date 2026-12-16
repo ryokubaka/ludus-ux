@@ -9,6 +9,7 @@ import type { HotcloneErrorCode } from "@/lib/hotclone/errors"
 import type {
   HotcloneAvailability,
   HotcloneAvailabilityQuery,
+  HotcloneConversionCandidateFilter,
   HotcloneConversionCandidatesResponse,
   HotcloneConversionPreflightResponse,
   HotcloneDeployRequest,
@@ -117,10 +118,10 @@ export function runSourceAction(id: string, action: HotcloneSourceAction): Promi
 }
 
 export function listConversionCandidates(opts: {
-  kind: HotcloneSourceKind
+  kind?: HotcloneConversionCandidateFilter
   lab?: string
-}): Promise<HotcloneConversionCandidatesResponse> {
-  const params = new URLSearchParams({ kind: opts.kind })
+} = {}): Promise<HotcloneConversionCandidatesResponse> {
+  const params = new URLSearchParams({ kind: opts.kind ?? "all" })
   if (opts.lab?.trim()) params.set("lab", opts.lab.trim())
   return request("GET", `/sources/candidates?${params.toString()}`)
 }

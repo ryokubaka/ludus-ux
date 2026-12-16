@@ -84,6 +84,7 @@ import {
   HOTCLONE_SOURCE_CONVERT_STEPS,
   type HotcloneCompatIssue,
   type HotcloneConversionCandidate,
+  type HotcloneConversionCandidateFilter,
   type HotcloneConversionCandidatesResponse,
   type HotcloneConversionPreflightResponse,
   type HotcloneDnsPlan,
@@ -239,8 +240,9 @@ async function resolveGoadInstanceForRange(
  */
 export async function listConversionCandidates(
   caller: HotcloneCaller,
-  opts: { kind: HotcloneSourceKind; lab?: string },
+  opts: { kind?: HotcloneConversionCandidateFilter; lab?: string } = {},
 ): Promise<HotcloneConversionCandidatesResponse> {
+  const filterKind: HotcloneConversionCandidateFilter = opts.kind ?? "all"
   const [adminData, goadInstances] = await Promise.all([
     getAdminData(caller.apiKey),
     listGoadInstancesSafe(),
@@ -308,15 +310,21 @@ export async function listConversionCandidates(
       reasons.push(`Range has ${nonRouterVms.length} VMs (Hot Clone supports at most ${HOTCLONE_MAX_CLONE_VMS}).`)
     }
 
-    if (opts.kind === "goad") {
+    if (filterKind === "goad") {
       if (!goad) {
         reasons.push("Not a GOAD range (no linked GOAD workspace).")
       } else if (opts.lab && goad.lab !== opts.lab) {
         reasons.push(`Linked to GOAD lab "${goad.lab}", not "${opts.lab}".`)
       }
-    } else if (goad) {
-      reasons.push(`This is a GOAD range (${goad.lab}). Switch to GOAD source to convert it.`)
+    } else if (filterKind === "blueprint") {
+      if (goad) {
+        reasons.push(`This is a GOAD range (${goad.lab}). Switch to GOAD source to convert it.`)
+      }
+    } else if (opts.lab && goad && goad.lab !== opts.lab) {
+      reasons.push(`Linked to GOAD lab "${goad.lab}", not "${opts.lab}".`)
     }
+
+    const detectedKind: HotcloneSourceKind = goad ? "goad" : "blueprint"
 
     candidates.push({
       rangeId,
@@ -328,6 +336,7 @@ export async function listConversionCandidates(
       ownerUserId,
       isDefaultRange,
       isPriorHotclone,
+      detectedKind,
       vmCount: nonRouterVms.length,
       runningVmCount,
       goadInstanceId: goad?.instanceId ?? null,

@@ -327,7 +327,7 @@ export function HotcloneReadyWizard({
                     className="h-7 px-2.5 text-xs"
                     onClick={() => setKindFilter(k)}
                   >
-                    {k === "all" ? `All (${items.length})` : k === "goad" ? "GOAD" : "Blueprints"}
+                    {k === "all" ? `All (${items.length})` : k === "goad" ? "GOAD" : "Ludus Ranges"}
                   </Button>
                 ))}
               </div>
@@ -345,7 +345,7 @@ export function HotcloneReadyWizard({
               </div>
             ) : filteredItems.length === 0 ? (
               <div className="rounded-md border border-border p-6 text-center text-sm text-muted-foreground">
-                No Hot Clone Ready {kindFilter === "all" ? "sources" : kindFilter === "goad" ? "GOAD labs" : "blueprints"} are available right now.
+                No Hot Clone Ready {kindFilter === "all" ? "sources" : kindFilter === "goad" ? "GOAD labs" : "Ludus ranges"} are available right now.
               </div>
             ) : (
               <div className="grid gap-3 md:grid-cols-2">
@@ -374,7 +374,11 @@ export function HotcloneReadyWizard({
                             <span className="font-semibold text-sm truncate">{item.label}</span>
                           </div>
                           <p className="text-xs text-muted-foreground mt-0.5">
-                            {item.kind === "goad" ? `GOAD lab: ${item.goadLab}` : `Blueprint: ${item.blueprintId}`}
+                            {item.kind === "goad"
+                              ? `GOAD lab: ${item.goadLab}`
+                              : item.blueprintId
+                                ? `Blueprint: ${item.blueprintId}`
+                                : "Ludus Range"}
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-1 shrink-0">

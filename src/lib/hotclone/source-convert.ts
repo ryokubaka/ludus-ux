@@ -405,15 +405,15 @@ async function runConversionPreflight(
 
   if (input.kind === "blueprint") {
     const blueprintId = (input.blueprintId ?? "").trim()
-    if (!blueprintId) {
-      block("blueprint_required", null, "Select a Blueprint before checking range eligibility.")
-    } else if (!(await callerCanUseBlueprint(caller, blueprintId, { fresh: true }))) {
-      block("blueprint_not_found", null, "That blueprint is not in your Ludus account.")
-    } else {
-      try {
-        blueprintYaml = await readBlueprintConfig(caller.apiKey, blueprintId)
-      } catch (err) {
-        block("blueprint_unreadable", null, isHotcloneError(err) ? err.message : "Could not read the blueprint config.")
+    if (blueprintId) {
+      if (!(await callerCanUseBlueprint(caller, blueprintId, { fresh: true }))) {
+        block("blueprint_not_found", null, "That blueprint is not in your Ludus account.")
+      } else {
+        try {
+          blueprintYaml = await readBlueprintConfig(caller.apiKey, blueprintId)
+        } catch (err) {
+          block("blueprint_unreadable", null, isHotcloneError(err) ? err.message : "Could not read the blueprint config.")
+        }
       }
     }
     const goad = range ? await resolveGoadInstanceForRange(rangeId, range.rangeNumber) : null
@@ -560,17 +560,20 @@ export async function startSourceConversion(
 
   const operator = await ensureHotcloneOperator(caller.apiKey)
   const targetRangeId = await newSourceRangeId(operator.apiKey, input.kind, goadLab)
-  const blueprintId = input.kind === "blueprint" ? (input.blueprintId ?? "").trim() : null
+  const blueprintId = input.kind === "blueprint" ? ((input.blueprintId ?? "").trim() || null) : null
+  const matchKey =
+    input.kind === "goad"
+      ? sourceMatchKey({ kind: "goad", lab: goadLab!, extensions: goadExtensions })
+      : blueprintId
+        ? sourceMatchKey({ kind: "blueprint", blueprintId })
+        : `range:${targetRangeId}`
 
   const source = insertSource({
     kind: input.kind,
     blueprintId,
     goadLab,
     goadExtensions,
-    matchKey:
-      input.kind === "blueprint"
-        ? sourceMatchKey({ kind: "blueprint", blueprintId: blueprintId! })
-        : sourceMatchKey({ kind: "goad", lab: goadLab!, extensions: goadExtensions }),
+    matchKey,
     label: input.label,
     rangeId: targetRangeId,
     ownerUsername: HOTCLONE_USERNAME,

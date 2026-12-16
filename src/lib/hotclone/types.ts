@@ -268,11 +268,12 @@ export interface HotcloneClone {
 export type HotcloneSourceCreateRequest =
   | {
       kind: "blueprint"
-      blueprintId: string
+      /** Required when deploying a new Blueprint source; optional when converting an existing range. */
+      blueprintId?: string
       label?: string
       publish?: boolean
       replacesSourceId?: string
-      /** Adopt this deployed range. Omit it to deploy a fresh source range. */
+      /** Convert this deployed range via full clone. Omit it to deploy a fresh Blueprint source range. */
       existingRangeId?: string
     }
   | {

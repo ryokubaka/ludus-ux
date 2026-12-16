@@ -143,6 +143,10 @@ describe("blueprint and GOAD access", () => {
   it("assertSourceUsableBy answers source_not_found, not forbidden", async () => {
     mocks.ludusRequest.mockResolvedValue({ status: 200, data: [] })
     await expect(assertSourceUsableBy(caller(), source())).rejects.toMatchObject({ code: "source_not_found", httpStatus: 404 })
+    // A standalone converted Ludus range source (no blueprintId) is usable without blueprint membership.
+    await expect(
+      assertSourceUsableBy(caller(), source({ kind: "blueprint", blueprintId: null, matchKey: "range:HC1A2B3C" })),
+    ).resolves.toBeUndefined()
     mocks.goadConfigured = false
     await expect(assertSourceUsableBy(caller(), source({ kind: "goad", blueprintId: null, goadLab: "GOAD" }))).rejects.toMatchObject({
       code: "source_not_found",

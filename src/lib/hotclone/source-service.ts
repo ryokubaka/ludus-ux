@@ -225,6 +225,30 @@ async function createBlueprintSource(
   req: Extract<HotcloneSourceCreateRequest, { kind: "blueprint" }>,
 ): Promise<HotcloneSourceCreateResponse> {
   const blueprintId = typeof req.blueprintId === "string" ? req.blueprintId.trim() : ""
+  const existingRangeId = typeof req.existingRangeId === "string" ? req.existingRangeId.trim() : ""
+
+  if (existingRangeId) {
+    if (blueprintId.length > 200) throw new HotcloneError("bad_request", "blueprintId is too long.")
+    const label = cleanLabel(req.label, blueprintId || existingRangeId)
+    const pred = predecessorFor(
+      req.replacesSourceId,
+      (p) => p.kind === "blueprint" && (blueprintId ? p.blueprintId === blueprintId : p.id === req.replacesSourceId),
+    )
+    await assertPluginReady()
+    if (blueprintId && !(await callerCanUseBlueprint(caller, blueprintId, { fresh: true }))) {
+      throw new HotcloneError("source_not_found", "That blueprint is not in your Ludus account.")
+    }
+    return startSourceConversion(caller, {
+      kind: "blueprint",
+      rangeId: existingRangeId,
+      ...(blueprintId ? { blueprintId } : {}),
+      label,
+      publish: req.publish === true,
+      replacesSourceId: pred?.id ?? null,
+      generation: pred ? pred.generation + 1 : 1,
+    })
+  }
+
   if (!blueprintId || blueprintId.length > 200) throw new HotcloneError("bad_request", "blueprintId is required.")
   const label = cleanLabel(req.label, blueprintId)
   const pred = predecessorFor(req.replacesSourceId, (p) => p.kind === "blueprint" && p.blueprintId === blueprintId)
@@ -232,17 +256,6 @@ async function createBlueprintSource(
   await assertPluginReady()
   if (!(await callerCanUseBlueprint(caller, blueprintId, { fresh: true }))) {
     throw new HotcloneError("source_not_found", "That blueprint is not in your Ludus account.")
-  }
-  if (typeof req.existingRangeId === "string" && req.existingRangeId.trim()) {
-    return startSourceConversion(caller, {
-      kind: "blueprint",
-      rangeId: req.existingRangeId.trim(),
-      blueprintId,
-      label,
-      publish: req.publish === true,
-      replacesSourceId: pred?.id ?? null,
-      generation: pred ? pred.generation + 1 : 1,
-    })
   }
   const blueprintYaml = await readBlueprintConfig(caller.apiKey, blueprintId)
   const operator = await ensureHotcloneOperator(caller.apiKey)
@@ -701,9 +714,15 @@ export async function runSourceAction(
         throw new HotcloneError("source_not_ready", "This source cannot be rebuilt now.")
       }
       if (source.kind === "goad") return { source: publicSource(source) }
+      if (!source.blueprintId) {
+        throw new HotcloneError(
+          "bad_request",
+          "Standalone converted Ludus range sources cannot be rebuilt automatically. Convert the updated range again instead.",
+        )
+      }
       const created = await createSource(caller, {
         kind: "blueprint",
-        blueprintId: source.blueprintId ?? "",
+        blueprintId: source.blueprintId,
         label: source.label,
         replacesSourceId: source.id,
       })
@@ -1093,14 +1112,14 @@ export async function getReadyCatalog(caller: HotcloneCaller): Promise<HotcloneR
   const readySources = listSourcesInternal().filter(
     (s) => s.status === "ready" && s.retiredAt == null && (caller.isAdmin || s.published),
   )
-  const hasBlueprints = !caller.isAdmin && readySources.some((s) => s.kind === "blueprint")
+  const hasBlueprints = !caller.isAdmin && readySources.some((s) => s.kind === "blueprint" && !!s.blueprintId)
   const allowedBlueprints = hasBlueprints ? await listCallerBlueprintIds(caller) : null
 
   const items: HotcloneReadyItem[] = []
   for (const s of readySources) {
     if (s.kind === "goad" && !goadOk) continue
     if (s.kind === "blueprint" && !caller.isAdmin) {
-      if (!s.blueprintId || !allowedBlueprints?.has(s.blueprintId)) continue
+      if (s.blueprintId && !allowedBlueprints?.has(s.blueprintId)) continue
     }
     const { vms, vlans } = summarizeSourceVms(s)
     items.push({

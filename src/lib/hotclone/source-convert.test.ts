@@ -376,7 +376,26 @@ describe("listConversionCandidates", () => {
 })
 
 describe("preflightSourceConversion & startSourceConversion", () => {
-  it("blocks a custom non-Blueprint range upfront without creating any source or job", async () => {
+  it("allows converting a standalone Ludus range without requiring a matching Blueprint", async () => {
+    m.rangeConfigYaml = `ludus:\n  - vm_name: "ALICE-dc01"\n    hostname: dc01\n    template: win2022-server-x64-template\n    vlan: 10\n    ip_last_octet: 10\n  - vm_name: "ALICE-kali"\n    hostname: kali\n    template: kali-x64-desktop-template\n    vlan: 10\n    ip_last_octet: 20\n    linux: true\n`
+    const pre = await preflightSourceConversion(adminCaller, { kind: "blueprint", rangeId: "ALICE" })
+    expect(pre.eligible).toBe(true)
+    expect(pre.blockers).toEqual([])
+
+    const created = await startSourceConversion(adminCaller, {
+      kind: "blueprint",
+      rangeId: "ALICE",
+      label: "Custom Lab",
+      publish: true,
+      replacesSourceId: null,
+      generation: 1,
+    })
+    expect(created.source.blueprintId).toBeNull()
+    expect(created.source.matchKey).toBe(`range:${created.source.rangeId}`)
+    expect(created.source.ownerUsername).toBe("hotclone")
+  })
+
+  it("still enforces blueprint match when an explicit blueprintId is supplied", async () => {
     m.rangeConfigYaml = `ludus:\n  - vm_name: "ALICE-handbuilt"\n    hostname: handbuilt\n    template: debian-12-x64-server-template\n    vlan: 10\n    ip_last_octet: 50\n`
     const pre = await preflightSourceConversion(adminCaller, { kind: "blueprint", rangeId: "ALICE", blueprintId: "bp-1" })
     expect(pre.eligible).toBe(false)

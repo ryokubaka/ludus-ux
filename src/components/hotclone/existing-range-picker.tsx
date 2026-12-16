@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { AlertTriangle, Check, CheckCircle2, Loader2, Search, XCircle } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -26,12 +26,10 @@ interface ExistingRangePickerProps {
   onChange: (rangeId: string) => void
   onEligibleChange?: (eligible: boolean) => void
   onCandidateSelect?: (candidate: HotcloneConversionCandidate | null) => void
-  /** Optional controls rendered between the range list and the live preflight status banner. */
-  extraControls?: ReactNode
 }
 
 /**
- * Admin picker for converting any user's eligible deployed Blueprint or GOAD range
+ * Admin picker for converting any user's eligible deployed Ludus or GOAD range
  * into a fresh `HC*` Hot Clone source owned by `hotclone` via full clone + re-addressing.
  */
 export function ExistingRangePicker({
@@ -43,7 +41,6 @@ export function ExistingRangePicker({
   onChange,
   onEligibleChange,
   onCandidateSelect,
-  extraControls,
 }: ExistingRangePickerProps) {
   const scopeTag = useEffectiveScopeTag()
   const [search, setSearch] = useState("")
@@ -81,7 +78,7 @@ export function ExistingRangePicker({
 
   const effectiveKind: HotcloneSourceKind =
     kind === "all" ? (selectedCandidate?.detectedKind ?? "blueprint") : kind
-  const needsBlueprint = effectiveKind === "blueprint" && !blueprintId?.trim()
+  const needsBlueprint = kind === "blueprint" && !blueprintId?.trim()
   const preflightRef =
     effectiveKind === "blueprint"
       ? (blueprintId?.trim() ?? "")
@@ -245,8 +242,6 @@ export function ExistingRangePicker({
           ) : null}
         </div>
       ) : null}
-
-      {extraControls}
 
       {value && needsBlueprint ? (
         <p className="text-xs text-muted-foreground">

@@ -13,6 +13,7 @@ import { Label } from "@/components/ui/label"
 import { LogViewerCompound } from "@/components/range/log-viewer"
 import { useConfirm } from "@/hooks/use-confirm"
 import { getPluginStatus, runPluginAction } from "@/lib/hotclone/client"
+import { isPluginStorageWarning, storageListNote, storageProblemReplacesWarnings } from "@/lib/hotclone/host-parse"
 import {
   HOTCLONE_DEFAULT_REPO,
   HOTCLONE_DEFAULT_TAG,
@@ -77,6 +78,18 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
       <dt className="text-xs text-muted-foreground">{label}</dt>
       <dd className="min-w-0 break-words text-sm">{children}</dd>
     </>
+  )
+}
+
+function StorageWarnings({ warnings, problem }: { warnings: string[]; problem: string | null }) {
+  const shown = storageProblemReplacesWarnings(problem) ? warnings.filter((w) => !isPluginStorageWarning(w)) : warnings
+  if (shown.length === 0) return null
+  return (
+    <div className={cn("space-y-1 rounded-md border px-3 py-2 text-sm", statusSurface("warning"), "text-foreground")}>
+      {shown.map((warning, i) => (
+        <p key={i}>{warning}</p>
+      ))}
+    </div>
   )
 }
 
@@ -224,7 +237,7 @@ export function HostToolsCard() {
                     {status.host.storage.map((s) => (
                       <li key={s.name}>
                         <span className="font-mono text-xs">{s.name}</span>{" "}
-                        <span className="text-xs text-muted-foreground">{s.supported ? "Supported" : s.type}</span>
+                        <span className="text-xs text-muted-foreground">{storageListNote(s)}</span>
                       </li>
                     ))}
                   </ul>
@@ -236,11 +249,7 @@ export function HostToolsCard() {
           ) : null}
 
           {status?.host?.warnings.length ? (
-            <div className={cn("space-y-1 rounded-md border px-3 py-2 text-sm", statusSurface("warning"), "text-foreground")}>
-              {status.host.warnings.map((w, i) => (
-                <p key={i}>{w}</p>
-              ))}
-            </div>
+            <StorageWarnings warnings={status.host.warnings} problem={status.problem} />
           ) : null}
 
           {hostBusy ? (

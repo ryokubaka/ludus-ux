@@ -148,7 +148,7 @@ export function pluginProblem(status: Omit<HotclonePluginStatus, "ready" | "prob
   if (!status.host) return PROBLEM_HOST_CHECK
   if (!status.host.ok) return status.host.warnings[0] || PROBLEM_HOST_CHECK
   if (!status.host.instantAvailable) return PROBLEM_NO_INSTANT
-  if (!status.host.storage.some((s) => s.supported && s.active)) return noStorageProblem(status.host.storage)
+  if (!status.host.storage.some((s) => s.supported && s.active)) return noStorageProblem(status.host.storage, status.version)
   return null
 }
 
@@ -158,11 +158,18 @@ export function pluginProblem(status: Omit<HotclonePluginStatus, "ready" | "prob
  * and backup, and keeps VM disks on lvm-thin. pve-hotclone 0.1.0 marks every
  * such row unsupported. Name that gap when the check included content types.
  */
-function noStorageProblem(storage: HotcloneStorageInfo[]): string {
+function noStorageProblem(storage: HotcloneStorageInfo[], version: string | null): string {
+  const plugin = version ? `pve-hotclone ${version}` : "pve-hotclone"
   const supported = storage.filter((row) => row.supported)
   if (supported.length > 0) {
     const names = joinNames(supported.map((row) => row.name))
-    return `Directory storage with VM disk images is present (${names}) but it is not active.`
+    return `Storage ${plugin} can clone is present (${names}) but it is not active.`
+  }
+  if (storage.some((row) => row.reason !== undefined)) {
+    const rejected = storage
+      .filter((row) => !row.supported)
+      .map((row) => `${row.name} (${storageTypeName(row.type)}): ${row.reason || "not accepted"}`)
+    return `${plugin} did not accept a storage it can clone. ${rejected.join(" ")}`
   }
   if (!storage.some((row) => row.content != null)) return PROBLEM_NO_STORAGE
 
@@ -211,6 +218,7 @@ function parseStorageRow(row: unknown): HotcloneStorageInfo | null {
     supported: r.supported === true,
   }
   if ("content" in r) info.content = contentTypes(r.content)
+  if ("reason" in r) info.reason = typeof r.reason === "string" && r.reason ? r.reason : null
   return info
 }
 

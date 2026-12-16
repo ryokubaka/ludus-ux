@@ -125,17 +125,22 @@ export function evaluateSourceCompatibility(input: {
 
     const efi = vm.disks.some((d) => isEfiDisk(d.key))
     if (efi) {
-      warn("efi_disk", name, `\`${name}\` is an OVMF/EFI guest. A qcow2 efidisk0 is cloned by pve-hotclone 0.1.0 (a non-qcow2 one is blocked by disk_not_qcow2).`)
+      warn("efi_disk", name, `\`${name}\` is an OVMF/EFI guest. A qcow2 efidisk0 is cloned. A raw EFI disk is not.`)
     }
     if (vm.disks.some((d) => isTpmDisk(d.key))) {
-      block("tpm_state", name, `\`${name}\` has a TPM state disk. pve-hotclone 0.1.0 does not clone TPM state.`)
+      block("tpm_state", name, `\`${name}\` has a TPM state disk. pve-hotclone does not clone TPM state.`)
     }
     if (vm.disks.some((d) => d.cdrom && hasVolume(d.volume))) {
       block("cdrom_media", name, `Eject the ISO from \`${name}\`.`)
     }
-    const notQcow2 = vm.disks.filter((d) => !d.cdrom && hasVolume(d.volume) && d.format !== "qcow2")
-    if (notQcow2.length > 0) {
-      block("disk_not_qcow2", name, `\`${name}\` has disks that are not qcow2: ${notQcow2.map((d) => `${d.key} (${d.format})`).join(", ")}.`)
+    const notCloneable = vm.disks.filter((d) => {
+      if (d.cdrom || !hasVolume(d.volume)) return false
+      if (d.format === "qcow2") return false
+      if (d.format === "raw" && !isEfiDisk(d.key) && !isTpmDisk(d.key)) return false
+      return true
+    })
+    if (notCloneable.length > 0) {
+      block("disk_not_qcow2", name, `\`${name}\` has disks Hot Clone cannot clone: ${notCloneable.map((d) => `${d.key} (${d.format})`).join(", ")}. Raw VM disks are cloned. EFI and TPM disks must be qcow2.`)
     }
     const badStorage = new Set<string>()
     for (const d of vm.disks) {

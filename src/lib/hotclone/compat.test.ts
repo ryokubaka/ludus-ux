@@ -158,7 +158,7 @@ const cases: Case[] = [
   },
   {
     code: "disk_not_qcow2", level: "blocker", vm: `${SRC}-DC01`,
-    positive: () => withVm(101, { disks: [disk({ format: "raw" })] }),
+    positive: () => withVm(101, { disks: [disk({ format: "unknown" })] }),
     negative: () => withVm(101, { disks: [disk({ format: "qcow2" }), disk({ key: "ide2", volume: "local:iso/x.iso", format: "iso", cdrom: true })] }),
   },
   {
@@ -270,6 +270,12 @@ describe("compatibility details", () => {
       "storage_mixed", "storage_unsupported", "testing_mode", "too_many_vms", "tpm_state", "vm_locked",
       "vm_missing", "vm_name_no_range_id", "vm_not_running", "vm_template",
     ])
+  })
+
+  it("allows a raw VM disk", () => {
+    const report = evaluateSourceCompatibility(withVm(102, { disks: [disk({ format: "raw" })] }))
+    expect(report.ok).toBe(true)
+    expect(report.blockers).toEqual([])
   })
 
   it("keeps a qcow2 efidisk0 a warning and blocks a raw one with disk_not_qcow2", () => {

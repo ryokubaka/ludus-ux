@@ -68,7 +68,7 @@ function sourceErrors(form: SourceForm): Partial<Record<keyof SourceForm, string
   if (isDefaultSource(form)) return {}
   const errors: Partial<Record<keyof SourceForm, string>> = {}
   if (!/^https:\/\/\S+$/.test(form.repo.trim())) errors.repo = "Enter an https:// repository URL."
-  if (!form.tag.trim()) errors.tag = "Enter a release tag, such as v0.1.0."
+  if (!form.tag.trim()) errors.tag = "Enter a release tag, such as v0.2.0."
   if (!COMMIT_RE.test(form.commit.trim())) errors.commit = "Enter the full 40-character commit hash."
   return errors
 }

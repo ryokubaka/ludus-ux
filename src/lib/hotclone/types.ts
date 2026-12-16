@@ -50,6 +50,8 @@ export interface HotcloneStorageInfo {
    * them. Absent when that check omitted the field.
    */
   content?: string[]
+  /** Why pve-hotclone 0.2.0 rejected this storage. Null when it accepted it. */
+  reason?: string | null
 }
 export interface HotclonePluginStatus {
   installed: boolean

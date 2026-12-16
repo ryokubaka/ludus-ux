@@ -117,15 +117,15 @@ afterAll(() => {
 })
 
 describe("lux-host Hot Clone operations", () => {
-  it("is version 10 and reports a host without the plugin", () => {
-    expect(run(["version"]).stdout.trim()).toBe("10")
+  it("is version 11 and reports a host without the plugin", () => {
+    expect(run(["version"]).stdout.trim()).toBe("11")
     const out = run(["hotclone-status"])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stdout).toMatch(/^installed=no$/m)
     expect(out.stdout).toMatch(/^cli=missing$/m)
     expect(out.stdout).toMatch(/^api=skipped$/m)
     expect(out.stdout).toMatch(/^needs_repair=no$/m)
-    expect(out.stdout).toMatch(/^lux_host_version=10$/m)
+    expect(out.stdout).toMatch(/^lux_host_version=11$/m)
     expect(out.stdout).toMatch(/^check_json=$/m)
   })
 
@@ -217,6 +217,16 @@ exit 0
     expect(out.stderr).toMatch(/commit/)
     expect(out.log).toContain(
       "clone --quiet --depth 1 --branch v0.1.0 -- https://github.com/ryokubaka/pve-hotclone",
+    )
+    const untagged = run(
+      ["hotclone-install", "pinned", "v0.2.0"],
+      "",
+      { git, pgrep: "#!/bin/sh\nexit 1\n" },
+      { LUX_FAKE_HEAD: "0".repeat(40) },
+    )
+    expect(untagged.status, untagged.stderr).toBe(2)
+    expect(untagged.log).toContain(
+      "clone --quiet --depth 1 --branch cursor/release-0.2.0-8a24 -- https://github.com/ryokubaka/pve-hotclone",
     )
     expect(out.log).toContain("-c protocol.file.allow=never")
     expect(out.log).not.toContain("install -d")

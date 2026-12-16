@@ -8,13 +8,13 @@ Hot Clones depend on **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)
 
 ## Dependency: `pve-hotclone`
 
-LUX does not clone VMs itself. It orchestrates **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)** on the Proxmox host over SSH through `/usr/local/sbin/lux-host` v10+ (directly as `root`, or via `sudo -n` for non-root SSH accounts). **Settings → Host Tools** manages both `lux-host` (status, version, update key, Sync/Reinstall) and `pve-hotclone`.
+LUX does not clone VMs itself. It orchestrates **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)** on the Proxmox host over SSH through `/usr/local/sbin/lux-host` v11+ (directly as `root`, or via `sudo -n` for non-root SSH accounts). **Settings → Host Tools** manages both `lux-host` (status, version, update key, Sync/Reinstall) and `pve-hotclone`.
 
 ### Host requirements
 
 - **Proxmox VE 9.x** with **QEMU 11** and the incoming-migration helper required by `pve-hotclone`
 - **Single Proxmox node** (source and target VMs run on the same node)
-- **`qcow2` disks on Proxmox `dir` storage whose content includes VM disk images.** A new Proxmox host does not meet this. `local` is directory storage for ISO, template, and backup files, and VM disks sit on `local-lvm` (lvm-thin). pve-hotclone 0.1.0 cannot clone lvm-thin. Settings → Host Tools names those stores.
+- **VM disks on storage pve-hotclone 0.2.0 accepts:** directory, CIFS, or NFS with the `images` content type, LVM-thin, or thick LVM. Raw disks are cloned as well as qcow2. LVM clones use a temporary qcow2 overlay on a file storage (CIFS, NFS, or a directory that allows disk images), then move onto a native volume. EFI and TPM disks still have to be qcow2. A directory store that only holds ISOs, such as the default `local`, is not a disk store.
 - **QEMU guest agent** installed and enabled on every source VM
 - **Supported guest OS types:** Linux (`l26`) and Windows (`win10`, `win11`, `w2k*`)
 - **Not supported on source VMs:** TPM state, active VM snapshots, mounted CD-ROM/ISO media, or locked/template VMs (`qcow2` EFI disks emit a warning but remain cloneable)

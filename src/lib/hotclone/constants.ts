@@ -5,11 +5,19 @@
  * `scripts/lux-host/lux-host`. `constants.test.ts` fails when they differ.
  */
 export const HOTCLONE_DEFAULT_REPO = "https://github.com/ryokubaka/pve-hotclone"
-export const HOTCLONE_DEFAULT_TAG = "v0.1.0"
+export const HOTCLONE_DEFAULT_TAG = "v0.2.0"
 export const HOTCLONE_PINS: Readonly<Record<string, string>> = {
   "v0.1.0": "d95a99500741e2bdf47cffe7cfcecfccfe1472b3",
+  "v0.2.0": "e9a9ffd9a795dddde85af482c2489364e9d4d724",
 }
-export const HOTCLONE_MIN_LUX_HOST_VERSION = 10
+/**
+ * Git ref to clone when that version's tag is not published yet.
+ * `v0.2.0` is the tip of pull request 7 until it merges and is tagged.
+ */
+export const HOTCLONE_PIN_REFS: Readonly<Record<string, string>> = {
+  "v0.2.0": "cursor/release-0.2.0-8a24",
+}
+export const HOTCLONE_MIN_LUX_HOST_VERSION = 11
 export const HOTCLONE_VMID_MIN = 800000
 export const HOTCLONE_VMID_MAX = 899999
 export const HOTCLONE_SOURCE_RANGE_ID = /^HC[0-9A-Z]{6}$/

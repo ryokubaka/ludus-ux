@@ -47,7 +47,7 @@ function statusText(over: Record<string, string> = {}): string {
     source_tag: "v0.1.0",
     source_commit: "d95a99500741e2bdf47cffe7cfcecfccfe1472b3",
     busy: "no",
-    lux_host_version: "10",
+    lux_host_version: "11",
     node: "ludus",
     check_json: CHECK_JSON,
     ...over,
@@ -99,7 +99,7 @@ describe("parsePluginStatus", () => {
       needsRepair: false,
       busy: false,
       source: { tag: "v0.1.0", commit: "d95a99500741e2bdf47cffe7cfcecfccfe1472b3" },
-      luxHostVersion: 10,
+      luxHostVersion: 11,
       ready: true,
       problem: null,
       checkedAt: 42,
@@ -170,6 +170,24 @@ describe("parsePluginStatus", () => {
       }),
     }))
     expect(spaced.problem).toBe("local allows VM disk images, but pve-hotclone 0.1.0 did not accept that directory storage.")
+
+    const current = parsePluginStatus(statusText({
+      version: "0.2.0",
+      check_json: JSON.stringify({
+        ok: true, node: "ludus", proxmox_version: "pve-manager/9.2.26", qemu_version: "QEMU emulator version 11.1.3",
+        instant_available: true,
+        storage: [
+          { name: "local", type: "dir", content: "iso,vztmpl,backup", active: true, supported: false, reason: "content does not include VM disk images" },
+          { name: "local-lvm", type: "lvmthin", content: "images,rootdir", active: true, supported: true, reason: null },
+          { name: "vm-storage", type: "lvm", content: "images", active: true, supported: true, reason: null },
+          { name: "ludus", type: "cifs", content: "images", active: true, supported: true, reason: null },
+        ],
+        warnings: [],
+      }),
+    }))
+    expect(current.ready).toBe(true)
+    expect(current.problem).toBeNull()
+    expect(current.host?.storage.find((row) => row.name === "local")?.reason).toBe("content does not include VM disk images")
     expect(spaced.host?.storage[0].content).toEqual(["iso", "images"])
   })
 

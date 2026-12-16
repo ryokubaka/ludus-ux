@@ -48,7 +48,7 @@ function ready(): HotclonePluginStatus {
     },
     ready: true,
     problem: null,
-    luxHostVersion: 10,
+    luxHostVersion: 11,
     checkedAt: 1,
   }
 }
@@ -145,7 +145,7 @@ describe("plugin status problem", () => {
 
 describe("install source choice", () => {
   it("uses the pin table for no source and for the default repo at a pinned commit", () => {
-    expect(chooseInstall()).toEqual({ kind: "pinned", tag: "v0.1.0" })
+    expect(chooseInstall()).toEqual({ kind: "pinned", tag: "v0.2.0" })
     expect(chooseInstall({ repo: "https://github.com/ryokubaka/pve-hotclone", tag: "v0.1.0", commit: PIN })).toEqual({ kind: "pinned", tag: "v0.1.0" })
     expect(chooseInstall({ repo: "https://github.com/ryokubaka/pve-hotclone.git", tag: "v0.1.0", commit: PIN.toUpperCase() })).toEqual({
       kind: "pinned",
@@ -167,7 +167,7 @@ describe("install source choice", () => {
 
   it("runPluginAction calls the matching host operation", async () => {
     await runPluginAction({ action: "install" }, "admin")
-    expect(hostOps.installPinned).toHaveBeenCalledWith("v0.1.0")
+    expect(hostOps.installPinned).toHaveBeenCalledWith("v0.2.0")
     expect(hostOps.installSigned).not.toHaveBeenCalled()
     const custom = { repo: "https://example.com/me/pve-hotclone", tag: "v0.2.0", commit: "c".repeat(40) }
     const res = await runPluginAction({ action: "install", source: custom }, "admin")

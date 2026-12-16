@@ -5,6 +5,7 @@ import {
   HOTCLONE_ALLOWED_NIC_MODELS,
   HOTCLONE_DEFAULT_REPO,
   HOTCLONE_DEFAULT_TAG,
+  HOTCLONE_PIN_REFS,
   HOTCLONE_PINS,
   HOTCLONE_SOURCE_RANGE_ID,
   HOTCLONE_TARGET_RANGE_ID,
@@ -60,6 +61,16 @@ describe("Hot Clone constants", () => {
 })
 
 describe("Hot Clone constants match scripts/lux-host/lux-host", () => {
+  helperIt("HC_PIN_REFS equals HOTCLONE_PIN_REFS", () => {
+    const refs = Object.fromEntries(
+      (helperConstant("HC_PIN_REFS") ?? "")
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((pair) => pair.split("=") as [string, string]),
+    )
+    expect(refs).toEqual({ ...HOTCLONE_PIN_REFS })
+  })
+
   helperIt("HC_PINS equals HOTCLONE_PINS", () => {
     const pins = Object.fromEntries(
       (helperConstant("HC_PINS") ?? "")

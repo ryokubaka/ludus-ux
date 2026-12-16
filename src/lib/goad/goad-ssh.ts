@@ -467,12 +467,14 @@ const RUN_AS_USER_NAME = /^[a-z_][a-z0-9_-]{0,31}$/
  * with the script on stdin. The script is not a command argument.
  */
 export function wrapImpersonatedGoadCommand(inner: string, username: string, hostUser: string): string {
+  const user = username.trim()
   const host = hostUser.trim() || "root"
   if (host === "root") {
-    const safe = username.replace(/'/g, "")
-    return `sudo -H -u '${safe}' bash -c '${inner.replace(/'/g, "'\\''")}'`
+    if (!RUN_AS_USER_NAME.test(user)) {
+      return `echo "Invalid Linux username for GOAD impersonation." >&2; exit 1`
+    }
+    return `sudo -H -u '${user}' bash -c '${inner.replace(/'/g, "'\\''")}'`
   }
-  const user = username.trim()
   if (!RUN_AS_USER_NAME.test(user) || user === "root") {
     return `echo "Linux user cannot be switched to through lux-host." >&2; exit 1`
   }
@@ -506,7 +508,12 @@ export function buildGoadEnvFileStep(opts: {
   const user = opts.impersonateAs?.trim()
   if (!user) return { command: "bash -s", stdin }
   const host = opts.hostUser.trim() || "root"
-  if (host === "root") return { command: `sudo -H -u '${user.replace(/'/g, "")}' bash -s`, stdin }
+  if (host === "root") {
+    if (!RUN_AS_USER_NAME.test(user)) {
+      throw new Error("Invalid Linux username for GOAD impersonation.")
+    }
+    return { command: `sudo -H -u '${user}' bash -s`, stdin }
+  }
   if (!RUN_AS_USER_NAME.test(user) || user === "root") {
     throw new Error("Linux user cannot be switched to through lux-host.")
   }

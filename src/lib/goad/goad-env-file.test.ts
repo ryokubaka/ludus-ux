@@ -18,6 +18,9 @@ describe("buildGoadEnvFileStep", () => {
       expect(step.stdin).toContain(exportLines[1])
     }
     expect(() => buildGoadEnvFileStep({ exportLines, impersonateAs: "root", hostUser: "ludus" })).toThrow()
+    expect(() => buildGoadEnvFileStep({ exportLines, impersonateAs: "#0", hostUser: "root" })).toThrow()
+    expect(() => buildGoadEnvFileStep({ exportLines, impersonateAs: "-g root", hostUser: "root" })).toThrow()
+    expect(() => buildGoadEnvFileStep({ exportLines, impersonateAs: "Bad User", hostUser: "root" })).toThrow()
   })
 
   it("only sources a path the step created", () => {

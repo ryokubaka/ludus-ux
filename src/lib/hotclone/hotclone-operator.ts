@@ -16,6 +16,7 @@ import {
 } from "@/lib/users/user-bashrc-apikey"
 
 export const HOTCLONE_USERNAME = "hotclone"
+const LINUX_USER_NAME = /^[a-z_][a-z0-9_-]{0,31}$/
 
 export interface HotcloneOperator {
   userId: string
@@ -151,6 +152,9 @@ async function ensureHotcloneOperatorInner(adminApiKey: string): Promise<Hotclon
   const user = await ensureUser(key)
   const userId = (user.userID || HOTCLONE_USERNAME).trim()
   const linuxUser = (user.proxmoxUsername || HOTCLONE_USERNAME).trim().toLowerCase()
+  if (!LINUX_USER_NAME.test(linuxUser) || linuxUser === "root") {
+    throw new HotcloneError("ludus_error", "Ludus returned an invalid Linux username for the hotclone user.")
+  }
 
   const cached = g.__luxHotcloneOperator
   if (

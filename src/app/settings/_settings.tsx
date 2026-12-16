@@ -11,14 +11,6 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog"
-import {
   CheckCircle2,
   XCircle,
   Loader2,
@@ -34,7 +26,6 @@ import {
   RefreshCw,
   Save,
   ShieldAlert,
-  Copy,
 } from "lucide-react"
 import { useToast } from "@/hooks/use-toast"
 import { ludusApi } from "@/lib/ui/api"
@@ -42,9 +33,10 @@ import { APP_VERSION, APP_VERSION_LABEL } from "@/lib/core/changelog"
 import { LudusReleasesPanel } from "@/components/settings/ludus-releases-panel"
 import { LuxReleasesPanel } from "@/components/settings/lux-releases-panel"
 import { SshHostKeysPanel } from "@/components/settings/ssh-host-keys-panel"
+import { LuxHostInstallDialog } from "@/components/settings/lux-host-install-dialog"
 import { HostToolsCard } from "@/components/hotclone/host-tools-card"
 import { useResolvedSession } from "@/hooks/use-resolved-session"
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { queryKeys } from "@/lib/ui/query-keys"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
 import { STALE } from "@/lib/ui/query-client"
@@ -167,6 +159,7 @@ function SettingsContent() {
   const router = useRouter()
   const searchParams = useSearchParams()
   const { toast } = useToast()
+  const queryClient = useQueryClient()
   const resolved = useResolvedSession()
   const session: SessionInfo | null = resolved
     ? { username: resolved.username, isAdmin: resolved.isAdmin }
@@ -193,41 +186,6 @@ function SettingsContent() {
   const [credentialTesting, setCredentialTesting] = useState(false)
   const [luxHostDialogOpen, setLuxHostDialogOpen] = useState(false)
   const [installingLuxHost, setInstallingLuxHost] = useState(false)
-  const [luxHostRootPassword, setLuxHostRootPassword] = useState("")
-  const [luxHostMode, setLuxHostMode] = useState<"shell" | "ssh">("shell")
-  const [luxHostManual, setLuxHostManual] = useState({ command: "", error: "" })
-  useEffect(() => {
-    if (!luxHostDialogOpen) return
-    const user = draft?.proxmoxSshUser?.trim() ?? ""
-    if (!user || user === "root") {
-      setLuxHostManual({
-        command: "",
-        error: "SSH user must be a plain Linux username other than root",
-      })
-      return
-    }
-    const ctrl = new AbortController()
-    void (async () => {
-      try {
-        const res = await fetch(`/api/settings/lux-host-command?user=${encodeURIComponent(user)}`, {
-          signal: ctrl.signal,
-        })
-        const body = (await res.json().catch(() => ({}))) as { command?: string; error?: string }
-        if (!res.ok) {
-          setLuxHostManual({ command: "", error: body.error || "Could not build the install command" })
-          return
-        }
-        setLuxHostManual({ command: body.command || "", error: "" })
-      } catch (err) {
-        if (ctrl.signal.aborted) return
-        setLuxHostManual({
-          command: "",
-          error: err instanceof Error ? err.message : "Could not build the install command",
-        })
-      }
-    })()
-    return () => ctrl.abort()
-  }, [luxHostDialogOpen, draft?.proxmoxSshUser])
   const [credentialTestResult, setCredentialTestResult] = useState<{
     rootSsh: {
       ok: boolean; host: string; port: number; user: string
@@ -328,6 +286,8 @@ function SettingsContent() {
         if (typeof window !== "undefined") {
           window.dispatchEvent(new Event("lux-settings-updated"))
         }
+        void queryClient.invalidateQueries({ queryKey: queryKeys.luxHostStatus(scopeTag) })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.hotclonePlugin(scopeTag) })
         toast({
           title: "Settings saved",
           description:
@@ -382,8 +342,8 @@ function SettingsContent() {
     }
   }
 
-  const handleInstallLuxHost = async () => {
-    if (!draft || !session?.isAdmin) return
+  const handleInstallLuxHost = async (rootPassword: string): Promise<boolean> => {
+    if (!draft || !session?.isAdmin) return false
     setInstallingLuxHost(true)
     try {
       const res = await fetch("/api/settings/install-lux-host", {
@@ -394,7 +354,7 @@ function SettingsContent() {
           sshPort: draft.sshPort,
           proxmoxSshUser: draft.proxmoxSshUser,
           ...(draft.proxmoxSshPassword?.trim() ? { proxmoxSshPassword: draft.proxmoxSshPassword } : {}),
-          rootPassword: luxHostRootPassword,
+          rootPassword,
         }),
       })
       const data = await res.json().catch(() => null) as { error?: string; message?: string } | null
@@ -404,18 +364,20 @@ function SettingsContent() {
           title: "lux-host install failed",
           description: data?.error || res.statusText,
         })
-        return
+        return false
       }
-      setLuxHostDialogOpen(false)
-      setLuxHostRootPassword("")
       toast({ title: "lux-host installed", description: data?.message || "Passwordless sudo is limited to lux-host." })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.luxHostStatus(scopeTag) })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.hotclonePlugin(scopeTag) })
       await handleTestCredentials()
+      return true
     } catch (e) {
       toast({
         variant: "destructive",
         title: "lux-host install failed",
         description: e instanceof Error ? e.message : "Network error",
       })
+      return false
     } finally {
       setInstallingLuxHost(false)
     }
@@ -450,16 +412,6 @@ function SettingsContent() {
       toast({ variant: "destructive", title: "Delete failed" })
     }
     setLogoDeleting(false)
-  }
-
-  const handleCopyLuxHostManual = async () => {
-    if (!luxHostManual.command) return
-    try {
-      await navigator.clipboard.writeText(luxHostManual.command)
-      toast({ title: "Copied", description: "Paste it into a root shell on the Ludus host and run it." })
-    } catch {
-      toast({ variant: "destructive", title: "Copy failed" })
-    }
   }
 
   const renderSaveBar = (confirmId: string) => isDirty ? (
@@ -873,128 +825,36 @@ function SettingsContent() {
                         </div>
                       </div>
                     )}
-                    <Dialog open={luxHostDialogOpen} onOpenChange={(open) => {
-                      if (installingLuxHost) return
-                      setLuxHostDialogOpen(open)
-                      if (!open) {
-                        setLuxHostRootPassword("")
-                        setLuxHostMode("shell")
+                    <LuxHostInstallDialog
+                      open={luxHostDialogOpen}
+                      onOpenChange={setLuxHostDialogOpen}
+                      sshUser={draft?.proxmoxSshUser ?? ""}
+                      installing={installingLuxHost}
+                      canSubmit={(rootPassword) =>
+                        canSubmitLuxHostInstall({
+                          installing: installingLuxHost,
+                          sshPassword: draft?.proxmoxSshPassword ?? "",
+                          rootPassword,
+                          account: {
+                            user: draft?.proxmoxSshUser ?? "",
+                            host: draft?.sshHost ?? "",
+                            port: draft?.sshPort || 22,
+                          },
+                          probe: credentialTestResult
+                            ? {
+                                user: credentialTestResult.rootSsh.user,
+                                host: credentialTestResult.rootSsh.host,
+                                port: credentialTestResult.rootSsh.port,
+                                authAttempted: credentialTestResult.rootSsh.authAttempted,
+                                uid: credentialTestResult.rootSsh.uid,
+                                sudo: credentialTestResult.rootSsh.sudo,
+                                sudoAll: credentialTestResult.rootSsh.sudoAll,
+                              }
+                            : null,
+                        })
                       }
-                    }}>
-                      <DialogContent className="max-h-[90vh] w-[calc(100%-2rem)] max-w-lg overflow-x-hidden overflow-y-auto">
-                        <DialogHeader>
-                          <DialogTitle>Install lux-host for {draft?.proxmoxSshUser?.trim() || "this account"}?</DialogTitle>
-                          <DialogDescription className="break-words">
-                            This writes the helper and a sudoers rule for that helper only. It does not grant every sudo command.
-                          </DialogDescription>
-                        </DialogHeader>
-                        <ul className="list-disc space-y-1.5 break-words pl-5 text-sm text-muted-foreground">
-                          <li><span className="font-mono">/usr/local/sbin/lux-host</span> runs a fixed list of host operations as root. It does not run a shell.</li>
-                          <li><span className="font-mono">/etc/sudoers.d/lux-host</span> lets {draft?.proxmoxSshUser?.trim() || "this user"} run that helper with <span className="font-mono">sudo -n</span>.</li>
-                          <li>Other sudo commands still ask for a password. The helper cannot replace itself.</li>
-                        </ul>
-                        <div role="radiogroup" aria-label="How to install lux-host" className="grid grid-cols-2 gap-2">
-                          <Button
-                            type="button"
-                            role="radio"
-                            aria-checked={luxHostMode === "shell"}
-                            variant={luxHostMode === "shell" ? "secondary" : "outline"}
-                            className="h-auto flex-col items-start gap-0.5 whitespace-normal px-3 py-2 text-left"
-                            onClick={() => setLuxHostMode("shell")}
-                          >
-                            <span className="text-sm font-medium">Run as root</span>
-                            <span className="text-xs font-normal text-muted-foreground">Paste one command in a root shell.</span>
-                          </Button>
-                          <Button
-                            type="button"
-                            role="radio"
-                            aria-checked={luxHostMode === "ssh"}
-                            variant={luxHostMode === "ssh" ? "secondary" : "outline"}
-                            className="h-auto flex-col items-start gap-0.5 whitespace-normal px-3 py-2 text-left"
-                            onClick={() => setLuxHostMode("ssh")}
-                          >
-                            <span className="text-sm font-medium">Root SSH password</span>
-                            <span className="text-xs font-normal text-muted-foreground">sshd allows root login.</span>
-                          </Button>
-                        </div>
-                        {luxHostMode === "shell" ? (
-                          <div className="min-w-0 space-y-2">
-                            <div className="flex items-center justify-between gap-2">
-                              <p className="text-sm font-medium">Root shell command</p>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                className="shrink-0 gap-1.5"
-                                onClick={() => { void handleCopyLuxHostManual() }}
-                                disabled={!luxHostManual.command}
-                              >
-                                <Copy className="h-3.5 w-3.5" />
-                                Copy
-                              </Button>
-                            </div>
-                            <p className="text-xs text-muted-foreground break-words">
-                              Paste this into a root shell on the Ludus host and run it. The block is the whole install.
-                            </p>
-                            {luxHostManual.error ? (
-                              <p className="text-xs text-destructive">{luxHostManual.error}</p>
-                            ) : (
-                              <pre className="max-h-40 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted/30 p-3 font-mono text-[11px] leading-relaxed text-foreground">
-                                {luxHostManual.command}
-                              </pre>
-                            )}
-                          </div>
-                        ) : (
-                          <div className="space-y-1.5">
-                            <Label htmlFor="lux-host-root-password">Root password</Label>
-                            <Input
-                              id="lux-host-root-password"
-                              type="password"
-                              value={luxHostRootPassword}
-                              onChange={(e) => setLuxHostRootPassword(e.target.value)}
-                              className="font-mono text-xs"
-                              placeholder="Ludus host root password"
-                              autoComplete="off"
-                            />
-                            <p className="text-xs text-muted-foreground break-words">
-                              LUX logs in as root over SSH, writes the helper and the sudoers rule, and drops the password.
-                            </p>
-                          </div>
-                        )}
-                        <DialogFooter>
-                          <Button variant="outline" onClick={() => { setLuxHostDialogOpen(false); setLuxHostRootPassword(""); setLuxHostMode("shell") }} disabled={installingLuxHost}>Cancel</Button>
-                          {luxHostMode === "ssh" && (
-                            <Button
-                              onClick={() => { void handleInstallLuxHost() }}
-                              disabled={!canSubmitLuxHostInstall({
-                                installing: installingLuxHost,
-                                sshPassword: draft?.proxmoxSshPassword ?? "",
-                                rootPassword: luxHostRootPassword,
-                                account: {
-                                  user: draft?.proxmoxSshUser ?? "",
-                                  host: draft?.sshHost ?? "",
-                                  port: draft?.sshPort || 22,
-                                },
-                                probe: credentialTestResult
-                                  ? {
-                                      user: credentialTestResult.rootSsh.user,
-                                      host: credentialTestResult.rootSsh.host,
-                                      port: credentialTestResult.rootSsh.port,
-                                      authAttempted: credentialTestResult.rootSsh.authAttempted,
-                                      uid: credentialTestResult.rootSsh.uid,
-                                      sudo: credentialTestResult.rootSsh.sudo,
-                                      sudoAll: credentialTestResult.rootSsh.sudoAll,
-                                    }
-                                  : null,
-                              })}
-                            >
-                              {installingLuxHost && <Loader2 className="h-4 w-4 animate-spin" />}
-                              Install
-                            </Button>
-                          )}
-                        </DialogFooter>
-                      </DialogContent>
-                    </Dialog>
+                      onInstallWithRootPassword={handleInstallLuxHost}
+                    />
                   </div>
                 )}
               </div>

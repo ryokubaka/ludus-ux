@@ -11,6 +11,7 @@ import { ConfirmBar } from "@/components/ui/confirm-bar"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { LogViewerCompound } from "@/components/range/log-viewer"
+import { LuxHostSection } from "@/components/settings/lux-host-section"
 import { useConfirm } from "@/hooks/use-confirm"
 import { getPluginStatus, runPluginAction } from "@/lib/hotclone/client"
 import { isPluginStorageWarning, storageListNote, storageProblemReplacesWarnings } from "@/lib/hotclone/host-parse"
@@ -39,8 +40,8 @@ function pluginBadge(status: HotclonePluginStatus): { kind: StatusKind; label: s
   return { kind: "error", label: "Not compatible" }
 }
 
-function luxHostOutdated(status: HotclonePluginStatus): boolean {
-  return status.luxHostVersion !== null && status.luxHostVersion < HOTCLONE_MIN_LUX_HOST_VERSION
+export function luxHostOutdated(status: HotclonePluginStatus): boolean {
+  return status.luxHostVersion === null || status.luxHostVersion < HOTCLONE_MIN_LUX_HOST_VERSION
 }
 
 function errorMessage(err: unknown): string {
@@ -164,10 +165,12 @@ export function HostToolsCard() {
       <CardHeader>
         <CardTitle className="text-base">Host Tools</CardTitle>
         <CardDescription>
-          Add-ons LUX installs directly on the Proxmox / Ludus host over SSH.
+          Tools LUX installs and maintains on the Proxmox / Ludus host over SSH.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
+        <LuxHostSection />
+
         <div className="space-y-3 rounded-lg border border-border bg-muted/30 px-4 py-3">
           <div className="flex flex-wrap items-center gap-2">
             <a
@@ -204,9 +207,11 @@ export function HostToolsCard() {
               {luxHostOutdated(status) ? (
                 <>
                   {" "}
+                  Sync or reinstall <span className="font-mono">lux-host</span> above, or check SSH credentials in{" "}
                   <Link href="/settings?tab=ssh" className="text-primary underline-offset-4 hover:underline">
-                    Open Settings → Auth
+                    Settings → Auth
                   </Link>
+                  .
                 </>
               ) : null}
             </p>
@@ -355,7 +360,7 @@ export function HostToolsCard() {
                   </div>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  A source other than the default needs lux-host installed from Settings → Auth.
+                  A source other than the default needs the lux-host update key. Sync or reinstall lux-host in the section above.
                 </p>
                 {!isDefaultSource(source) ? (
                   <Button type="button" variant="ghost" size="sm" onClick={() => setSource(DEFAULT_SOURCE)}>

@@ -23,6 +23,8 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 
 **LUX**
 
+- [Add] **Host Tools lux-host panel** — **Settings → Host Tools** now shows live `lux-host` status, installed vs. bundled version, and `/etc/lux-host.update-key` state above `pve-hotclone`, with one-click Sync/Install for `root` and passwordless-`sudo` accounts and Reinstall for non-root accounts. **Settings → Auth** keeps the draft-aware `Install lux-host sudo rule` bootstrap and automatic credential re-test.
+- [Fix] **Hot Clone helper warning and root update key** — The `pve-hotclone` card now shows remediation guidance when `lux-host` is missing or older than v10 (`luxHostVersion: null`), `root` SSH accounts can provision `/etc/lux-host.update-key` for custom plugin sources and SSH upgrade fallbacks, and installing `lux-host` clears the 10-minute sync retry backoff immediately.
 - [Fix] **Hot Clone host check** — Settings → Host Tools names the directory stores that have no VM disk images, and the lvm-thin store that holds them, instead of only saying that no directory storage with VM images is available. pve-hotclone 0.1.0 still cannot clone lvm-thin.
 
 **GOAD**

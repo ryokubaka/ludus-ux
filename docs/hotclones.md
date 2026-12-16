@@ -8,7 +8,7 @@ Hot Clones depend on **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)
 
 ## Dependency: `pve-hotclone`
 
-LUX does not clone VMs itself. It orchestrates **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)** on the Proxmox host over SSH (directly as root, or through `/usr/local/sbin/lux-host` v10+ for non-root SSH accounts).
+LUX does not clone VMs itself. It orchestrates **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)** on the Proxmox host over SSH through `/usr/local/sbin/lux-host` v10+ (directly as `root`, or via `sudo -n` for non-root SSH accounts). **Settings → Host Tools** manages both `lux-host` (status, version, update key, Sync/Reinstall) and `pve-hotclone`.
 
 ### Host requirements
 

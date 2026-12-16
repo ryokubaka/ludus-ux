@@ -1275,6 +1275,128 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
 
+  /api/settings/lux-host:
+    get:
+      tags: [Settings]
+      summary: Probe lux-host status on the Ludus host
+      description: |
+        Probes `/usr/local/sbin/lux-host`, version/revision against this LUX build,
+        sudoers availability, and `/etc/lux-host.update-key` presence using the
+        saved host SSH settings. Works for both `root` and non-root SSH accounts.
+        Admin required.
+      operationId: getLuxHostStatus
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Live lux-host status snapshot.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sshConfigured: { type: boolean }
+                  sshOk: { type: boolean }
+                  sshHost: { type: string }
+                  sshPort: { type: integer }
+                  sshUser: { type: string }
+                  isRoot: { type: boolean }
+                  binaryPresent: { type: boolean }
+                  sudoAll: { type: boolean }
+                  sudoHelper: { type: boolean }
+                  installed: { type: boolean }
+                  hostVersion: { type: [integer, 'null'] }
+                  bundledVersion: { type: [integer, 'null'] }
+                  hostRevision: { type: [string, 'null'] }
+                  bundledRevision: { type: string }
+                  current: { type: boolean }
+                  updateKeyOnHost: { type: boolean }
+                  updateKeyStored: { type: boolean }
+                  updateKeyReady: { type: boolean }
+                  canSync: { type: boolean }
+                  problem: { type: [string, 'null'] }
+                  checkedAt: { type: integer }
+                required:
+                  - sshConfigured
+                  - sshOk
+                  - sshHost
+                  - sshPort
+                  - sshUser
+                  - isRoot
+                  - installed
+                  - current
+                  - updateKeyOnHost
+                  - updateKeyStored
+                  - updateKeyReady
+                  - canSync
+                  - checkedAt
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Settings]
+      summary: Check, sync, or reinstall lux-host using saved Settings
+      description: |
+        Performs a saved-settings `lux-host` action from **Settings → Host Tools**:
+        `check` re-probes the host; `sync` updates the helper (and writes
+        `/etc/lux-host.update-key` for `root` or passwordless `sudo` accounts, or runs
+        `self-update` for non-root accounts); `install` installs or reinstalls the
+        helper and update key (plus `/etc/sudoers.d/lux-host` for non-root accounts).
+        Admin required.
+      operationId: manageLuxHost
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                action:
+                  type: string
+                  enum: [check, sync, install]
+                rootPassword:
+                  type: string
+                  format: password
+                  description: Used once to SSH as root for non-root install/reinstall. Not stored.
+              required: [action]
+      responses:
+        '200':
+          description: Action completed and updated status returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  message: { type: string }
+                  status: { type: object }
+                required: [ok, status]
+        '400':
+          description: Invalid action, missing root password, or sync prerequisites not met.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: Install failed on the Ludus host.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: Host SSH or sync failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /api/settings/install-lux-host:
     post:
       tags: [Settings]

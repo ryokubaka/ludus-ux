@@ -142,7 +142,7 @@ describe("hostOps", () => {
     const err = await hostOps.status().catch((e: unknown) => e)
     expect(err).toBeInstanceOf(HotcloneError)
     expect((err as HotcloneError).code).toBe("helper_outdated")
-    expect((err as HotcloneError).message).toMatch(/Settings → Auth/)
+    expect((err as HotcloneError).message).toMatch(/Settings → Host Tools/)
   })
 
   it("maps busy, not installed, and other failures, with secrets redacted", async () => {

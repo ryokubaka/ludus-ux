@@ -61,6 +61,17 @@ export function luxHostBinaryInstallStdin(helperB64: string): string {
   return `${helperB64}\n`
 }
 
+/** Binary + update key install (root or sudo -n; does not modify sudoers). */
+export function luxHostBinaryAndKeyInstallStdin(helperB64: string, updateKey: string): string {
+  if (!/^[0-9a-f]{64}$/.test(updateKey)) {
+    throw new Error("lux-host update key is invalid")
+  }
+  if (helperB64.includes("\n")) {
+    throw new Error("lux-host install payload must be a single line")
+  }
+  return `${updateKey}\n${helperB64}\n`
+}
+
 /**
  * The transmitted command is a base64 blob with no `$` and no newlines.
  */
@@ -138,6 +149,36 @@ export function buildLuxHostBinaryInstallShell(
   return `printf '%s' ${shellSingleQuote(wrapperB64)} | base64 -d > /tmp/lux-host-install.wrap && bash /tmp/lux-host-install.wrap`
 }
 
+export function buildLuxHostBinaryAndKeyInstallShell(
+  mode: "root" | "sudo-n",
+): string {
+  const script = [
+    "set -euo pipefail",
+    "umask 077",
+    "IFS= read -r key",
+    "IFS= read -r helper",
+    "[[ \"$key\" =~ ^[0-9a-f]{64}$ ]]",
+    "mkdir -p /usr/local/sbin",
+    "decoded=$(mktemp)",
+    "printf '%s' \"$helper\" | base64 -d > \"$decoded\"",
+    "tr -d '\\r' < \"$decoded\" > \"$decoded.lf\"",
+    "mv \"$decoded.lf\" \"$decoded\"",
+    "bash -n \"$decoded\" || { rm -f \"$decoded\"; exit 1; }",
+    "mv \"$decoded\" /usr/local/sbin/lux-host",
+    "chown root:root /usr/local/sbin/lux-host",
+    "chmod 755 /usr/local/sbin/lux-host",
+    "printf '%s' \"$key\" > /etc/lux-host.update-key",
+    "chown root:root /etc/lux-host.update-key",
+    "chmod 600 /etc/lux-host.update-key",
+  ].join("; ")
+  const scriptB64 = Buffer.from(script).toString("base64")
+  const write = `printf '%s' ${shellSingleQuote(scriptB64)} | base64 -d > /tmp/lux-host-install.sh`
+  const run = mode === "root" ? "bash /tmp/lux-host-install.sh" : "sudo -n bash /tmp/lux-host-install.sh"
+  const wrapper = `${write} && ${run}; status=$?; rm -f /tmp/lux-host-install.sh /tmp/lux-host-install.wrap; exit $status`
+  const wrapperB64 = Buffer.from(wrapper).toString("base64")
+  return `printf '%s' ${shellSingleQuote(wrapperB64)} | base64 -d > /tmp/lux-host-install.wrap && bash /tmp/lux-host-install.wrap`
+}
+
 export function loadLuxHostScriptText(): string {
   const dir = path.join(process.cwd(), "scripts", "lux-host")
   return readFileSync(path.join(dir, "lux-host"), "utf8").replace(/\r\n/g, "\n")
@@ -145,6 +186,13 @@ export function loadLuxHostScriptText(): string {
 
 export function bundledLuxHostSha256(): string {
   return createHash("sha256").update(loadLuxHostScriptText()).digest("hex")
+}
+
+export function bundledLuxHostVersion(): number | null {
+  const match = /^LUX_HOST_VERSION=(\d+)$/m.exec(loadLuxHostScriptText())
+  if (!match) return null
+  const parsed = Number.parseInt(match[1], 10)
+  return Number.isFinite(parsed) ? parsed : null
 }
 
 export function loadLuxHostInstallPayload(user: string): { helperB64: string; sudoersB64: string } {

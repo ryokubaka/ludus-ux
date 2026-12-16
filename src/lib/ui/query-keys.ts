@@ -128,6 +128,8 @@ export const queryKeys = {
 
   // ── Hot Clone ─────────────────────────────────────────────────────────────
   hotclonePlugin: (scopeTag: string) => sc(scopeTag, ["hotclone", "plugin"]),
+  /** Live `lux-host` status on the Ludus host (Settings → Host Tools). */
+  luxHostStatus: (scopeTag: string) => sc(scopeTag, ["settings", "lux-host"]),
   /** With `invalidateQueries(..., { exact: false })`, also invalidates every `hotcloneSource` key under this scope. */
   hotcloneSources: (scopeTag: string) => sc(scopeTag, ["hotclone", "sources"]),
   hotcloneSource: (scopeTag: string, id: string) => sc(scopeTag, ["hotclone", "sources", id]),
@@ -163,6 +165,7 @@ export function isVolatileQueryKey(queryKey: readonly unknown[]): boolean {
   if (head === "admin" && (sub === "range-vms" || sub === "shared-vms")) return true
   // Sources, jobs, and plugin state are live host state. A reload must not show a stale copy.
   if (head === "hotclone") return true
+  if (head === "settings" && sub === "lux-host") return true
   if (queryKey[0] === "goad" && queryKey[1] === "tasks") return true
   return false
 }

@@ -31,6 +31,7 @@ async function api(page: Page, method: string, path: string, body?: unknown): Pr
 
 test.describe("Hot Clone API (unauthenticated)", () => {
   for (const path of [
+    "/api/settings/lux-host",
     "/api/hotclone/plugin",
     "/api/hotclone/sources",
     "/api/hotclone/ready",
@@ -69,15 +70,32 @@ test.describe("Hot Clones (authenticated admin)", () => {
     await expect(page.getByText("Recent deploys", { exact: true })).toBeVisible()
   })
 
-  test("Settings shows the Host Tools tab with a plugin status", async ({ page }) => {
+  test("Settings shows the Host Tools tab with lux-host and pve-hotclone sections", async ({ page }) => {
     await page.goto("/settings?tab=host-tools")
     const card = page
       .locator("div")
       .filter({ has: page.getByRole("heading", { name: "Host Tools", exact: true }) })
+      .filter({ has: page.getByText("lux-host", { exact: true }) })
       .filter({ has: page.getByText("pve-hotclone", { exact: true }) })
       .last()
     await expect(card).toBeVisible({ timeout: 30_000 })
     await expect(card.getByRole("button", { name: /Check/i }).first()).toBeVisible({ timeout: 60_000 })
+  })
+
+  test("lux-host status has the documented shape and leaks no update key", async ({ page }) => {
+    const res = await api(page, "GET", "/api/settings/lux-host")
+    expect(res.status).toBe(200)
+    expect(res.body).toMatchObject({
+      sshConfigured: expect.any(Boolean),
+      sshOk: expect.any(Boolean),
+      installed: expect.any(Boolean),
+      current: expect.any(Boolean),
+      updateKeyOnHost: expect.any(Boolean),
+      updateKeyStored: expect.any(Boolean),
+      updateKeyReady: expect.any(Boolean),
+      canSync: expect.any(Boolean),
+    })
+    expect(JSON.stringify(res.body)).not.toMatch(/X-API-KEY|update-key|proxmoxSshPassword/i)
   })
 
   test("plugin status has the documented shape", async ({ page }) => {

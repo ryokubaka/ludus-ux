@@ -67,7 +67,7 @@ LUX is a small Docker stack (Next.js app + nginx + SQLite). Heavy work (VMs, Pac
 | **Disk** | ~10 GiB free (image + `./data` + logs) | ~20 GiB free |
 | **Network** | Reach Ludus API (`:8080`, and `:8081` or tunnel) + SSH (`:22`) on the Ludus/Proxmox host | Same |
 
-**Host SSH (strongly recommended):** mount a private key for `PROXMOX_SSH_USER` under `./ssh` (or set `PROXMOX_SSH_PASSWORD`). The account can be any user. Root runs host commands directly. Any other account runs them through [lux-host](docs/ssh-and-auth.md#lux-host), a root-owned helper that sudoers allows by itself. Quickstart or Settings → Auth can install it. Without host SSH, API-only browsing still works; most automation does not.
+**Host SSH (strongly recommended):** mount a private key for `PROXMOX_SSH_USER` under `./ssh` (or set `PROXMOX_SSH_PASSWORD`). The account can be any user. Root runs [lux-host](docs/ssh-and-auth.md#lux-host) directly without a sudoers rule; any other account runs it through `sudo -n /usr/local/sbin/lux-host`. Quickstart, Settings → Auth, or Settings → Host Tools can install and maintain it. Without host SSH, API-only browsing still works; most automation does not.
 
 Details: [SSH and auth](docs/ssh-and-auth.md), [Getting started](docs/getting-started.md).
 

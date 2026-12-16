@@ -41,7 +41,7 @@ import { luxHostMissingOperation } from "@/lib/range/range-deploy-host-patches"
 import { getLuxHostUpdateKey } from "@/lib/settings/settings-store"
 
 export const HELPER_OUTDATED_MESSAGE =
-  "lux-host on the Ludus host is older than this LUX build. Open Settings → Auth and install lux-host."
+  "lux-host on the Ludus host is older than this LUX build. Open Settings → Host Tools to sync or reinstall lux-host."
 
 const DEFAULT_TIMEOUT_MS = 60_000
 const INSTALL_TIMEOUT_MS = 300_000
@@ -219,7 +219,7 @@ export const hostOps: HotcloneHostOps = {
     if (!key) {
       throw new HotcloneError(
         "update_key_missing",
-        "A custom pve-hotclone source needs the lux-host update key. Install lux-host from Settings → Auth first.",
+        "A custom pve-hotclone source needs the lux-host update key. Sync or reinstall lux-host in Settings → Host Tools first.",
       )
     }
     const body = `repo=${source.repo}\ncommit=${source.commit}\ntag=${source.tag}\n`

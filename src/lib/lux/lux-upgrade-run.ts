@@ -60,7 +60,7 @@ async function sshLuxHost(args: readonly string[], stdin: string): Promise<strin
   const settings = getSettings()
   const host = settings.sshHost.trim()
   if (!host) {
-    throw new Error("SSH host is not configured. Set LUDUS_SSH_HOST or save Settings → SSH.")
+    throw new Error("SSH host is not configured. Set LUDUS_SSH_HOST or save Settings → Auth.")
   }
   return sshExec(
     host,

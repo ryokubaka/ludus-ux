@@ -19,6 +19,12 @@ let syncedHash: string | null = null
 let nextAttemptAt = 0
 let inflightSync: Promise<LuxHostSyncResult> | null = null
 
+/** Clear cached sync state and failure backoff after Settings installs or syncs lux-host. */
+export function resetLuxHostSyncState(): void {
+  syncedHash = null
+  nextAttemptAt = 0
+}
+
 function parseProbe(text: string): { uid: number | null; sudoAll: boolean; sudoHelper: boolean } {
   const uid = /^uid=(\d+)$/m.exec(text)
   return {
@@ -126,7 +132,7 @@ async function syncLuxHost(want: string): Promise<LuxHostSyncResult> {
         ok: false,
         updated: false,
         detail:
-          "Install lux-host once from Settings → Auth using the Ludus host root password. Later updates use self-update and do not ask for that password again.",
+          "Install lux-host once from Settings → Host Tools (or Settings → Auth) using the Ludus host root password. Later updates use self-update and do not ask for that password again.",
       }
     }
     const updated = await sshExec(["self-update"], undefined, { stdin: luxHostSelfUpdateStdin(script, updateKey) })
@@ -137,7 +143,7 @@ async function syncLuxHost(want: string): Promise<LuxHostSyncResult> {
         ok: false,
         updated: false,
         detail: needsInstall
-          ? "Install lux-host once from Settings → Auth using the Ludus host root password. Later updates use self-update and do not ask for that password again."
+          ? "Install lux-host once from Settings → Host Tools (or Settings → Auth) using the Ludus host root password. Later updates use self-update and do not ask for that password again."
           : stderr || "lux-host self-update failed",
       }
     }
@@ -146,7 +152,7 @@ async function syncLuxHost(want: string): Promise<LuxHostSyncResult> {
       ok: false,
       updated: false,
       detail:
-        "lux-host on the Ludus host is older than this LUX build, and the SSH account cannot write /usr/local/sbin/lux-host. Install it once from Settings → Auth. After this version is on the host, later updates install themselves.",
+        "lux-host on the Ludus host is older than this LUX build, and the SSH account cannot write /usr/local/sbin/lux-host. Reinstall it once from Settings → Host Tools (or Settings → Auth). After this version is on the host, later updates install themselves.",
     }
   }
 

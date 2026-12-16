@@ -114,7 +114,7 @@ export function mapLudusUpgradeError(stderr: string): string {
   if (line.includes("busy")) return "Ansible or Packer is running. Wait until that finishes."
   if (line.includes("running")) return "A Ludus upgrade is already running."
   if (line.includes("operation not allowed")) {
-    return "The host helper does not include Ludus upgrades yet. Install lux-host from Settings → Auth, then try again."
+    return "The host helper does not include Ludus upgrades yet. Sync or reinstall lux-host in Settings → Host Tools, then try again."
   }
   if (line.includes("systemd-run")) return "This host has no systemd-run, so the upgrade cannot continue in the background."
   if (line.includes("curl")) return "curl is not installed on the Ludus host."

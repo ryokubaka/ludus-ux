@@ -486,9 +486,53 @@ EOF
     expect(file).toContain("Microsoft.NET.Native.Framework.2.2")
     expect(file).not.toContain("Microsoft.NET.Native.Framework*")
     expect(file).toContain("ignore_errors: true")
-    expect(file).toContain("when: lux_sysprep_netnative.present | default(false) | bool")
+    expect(file).toContain("when: (lux_sysprep_netnative.result.present | default(false) | bool) or (lux_sysprep_netnative.changed | default(false) | bool)")
+    expect(file).not.toContain("when: lux_sysprep_netnative.present | default(false) | bool")
     expect(file.match(/BEGIN LUX-SYSPREP-NETNATIVE/g)).toHaveLength(1)
     expect(file.slice(retry)).not.toContain("LUX-SYSPREP-NETNATIVE")
+  })
+
+  it("replaces an already patched reboot condition that reads .present", () => {
+    const result = bash(
+      `
+      set -euo pipefail
+      dir=$(mktemp -d)
+      play="$dir/sysprep.yml"
+      cat > "$play" <<'EOF'
+---
+- name: Generalize the Windows VM
+  block:
+    - name: Start Sysprep
+      ansible.windows.win_command:
+        argv: "{{ ludus_sysprep_argv }}"
+    # BEGIN LUX-SYSPREP-NETNATIVE
+    - name: Remove Microsoft.NET.Native.Framework.2.2 before Sysprep
+      ansible.windows.win_powershell:
+        script: |
+          $Ansible.Result = @{ present = $true }
+      register: lux_sysprep_netnative
+      ignore_errors: true
+    - name: Reboot after removing Microsoft.NET.Native.Framework.2.2
+      ansible.windows.win_reboot:
+      when: lux_sysprep_netnative.present | default(false) | bool
+    # END LUX-SYSPREP-NETNATIVE
+EOF
+      export LUX_WINDOWS_SYSPREP_PLAYBOOK="$play"
+      bash "$LUX_HOST_HELPER" patch-windows-sysprep-netnative
+      echo "---FILE---"
+      cat "$play"
+      `,
+    )
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain("status=ok\nchanged=yes")
+    const file = result.stdout.split("---FILE---")[1] ?? ""
+    expect(file).toContain("when: (lux_sysprep_netnative.result.present | default(false) | bool) or (lux_sysprep_netnative.changed | default(false) | bool)")
+    expect(file).not.toContain("when: lux_sysprep_netnative.present | default(false) | bool")
+    expect(file.match(/BEGIN LUX-SYSPREP-NETNATIVE/g)).toHaveLength(1)
+    const remove = file.indexOf("- name: Remove Microsoft.NET.Native.Framework.2.2 before Sysprep")
+    const start = file.indexOf("- name: Start Sysprep")
+    expect(remove).toBeGreaterThan(-1)
+    expect(start).toBeGreaterThan(remove)
   })
 
   it("skips when Start Sysprep is not in the play", () => {
@@ -523,6 +567,76 @@ EOF
     )
     expect(result.status, result.stderr).toBe(0)
     expect(result.stdout).toContain("status=skipped\nreason=missing")
+  })
+})
+
+describe("patch-windows-sysprep-verify", () => {
+  const sysprepPlaybook = `---
+- name: Wait for Windows to reboot and WinRM to become usable
+  ansible.builtin.wait_for_connection:
+    delay: 60
+    sleep: 10
+- name: Verify Sysprep succeeded
+  ansible.windows.win_stat:
+    path: C:\\Windows\\System32\\Sysprep\\Sysprep_succeeded.tag
+  register: sysprep_succeeded
+- name: If sysprep did not succeed print error log
+  when: not sysprep_succeeded.stat.exists | default(false)
+  ansible.builtin.debug:
+    msg: failed
+`
+
+  it("retries an unreachable Verify Sysprep and fails if it never returns", () => {
+    const result = bash(
+      `
+      set -euo pipefail
+      dir=$(mktemp -d)
+      play="$dir/sysprep.yml"
+      cat > "$play" <<'EOF'
+${sysprepPlaybook}
+EOF
+      export LUX_WINDOWS_SYSPREP_PLAYBOOK="$play"
+      bash "$LUX_HOST_HELPER" patch-windows-sysprep-verify
+      echo "---FILE---"
+      cat "$play"
+      echo "---AGAIN---"
+      bash "$LUX_HOST_HELPER" patch-windows-sysprep-verify
+      `,
+    )
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain("status=ok\nchanged=yes")
+    expect(result.stdout).toContain("status=ok\nchanged=no")
+    const file = result.stdout.split("---FILE---")[1]?.split("---AGAIN---")[0] ?? ""
+    const reset = file.indexOf("- name: Reset WinRM before verifying Sysprep")
+    const verify = file.indexOf("- name: Verify Sysprep succeeded")
+    const fail = file.indexOf("- name: Fail when Sysprep verification stayed unreachable")
+    const report = file.indexOf("- name: If sysprep did not succeed print error log")
+    expect(reset).toBeGreaterThan(-1)
+    expect(verify).toBeGreaterThan(reset)
+    expect(fail).toBeGreaterThan(verify)
+    expect(report).toBeGreaterThan(fail)
+    expect(file).toContain("register: sysprep_succeeded")
+    expect(file).toContain("ignore_unreachable: true")
+    expect(file).toContain("retries: 8")
+    expect(file).toContain("delay: 15")
+    expect(file).toContain("until: not (sysprep_succeeded.unreachable | default(false) | bool)")
+    expect(file).toContain("when: sysprep_succeeded.unreachable | default(false) | bool")
+    expect(file.match(/BEGIN LUX-SYSPREP-VERIFY/g)).toHaveLength(2)
+  })
+
+  it("skips when Verify Sysprep succeeded is not in the play", () => {
+    const result = bash(
+      `
+      set -euo pipefail
+      dir=$(mktemp -d)
+      play="$dir/sysprep.yml"
+      printf '%s\\n' '- name: Something else' '  ansible.builtin.debug:' '    msg: hi' > "$play"
+      export LUX_WINDOWS_SYSPREP_PLAYBOOK="$play"
+      bash "$LUX_HOST_HELPER" patch-windows-sysprep-verify
+      `,
+    )
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain("status=skipped\nreason=task")
   })
 })
 

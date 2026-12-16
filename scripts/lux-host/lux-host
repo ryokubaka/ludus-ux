@@ -61,6 +61,7 @@
 #   patch-dns-server                 (no args; install the DNS Server role before forwarding)
 #   patch-windows-static-ip          (no args; longer Windows async startup; netsh if it fails)
 #   patch-windows-sysprep-netnative  (no args; drop .NET Native 2.2 only when installed)
+#   patch-windows-sysprep-verify     (no args; retry Verify Sysprep after a WinRM reset)
 #   patch-router-single-clone        (no args; do not clone a second router; one VMID)
 #   chocolatey-checksums on|off      (group_vars: ignore_chocolatey_checksums for every deploy)
 #   ansible-speedups on|off          (systemd drop-in: pipelining and forks; no playbook edit)
@@ -985,7 +986,7 @@ patch_windows_sysprep_netnative() {
     printf '%s  ignore_errors: true\n' "$indent"
     printf '%s- name: Reboot after removing Microsoft.NET.Native.Framework.2.2\n' "$indent"
     printf '%s  ansible.windows.win_reboot:\n' "$indent"
-    printf '%s  when: lux_sysprep_netnative.present | default(false) | bool\n' "$indent"
+    printf '%s  when: (lux_sysprep_netnative.result.present | default(false) | bool) or (lux_sysprep_netnative.changed | default(false) | bool)\n' "$indent"
     printf '%s# END LUX-SYSPREP-NETNATIVE\n' "$indent"
   } > "$task"
   if ! awk -v taskfile="$task" -v re="$start_re" '
@@ -996,6 +997,118 @@ patch_windows_sysprep_netnative() {
     }
     { print }
     END { if (!inserted) exit 2 }
+  ' "$stripped" > "$out"; then
+    printf 'status=skipped\nreason=task\n'
+    return 0
+  fi
+  if cmp -s "$out" "$playbook"; then
+    printf 'status=ok\nchanged=no\n'
+    return 0
+  fi
+  cat "$out" > "$playbook"
+  printf 'status=ok\nchanged=yes\n'
+}
+
+# After Sysprep, WinRM can answer once and then reset. Verify Sysprep succeeded
+# is a single win_stat with no retry, so that reset marks the VM unreachable.
+# Retry while the host is unreachable, then fail if it never comes back.
+# register stays whatever the play already uses (stock: sysprep_succeeded).
+# LUX_WINDOWS_SYSPREP_PLAYBOOK is for tests; sudo env_reset drops it.
+patch_windows_sysprep_verify() {
+  local playbook
+  if [[ -n "${LUX_WINDOWS_SYSPREP_PLAYBOOK:-}" ]]; then
+    playbook=$LUX_WINDOWS_SYSPREP_PLAYBOOK
+    is_abs_path "$playbook" || die "bad playbook path"
+    [[ "$playbook" == /tmp/* ]] || die "bad playbook path"
+    [[ "$(basename -- "$playbook")" == "sysprep.yml" ]] || die "bad playbook path"
+  else
+    playbook=/opt/ludus/ansible/range-management/tasks/windows/sysprep.yml
+    if [[ -e "$playbook" || -L "$playbook" ]]; then
+      realpath_under "$playbook" /opt/ludus/ansible >/dev/null
+    fi
+  fi
+  if [[ ! -f "$playbook" ]]; then
+    printf 'status=skipped\nreason=missing\n'
+    return 0
+  fi
+  assert_not_symlink "$playbook"
+  local stripped out
+  stripped=$(mktemp)
+  out=$(mktemp)
+  # shellcheck disable=SC2064
+  trap "rm -f $(printf '%q' "$stripped") $(printf '%q' "$out")" RETURN
+  awk '
+    /^[[:space:]]*# BEGIN LUX-SYSPREP-VERIFY$/ { skip=1; next }
+    /^[[:space:]]*# END LUX-SYSPREP-VERIFY$/ { skip=0; next }
+    skip { next }
+    { print }
+  ' "$playbook" > "$stripped"
+  if ! awk '
+    function task_indent(s,    n) {
+      if (match(s, /^[[:space:]]*/)) n = RLENGTH
+      else n = 0
+      return n
+    }
+    function is_task(s) {
+      return s ~ /^[[:space:]]*- name:/
+    }
+    function next_task(start, limit,    i) {
+      for (i = start; i <= n; i++) {
+        if (is_task(line[i]) && task_indent(line[i]) <= limit) return i
+      }
+      return n + 1
+    }
+    { line[++n] = $0 }
+    END {
+      at = 0
+      for (i = 1; i <= n; i++) {
+        if (is_task(line[i]) && index(line[i], "Verify Sysprep succeeded")) { at = i; break }
+      }
+      if (!at) exit 2
+      ind = task_indent(line[at])
+      end = next_task(at + 1, ind)
+      reg = "sysprep_succeeded"
+      for (i = at + 1; i < end; i++) {
+        if (line[i] ~ /^[[:space:]]*register:[[:space:]]*[A-Za-z_][A-Za-z0-9_]*/) {
+          reg = line[i]
+          sub(/^[[:space:]]*register:[[:space:]]*/, "", reg)
+          sub(/[^A-Za-z0-9_].*$/, "", reg)
+          break
+        }
+      }
+      pad = substr(line[at], 1, ind)
+      key = pad "  "
+      until = "not (" reg ".unreachable | default(false) | bool)"
+      for (i = 1; i <= n; i++) {
+        if (i == at) {
+          print pad "# BEGIN LUX-SYSPREP-VERIFY"
+          print pad "- name: Reset WinRM before verifying Sysprep"
+          print key "ansible.builtin.meta: reset_connection"
+          print pad "# END LUX-SYSPREP-VERIFY"
+          print line[i]
+          for (j = at + 1; j < end; j++) {
+            if (line[j] ~ /^[[:space:]]*ignore_unreachable:/) continue
+            if (line[j] ~ /^[[:space:]]*retries:/) continue
+            if (line[j] ~ /^[[:space:]]*delay:/) continue
+            if (line[j] ~ /^[[:space:]]*until:.*unreachable/) continue
+            print line[j]
+          }
+          print key "ignore_unreachable: true"
+          print key "retries: 8"
+          print key "delay: 15"
+          print key "until: " until
+          print pad "# BEGIN LUX-SYSPREP-VERIFY"
+          print pad "- name: Fail when Sysprep verification stayed unreachable"
+          print key "ansible.builtin.fail:"
+          print key "  msg: WinRM reset during Sysprep verification and did not recover."
+          print key "when: " reg ".unreachable | default(false) | bool"
+          print pad "# END LUX-SYSPREP-VERIFY"
+          i = end - 1
+          continue
+        }
+        print line[i]
+      }
+    }
   ' "$stripped" > "$out"; then
     printf 'status=skipped\nreason=task\n'
     return 0
@@ -3590,6 +3703,10 @@ LUX_TOKEN_PY
   patch-windows-sysprep-netnative)
     [[ $# -eq 0 ]] || die "patch-windows-sysprep-netnative"
     patch_windows_sysprep_netnative
+    ;;
+  patch-windows-sysprep-verify)
+    [[ $# -eq 0 ]] || die "patch-windows-sysprep-verify"
+    patch_windows_sysprep_verify
     ;;
   patch-router-single-clone)
     [[ $# -eq 0 ]] || die "patch-router-single-clone"

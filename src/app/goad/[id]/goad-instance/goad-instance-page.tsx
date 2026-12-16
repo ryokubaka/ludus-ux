@@ -66,8 +66,11 @@ import { GoadReassignDialog } from "@/components/goad/goad-instance-tabs/goad-re
 import { GoadInstanceTabTriggers } from "@/components/goad/goad-instance-tabs/goad-instance-tab-triggers"
 import { fetchGoadTaskLogLines, fetchGoadTaskSummary, fetchGoadTasksForInstance } from "@/lib/goad/goad-task-lines"
 import {
+  goadTaskShouldApplyPendingNetwork,
+  shouldStartPendingNetworkDeploy,
+} from "@/lib/goad/goad-pending-network-followup"
+import {
   mergeNetworkSection,
-  networkSectionEqual,
   type NetworkSnapshot,
 } from "@/lib/range/network-rules"
 import { LUDUS_WAIT_ABSOLUTE_MAX_MS, waitUntilLudusRangeNotDeploying } from "@/lib/range/wait-ludus-range-state"
@@ -682,7 +685,7 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
   // apply the network rules the user defined in the wizard (stored server-side
   // before the redirect because GOAD's install process overwrites range-config).
   useEffect(() => {
-    if (exitCode === null || !instance?.ludusRangeId || !instance?.instanceId) return
+    if (!goadTaskShouldApplyPendingNetwork(exitCode) || !instance?.ludusRangeId || !instance?.instanceId) return
     if (wizardNetworkHandledRef.current) return
     const rangeId = instance.ludusRangeId
     const id = instance.instanceId
@@ -705,6 +708,10 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
         if (wizardNetworkHandledRef.current) return
         wizardNetworkHandledRef.current = true
 
+        const currentConfig = await ludusApi.getRangeConfig(rangeId)
+        const currentYaml = currentConfig.data?.result
+        if (!shouldStartPendingNetworkDeploy(currentYaml, snapshot)) return
+
         const completedId = taskIdRef.current
         setPostProcessingStep("network-deploying")
         postProcessingRef.current = true
@@ -717,10 +724,8 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
         }
 
         try {
-          const current = await ludusApi.getRangeConfig(rangeId)
-          const yaml = current.data?.result
-          if (yaml && !networkSectionEqual(yaml, snapshot)) {
-            const merged = mergeNetworkSection(yaml, snapshot)
+          if (currentYaml) {
+            const merged = mergeNetworkSection(currentYaml, snapshot)
             await ludusApi.setRangeConfig(merged, rangeId)
           }
           // Match runAction / startNetworkTagDeploy: do not start a tag deploy while

@@ -19,6 +19,8 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 
 ## Unreleased
 
+## [1.7.4] - 2026-12-16
+
 **LUX**
 
 - [Fix] **Hot Clone host check** — Settings → Host Tools names the directory stores that have no VM disk images, and the lvm-thin store that holds them, instead of only saying that no directory storage with VM images is available. pve-hotclone 0.1.0 still cannot clone lvm-thin.

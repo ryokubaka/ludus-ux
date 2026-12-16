@@ -15,6 +15,7 @@ import { LuxHostSection } from "@/components/settings/lux-host-section"
 import { useConfirm } from "@/hooks/use-confirm"
 import { getPluginStatus, runPluginAction } from "@/lib/hotclone/client"
 import { isPluginStorageWarning, storageListNote, storageProblemReplacesWarnings } from "@/lib/hotclone/host-parse"
+import { pluginUpdateOffer } from "@/lib/hotclone/plugin-update"
 import {
   HOTCLONE_DEFAULT_REPO,
   HOTCLONE_DEFAULT_TAG,
@@ -153,6 +154,7 @@ export function HostToolsCard() {
   const errors = sourceErrors(source)
   const sourceValid = Object.keys(errors).length === 0
   const hostBusy = !!status?.busy
+  const updateOffer = status ? pluginUpdateOffer(status) : null
 
   const runConfirmed = (kind: Exclude<HotclonePluginAction, "check">, label: string) => {
     confirm(`${label}: ${HOST_RESTART_WARNING}`, () => action.mutate(kind))
@@ -186,6 +188,11 @@ export function HostToolsCard() {
                 {badge.label}
               </Badge>
             ) : null}
+            {updateOffer ? (
+              <Badge variant="outline" className={statusBadge("warning")}>
+                Update available
+              </Badge>
+            ) : null}
             {statusQuery.isLoading ? (
               <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
@@ -199,6 +206,12 @@ export function HostToolsCard() {
 
           {statusQuery.isError && !status ? (
             <p className="text-sm text-destructive">{errorMessage(statusQuery.error)}</p>
+          ) : null}
+
+          {updateOffer ? (
+            <p className={cn("text-sm", statusText("warning"))}>
+              Installed {updateOffer.installedVersion ?? "an older build"}. This LUX build targets {updateOffer.targetTag}. Update replaces the plugin on the host.
+            </p>
           ) : null}
 
           {status && !status.ready && status.problem ? (
@@ -259,7 +272,7 @@ export function HostToolsCard() {
 
           {hostBusy ? (
             <p className="text-xs text-muted-foreground">
-              A Hot Clone job is running. Install, Repair, and Uninstall wait until it ends.
+              A Hot Clone job is running. Install, Update, Repair, and Uninstall wait until it ends.
             </p>
           ) : null}
 
@@ -268,6 +281,17 @@ export function HostToolsCard() {
               {check.isPending ? <Loader2 className="animate-spin" aria-hidden /> : <RefreshCw aria-hidden />}
               Check
             </Button>
+            {updateOffer ? (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => runConfirmed("update", `Update pve-hotclone to ${updateOffer.targetTag}`)}
+                disabled={working || hostBusy}
+              >
+                {action.isPending && action.variables === "update" ? <Loader2 className="animate-spin" aria-hidden /> : null}
+                Update to {updateOffer.targetTag}
+              </Button>
+            ) : null}
             {status && !status.installed ? (
               <Button
                 type="button"

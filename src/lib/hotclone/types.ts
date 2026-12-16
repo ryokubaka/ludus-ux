@@ -71,7 +71,7 @@ export interface HotclonePluginStatus {
   luxHostVersion: number | null
   checkedAt: number
 }
-export type HotclonePluginAction = "install" | "repair" | "uninstall" | "check"
+export type HotclonePluginAction = "install" | "update" | "repair" | "uninstall" | "check"
 export interface HotclonePluginActionRequest {
   action: HotclonePluginAction
   /** install only. Omitted → default repo and tag from the pin table. */

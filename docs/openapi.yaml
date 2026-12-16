@@ -4228,7 +4228,7 @@ paths:
           description: Admin privileges required.
     post:
       tags: [Hot Clones]
-      summary: Install, repair, or uninstall pve-hotclone on the Ludus host
+      summary: Install, update, repair, or uninstall pve-hotclone on the Ludus host
       operationId: manageHotclonePlugin
       security:
         - sessionCookie: []
@@ -4241,7 +4241,7 @@ paths:
               properties:
                 action:
                   type: string
-                  enum: [install, repair, uninstall]
+                  enum: [install, update, repair, uninstall, check]
                 tag:
                   type: string
               required: [action]

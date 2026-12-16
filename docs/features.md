@@ -56,7 +56,7 @@
 
 ### Hot Clones
 
-- **Host Tools** — Admins check, sync, or reinstall `lux-host` (including `/etc/lux-host.update-key` for both `root` and non-root SSH accounts) and check, install, repair, or uninstall [`pve-hotclone`](https://github.com/ryokubaka/pve-hotclone) 0.2.0 directly on the Proxmox host from **Settings → Host Tools** (`/settings?tab=host-tools`). 0.2.0 clones directory, CIFS, NFS, LVM-thin, and thick LVM disks.
+- **Host Tools** — Admins check, sync, or reinstall `lux-host` (including `/etc/lux-host.update-key` for both `root` and non-root SSH accounts) and check, install, update, repair, or uninstall [`pve-hotclone`](https://github.com/ryokubaka/pve-hotclone) 0.2.0 directly on the Proxmox host from **Settings → Host Tools** (`/settings?tab=host-tools`). An official 0.1.0 install shows **Update to v0.2.0** even when that release is marked not compatible. 0.2.0 clones directory, CIFS, NFS, LVM-thin, and thick LVM disks.
 - **Administration → Hot Clones** — Checks host plugin readiness (linking straight to **Settings → Host Tools** when missing) and manages warm Blueprint and GOAD source ranges (`/admin/hotclones`), with publish, rebuild/retire, heal, and dependent-aware delete/GC.
 - **Instant deploy & Hot Clone Ready UX** — Published sources show **Hot Clone Ready** badges across **Deploy New Range → Hot Clone Ready**, **Blueprints**, **GOAD → Deploy New Instance** (including base clone + extra extensions), and **Range Builder**. Once cloning starts, LUX redirects to the new range dashboard with a live elapsed timer and refresh-safe progress panel. See [Hot Clones](hotclones.md).
 

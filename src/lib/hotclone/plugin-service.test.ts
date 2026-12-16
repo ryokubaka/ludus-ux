@@ -188,7 +188,7 @@ describe("runPluginAction", () => {
 
   it("refuses install, repair, and uninstall while a job is active", async () => {
     vi.mocked(listActiveJobs).mockReturnValue([{ id: "j1" } as HotcloneJobInternal])
-    for (const action of ["install", "repair", "uninstall"] as const) {
+    for (const action of ["install", "update", "repair", "uninstall"] as const) {
       expect(await codeOf(runPluginAction({ action }, "admin"))).toBe("plugin_busy")
     }
     expect(hostOps.installPinned).not.toHaveBeenCalled()
@@ -226,12 +226,45 @@ describe("runPluginAction", () => {
   })
 })
 
+describe("update", () => {
+  it("installs the pinned release over an official 0.1.0 install", async () => {
+    const res = await runPluginAction({ action: "update" }, "admin")
+    expect(hostOps.installPinned).toHaveBeenCalledWith("v0.2.0")
+    expect(hostOps.installSigned).not.toHaveBeenCalled()
+    expect(res.ok).toBe(true)
+    expect(writeAppLog).toHaveBeenCalledWith(expect.objectContaining({ event: "hotclone_plugin_update", outcome: "success", detail: "pinned v0.2.0" }))
+  })
+
+  it("refuses a custom source and an install that is already the pin", async () => {
+    status.mockResolvedValue({
+      ...ready(),
+      source: { repo: "https://example.com/me/pve-hotclone", tag: "v0.1.0", commit: PIN },
+    })
+    expect(await codeOf(runPluginAction({ action: "update" }, "admin"))).toBe("bad_request")
+    status.mockResolvedValue({
+      ...ready(),
+      version: "0.2.0",
+      source: { repo: "https://github.com/ryokubaka/pve-hotclone", tag: "v0.2.0", commit: "e9a9ffd9a795dddde85af482c2489364e9d4d724" },
+    })
+    expect(await codeOf(runPluginAction({ action: "update" }, "admin"))).toBe("bad_request")
+    expect(hostOps.installPinned).not.toHaveBeenCalled()
+  })
+
+  it("refuses update when pve-hotclone is not installed", async () => {
+    status.mockResolvedValue({ ...ready(), installed: false, version: null })
+    expect(await codeOf(runPluginAction({ action: "update" }, "admin"))).toBe("bad_request")
+    expect(hostOps.installPinned).not.toHaveBeenCalled()
+  })
+})
+
 describe("parsePluginActionRequest", () => {
-  it("accepts the four actions and a source only for install", () => {
+  it("accepts update and a source only for install", () => {
     expect(parsePluginActionRequest({ action: "check" })).toEqual({ action: "check" })
     const source = { repo: "https://example.com/x", tag: "v0.2.0", commit: "c".repeat(40) }
     expect(parsePluginActionRequest({ action: "install", source })).toEqual({ action: "install", source })
+    expect(parsePluginActionRequest({ action: "update" })).toEqual({ action: "update" })
     expect(() => parsePluginActionRequest({ action: "repair", source })).toThrow(/Only install/)
+    expect(() => parsePluginActionRequest({ action: "update", source })).toThrow(/Only install/)
     expect(() => parsePluginActionRequest({ action: "reboot" })).toThrow(/action/)
     expect(() => parsePluginActionRequest(null)).toThrow(/JSON object/)
     expect(() => parsePluginActionRequest({ action: "install", source: { repo: "x" } })).toThrow(/repo, tag, and commit/)

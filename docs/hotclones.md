@@ -23,10 +23,10 @@ LUX does not clone VMs itself. It orchestrates **[pve-hotclone](https://github.c
 
 1. Open **Administration → Hot Clones** (`/admin/hotclones`). LUX automatically checks whether `pve-hotclone` is installed and ready on the host; when it is missing or needs repair, a banner links straight to **Settings → Host Tools**.
 2. Open **Settings → Host Tools** (`/settings?tab=host-tools`).
-3. Click **Install** (or **Check** to re-verify host compatibility). LUX checks out the pinned tag (`v0.1.0`) and verifies its commit hash before installing the `pve-hotclone` CLI, helper, and Proxmox API module.
+3. Click **Install** when pve-hotclone is missing, or **Update to v0.2.0** when an older official install (such as 0.1.0) is already there. LUX checks out the pinned release and verifies its commit before replacing the CLI, helper, and Proxmox API module. A plugin installed from a custom repository is not replaced.
 4. If a Proxmox upgrade later drops the API registration, **Settings → Host Tools** reports **Needs repair** and offers one-click **Repair**.
 
-Install, repair, and uninstall refuse to run while an Ansible deploy, Packer build, or Hot Clone job is active. Uninstall is also blocked while any Hot Clone source still exists.
+Install, update, repair, and uninstall refuse to run while an Ansible deploy, Packer build, or Hot Clone job is active. Uninstall is also blocked while any Hot Clone source still exists. Update is allowed while sources exist: it replaces the plugin and leaves those sources in place.
 
 ---
 

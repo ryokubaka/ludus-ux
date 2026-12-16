@@ -15,6 +15,7 @@ import {
 import { HotcloneError, isHotcloneError } from "@/lib/hotclone/errors"
 import { hostOps } from "@/lib/hotclone/host-ops"
 import { withPluginVerdict } from "@/lib/hotclone/host-parse"
+import { isOfficialPluginSource, pluginUpdateOffer } from "@/lib/hotclone/plugin-update"
 import { listActiveJobs, listSources } from "@/lib/hotclone/store"
 import type {
   HotclonePluginAction,
@@ -31,7 +32,7 @@ const PLUGIN_STALE_MS = 60 * 60_000
 let lastKnownStatus: { value: HotclonePluginStatus; at: number } | null = null
 let bgRefreshInflight: Promise<void> | null = null
 
-const ACTIONS: readonly HotclonePluginAction[] = ["install", "repair", "uninstall", "check"]
+const ACTIONS: readonly HotclonePluginAction[] = ["install", "update", "repair", "uninstall", "check"]
 const TAG_RE = /^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$/
 const COMMIT_RE = /^[0-9a-f]{40}$/
 const REPO_RE = /^https:\/\/[A-Za-z0-9.-]{1,253}\/[A-Za-z0-9._/-]{1,200}$/
@@ -141,7 +142,7 @@ export function parsePluginActionRequest(body: unknown): HotclonePluginActionReq
   const b = body as Record<string, unknown>
   const action = b.action as HotclonePluginAction
   if (!ACTIONS.includes(action)) {
-    throw new HotcloneError("bad_request", "The action must be install, repair, uninstall, or check.")
+    throw new HotcloneError("bad_request", "The action must be install, update, repair, uninstall, or check.")
   }
   if (b.source == null) return { action }
   if (action !== "install") throw new HotcloneError("bad_request", "Only install takes a source.")
@@ -181,8 +182,20 @@ export async function runPluginAction(req: HotclonePluginActionRequest, actor: s
   let log: string
   let detail: string | undefined
   try {
-    if (action === "install") {
-      const choice = chooseInstall(req.source)
+    if (action === "install" || action === "update") {
+      if (action === "update") {
+        const current = await getPluginStatus({ refresh: true })
+        if (!current.installed) {
+          throw new HotcloneError("bad_request", "pve-hotclone is not installed.")
+        }
+        if (!isOfficialPluginSource(current.source)) {
+          throw new HotcloneError("bad_request", "A custom pve-hotclone source is installed. Uninstall it before installing the pinned release.")
+        }
+        if (!pluginUpdateOffer(current)) {
+          throw new HotcloneError("bad_request", "pve-hotclone is already the pinned release.")
+        }
+      }
+      const choice = chooseInstall(action === "install" ? req.source : undefined)
       if (choice.kind === "pinned") {
         detail = `pinned ${choice.tag}`
         log = await hostOps.installPinned(choice.tag)

@@ -13,6 +13,7 @@ import {
   parseHotcloneConfig,
   resolveRangeIdTemplate,
   rewriteRangeIpPrefix,
+  stripRolesFromRangeConfig,
 } from "@/lib/hotclone/range-config"
 import type { HotcloneDnsPlan, HotcloneHostFacts, HotcloneVmFacts } from "@/lib/hotclone/types"
 
@@ -557,5 +558,32 @@ network:
     const res = blueprintMatchesExistingConfig(bp, custom, "ALICE")
     expect(res.ok).toBe(false)
     expect(res.reason).toContain("Custom ranges")
+  })
+})
+
+describe("stripRolesFromRangeConfig", () => {
+  const cfg = `ludus:
+  - vm_name: HCBP0001-srv
+    hostname: srv
+    template: win2019-server-x64-template
+    vlan: 10
+    ip_last_octet: 10
+    roles:
+      - my-private-role
+      - public.role
+`
+
+  it("removes only named un-installable roles while keeping installed ones", () => {
+    const out = stripRolesFromRangeConfig(cfg, new Set(["my-private-role"]))
+    expect(out.removed).toEqual(["my-private-role"])
+    const doc = load(out.yaml)
+    expect(doc.ludus[0]!.roles).toEqual(["public.role"])
+  })
+
+  it("removes the roles key completely when all roles are stripped", () => {
+    const out = stripRolesFromRangeConfig(cfg)
+    expect(out.removed).toEqual(["my-private-role", "public.role"])
+    const doc = load(out.yaml)
+    expect(doc.ludus[0]).not.toHaveProperty("roles")
   })
 })

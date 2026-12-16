@@ -749,7 +749,13 @@ export function HotcloneReadyWizard({
                   <Separator />
                   <dl className="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-1.5 text-xs">
                     <dt className="text-muted-foreground">Type</dt>
-                    <dd>{isGoad ? `GOAD (${selectedItem.goadLab})` : `Blueprint (${selectedItem.blueprintId})`}</dd>
+                    <dd>
+                      {isGoad
+                        ? `GOAD (${selectedItem.goadLab})`
+                        : selectedItem.blueprintId
+                          ? `Blueprint (${selectedItem.blueprintId})`
+                          : "Ludus Range"}
+                    </dd>
                     <dt className="text-muted-foreground">Target range</dt>
                     <dd className="font-mono">
                       {rangeMode === "existing" ? selectedExistingRange : `${rangeId} (${rangeName || rangeId})`}

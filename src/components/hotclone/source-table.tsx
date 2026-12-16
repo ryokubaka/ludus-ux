@@ -27,6 +27,11 @@ export function deleteConfirmText(source: Pick<HotcloneSource, "label" | "rangeI
   return `Delete source ${source.label}? This destroys range ${source.rangeId} and its VMs.`
 }
 
+export function sourceKindLabel(source: Pick<HotcloneSource, "kind" | "blueprintId">): string {
+  if (source.kind === "goad") return "GOAD"
+  return source.blueprintId ? "Blueprint" : "Ludus Range"
+}
+
 export function sourceSubtitle(source: HotcloneSource): string {
   if (source.kind === "blueprint") return source.blueprintId ?? "Ludus Range"
   const ext = source.goadExtensions.length > 0 ? source.goadExtensions.join(", ") : "no extensions"
@@ -123,10 +128,12 @@ export function SourceTable({
                           {source.label}
                         </button>
                         <Badge variant="outline" className="text-[11px]">
-                          {source.kind === "blueprint" ? "Blueprint" : "GOAD"}
+                          {sourceKindLabel(source)}
                         </Badge>
                       </div>
-                      <p className="mt-0.5 font-mono text-xs text-muted-foreground">{sourceSubtitle(source)}</p>
+                      {source.kind === "goad" || source.blueprintId ? (
+                        <p className="mt-0.5 font-mono text-xs text-muted-foreground">{sourceSubtitle(source)}</p>
+                      ) : null}
                     </td>
                     <td className="px-3 py-2.5">
                       <span className="font-mono text-xs">{source.rangeId}</span>

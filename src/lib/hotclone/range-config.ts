@@ -436,6 +436,48 @@ export function buildTargetRangeConfig(input: {
   return text
 }
 
+/**
+ * Removes user-defined `roles:` entries from `ludus:` VMs in a converted source's `range-config.yml`.
+ * When `roleNames` is given, only matching role names are removed; otherwise all `roles:` are removed.
+ * Converted VMs are full clones whose roles are already baked into disk, and Hot Clone only runs
+ * `network,assign-ip,dns-rewrites`.
+ */
+export function stripRolesFromRangeConfig(
+  configYaml: string,
+  roleNames?: ReadonlySet<string>,
+): { yaml: string; removed: string[] } {
+  const root = loadRoot(configYaml)
+  if (!root || !Array.isArray(root.ludus)) return { yaml: configYaml, removed: [] }
+  const removedSet = new Set<string>()
+  const nextLudus = root.ludus.map((raw) => {
+    const entry = asRecord(raw)
+    if (!entry || !Array.isArray(entry.roles)) return raw
+    const kept: unknown[] = []
+    for (const item of entry.roles) {
+      const name =
+        typeof item === "string"
+          ? item.trim()
+          : asRecord(item) && typeof asRecord(item)!.name === "string"
+            ? String(asRecord(item)!.name).trim()
+            : ""
+      if (!roleNames || (name && roleNames.has(name))) {
+        if (name) removedSet.add(name)
+      } else {
+        kept.push(item)
+      }
+    }
+    const copy: YamlRecord = { ...entry }
+    if (kept.length > 0) copy.roles = kept
+    else delete copy.roles
+    return copy
+  })
+  if (removedSet.size === 0) return { yaml: configYaml, removed: [] }
+  return {
+    yaml: yaml.dump({ ...root, ludus: nextLudus }, YAML_DUMP_OPTS),
+    removed: [...removedSet],
+  }
+}
+
 /** sha256 of `canonicalRangeYaml(yaml)`, lower-case hex. */
 export function hashConfig(yaml: string): string {
   return createHash("sha256").update(canonicalRangeYaml(yaml), "utf8").digest("hex")

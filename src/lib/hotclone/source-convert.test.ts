@@ -38,6 +38,10 @@ const m = vi.hoisted(() => ({
   probeBridgeVmbr: true,
   probeHasRouter: true,
   settleResult: "SUCCESS" as "SUCCESS" | "ERROR" | "ABORTED" | "TIMEOUT",
+  settleSequence: null as Array<"SUCCESS" | "ERROR" | "ABORTED" | "TIMEOUT"> | null,
+  routerReady: true,
+  missingRoles: [] as Array<{ kind: "role" | "collection"; name: string }>,
+  installRoleFail: false,
   logTail: { lines: [] as string[], summary: null as string | null },
   cloneFail: false,
   readdressFail: false,
@@ -157,14 +161,18 @@ vi.mock("@/lib/hotclone/ludus-range", () => ({
     VMs: [],
   })),
   getRangeConfigYaml: vi.fn(async () => m.rangeConfigYaml),
-  putRangeConfigYaml: vi.fn(async (_k: string, rangeId: string) => {
+  putRangeConfigYaml: vi.fn(async (_k: string, rangeId: string, yamlText?: string) => {
     m.calls.push(`putConfig:${rangeId}`)
+    if (yamlText) m.rangeConfigYaml = yamlText
   }),
   deployRange: vi.fn(async (_k: string, rangeId: string, tags: string | null) => {
     m.calls.push(`deploy:${rangeId}:${tags}`)
     return { requestedAt: 1000 }
   }),
-  waitRangeSettled: vi.fn(async () => m.settleResult),
+  waitRangeSettled: vi.fn(async () => {
+    if (m.settleSequence && m.settleSequence.length > 0) return m.settleSequence.shift()!
+    return m.settleResult
+  }),
   readRangeLogsTail: vi.fn(async (_k: string, rangeId: string) => {
     m.calls.push(`readLogs:${rangeId}`)
     return m.logTail
@@ -223,9 +231,25 @@ vi.mock("@/lib/hotclone/host-ops", () => ({
     }),
   },
 }))
-vi.mock("@/lib/ludus/ludus-router-template-assert", () => ({ assertRouterTemplateReady: vi.fn(async () => ({ ok: true })) }))
+vi.mock("@/lib/ludus/ludus-router-template-assert", () => ({
+  assertRouterTemplateReady: vi.fn(async () =>
+    m.routerReady
+      ? { ok: true, template: "debian-12-x64-server-template" }
+      : { ok: false, template: "debian-12-x64-server-template", reason: "not_built", error: "Router template not built." },
+  ),
+}))
 vi.mock("@/lib/ludus/ludus-platform-ansible-requirements", () => ({
   ensureLudusPlatformAnsibleRequirements: vi.fn(async () => ({ ok: true })),
+}))
+vi.mock("@/lib/ansible/ansible-requirements-server", () => ({
+  findMissingAnsibleRequirementsServer: vi.fn(async () => m.missingRoles),
+  installMissingAnsibleRequirementsServer: vi.fn(async (_k: string, items: Array<{ name: string }>) => {
+    m.calls.push(`installAnsible:${items.map((i) => i.name).join(",")}`)
+    if (m.installRoleFail) {
+      return { ok: false, installed: [], failed: items.map((i) => ({ name: i.name, error: "not found on galaxy" })) }
+    }
+    return { ok: true, installed: items.map((i) => i.name), failed: [] }
+  }),
 }))
 vi.mock("@/lib/range/range-deploy-host-patches", () => ({ ensureRangeDeployHostPatches: vi.fn(async () => ({})) }))
 vi.mock("@/lib/goad/goad-ludus-reconcile", () => ({ reconcilePbAfterFollowOnLudusDeploy: vi.fn(async () => {}) }))
@@ -283,6 +307,10 @@ beforeEach(() => {
   m.probeBridgeVmbr = true
   m.probeHasRouter = true
   m.settleResult = "SUCCESS"
+  m.settleSequence = null
+  m.routerReady = true
+  m.missingRoles = []
+  m.installRoleFail = false
   m.logTail = { lines: [], summary: null }
   m.cloneFail = false
   m.readdressFail = false
@@ -293,6 +321,7 @@ beforeEach(() => {
   sourceConvertTiming.gateRetryMs = 1
   sourceConvertTiming.cleanupRetryMs = 1
   sourceConvertTiming.probeRetryMs = 1
+  sourceConvertTiming.deployRetryDelayMs = 1
 })
 
 describe("listConversionCandidates", () => {
@@ -651,5 +680,75 @@ describe("runSourceConvertJob & rollbackSourceConvert", () => {
     expect(m.calls.indexOf("readLogs:HCBP7777")).toBeLessThan(m.calls.indexOf("deleteRange:HCBP7777"))
     expect(logs.some((l) => l.includes("fatal: [HCBP7777-router]: FAILED! => missing role"))).toBe(true)
     expect(getJob(job.id)?.error).toContain("fatal: [HCBP7777-router]: FAILED! => missing role")
+  })
+
+  it("blocks upfront in preflight when host RAM is insufficient or router template is not built", async () => {
+    m.facts = { ...makeFacts("ALICE", 12), memAvailableMb: 2048 }
+    m.routerReady = false
+    const res = await preflightSourceConversion(adminCaller, { kind: "blueprint", rangeId: "ALICE" })
+    expect(res.eligible).toBe(false)
+    expect(res.blockers.map((b) => b.code)).toContain("insufficient_memory")
+    expect(res.blockers.map((b) => b.code)).toContain("router_template_missing")
+  })
+
+  it("auto-strips custom roles that cannot be installed on hotclone and retries Ludus deploy once to succeed", async () => {
+    const configWithRole = `${BP_YAML.replace(/\{\{\s*range_id\s*\}\}/g, "ALICE")}    roles:\n      - private-custom-role\n`
+    m.rangeConfigYaml = configWithRole
+    m.missingRoles = [{ kind: "role", name: "private-custom-role" }]
+    m.installRoleFail = true
+    m.settleSequence = ["ERROR", "SUCCESS"]
+    m.logTail = {
+      lines: ["fatal: [HCBP8888-dc01]: UNREACHABLE! => temporary WinRM timeout"],
+      summary: "fatal: [HCBP8888-dc01]: UNREACHABLE! => temporary WinRM timeout",
+    }
+
+    const source = insertSource({
+      kind: "blueprint",
+      blueprintId: null,
+      matchKey: "range:HCBP8888",
+      label: "Auto Recover",
+      rangeId: "HCBP8888",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    const payload: HotcloneSourceConvertPayload = {
+      kind: "blueprint",
+      sourceRangeId: "ALICE",
+      sourceRangeNumber: 12,
+      targetRangeId: "HCBP8888",
+      sourceConfigYaml: configWithRole,
+      dnsPlan: [],
+      targetStorage: "local",
+      operatorLinuxUser: "hotclone",
+      blueprintId: null,
+      goadLab: null,
+      goadExtensions: [],
+      sourceGoadInstanceId: null,
+      publish: false,
+      replacesSourceId: null,
+    }
+    const job = insertJob({
+      kind: "source_convert",
+      sourceId: source.id,
+      username: "hotclone",
+      actorUsername: "admin",
+      targetRangeId: "HCBP8888",
+      payload,
+      apiKey: "hc-key-123456",
+      stepTotal: 9,
+    })
+
+    const { ctx, logs } = makeCtx(job.id)
+    await runSourceConvertJob(ctx, async (sid) => {
+      updateSource(sid, { status: "ready" })
+    })
+
+    expect(getSource(source.id)?.status).toBe("ready")
+    expect(getJob(job.id)?.error).toBeNull()
+    expect(m.calls).toContain("installAnsible:private-custom-role")
+    expect(m.calls.filter((c) => c === "deploy:HCBP8888:network,assign-ip,dns-rewrites")).toHaveLength(2)
+    expect(m.rangeConfigYaml).not.toContain("private-custom-role")
+    expect(logs.some((l) => l.includes("removed them from HCBP8888's range-config.yml"))).toBe(true)
+    expect(logs.some((l) => l.includes("Auto-recovery:"))).toBe(true)
   })
 })

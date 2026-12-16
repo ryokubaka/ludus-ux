@@ -37,6 +37,15 @@ import {
   windowsReaddressScript,
   windowsStaleNetworkScript,
 } from "@/lib/hotclone/guest-scripts"
+import {
+  findMissingAnsibleRequirementsServer,
+  installMissingAnsibleRequirementsServer,
+} from "@/lib/ansible/ansible-requirements-server"
+import {
+  extractConfigRoleRefs,
+  roleRefToRequirements,
+  type BlueprintRequirement,
+} from "@/lib/blueprints/blueprint-dependencies"
 import { ensureHotcloneOperator, HOTCLONE_USERNAME } from "@/lib/hotclone/hotclone-operator"
 import { hostOps } from "@/lib/hotclone/host-ops"
 import { parseCloneOutput } from "@/lib/hotclone/host-parse"
@@ -63,6 +72,7 @@ import {
   deriveDnsPlanFromLudusConfig,
   hashConfig,
   isRouterVmName,
+  stripRolesFromRangeConfig,
 } from "@/lib/hotclone/range-config"
 import { hotcloneSourceRangeId } from "@/lib/hotclone/source-range-id"
 import {
@@ -126,6 +136,7 @@ export const sourceConvertTiming = {
   hostWaitMaxMs: 60 * 60_000,
   probeAttempts: 24,
   probeRetryMs: 5_000,
+  deployRetryDelayMs: 15_000,
 }
 
 export interface ConversionPreflightInput {
@@ -493,6 +504,36 @@ async function runConversionPreflight(
 
     const memberCheck = cloneMembersFromConfig(configYaml, facts, dnsPlan)
     for (const msg of memberCheck.errors) block("config_member", null, msg)
+
+    // Up-front host RAM check so low-memory hosts are caught before creating ranges or cloning disks.
+    const memberIds = new Set(memberCheck.members.map((m) => m.sourceVmid))
+    const totalRamMb = facts.vms
+      .filter((vm) => memberIds.has(vm.vmid))
+      .reduce((sum, vm) => sum + (vm.memoryMb || 0), 0)
+    const needMb = totalRamMb + HOTCLONE_MEMORY_HEADROOM_MB
+    if (totalRamMb > 0 && facts.memAvailableMb < needMb) {
+      block(
+        "insufficient_memory",
+        null,
+        `The Ludus host has ${facts.memAvailableMb} MB of free memory. Starting the converted source needs ${needMb} MB (${totalRamMb} MB for VMs + ${HOTCLONE_MEMORY_HEADROOM_MB} MB headroom).`,
+      )
+    }
+
+    // Up-front router template check so unbuilt router templates surface before starting the job.
+    const routerCheck = await assertRouterTemplateReady(caller.apiKey, { configYaml })
+    if (!routerCheck.ok) {
+      block("router_template_missing", null, routerTemplateBlockMessage(routerCheck))
+    }
+
+    const roleRefs = extractConfigRoleRefs(configYaml)
+    if (roleRefs.length > 0) {
+      const preview = roleRefs.slice(0, 4).join(", ") + (roleRefs.length > 4 ? ", …" : "")
+      warnings.push({
+        code: "ansible_roles_auto_sync",
+        vm: null,
+        message: `Config references ${roleRefs.length} Ansible role${roleRefs.length === 1 ? "" : "s"} (${preview}). LUX will automatically sync them to ${HOTCLONE_USERNAME} (or omit custom roles that cannot be installed, since cloned VMs already have them applied).`,
+      })
+    }
   }
 
   return {
@@ -963,7 +1004,15 @@ export async function rollbackSourceConvert(ctx: HotcloneJobContext, cause: Hotc
   })
 }
 
-async function ensureHotclonePlatformDeps(ctx: HotcloneJobContext, apiKey: string): Promise<void> {
+const MISSING_ROLE_LOG_RE = /the role ['"]?[^'"]+['"]? was not found|role .* not found|couldn't resolve module\/action/i
+
+async function ensureHotcloneAnsibleDeps(
+  ctx: HotcloneJobContext,
+  apiKey: string,
+  sourceId: string,
+  rangeId: string,
+  configText: string,
+): Promise<string> {
   try {
     const res = await ensureLudusPlatformAnsibleRequirements(
       apiKey,
@@ -982,15 +1031,138 @@ async function ensureHotclonePlatformDeps(ctx: HotcloneJobContext, apiKey: strin
   } catch (err) {
     ctx.log(`Platform Ansible dependency check warning for ${HOTCLONE_USERNAME}: ${errorText(err)}`)
   }
+
+  const roleRefs = extractConfigRoleRefs(configText)
+  if (roleRefs.length === 0) return configText
+
+  const required: BlueprintRequirement[] = []
+  const seen = new Set<string>()
+  for (const ref of roleRefs) {
+    for (const req of roleRefToRequirements(ref)) {
+      const key = `${req.kind}:${req.name}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      required.push(req)
+    }
+  }
+  if (required.length === 0) return configText
+
+  let missing: BlueprintRequirement[] = []
+  try {
+    missing = await findMissingAnsibleRequirementsServer(apiKey, required)
+  } catch (err) {
+    ctx.log(`Could not inspect ${HOTCLONE_USERNAME} Ansible roles: ${errorText(err)}`)
+    return configText
+  }
+  if (missing.length === 0) return configText
+
+  ctx.log(`Syncing ${missing.length} missing Ansible role/collection item(s) to ${HOTCLONE_USERNAME}: ${missing.map((m) => m.name).join(", ")}.`)
+  let installRes: { ok: boolean; installed: string[]; failed: Array<{ name: string; error: string }> }
+  try {
+    installRes = await installMissingAnsibleRequirementsServer(apiKey, missing, { linuxUser: HOTCLONE_USERNAME })
+  } catch (err) {
+    installRes = { ok: false, installed: [], failed: missing.map((m) => ({ name: m.name, error: errorText(err) })) }
+  }
+  if (installRes.installed.length > 0) {
+    ctx.log(`Installed for ${HOTCLONE_USERNAME}: ${installRes.installed.join(", ")}.`)
+  }
+  if (installRes.failed.length === 0) return configText
+
+  // Cloned VMs already have every user-defined role baked into disk, and Hot Clone only runs
+  // network,assign-ip,dns-rewrites. Strip custom/private roles that cannot be installed on hotclone.
+  const failedNames = new Set(installRes.failed.map((f) => f.name))
+  const refsToStrip = new Set(
+    roleRefs.filter((ref) =>
+      failedNames.has(ref) || roleRefToRequirements(ref).some((req) => failedNames.has(req.name)),
+    ),
+  )
+  const stripped = stripRolesFromRangeConfig(configText, refsToStrip.size > 0 ? refsToStrip : undefined)
+  if (stripped.removed.length > 0) {
+    await putRangeConfigYaml(apiKey, rangeId, stripped.yaml)
+    updateSource(sourceId, { configYaml: stripped.yaml })
+    ctx.log(
+      `Could not install custom role(s) ${stripped.removed.join(", ")} for ${HOTCLONE_USERNAME}; removed them from ${rangeId}'s range-config.yml because the cloned VMs already have them applied.`,
+    )
+    return stripped.yaml
+  }
+  return configText
 }
 
-async function captureLudusDeployFailure(ctx: HotcloneJobContext, apiKey: string, rangeId: string): Promise<string | null> {
-  const { lines, summary } = await readRangeLogsTail(apiKey, rangeId)
-  if (lines.length > 0) {
-    ctx.log(`Last ${lines.length} line(s) of Ludus deploy log for ${rangeId}:`)
-    for (const line of lines) ctx.log(`Ludus: ${line}`)
+async function captureLudusDeployFailure(
+  ctx: HotcloneJobContext,
+  apiKey: string,
+  rangeId: string,
+): Promise<{ lines: string[]; summary: string | null }> {
+  const tail = await readRangeLogsTail(apiKey, rangeId)
+  if (tail.lines.length > 0) {
+    ctx.log(`Last ${tail.lines.length} line(s) of Ludus deploy log for ${rangeId}:`)
+    for (const line of tail.lines) ctx.log(`Ludus: ${line}`)
   }
-  return summary
+  return tail
+}
+
+async function runLudusDeployWithRecovery(
+  ctx: HotcloneJobContext,
+  opts: {
+    apiKey: string
+    sourceId: string
+    rangeId: string
+    tags: string
+    configText: string
+    initialRequestedAt?: number
+    onRequestedAt?: (requestedAt: number) => void
+  },
+): Promise<{ ok: true } | { ok: false; result: string; summary: string | null }> {
+  let configText = opts.configText
+  let requestedAt = opts.initialRequestedAt
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    if (!requestedAt) {
+      configText = await ensureHotcloneAnsibleDeps(ctx, opts.apiKey, opts.sourceId, opts.rangeId, configText)
+      await ensureRangeDeployHostPatches({ tags: opts.tags }, { configText })
+      requestedAt = (await deployRange(opts.apiKey, opts.rangeId, opts.tags, HOTCLONE_USERNAME)).requestedAt
+      opts.onRequestedAt?.(requestedAt)
+      ctx.log(attempt === 1 ? `Started Ludus ${opts.tags} on ${opts.rangeId}.` : `Retried Ludus ${opts.tags} on ${opts.rangeId}.`)
+    }
+    let lastLog = Date.now()
+    const result = await waitRangeSettled(opts.apiKey, opts.rangeId, {
+      requestedAt,
+      onPoll: (rangeState) => {
+        if (Date.now() - lastLog >= 60_000) {
+          lastLog = Date.now()
+          ctx.log(`Range state: ${rangeState}`)
+        }
+      },
+    })
+    ctx.log(`Ludus ${opts.tags} deploy ended: ${result}`)
+    if (result === "SUCCESS") return { ok: true }
+
+    const tail = await captureLudusDeployFailure(ctx, opts.apiKey, opts.rangeId)
+    if (result !== "ERROR" || attempt >= 2) {
+      return { ok: false, result, summary: tail.summary }
+    }
+
+    // Attempt automatic remediation before failing: strip unresolved user roles if mentioned,
+    // or wait briefly and retry once for transient router/SSH/WinRM startup timing.
+    const combinedLog = tail.lines.join("\n")
+    if (MISSING_ROLE_LOG_RE.test(combinedLog)) {
+      const stripped = stripRolesFromRangeConfig(configText)
+      if (stripped.removed.length > 0) {
+        await putRangeConfigYaml(opts.apiKey, opts.rangeId, stripped.yaml)
+        updateSource(opts.sourceId, { configYaml: stripped.yaml })
+        configText = stripped.yaml
+        ctx.log(
+          `Auto-recovery: removed unresolved role(s) (${stripped.removed.join(", ")}) from ${opts.rangeId}'s range-config.yml and retrying Ludus ${opts.tags}.`,
+        )
+        requestedAt = undefined
+        continue
+      }
+    }
+    ctx.log(`Auto-recovery: waiting before retrying Ludus ${opts.tags} on ${opts.rangeId}.`)
+    await sleep(sourceConvertTiming.deployRetryDelayMs)
+    requestedAt = undefined
+  }
+  return { ok: false, result: "ERROR", summary: null }
 }
 
 export async function runSourceConvertJob(
@@ -1094,15 +1266,17 @@ export async function runSourceConvertJob(
         const configText = await getRangeConfigYaml(apiKey, tgt)
         const router = await assertRouterTemplateReady(apiKey, { configYaml: configText })
         if (!router.ok) throw new HotcloneError("ludus_deploy_failed", routerTemplateBlockMessage(router))
-        await ensureHotclonePlatformDeps(ctx, apiKey)
-        await ensureRangeDeployHostPatches({ tags: "network" }, { configText })
-        const { requestedAt } = await deployRange(apiKey, tgt, "network", HOTCLONE_USERNAME)
-        const result = await waitRangeSettled(apiKey, tgt, { requestedAt })
-        if (result !== "SUCCESS") {
-          const detail = await captureLudusDeployFailure(ctx, apiKey, tgt)
+        const outcome = await runLudusDeployWithRecovery(ctx, {
+          apiKey,
+          sourceId,
+          rangeId: tgt,
+          tags: "network",
+          configText,
+        })
+        if (!outcome.ok) {
           throw new HotcloneError(
             "ludus_deploy_failed",
-            `Ludus could not build the network for ${tgt} (${result}).${detail ? ` ${detail}` : ""}`,
+            `Ludus could not build the network for ${tgt} (${outcome.result}).${outcome.summary ? ` ${outcome.summary}` : ""}`,
           )
         }
         probe = await hostOps.targetProbe(tgt, tgtOctet)
@@ -1168,41 +1342,34 @@ export async function runSourceConvertJob(
         throw new HotcloneError("ludus_deploy_failed", "Missing clone metadata before Ludus network deploy.")
       }
       let requestedAt = state.ludusDeployRequestedAt
+      const configText = await getRangeConfigYaml(apiKey, tgt)
       if (!requestedAt) {
         await assertNoSourceAddresses(jobUuid, tgt, members.map((m) => m.targetVmid), payload.sourceRangeNumber, tgtOctet)
         const rangeState = String((await getRange(apiKey, tgt)).rangeState ?? "").trim().toUpperCase()
         if (IN_FLIGHT.has(rangeState)) {
           requestedAt = Date.now()
+          patchState(ctx, { ludusDeployRequestedAt: requestedAt })
           ctx.log("Ludus is already deploying network tags on this range. Waiting for it.")
         } else {
-          const configText = await getRangeConfigYaml(apiKey, tgt)
           const router = await assertRouterTemplateReady(apiKey, { configYaml: configText })
           if (!router.ok) throw new HotcloneError("ludus_deploy_failed", routerTemplateBlockMessage(router))
-          await ensureHotclonePlatformDeps(ctx, apiKey)
-          await ensureRangeDeployHostPatches({ tags: HOTCLONE_DEPLOY_TAGS }, { configText })
-          requestedAt = (await deployRange(apiKey, tgt, HOTCLONE_DEPLOY_TAGS, HOTCLONE_USERNAME)).requestedAt
-          ctx.log(`Started Ludus ${HOTCLONE_DEPLOY_TAGS} on ${tgt}.`)
         }
-        patchState(ctx, { ludusDeployRequestedAt: requestedAt })
       } else {
         ctx.log("Resuming: waiting for Ludus network deploy.")
       }
-      let lastLog = Date.now()
-      const result = await waitRangeSettled(apiKey, tgt, {
-        requestedAt,
-        onPoll: (rangeState) => {
-          if (Date.now() - lastLog >= 60_000) {
-            lastLog = Date.now()
-            ctx.log(`Range state: ${rangeState}`)
-          }
-        },
+      const outcome = await runLudusDeployWithRecovery(ctx, {
+        apiKey,
+        sourceId,
+        rangeId: tgt,
+        tags: HOTCLONE_DEPLOY_TAGS,
+        configText,
+        initialRequestedAt: requestedAt,
+        onRequestedAt: (ts) => patchState(ctx, { ludusDeployRequestedAt: ts }),
       })
-      ctx.log(`Ludus network deploy ended: ${result}`)
-      if (result !== "SUCCESS") {
-        const detail = await captureLudusDeployFailure(ctx, apiKey, tgt)
+      if (!outcome.ok) {
         throw new HotcloneError(
           "ludus_deploy_failed",
-          `Ludus network deploy for ${tgt} ended ${result}.${detail ? ` ${detail}` : ""}`,
+          `Ludus network deploy for ${tgt} ended ${outcome.result}.${outcome.summary ? ` ${outcome.summary}` : ""}`,
         )
       }
       try {

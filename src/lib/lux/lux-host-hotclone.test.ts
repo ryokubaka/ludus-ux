@@ -692,8 +692,12 @@ esac
       )
       const moduleCode = src.slice(pyStart, pyEnd).split("\nCOMMANDS = {")[0]
       const probe = `${moduleCode}
-dir_storages = lambda: {"ludus": ${JSON.stringify(storeRoot)}}
-storage_rows = lambda: [{"storage": "ludus", "type": "dir", "path": ${JSON.stringify(storeRoot)}, "content": "images"}]
+storage_rows = lambda: [{"storage": "ludus", "type": "cifs", "path": ${JSON.stringify(storeRoot)}, "content": "images,iso", "content-dirs": {"images": "vms", "iso": "iso"}}]
+assert images_subdir({"content-dirs": {"images": "vms"}}) == "vms"
+assert images_subdir({"content-dirs": "iso=iso,images=vms"}) == "vms"
+assert images_subdir({}) == "images"
+assert file_storages() == {"ludus": os.path.join(${JSON.stringify(storeRoot)}, "vms")}
+os.makedirs(os.path.join(${JSON.stringify(storeRoot)}, "vms", "212"), exist_ok=True)
 vm_resources = lambda: {}
 conf_files = lambda kind="qemu-server": {101: ${JSON.stringify(path.join(confDir, "101.conf"))}}
 hits_tpl, _ = scan_dependents([212])

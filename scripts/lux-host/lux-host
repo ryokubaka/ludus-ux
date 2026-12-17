@@ -1901,14 +1901,34 @@ def file_storage_root(row):
     return None
 
 
+def images_subdir(row):
+    """Proxmox content-dirs override for 'images', defaulting to 'images'."""
+    raw = row.get("content-dirs")
+    val = None
+    if isinstance(raw, dict):
+        val = raw.get("images")
+    elif isinstance(raw, str):
+        for item in raw.split(","):
+            k, sep, v = item.partition("=")
+            if sep and k.strip() == "images":
+                val = v.strip()
+                break
+    if not val:
+        return "images"
+    clean = str(val).strip().strip("/")
+    if not clean or "\\" in clean or any(p in ("", ".", "..") for p in clean.split("/")):
+        return "images"
+    return clean
+
+
 def file_storages():
-    """name → image root for dir, cifs, and nfs. qcow2 chains live here."""
+    """name → image directory (<root>/<content-dirs.images or images>) for dir, cifs, and nfs."""
     out = {}
     for row in storage_rows():
         root = file_storage_root(row)
         name = str(row.get("storage") or "")
         if name and root:
-            out[name] = root
+            out[name] = os.path.join(root, images_subdir(row))
     return out
 
 
@@ -1960,11 +1980,11 @@ LINKED_CLONE_VOL = re.compile(
 )
 
 
-def qcow_chain_path(store_root, rel):
+def qcow_chain_path(store_root, rel, subdir="images"):
     """Path to pass to qemu-img for a directory-storage qcow2 volume.
 
     A linked-clone volume is read at its real image file when that file exists.
-    Otherwise the literal `images/<volname>` path is returned so a missing or
+    Otherwise the literal `<subdir>/<volname>` path is returned so a missing or
     unreadable chain still fails closed.
     """
     if not rel or rel.startswith("/") or "\\" in rel:
@@ -1972,12 +1992,13 @@ def qcow_chain_path(store_root, rel):
     parts = rel.split("/")
     if any(part in ("", ".", "..") for part in parts):
         return None
+    base = os.path.join(store_root, subdir) if subdir else store_root
     match = LINKED_CLONE_VOL.match(rel)
     if match:
-        linked = os.path.join(store_root, "images", match.group("owner"), os.path.basename(rel))
+        linked = os.path.join(base, match.group("owner"), os.path.basename(rel))
         if os.path.isfile(linked) and not os.path.islink(linked):
             return linked
-    return os.path.join(store_root, "images", rel)
+    return os.path.join(base, rel)
 
 
 def backing_chain(path):
@@ -2056,7 +2077,7 @@ def parse_disk(key, value, dirs, storage_types=None):
         fmt = "raw"
     disk["format"] = fmt if fmt in ("qcow2", "raw", "iso") else "unknown"
     if disk["format"] == "qcow2" and rel and disk["storage"] in dirs:
-        image = qcow_chain_path(dirs[disk["storage"]], rel)
+        image = qcow_chain_path(dirs[disk["storage"]], rel, "")
         chain = backing_chain(image) if image else None
         if chain:
             disk["backingDepth"] = len(chain) - 1
@@ -2366,7 +2387,7 @@ def cmd_allocate(path, tgt, job_dir, vmin, vmax):
     count = len(data["targets"])
     picked = []
     for vmid in range(vmin, vmax + 1):
-        if vmid in used or any(os.path.lexists(os.path.join(d, "images", str(vmid))) for d in dirs):
+        if vmid in used or any(os.path.lexists(os.path.join(d, str(vmid))) for d in dirs):
             continue
         picked.append(vmid)
         if len(picked) == count:
@@ -2407,7 +2428,7 @@ def cmd_allocate_source(path, src, tgt, job_dir, vmax_excl):
     picked = []
     def try_range(lo, hi):
         for vmid in range(lo, hi):
-            if vmid in used or any(os.path.lexists(os.path.join(d, "images", str(vmid))) for d in dirs):
+            if vmid in used or any(os.path.lexists(os.path.join(d, str(vmid))) for d in dirs):
                 continue
             picked.append(vmid)
             if len(picked) == count:
@@ -2574,8 +2595,8 @@ def strip_check_json():
         print(json.dumps(data, separators=(",", ":")))
 
 
-def resolve_qcow_path(store_root, vol, rel):
-    image = qcow_chain_path(store_root, rel)
+def resolve_qcow_path(images_dir, vol, rel):
+    image = qcow_chain_path(images_dir, rel, "")
     if image is None:
         return None
     if os.path.exists(image):
@@ -2593,7 +2614,7 @@ def scan_dependents(sources):
     dirs = dir_storages()
     prefixes = {}
     for vmid in sources:
-        prefixes[vmid] = [os.path.realpath(os.path.join(p, "images", str(vmid))) + os.sep for p in dirs.values()]
+        prefixes[vmid] = [os.path.realpath(os.path.join(p, str(vmid))) + os.sep for p in dirs.values()]
     res = vm_resources() or {}
     hits = {vmid: [] for vmid in sources}
     has_source_file_dir = any(os.path.isdir(p.rstrip(os.sep)) for pre in prefixes.values() for p in pre)
@@ -2719,7 +2740,7 @@ def cmd_dependents(csv):
     total = 0
     for vmid in sources:
         for root in dirs.values():
-            d = os.path.join(root, "images", str(vmid))
+            d = os.path.join(root, str(vmid))
             if os.path.isdir(d) and not os.path.islink(d):
                 for entry in os.scandir(d):
                     if entry.is_file(follow_symlinks=False):
@@ -2742,7 +2763,7 @@ def cmd_gc(csv):
         own = re.compile(r"^vm-%d-disk-[0-9]+(\.hotclone-[0-9]+-[0-9a-f]{8})?\.qcow2$" % vmid)
         found, reason = [], None
         for root in dirs.values():
-            d = os.path.join(root, "images", str(vmid))
+            d = os.path.join(root, str(vmid))
             if not os.path.lexists(d):
                 continue
             if os.path.islink(d) or not os.path.isdir(d):

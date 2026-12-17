@@ -53,7 +53,7 @@
 #   upgrade-probe [repo]             (HMAC line, then upgrade.sh, on stdin)
 #   upgrade-start <repo> <tag>       (HMAC line, then upgrade.sh, on stdin)
 #   patch-debian11-apt               (no args; rewrites one Ludus playbook task)
-#   patch-chocolatey-openssh         (no args; rewrites the Windows Chocolatey bootstrap)
+#   patch-chocolatey-openssh         (no args; Chocolatey bootstrap + cache-less 429 throttle/retry)
 #   patch-adguard-host-dns           (no args; points AdGuard upstream at 192.0.2.254)
 #   patch-linux-reboot-wait         (no args; wait for SSH to drop after a Linux reboot)
 #   patch-adws-wait                  (no args; wait for ADWS before default OU creation)
@@ -1229,127 +1229,410 @@ patch_router_single_clone() {
 # OpenSSH on Windows keeps the PATH from when sshd started. win_chocolatey
 # installs Chocolatey, then looks up choco.exe in that stale PATH and fails.
 # Install first, record the machine PATH, and reboot once so the next SSH
-# session can see choco.exe. LUX_CHOCOLATEY_PLAYBOOK is for tests only.
-chocolatey_openssh_tasks() {
-  local indent="$1"
-  cat <<'LUX_CHOCO_TASKS_EOF' | sed "s/^/${indent}/"
-# BEGIN LUX-CHOCOLATEY-OPENSSH
-- name: LUX install Chocolatey before the module bootstrap
-  win_shell: |
-    $ErrorActionPreference = 'Stop'
-    $root = 'C:\ProgramData\chocolatey'
-    $bin = Join-Path $root 'bin'
-    $choco = Join-Path $bin 'choco.exe'
-    $onPath = $null -ne (Get-Command choco.exe -ErrorAction SilentlyContinue)
-    if (-not (Test-Path -LiteralPath $choco)) {
-      [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-      Set-ExecutionPolicy Bypass -Scope Process -Force
-      Invoke-Expression ((New-Object Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
-    }
-    if (-not (Test-Path -LiteralPath $choco)) {
-      Write-Error 'choco.exe was not installed'
-      exit 1
-    }
-    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-    if ($machinePath -notlike ('*' + $bin + '*')) {
-      if ([string]::IsNullOrEmpty($machinePath)) {
-        $machinePath = $bin
-      } else {
-        $machinePath = $machinePath + ';' + $bin
-      }
-      [Environment]::SetEnvironmentVariable('Path', $machinePath, 'Machine')
-    }
-    [Environment]::SetEnvironmentVariable('ChocolateyInstall', $root, 'Machine')
-    if ($onPath) { exit 0 }
-    exit 10
-  register: lux_choco_bootstrap
-  changed_when: lux_choco_bootstrap.rc == 10
-  failed_when: lux_choco_bootstrap.rc not in [0, 10]
-- name: LUX reboot so OpenSSH sessions see Chocolatey on PATH
-  win_reboot:
-    reboot_timeout: 900
-  when: lux_choco_bootstrap.rc | default(0) | int == 10
-# END LUX-CHOCOLATEY-OPENSSH
-LUX_CHOCO_TASKS_EOF
-}
-
+# session can see choco.exe. When no Nexus cache is reachable (choco_test.failed),
+# serialize Chocolatey bootstrap and package installs across hosts (throttle: 1),
+# pace package loops, and retry HTTP 429 (Too Many Requests) with backoff so
+# multi-VM Windows deploys do not trip community.chocolatey.org rate limits.
+# LUX_CHOCOLATEY_PLAYBOOK and LUX_CHOCOLATEY_EXTRA_PLAYBOOK are for tests only.
 patch_chocolatey_openssh() {
-  local playbook indent line task_re
+  local -a targets=()
+  local playbook extra sibling
   if [[ -n "${LUX_CHOCOLATEY_PLAYBOOK:-}" ]]; then
     playbook=$LUX_CHOCOLATEY_PLAYBOOK
     is_abs_path "$playbook" || die "bad playbook path"
     [[ "$playbook" == /tmp/* ]] || die "bad playbook path"
     [[ "$(basename -- "$playbook")" == "add-additional-windows-tools.yml" ]] || die "bad playbook path"
+    targets+=("$playbook")
+    if [[ -n "${LUX_CHOCOLATEY_EXTRA_PLAYBOOK:-}" ]]; then
+      extra=$LUX_CHOCOLATEY_EXTRA_PLAYBOOK
+      is_abs_path "$extra" || die "bad playbook path"
+      [[ "$extra" == /tmp/* ]] || die "bad playbook path"
+      [[ "$(basename -- "$extra")" == "install-extra-choco-packages.yml" ]] || die "bad playbook path"
+      targets+=("$extra")
+    else
+      sibling="$(dirname -- "$playbook")/install-extra-choco-packages.yml"
+      if [[ -f "$sibling" || -L "$sibling" ]]; then
+        targets+=("$sibling")
+      fi
+    fi
+  elif [[ -n "${LUX_CHOCOLATEY_EXTRA_PLAYBOOK:-}" ]]; then
+    extra=$LUX_CHOCOLATEY_EXTRA_PLAYBOOK
+    is_abs_path "$extra" || die "bad playbook path"
+    [[ "$extra" == /tmp/* ]] || die "bad playbook path"
+    [[ "$(basename -- "$extra")" == "install-extra-choco-packages.yml" ]] || die "bad playbook path"
+    targets+=("$extra")
   else
     playbook=/opt/ludus/ansible/range-management/tasks/windows/add-additional-windows-tools.yml
+    extra=/opt/ludus/ansible/range-management/tasks/windows/install-extra-choco-packages.yml
     if [[ -e "$playbook" || -L "$playbook" ]]; then
       realpath_under "$playbook" /opt/ludus/ansible >/dev/null
     fi
+    if [[ -e "$extra" || -L "$extra" ]]; then
+      realpath_under "$extra" /opt/ludus/ansible >/dev/null
+    fi
+    targets+=("$playbook" "$extra")
   fi
-  if [[ ! -f "$playbook" ]]; then
+
+  local -a existing=()
+  local f
+  for f in "${targets[@]}"; do
+    if [[ -f "$f" || -L "$f" ]]; then
+      assert_not_symlink "$f"
+      existing+=("$f")
+    fi
+  done
+  if [[ ${#existing[@]} -eq 0 ]]; then
     printf 'status=skipped\nreason=missing\n'
     return 0
   fi
-  assert_not_symlink "$playbook"
-  task_re='^[[:space:]]*- name:[[:space:]]*"?Bootstrap chocolatey by hand"?[[:space:]]*$'
-  local stripped task out
-  stripped=$(mktemp)
-  task=$(mktemp)
-  out=$(mktemp)
-  # shellcheck disable=SC2064
-  trap "rm -f $(printf '%q' "$stripped") $(printf '%q' "$task") $(printf '%q' "$out")" RETURN
-  awk '
-    /^[[:space:]]*# BEGIN LUX-CHOCOLATEY-OPENSSH$/ { skip=1; next }
-    /^[[:space:]]*# END LUX-CHOCOLATEY-OPENSSH$/ { skip=0; next }
-    /^[[:space:]]*# BEGIN LUX-CHOCOLATEY-CACHE$/ { skip=1; next }
-    /^[[:space:]]*# END LUX-CHOCOLATEY-CACHE$/ { skip=0; next }
-    skip { next }
-    { print }
-  ' "$playbook" > "$stripped"
-  line=$(grep -E "$task_re" "$stripped" | head -n 1 || true)
-  if [[ -z "$line" ]]; then
-    printf 'status=skipped\nreason=task\n'
-    return 0
-  fi
-  indent=${line%%-*}
-  chocolatey_openssh_tasks "$indent" > "$task"
-  if ! awk -v taskfile="$task" -v re="$task_re" '
-    !inserted && $0 ~ re {
-      while ((getline line < taskfile) > 0) print line
-      close(taskfile)
-      inserted=1
-    }
-    { print }
-    END { if (!inserted) exit 2 }
-  ' "$stripped" > "$out"; then
-    printf 'status=skipped\nreason=task\n'
-    return 0
-  fi
-  # SysinternalsSuite.zip has no version in the URL. The package checksum is
-  # the zip from when the package was built, not the file Microsoft serves now.
-  local sysout
-  sysout=$(mktemp)
-  awk '
-    $0 ~ /^[[:space:]]*- name:[[:space:]]*"?Install sysinternals/ { hit=1 }
-    hit && $0 ~ /^[[:space:]]*ignore_checksums:/ {
-      if ($0 ~ /ignore_checksums:[[:space:]]*true[[:space:]]*$/) { hit=0; print; next }
-      match($0, /^[[:space:]]*/)
-      pad = substr($0, 1, RLENGTH)
-      print pad "# SysinternalsSuite.zip is not versioned, so the package checksum is the previous zip."
-      print pad "ignore_checksums: true"
-      hit=0
-      next
-    }
-    { print }
-  ' "$out" > "$sysout"
-  cat "$sysout" > "$out"
-  rm -f "$sysout"
-  if cmp -s "$out" "$playbook"; then
-    printf 'status=ok\nchanged=no\n'
-    return 0
-  fi
-  cat "$out" > "$playbook"
-  printf 'status=ok\nchanged=yes\n'
+
+  python3 - "${existing[@]}" <<'LUX_CHOCO_PATCH_PY'
+import pathlib
+import re
+import sys
+
+BEGIN_RE = re.compile(r'^[ \t]*# BEGIN LUX-CHOCOLATEY-(OPENSSH|CACHE|THROTTLE)[ \t]*$')
+END_RE = re.compile(r'^[ \t]*# END LUX-CHOCOLATEY-(OPENSSH|CACHE|THROTTLE)[ \t]*$')
+BOOTSTRAP_RE = re.compile(r'^([ \t]*)- name:[ \t]*"?Bootstrap chocolatey by hand"?[ \t]*$')
+TASK_NAME_RE = re.compile(r'^([ \t]*)- name:[ \t]*"?(.+?)"?[ \t]*$')
+SYSINTERNALS_RE = re.compile(r'^[ \t]*- name:[ \t]*"?Install sysinternals')
+
+TARGET_TASKS = (
+    ("Install Additional Tools", "lux_choco_additional_tools", True),
+    ("Install Google Chrome", "lux_choco_google_chrome", False),
+    ("Install sysinternals", "lux_choco_sysinternals", False),
+    ("Install custom chocolatey packages", "lux_choco_custom_packages", True),
+)
+
+
+def strip_lux_blocks(lines):
+    out = []
+    skip_kind = None
+    for line in lines:
+        if skip_kind is None:
+            m = BEGIN_RE.match(line)
+            if m:
+                skip_kind = m.group(1)
+                continue
+            out.append(line)
+        else:
+            m = END_RE.match(line)
+            if m and m.group(1) == skip_kind:
+                skip_kind = None
+    return out
+
+
+def bootstrap_block_lines(indent):
+    def ps_body(paced):
+        lines = [
+            "$ErrorActionPreference = 'Stop'",
+            "$root = 'C:\\ProgramData\\chocolatey'",
+            "$bin = Join-Path $root 'bin'",
+            "$choco = Join-Path $bin 'choco.exe'",
+            "$onPath = $null -ne (Get-Command choco.exe -ErrorAction SilentlyContinue)",
+        ]
+        if paced:
+            lines.append("$downloaded = $false")
+        lines.extend([
+            "if (-not (Test-Path -LiteralPath $choco)) {",
+            "  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12",
+            "  Set-ExecutionPolicy Bypass -Scope Process -Force",
+            "  $delays = @(30, 60, 120, 240)",
+            "  $installed = $false",
+            "  for ($attempt = 0; $attempt -le $delays.Length; $attempt++) {",
+            "    try {",
+            "      Invoke-Expression ((New-Object Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))",
+            "      $installed = $true",
+        ])
+        if paced:
+            lines.append("      $downloaded = $true")
+        lines.extend([
+            "      break",
+            "    } catch {",
+            "      $msg = ($_ | Out-String)",
+            "      $isRateLimited = ($msg -match '(?i)\\b429\\b|too many requests')",
+            "      if (-not $isRateLimited -or $attempt -ge $delays.Length) {",
+            "        throw",
+            "      }",
+            "      Start-Sleep -Seconds $delays[$attempt]",
+            "    }",
+            "  }",
+            "  if (-not $installed) {",
+            "    Write-Error 'choco.exe was not installed'",
+            "    exit 1",
+            "  }",
+            "}",
+            "if (-not (Test-Path -LiteralPath $choco)) {",
+            "  Write-Error 'choco.exe was not installed'",
+            "  exit 1",
+            "}",
+            "$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')",
+            "if ($machinePath -notlike ('*' + $bin + '*')) {",
+            "  if ([string]::IsNullOrEmpty($machinePath)) {",
+            "    $machinePath = $bin",
+            "  } else {",
+            "    $machinePath = $machinePath + ';' + $bin",
+            "  }",
+            "  [Environment]::SetEnvironmentVariable('Path', $machinePath, 'Machine')",
+            "}",
+            "[Environment]::SetEnvironmentVariable('ChocolateyInstall', $root, 'Machine')",
+        ])
+        if paced:
+            lines.append("if ($downloaded) { Start-Sleep -Seconds 15 }")
+        lines.extend([
+            "if ($onPath) { exit 0 }",
+            "exit 10",
+        ])
+        return lines
+
+    block = ["# BEGIN LUX-CHOCOLATEY-OPENSSH"]
+    block.append("- name: LUX install Chocolatey from cache before the module bootstrap")
+    block.append("  win_shell: |")
+    for pl in ps_body(paced=False):
+        block.append("    " + pl)
+    block.append("  when: not (choco_test.failed | default(true) | bool)")
+    block.append("  register: lux_choco_bootstrap_cached")
+    block.append("  changed_when: lux_choco_bootstrap_cached.rc | default(0) | int == 10")
+    block.append("  failed_when: lux_choco_bootstrap_cached.rc | default(0) | int not in [0, 10]")
+    block.append("- name: LUX install Chocolatey before the module bootstrap")
+    block.append("  win_shell: |")
+    for pl in ps_body(paced=True):
+        block.append("    " + pl)
+    block.append("  when: choco_test.failed | default(true) | bool")
+    block.append("  throttle: 1")
+    block.append("  register: lux_choco_bootstrap")
+    block.append("  changed_when: lux_choco_bootstrap.rc | default(0) | int == 10")
+    block.append("  failed_when: lux_choco_bootstrap.rc | default(0) | int not in [0, 10]")
+    block.append("- name: LUX reboot so OpenSSH sessions see Chocolatey on PATH")
+    block.append("  win_reboot:")
+    block.append("    reboot_timeout: 900")
+    block.append("  when: (lux_choco_bootstrap_cached.rc | default(0) | int == 10) or (lux_choco_bootstrap.rc | default(0) | int == 10)")
+    block.append("# END LUX-CHOCOLATEY-OPENSSH")
+    return [indent + ln for ln in block]
+
+
+def patch_sysinternals_checksum(lines):
+    out = []
+    hit = False
+    for line in lines:
+        if SYSINTERNALS_RE.match(line):
+            hit = True
+        if hit and re.match(r'^[ \t]*ignore_checksums:', line):
+            if re.match(r'^[ \t]*ignore_checksums:[ \t]*true[ \t]*$', line):
+                hit = False
+                out.append(line)
+                continue
+            pad = re.match(r'^([ \t]*)', line).group(1)
+            out.append(pad + "# SysinternalsSuite.zip is not versioned, so the package checksum is the previous zip.")
+            out.append(pad + "ignore_checksums: true")
+            hit = False
+            continue
+        out.append(line)
+    return out
+
+
+def line_indent(line):
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def match_target_task(name):
+    for prefix, reg, allow_pause in TARGET_TASKS:
+        if name == prefix or (prefix == "Install sysinternals" and name.startswith(prefix)):
+            return reg, allow_pause
+    return None, False
+
+
+def patch_package_tasks(lines):
+    out = []
+    n = len(lines)
+    i = 0
+    while i < n:
+        m = TASK_NAME_RE.match(lines[i])
+        if not m:
+            out.append(lines[i])
+            i += 1
+            continue
+        indent = m.group(1)
+        ind = len(indent)
+        task_name = m.group(2).strip()
+        reg, allow_pause = match_target_task(task_name)
+        if reg is None:
+            out.append(lines[i])
+            i += 1
+            continue
+
+        # Find end of this task (next list item at indentation <= ind).
+        j = i + 1
+        while j < n:
+            s = lines[j].lstrip(" \t")
+            if s.startswith("- ") and line_indent(lines[j]) <= ind:
+                break
+            j += 1
+
+        # Separate trailing blank/comment lines belonging before the next task.
+        body_end = j
+        while body_end > i + 1:
+            s = lines[body_end - 1].strip()
+            if s == "" or s.startswith("#"):
+                body_end -= 1
+            else:
+                break
+
+        task_lines = lines[i:body_end]
+        trailing = lines[body_end:j]
+        key_pad = indent + "  "
+
+        has_when = any(
+            re.match(r'^' + re.escape(key_pad) + r'when:', ln)
+            for ln in task_lines[1:]
+        )
+
+        # Emit cached fast-path task.
+        out.extend(task_lines)
+        if not has_when:
+            out.append(key_pad + "# BEGIN LUX-CHOCOLATEY-THROTTLE")
+            out.append(key_pad + "when: not (choco_test.failed | default(true) | bool)")
+            out.append(key_pad + "# END LUX-CHOCOLATEY-THROTTLE")
+
+        # Build throttled / paced / 429-retried twin task for cache-less hosts.
+        twin = [indent + "# BEGIN LUX-CHOCOLATEY-THROTTLE"]
+        twin.append(f'{indent}- name: {task_name} (throttled without cache)')
+
+        extracted_items = []
+        has_loop = False
+        has_loop_control = False
+        k = 1
+        while k < len(task_lines):
+            ln = task_lines[k]
+            if re.match(r'^' + re.escape(key_pad) + r'when:', ln):
+                k += 1
+                continue
+            wm = re.match(r'^(' + re.escape(key_pad) + r')with_items:(.*)$', ln)
+            if wm:
+                twin.append(wm.group(1) + "loop:" + wm.group(2))
+                has_loop = True
+                k += 1
+                continue
+            if re.match(r'^' + re.escape(key_pad) + r'loop:', ln):
+                has_loop = True
+                twin.append(ln)
+                k += 1
+                continue
+            if re.match(r'^' + re.escape(key_pad) + r'loop_control:', ln):
+                has_loop_control = True
+                twin.append(ln)
+                k += 1
+                continue
+
+            # Detect multi-item `name:` list inside win_chocolatey so we can loop with pacing.
+            nm = re.match(r'^([ \t]+)name:[ \t]*(#.*)?$', ln)
+            if nm and allow_pause and not extracted_items:
+                name_pad = nm.group(1)
+                name_ind = len(name_pad)
+                scan = k + 1
+                items = []
+                while scan < len(task_lines):
+                    cur = task_lines[scan]
+                    stripped = cur.strip()
+                    if stripped == "" or stripped.startswith("#"):
+                        scan += 1
+                        continue
+                    cur_ind = line_indent(cur)
+                    if cur_ind > name_ind or (cur_ind == name_ind and stripped.startswith("- ")):
+                        im = re.match(r'^[ \t]*-[ \t]+(.+?)[ \t]*$', cur)
+                        if im:
+                            items.append(im.group(1))
+                        scan += 1
+                        continue
+                    break
+                if len(items) >= 2:
+                    extracted_items = items
+                    twin.append(name_pad + 'name: "{{ item }}"')
+                    k = scan
+                    continue
+
+            twin.append(ln)
+            k += 1
+
+        if extracted_items:
+            twin.append(key_pad + "loop:")
+            for item in extracted_items:
+                twin.append(key_pad + "  - " + item)
+            has_loop = True
+
+        if has_loop and allow_pause and not has_loop_control:
+            twin.append(key_pad + "loop_control:")
+            twin.append(key_pad + "  pause: 10")
+
+        expr = (
+            f"((({reg}.stdout | default('')) ~ ' ' ~ "
+            f"({reg}.stderr | default('')) ~ ' ' ~ "
+            f"({reg}.msg | default(''))) | lower)"
+        )
+        twin.extend([
+            key_pad + "throttle: 1",
+            key_pad + "when: choco_test.failed | default(true) | bool",
+            key_pad + f"register: {reg}",
+            key_pad + "retries: 6",
+            key_pad + "delay: 90",
+            key_pad + "until: >-",
+            key_pad + f"  not ({reg}.failed | default(false) | bool)",
+            key_pad + "  or (",
+            key_pad + f"    '429' not in {expr}",
+            key_pad + f"    and 'too many requests' not in {expr}",
+            key_pad + "  )",
+            indent + "# END LUX-CHOCOLATEY-THROTTLE",
+        ])
+
+        out.extend(twin)
+        out.extend(trailing)
+        i = j
+    return out
+
+
+def patch_file(path):
+    orig = path.read_text()
+    has_trailing_nl = orig.endswith("\n")
+    lines = orig.splitlines()
+    stripped = strip_lux_blocks(lines)
+
+    boot_idx = None
+    boot_indent = ""
+    for idx, line in enumerate(stripped):
+        m = BOOTSTRAP_RE.match(line)
+        if m:
+            boot_idx = idx
+            boot_indent = m.group(1)
+            break
+    if boot_idx is None:
+        return "skipped", False
+
+    inserted = stripped[:boot_idx] + bootstrap_block_lines(boot_indent) + stripped[boot_idx:]
+    with_sys = patch_sysinternals_checksum(inserted)
+    final_lines = patch_package_tasks(with_sys)
+    new_text = "\n".join(final_lines) + ("\n" if has_trailing_nl or final_lines else "")
+    if new_text == orig:
+        return "ok", False
+    path.write_text(new_text)
+    return "ok", True
+
+
+any_ok = False
+any_changed = False
+for arg in sys.argv[1:]:
+    status, changed = patch_file(pathlib.Path(arg))
+    if status == "ok":
+        any_ok = True
+        if changed:
+            any_changed = True
+
+if not any_ok:
+    print("status=skipped")
+    print("reason=task")
+else:
+    print("status=ok")
+    print("changed=" + ("yes" if any_changed else "no"))
+LUX_CHOCO_PATCH_PY
 }
 
 ludus_service_unit() {

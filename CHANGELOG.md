@@ -31,6 +31,7 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 - [Fix] **Hot Clone host check** — Settings → Host Tools names the directory stores that have no VM disk images, and the lvm-thin store that holds them, instead of only saying that no directory storage with VM images is available. pve-hotclone 0.1.0 still cannot clone lvm-thin.
 - [Fix] **Windows Sysprep .NET Native reboot** — The reboot after removing `Microsoft.NET.Native.Framework.2.2` follows `result.present` or `changed` from `win_powershell`. An already patched play that still checks `.present` is rewritten on the next deploy.
 - [Fix] **Windows Sysprep verification** — `Verify Sysprep succeeded` resets WinRM and retries while the connection resets after Sysprep. A VM that stays unreachable still fails the play.
+- [Fix] **Windows Chocolatey HTTP 429 throttling** — When no local Nexus Chocolatey cache is reachable, `lux-host` patches `add-additional-windows-tools.yml` and `install-extra-choco-packages.yml` to serialize Chocolatey bootstrap and package installs (`throttle: 1`), pace per-package requests, and retry HTTP `429 (Too Many Requests)` with backoff. Ranges with a reachable Nexus cache stay on the parallel path. Existing patched hosts upgrade in place on the next deploy.
 - [Fix] **GOAD pending network** — A failed GOAD task does not consume the saved network snapshot or start `tags=network`. A snapshot that already matches the range config does not start another network deploy.
 
 **GOAD**

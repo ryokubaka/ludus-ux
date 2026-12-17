@@ -672,6 +672,44 @@ esac
     expect(vm?.disks.find((d) => d.key === "virtio0")).toMatchObject({ storage: "local-lvm", format: "raw" })
     expect(vm?.disks.find((d) => d.key === "ide2")).toMatchObject({ format: "unknown" })
   })
+
+  it("scan_dependents skips Proxmox template VMs and unrelated file scans when source has no file-storage dir", () => {
+    const src = readFileSync(helper, "utf8")
+    const pyStart = src.indexOf("import glob, json, os, re, subprocess, sys, time")
+    const pyEnd = src.indexOf("\nLUX_HC_PY\n", pyStart)
+    expect(pyStart).toBeGreaterThan(0)
+    expect(pyEnd).toBeGreaterThan(pyStart)
+    const root = mkdtempSync(path.join(tmpdir(), "lux-hc-deps-"))
+    try {
+      const confDir = path.join(root, "qemu-server")
+      const storeRoot = path.join(root, "ludus")
+      mkdirSync(confDir, { recursive: true })
+      mkdirSync(path.join(storeRoot, "images", "212"), { recursive: true })
+      // Template VM 101 points to a missing base-101-disk-0.qcow2 on the same file storage.
+      writeFileSync(
+        path.join(confDir, "101.conf"),
+        "name: win2019-template\ntemplate: 1\nvirtio0: ludus:101/base-101-disk-0.qcow2,size=64G\n",
+      )
+      const moduleCode = src.slice(pyStart, pyEnd).split("\nCOMMANDS = {")[0]
+      const probe = `${moduleCode}
+dir_storages = lambda: {"ludus": ${JSON.stringify(storeRoot)}}
+storage_rows = lambda: [{"storage": "ludus", "type": "dir", "path": ${JSON.stringify(storeRoot)}, "content": "images"}]
+vm_resources = lambda: {}
+conf_files = lambda kind="qemu-server": {101: ${JSON.stringify(path.join(confDir, "101.conf"))}}
+hits_tpl, _ = scan_dependents([212])
+# Non-template VM with unreadable disk is also skipped when source 300 has no dir on any file storage.
+open(${JSON.stringify(path.join(confDir, "102.conf"))}, "w").write("name: other-vm\\nvirtio0: ludus:102/vm-102-disk-0.qcow2,size=16G\\n")
+conf_files = lambda kind="qemu-server": {102: ${JSON.stringify(path.join(confDir, "102.conf"))}}
+hits_lvm, _ = scan_dependents([300])
+print(json.dumps({"tpl": hits_tpl, "lvm": hits_lvm}))
+`
+      const out = spawnSync("python3", ["-c", probe], { encoding: "utf8" })
+      expect(out.status, out.stderr).toBe(0)
+      expect(JSON.parse(out.stdout)).toEqual({ tpl: { "212": [] }, lvm: { "300": [] } })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })
 
 /** Run with a real /etc/lux-host.update-key inside a user namespace (tmpfs over /etc). */

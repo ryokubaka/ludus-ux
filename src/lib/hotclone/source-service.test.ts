@@ -458,6 +458,20 @@ describe("source_delete", () => {
     expect(getSource(s.id)).toBeNull()
     expect(getDb().prepare("SELECT COUNT(*) AS n FROM hotclone_clones").get()).toEqual({ n: 0 })
   })
+
+  it("deletes a failed source that was never ready without querying dependents or GCing reused VMIDs", async () => {
+    const failed = readySource({ status: "error" }, null as unknown as number)
+    updateSource(failed.id, { readyAt: null, statusDetail: "The Ludus range no longer exists." })
+    // Simulate another source having reused the same VMID and having a live clone.
+    m.dependents = [{ vmid: 800001, name: "LAB7-dc", pool: "LAB7", status: "running" }]
+    const { jobId } = await startSourceDelete(admin, failed.id)
+    await runJobs()
+    expect(getJob(jobId)!.status).toBe("succeeded")
+    expect(m.calls.some((c) => c.startsWith("dependents:"))).toBe(false)
+    expect(m.calls).not.toContain("sourceGc")
+    expect(m.calls).toContain(`deleteRange:${failed.rangeId}`)
+    expect(getSource(failed.id)).toBeNull()
+  })
 })
 
 describe("rebuild", () => {

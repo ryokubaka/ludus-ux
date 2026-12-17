@@ -2574,6 +2574,20 @@ def strip_check_json():
         print(json.dumps(data, separators=(",", ":")))
 
 
+def resolve_qcow_path(store_root, vol, rel):
+    image = qcow_chain_path(store_root, rel)
+    if image is None:
+        return None
+    if os.path.exists(image):
+        return image
+    rc, out, _ = run(["pvesm", "path", vol], 30)
+    if rc == 0:
+        resolved = out.strip()
+        if resolved and os.path.isfile(resolved) and not os.path.islink(resolved):
+            return resolved
+    return image
+
+
 def scan_dependents(sources):
     """Map source vmid → dependents. Fails closed when a chain cannot be read."""
     dirs = dir_storages()
@@ -2582,41 +2596,45 @@ def scan_dependents(sources):
         prefixes[vmid] = [os.path.realpath(os.path.join(p, "images", str(vmid))) + os.sep for p in dirs.values()]
     res = vm_resources() or {}
     hits = {vmid: [] for vmid in sources}
-    for vmid, path in sorted(conf_files().items()):
-        if vmid in sources:
-            continue
-        sections = conf_sections(path)
-        vols = set()
-        for section in sections:
-            for key, value in section.items():
-                if not (DISK_KEY.match(key) or UNUSED_KEY.match(key)):
-                    continue
-                vol = value.split(",")[0].strip()
-                if ":" not in vol:
-                    continue
-                store, rel = vol.split(":", 1)
-                if store in dirs and rel.endswith(".qcow2"):
-                    image = qcow_chain_path(dirs[store], rel)
-                    if image is None:
-                        fail("cannot read the disk chain of VM %d (%s)" % (vmid, vol), 3)
-                    vols.add(image)
-        matched = set()
-        for vol in sorted(vols):
-            chain = backing_chain(vol)
-            if chain is None:
-                fail("cannot read the disk chain of VM %d (%s)" % (vmid, vol), 3)
-            for layer in chain:
-                real = os.path.realpath(str(layer.get("filename") or ""))
-                for src, pre in prefixes.items():
-                    if any(real.startswith(p) for p in pre):
-                        matched.add(src)
-        if matched:
-            row = res.get(vmid, {})
-            dep = {"vmid": vmid, "name": str(sections[0].get("name") or row.get("name") or ""),
-                   "pool": (str(row.get("pool")) if row.get("pool") else None),
-                   "status": str(row.get("status") or "unknown")}
-            for src in matched:
-                hits[src].append(dep)
+    has_source_file_dir = any(os.path.isdir(p.rstrip(os.sep)) for pre in prefixes.values() for p in pre)
+    if has_source_file_dir:
+        for vmid, path in sorted(conf_files().items()):
+            if vmid in sources:
+                continue
+            sections = conf_sections(path)
+            if str(sections[0].get("template") or "0") == "1":
+                continue
+            vols = set()
+            for section in sections:
+                for key, value in section.items():
+                    if not (DISK_KEY.match(key) or UNUSED_KEY.match(key)):
+                        continue
+                    vol = value.split(",")[0].strip()
+                    if ":" not in vol:
+                        continue
+                    store, rel = vol.split(":", 1)
+                    if store in dirs and rel.endswith(".qcow2"):
+                        image = resolve_qcow_path(dirs[store], vol, rel)
+                        if image is None:
+                            fail("cannot read the disk chain of VM %d (%s)" % (vmid, vol), 3)
+                        vols.add(image)
+            matched = set()
+            for vol in sorted(vols):
+                chain = backing_chain(vol)
+                if chain is None:
+                    fail("cannot read the disk chain of VM %d (%s)" % (vmid, vol), 3)
+                for layer in chain:
+                    real = os.path.realpath(str(layer.get("filename") or ""))
+                    for src, pre in prefixes.items():
+                        if any(real.startswith(p) for p in pre):
+                            matched.add(src)
+            if matched:
+                row = res.get(vmid, {})
+                dep = {"vmid": vmid, "name": str(sections[0].get("name") or row.get("name") or ""),
+                       "pool": (str(row.get("pool")) if row.get("pool") else None),
+                       "status": str(row.get("status") or "unknown")}
+                for src in matched:
+                    hits[src].append(dep)
 
     def add_dep(src, dep_vmid):
         if dep_vmid in sources or any(item["vmid"] == dep_vmid for item in hits.get(src, ())):

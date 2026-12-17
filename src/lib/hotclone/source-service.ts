@@ -173,6 +173,16 @@ function sourceVmids(source: { facts: HotcloneHostFacts | null }): number[] {
   return [...new Set((source.facts?.vms ?? []).map((vm) => vm.vmid))].filter((n) => Number.isInteger(n) && n > 0)
 }
 
+/**
+ * VMIDs that can legitimately have Hot Clone dependents or leftover backing layers.
+ * A source that never reached `ready` (`readyAt == null`) cannot have clones, and
+ * its recorded `facts` VMIDs may have been rolled back and reused by another range.
+ */
+function liveSourceVmids(source: { readyAt: number | null; facts: HotcloneHostFacts | null }): number[] {
+  if (source.readyAt == null) return []
+  return sourceVmids(source)
+}
+
 function dependentsError(deps: HotcloneDependents): HotcloneError {
   const ranges = [...new Set(deps.dependents.map((d) => d.pool || d.name))]
   return new HotcloneError(
@@ -522,6 +532,10 @@ function onbootDone(): Set<number> {
 
 /** One host scan: live dependent count and `released_at` on clone rows whose VMs are gone. */
 async function refreshDependents(source: HotcloneSourceInternal): Promise<void> {
+  if (source.readyAt == null) {
+    setDependentCount(source.id, 0)
+    return
+  }
   const vmids = sourceVmids(source)
   if (vmids.length === 0) return
   try {
@@ -740,7 +754,7 @@ export async function runSourceAction(
 export async function startSourceDelete(caller: HotcloneCaller, id: string): Promise<{ jobId: string }> {
   const source = requireSource(id)
   assertNoActiveJob(id)
-  const vmids = sourceVmids(source)
+  const vmids = liveSourceVmids(source)
   if (vmids.length > 0) {
     const deps = await hostOps.dependents(vmids)
     if (deps.dependents.length > 0) throw dependentsError(deps)
@@ -801,13 +815,17 @@ async function sourceDeleteJobHandler(ctx: HotcloneJobContext): Promise<void> {
     await ctx.step("check_dependents", 1, total, async () => {
       const source = requireSource(id)
       assertNoActiveJob(id, ctx.job.id)
-      const vmids = sourceVmids(source)
+      const vmids = liveSourceVmids(source)
       if (vmids.length > 0) {
         const deps = await hostOps.dependents(vmids)
         if (deps.dependents.length > 0) throw dependentsError(deps)
       }
       updateSource(id, { status: "deleting", published: false, statusDetail: null })
-      ctx.log(`No clone depends on ${source.rangeId}.`)
+      ctx.log(
+        source.readyAt == null
+          ? `Source ${source.rangeId} was never ready; skipping dependent check.`
+          : `No clone depends on ${source.rangeId}.`,
+      )
     })
     await ctx.step("remove_goad_workspace", 2, total, async () => {
       const source = requireSource(id)
@@ -822,7 +840,7 @@ async function sourceDeleteJobHandler(ctx: HotcloneJobContext): Promise<void> {
       ctx.log(`Range ${source.rangeId} is gone.`)
     })
     await ctx.step("collect_layers", 4, total, async () => {
-      const vmids = sourceVmids(requireSource(id))
+      const vmids = liveSourceVmids(requireSource(id))
       if (vmids.length === 0) return
       try {
         const gc = await hostOps.sourceGc(vmids)

@@ -1924,7 +1924,10 @@ paths:
 
         The stream polls every 2 seconds and terminates when the deploy
         completes or errors, or after a 5-minute warmup window with no
-        `DEPLOYING` state detected (max 30 minutes total).
+        `DEPLOYING` state detected. Long-running streams rotate cleanly every
+        30 minutes (`LOG_STREAM_MAX_MS`), emitting an `id: <ludus>:<goad>` line
+        cursor and a `: rotate` SSE comment so clients reconnect without
+        replaying earlier lines.
 
         Each SSE `data:` line is prefixed with a tag:
 
@@ -1951,6 +1954,32 @@ paths:
           schema:
             type: string
           description: Filter logs to a specific range.
+        - name: snapshotStart
+          in: query
+          required: false
+          schema:
+            type: boolean
+          description: Skip pre-existing log lines on the initial poll and emit only new lines. Ignored when `ludusOffset` or `goadOffset` is provided.
+        - name: ludusOffset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+          description: Resume Ludus log streaming from this non-blank line count (from a prior SSE `id:` cursor).
+        - name: goadOffset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+          description: Resume GOAD log streaming from this line count (from a prior SSE `id:` cursor).
+        - name: wasDeploying
+          in: query
+          required: false
+          schema:
+            type: boolean
+          description: Indicates the client is resuming a deploy that had already entered `DEPLOYING` / `WAITING` before rotation or disconnect.
         - $ref: '#/components/parameters/impersonateApikey'
       responses:
         '200':

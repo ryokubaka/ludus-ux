@@ -3,6 +3,12 @@
 import { createContext, useContext, useState, useRef, useCallback, useEffect, useMemo } from "react"
 import { appendStreamLines } from "@/lib/logs/log-buffer"
 import { isBlankDeployLogLine, isDeployStreamHeartbeat } from "@/lib/logs/log-line-timestamp"
+import {
+  buildDeployLogStreamUrl,
+  isDeployLogRotateFrame,
+  parseDeployLogStreamCursor,
+  type DeployLogStreamCursor,
+} from "@/lib/logs/deploy-log-stream-cursor"
 
 export type StartRangeStreamOptions = {
   /**
@@ -50,6 +56,7 @@ const DeployLogContext = createContext<DeployLogContextValue | null>(null)
 const RECONNECT_BASE_MS = 1500
 const RECONNECT_MAX_MS = 15000
 const RECONNECT_MAX_ATTEMPTS = 40
+const ROTATE_RECONNECT_MS = 250
 
 export function DeployLogProvider({ children }: { children: React.ReactNode }) {
   const [lines, setLines] = useState<string[]>([])
@@ -65,6 +72,9 @@ export function DeployLogProvider({ children }: { children: React.ReactNode }) {
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const reconnectAttemptRef = useRef(0)
   const streamStartedAtRef = useRef<number | null>(null)
+  const cursorRef = useRef<DeployLogStreamCursor | null>(null)
+  const sawDeployingRef = useRef(false)
+  const initialSnapshotStartRef = useRef(false)
   const startStreamingRef = useRef<(rangeId?: string, opts?: StartRangeStreamOptions) => void>(() => {})
 
   const clearReconnectTimer = useCallback(() => {
@@ -78,6 +88,8 @@ export function DeployLogProvider({ children }: { children: React.ReactNode }) {
     intentionalStopRef.current = true
     clearReconnectTimer()
     reconnectAttemptRef.current = 0
+    cursorRef.current = null
+    sawDeployingRef.current = false
     abortRef.current?.abort()
     abortRef.current = null
     isStreamingRef.current = false
@@ -114,9 +126,17 @@ export function DeployLogProvider({ children }: { children: React.ReactNode }) {
     if (!isReconnect) {
       intentionalStopRef.current = false
       reconnectAttemptRef.current = 0
+      cursorRef.current = null
+      sawDeployingRef.current = false
+      initialSnapshotStartRef.current = opts?.snapshotStart ?? Boolean(rangeId)
     }
 
-    const snapshotStart = opts?.snapshotStart ?? (isReconnect ? false : Boolean(rangeId))
+    const resumeCursor = isReconnect ? cursorRef.current : null
+    const snapshotStart = isReconnect
+      ? resumeCursor != null
+        ? false
+        : (opts?.snapshotStart ?? initialSnapshotStartRef.current)
+      : initialSnapshotStartRef.current
     const anchor =
       typeof opts?.deployElapsedAnchorMs === "number" && Number.isFinite(opts.deployElapsedAnchorMs)
         ? opts.deployElapsedAnchorMs
@@ -144,16 +164,14 @@ export function DeployLogProvider({ children }: { children: React.ReactNode }) {
     // Build the URL for the server-side SSE stream.  The server polls the Ludus
     // API internally every 2 s and pushes incremental log lines + state changes.
     // SSE is the single owner of live lines; it also sends the backlog when
-    // snapshotStart is false (refresh/navigation/reconnect), so no parallel
-    // history poll is needed.
-    const url = new URL("/api/logs/stream", window.location.origin)
-    if (rangeId) {
-      url.searchParams.set("rangeId", rangeId)
-      // snapshotStart: see StartRangeStreamOptions — default true for a fresh run.
-      if (snapshotStart) {
-        url.searchParams.set("snapshotStart", "true")
-      }
-    }
+    // snapshotStart is false (refresh/navigation), and resumes from the last
+    // `id:` line cursor on 30-minute stream rotation or transient reconnects.
+    const url = buildDeployLogStreamUrl(window.location.origin, {
+      rangeId,
+      snapshotStart,
+      cursor: resumeCursor,
+      wasDeploying: isReconnect && sawDeployingRef.current,
+    })
 
     const ctrl = new AbortController()
     abortRef.current = ctrl
@@ -161,7 +179,11 @@ export function DeployLogProvider({ children }: { children: React.ReactNode }) {
       // Keepalive so a quiet deploy does not look like a dead stream.
       if (isDeployStreamHeartbeat(raw)) return
       if (raw.startsWith("[STATE] ")) {
-        setRangeState(raw.slice(8).trim())
+        const nextState = raw.slice(8).trim()
+        if (nextState === "DEPLOYING" || nextState === "WAITING") {
+          sawDeployingRef.current = true
+        }
+        setRangeState(nextState)
         reconnectAttemptRef.current = 0
       } else if (raw.startsWith("[DONE] ")) {
         setRangeState(raw.slice(7).trim())
@@ -181,29 +203,47 @@ export function DeployLogProvider({ children }: { children: React.ReactNode }) {
     // only when the body never started.
     void (async () => {
       let sawLine = false
+      let rotated = false
+      const processLine = (line: string) => {
+        if (line.startsWith("id: ")) {
+          const parsed = parseDeployLogStreamCursor(line.slice(4).trim())
+          if (parsed) cursorRef.current = parsed
+          sawLine = true
+          return
+        }
+        // Comment frames (`: ping`, `: rotate`) are keepalives and rotation
+        // signals. They count as traffic so a quiet playbook does not look dead.
+        if (line.startsWith(":")) {
+          if (isDeployLogRotateFrame(line)) {
+            rotated = true
+            reconnectAttemptRef.current = 0
+          }
+          sawLine = true
+          return
+        }
+        if (!line.startsWith("data: ")) return
+        sawLine = true
+        accept(line.slice(6))
+      }
       try {
-        const res = await fetch(url.toString(), { signal: ctrl.signal, credentials: "same-origin" })
+        const res = await fetch(url, { signal: ctrl.signal, credentials: "same-origin" })
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`)
         const reader = res.body.getReader()
         const dec = new TextDecoder()
         let buf = ""
         while (true) {
           const { done, value } = await reader.read()
-          if (done) break
+          if (done) {
+            buf += dec.decode()
+            if (buf) {
+              for (const line of buf.split("\n")) processLine(line)
+            }
+            break
+          }
           buf += dec.decode(value, { stream: true })
           const parts = buf.split("\n")
           buf = parts.pop() ?? ""
-          for (const line of parts) {
-            // Comment frames (`: ping`) are the keepalive. They count as
-            // traffic so a quiet playbook does not look like a dead stream.
-            if (line.startsWith(":")) {
-              sawLine = true
-              continue
-            }
-            if (!line.startsWith("data: ")) continue
-            sawLine = true
-            accept(line.slice(6))
-          }
+          for (const line of parts) processLine(line)
         }
       } catch (err) {
         if ((err as Error).name === "AbortError" || intentionalStopRef.current) return
@@ -213,28 +253,36 @@ export function DeployLogProvider({ children }: { children: React.ReactNode }) {
         setIsStreaming(false)
         return
       }
-      if (streamRangeId) void refreshRangeStateFromServer(streamRangeId)
+      if (!rotated && streamRangeId) void refreshRangeStateFromServer(streamRangeId)
       if (abortRef.current === ctrl) abortRef.current = null
-      const attempt = reconnectAttemptRef.current + 1
-      if (attempt > RECONNECT_MAX_ATTEMPTS || !streamRangeId) {
+      if (!streamRangeId) {
         isStreamingRef.current = false
         setIsStreaming(false)
-        if (!sawLine) {
-          setLines((prev) =>
-            appendStreamLines(prev, "[ERROR] Deploy log stream disconnected and could not auto-reconnect."),
-          )
-        }
         return
       }
-      reconnectAttemptRef.current = attempt
-      const delay = Math.min(RECONNECT_BASE_MS * Math.pow(1.5, attempt - 1), RECONNECT_MAX_MS)
-      if (!sawLine) {
-        setLines((prev) =>
-          appendStreamLines(
-            prev,
-            `[LUDUS] Log stream blip — reconnecting in ${Math.round(delay / 1000)}s (attempt ${attempt}/${RECONNECT_MAX_ATTEMPTS})…`,
-          ),
-        )
+      let delay = ROTATE_RECONNECT_MS
+      if (!rotated) {
+        const attempt = reconnectAttemptRef.current + 1
+        if (attempt > RECONNECT_MAX_ATTEMPTS) {
+          isStreamingRef.current = false
+          setIsStreaming(false)
+          if (!sawLine) {
+            setLines((prev) =>
+              appendStreamLines(prev, "[ERROR] Deploy log stream disconnected and could not auto-reconnect."),
+            )
+          }
+          return
+        }
+        reconnectAttemptRef.current = attempt
+        delay = Math.min(RECONNECT_BASE_MS * Math.pow(1.5, attempt - 1), RECONNECT_MAX_MS)
+        if (!sawLine) {
+          setLines((prev) =>
+            appendStreamLines(
+              prev,
+              `[LUDUS] Log stream blip — reconnecting in ${Math.round(delay / 1000)}s (attempt ${attempt}/${RECONNECT_MAX_ATTEMPTS})…`,
+            ),
+          )
+        }
       }
       clearReconnectTimer()
       reconnectTimerRef.current = setTimeout(() => {
@@ -248,7 +296,7 @@ export function DeployLogProvider({ children }: { children: React.ReactNode }) {
         }
         startStreamingRef.current(rid, {
           reconnect: true,
-          snapshotStart: false,
+          snapshotStart: cursorRef.current == null ? initialSnapshotStartRef.current : false,
           deployElapsedAnchorMs: streamStartedAtRef.current ?? undefined,
         })
       }, delay)
@@ -263,6 +311,8 @@ export function DeployLogProvider({ children }: { children: React.ReactNode }) {
     setActiveRangeId(null)
     setStreamStartedAt(null)
     streamStartedAtRef.current = null
+    cursorRef.current = null
+    sawDeployingRef.current = false
   }, [])
 
   // Clean up on provider unmount

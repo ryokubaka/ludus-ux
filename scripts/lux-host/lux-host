@@ -1675,7 +1675,7 @@ HC_VMID_MAX=899999
 HC_DEFAULT_REPO=https://github.com/ryokubaka/pve-hotclone
 # tag=commit pins for the default repo. A new plugin release adds a pair here.
 # HC_PIN_REFS is the git branch to clone when that tag does not exist yet.
-HC_PINS="v0.1.0=d95a99500741e2bdf47cffe7cfcecfccfe1472b3 v0.2.0=e9a9ffd9a795dddde85af482c2489364e9d4d724"
+HC_PINS="v0.1.0=d95a99500741e2bdf47cffe7cfcecfccfe1472b3 v0.2.0=8ea01f44e1133e1fa50b674296500efd5243c199"
 HC_PIN_REFS="v0.2.0=cursor/release-0.2.0-8a24"
 
 is_hc_tag() { [[ "$1" =~ ^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]]; }

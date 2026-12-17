@@ -8,7 +8,7 @@ export const HOTCLONE_DEFAULT_REPO = "https://github.com/ryokubaka/pve-hotclone"
 export const HOTCLONE_DEFAULT_TAG = "v0.2.0"
 export const HOTCLONE_PINS: Readonly<Record<string, string>> = {
   "v0.1.0": "d95a99500741e2bdf47cffe7cfcecfccfe1472b3",
-  "v0.2.0": "e9a9ffd9a795dddde85af482c2489364e9d4d724",
+  "v0.2.0": "8ea01f44e1133e1fa50b674296500efd5243c199",
 }
 /**
  * Git ref to clone when that version's tag is not published yet.

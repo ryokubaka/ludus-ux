@@ -235,6 +235,17 @@ describe("update", () => {
     expect(writeAppLog).toHaveBeenCalledWith(expect.objectContaining({ event: "hotclone_plugin_update", outcome: "success", detail: "pinned v0.2.0" }))
   })
 
+  it("updates an official same-version install when its pinned commit changed", async () => {
+    status.mockResolvedValue({
+      ...ready(),
+      version: "0.2.0",
+      source: { repo: "https://github.com/ryokubaka/pve-hotclone", tag: "v0.2.0", commit: "e9a9ffd9a795dddde85af482c2489364e9d4d724" },
+    })
+    const res = await runPluginAction({ action: "update" }, "admin")
+    expect(hostOps.installPinned).toHaveBeenCalledWith("v0.2.0")
+    expect(res.ok).toBe(true)
+  })
+
   it("refuses a custom source and an install that is already the pin", async () => {
     status.mockResolvedValue({
       ...ready(),
@@ -244,7 +255,7 @@ describe("update", () => {
     status.mockResolvedValue({
       ...ready(),
       version: "0.2.0",
-      source: { repo: "https://github.com/ryokubaka/pve-hotclone", tag: "v0.2.0", commit: "e9a9ffd9a795dddde85af482c2489364e9d4d724" },
+      source: { repo: "https://github.com/ryokubaka/pve-hotclone", tag: "v0.2.0", commit: "8ea01f44e1133e1fa50b674296500efd5243c199" },
     })
     expect(await codeOf(runPluginAction({ action: "update" }, "admin"))).toBe("bad_request")
     expect(hostOps.installPinned).not.toHaveBeenCalled()

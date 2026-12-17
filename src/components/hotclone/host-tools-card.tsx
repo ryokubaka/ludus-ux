@@ -210,7 +210,19 @@ export function HostToolsCard() {
 
           {updateOffer ? (
             <p className={cn("text-sm", statusText("warning"))}>
-              Installed {updateOffer.installedVersion ?? "an older build"}. This LUX build targets {updateOffer.targetTag}. Update replaces the plugin on the host.
+              Installed{" "}
+              {updateOffer.installedVersion ?? "an older build"}
+              {updateOffer.installedVersion &&
+              `v${updateOffer.installedVersion.replace(/^v/, "")}` === updateOffer.targetTag &&
+              status?.source.commit
+                ? ` (${status.source.commit.slice(0, 8)})`
+                : ""}
+              . This LUX build targets {updateOffer.targetTag}
+              {updateOffer.installedVersion &&
+              `v${updateOffer.installedVersion.replace(/^v/, "")}` === updateOffer.targetTag
+                ? ` (${updateOffer.targetCommit.slice(0, 8)})`
+                : ""}
+              . Update replaces the plugin on the host.
             </p>
           ) : null}
 

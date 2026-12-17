@@ -137,6 +137,16 @@ const FINDINGS: Record<string, Finding> = {
     source: "advisory",
     tests: { "src/lib/lux/lux-host-allowlist.test.ts": ["templates, packer files, and source ownership"] },
   },
+  "pve-hotclone install resolves a tag on the host and refuses a caller-supplied commit": {
+    source: "review",
+    tests: {
+      "src/security/hotclone-tag-resolve.test.ts": ["does not check out a commit the caller supplies"],
+      "src/lib/lux/lux-host-hotclone.test.ts": [
+        "resolves a 0.2.x tag on the host and refuses a commit the caller names",
+        "checks the signed install body against /etc/lux-host.update-key",
+      ],
+    },
+  },
   "host key pins accept every format ssh prints": {
     source: "review",
     tests: {

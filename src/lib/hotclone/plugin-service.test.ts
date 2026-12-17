@@ -3,7 +3,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 vi.mock("@/lib/hotclone/host-ops", () => ({
   hostOps: {
     status: vi.fn(),
-    installPinned: vi.fn(async () => "installed=yes\nversion=0.1.0"),
+    resolveDefaultRelease: vi.fn(),
+    resolveDefaultTag: vi.fn(),
+    resolveSignedTag: vi.fn(),
+    installPinned: vi.fn(async () => "installed=yes\nversion=0.2.0"),
     installSigned: vi.fn(async () => "installed=yes\nversion=0.2.0"),
     repair: vi.fn(async () => "installed=yes"),
     uninstall: vi.fn(async () => "installed=no"),
@@ -12,9 +15,11 @@ vi.mock("@/lib/hotclone/host-ops", () => ({
 vi.mock("@/lib/hotclone/store", () => ({ listActiveJobs: vi.fn(() => []), listSources: vi.fn(() => []) }))
 vi.mock("@/lib/logs/app-log", () => ({ writeAppLog: vi.fn() }))
 
+import { HOTCLONE_DEFAULT_REPO } from "@/lib/hotclone/constants"
 import { HotcloneError } from "@/lib/hotclone/errors"
 import { hostOps } from "@/lib/hotclone/host-ops"
 import { PLUGIN_PROBLEMS } from "@/lib/hotclone/host-parse"
+import { HOTCLONE_TAG_MOVED, HOTCLONE_TAGS_UNAVAILABLE } from "@/lib/hotclone/plugin-tags"
 import {
   chooseInstall,
   getPluginStatus,
@@ -27,7 +32,13 @@ import type { HotcloneJobInternal, HotclonePluginStatus, HotcloneSource } from "
 import { writeAppLog } from "@/lib/logs/app-log"
 
 const status = vi.mocked(hostOps.status)
+const resolveDefaultRelease = vi.mocked(hostOps.resolveDefaultRelease)
+const resolveDefaultTag = vi.mocked(hostOps.resolveDefaultTag)
+const resolveSignedTag = vi.mocked(hostOps.resolveSignedTag)
 const PIN = "d95a99500741e2bdf47cffe7cfcecfccfe1472b3"
+const PUBLISHED = "bc1e397c9780dad88c3e432032227602e8df4e18"
+const PRERELEASE = "8ea01f44e1133e1fa50b674296500efd5243c199"
+const RELEASE = { repo: HOTCLONE_DEFAULT_REPO, tag: "v0.2.0", commit: PUBLISHED }
 
 function ready(): HotclonePluginStatus {
   return {
@@ -48,7 +59,7 @@ function ready(): HotclonePluginStatus {
     },
     ready: true,
     problem: null,
-    luxHostVersion: 13,
+    luxHostVersion: 14,
     checkedAt: 1,
   }
 }
@@ -67,6 +78,9 @@ beforeEach(() => {
   vi.clearAllMocks()
   invalidatePluginStatus()
   status.mockResolvedValue(ready())
+  resolveDefaultRelease.mockResolvedValue(RELEASE)
+  resolveDefaultTag.mockResolvedValue(RELEASE)
+  resolveSignedTag.mockResolvedValue(RELEASE)
   vi.mocked(listActiveJobs).mockReturnValue([])
   vi.mocked(listSources).mockReturnValue([])
 })
@@ -144,36 +158,57 @@ describe("plugin status problem", () => {
 })
 
 describe("install source choice", () => {
-  it("uses the pin table for no source and for the default repo at a pinned commit", () => {
-    expect(chooseInstall()).toEqual({ kind: "pinned", tag: "v0.2.0" })
-    expect(chooseInstall({ repo: "https://github.com/ryokubaka/pve-hotclone", tag: "v0.1.0", commit: PIN })).toEqual({ kind: "pinned", tag: "v0.1.0" })
-    expect(chooseInstall({ repo: "https://github.com/ryokubaka/pve-hotclone.git", tag: "v0.1.0", commit: PIN.toUpperCase() })).toEqual({
+  it("uses the helper's default repo for an allowed tag and signs any other repository", () => {
+    expect(chooseInstall({ repo: HOTCLONE_DEFAULT_REPO, tag: "v0.2.0", commit: PUBLISHED })).toEqual({
       kind: "pinned",
-      tag: "v0.1.0",
+      tag: "v0.2.0",
+      commit: PUBLISHED,
+    })
+    expect(chooseInstall({ repo: `${HOTCLONE_DEFAULT_REPO}.git`, tag: "v0.2.1", commit: PUBLISHED.toUpperCase() })).toEqual({
+      kind: "pinned",
+      tag: "v0.2.1",
+      commit: PUBLISHED,
+    })
+    expect(chooseInstall({ repo: "https://gitlab.example.com/me/pve-hotclone", tag: "v0.2.0", commit: "c".repeat(40) })).toEqual({
+      kind: "signed",
+      source: { repo: "https://gitlab.example.com/me/pve-hotclone", tag: "v0.2.0", commit: "c".repeat(40) },
     })
   })
 
-  it("signs everything else after checking its shape", () => {
-    expect(chooseInstall({ repo: "https://github.com/ryokubaka/pve-hotclone", tag: "v0.1.0", commit: "b".repeat(40) })).toEqual({
-      kind: "signed",
-      source: { repo: "https://github.com/ryokubaka/pve-hotclone", tag: "v0.1.0", commit: "b".repeat(40) },
-    })
-    expect(chooseInstall({ repo: "https://gitlab.example.com/me/pve-hotclone", tag: "v0.2.0", commit: "c".repeat(40) }).kind).toBe("signed")
+  it("rejects a tag outside 0.2.x, a short commit, and a non-https repo", () => {
+    expect(() => chooseInstall({ repo: HOTCLONE_DEFAULT_REPO, tag: "v0.1.0", commit: PIN })).toThrow(/0\.2/)
+    expect(() => chooseInstall({ repo: HOTCLONE_DEFAULT_REPO, tag: "v0.3.0", commit: PUBLISHED })).toThrow(/0\.2/)
     expect(() => chooseInstall({ repo: "http://example.com/x", tag: "v0.2.0", commit: "c".repeat(40) })).toThrow(/https/)
     expect(() => chooseInstall({ repo: "https://example.com/../x", tag: "v0.2.0", commit: "c".repeat(40) })).toThrow(/https/)
     expect(() => chooseInstall({ repo: "https://example.com/x", tag: "main", commit: "c".repeat(40) })).toThrow(/tag/)
     expect(() => chooseInstall({ repo: "https://example.com/x", tag: "v0.2.0", commit: "abc" })).toThrow(/commit/)
   })
 
-  it("runPluginAction calls the matching host operation", async () => {
-    await runPluginAction({ action: "install" }, "admin")
-    expect(hostOps.installPinned).toHaveBeenCalledWith("v0.2.0")
+  it("installs the tag the host just resolved and refuses one the UI invented", async () => {
+    await runPluginAction({ action: "install", expect: { tag: "v0.2.0", commit: PUBLISHED } }, "admin")
+    expect(hostOps.installPinned).toHaveBeenCalledWith("v0.2.0", PUBLISHED)
     expect(hostOps.installSigned).not.toHaveBeenCalled()
+
+    resolveDefaultRelease.mockResolvedValueOnce({ ...RELEASE, commit: "d".repeat(40) })
+    const moved = (await runPluginAction({ action: "install", expect: { tag: "v0.2.0", commit: PUBLISHED } }, "admin").catch((e: unknown) => e)) as HotcloneError
+    expect(moved.message).toBe(HOTCLONE_TAG_MOVED)
+    expect(hostOps.installPinned).toHaveBeenCalledTimes(1)
+
     const custom = { repo: "https://example.com/me/pve-hotclone", tag: "v0.2.0", commit: "c".repeat(40) }
+    resolveSignedTag.mockResolvedValueOnce(custom)
     const res = await runPluginAction({ action: "install", source: custom }, "admin")
     expect(hostOps.installSigned).toHaveBeenCalledWith(custom)
     expect(res.log).toBe("installed=yes\nversion=0.2.0")
     expect(res.ok).toBe(true)
+  })
+
+  it("keeps plugin status when tag lookup fails", async () => {
+    resolveDefaultRelease.mockRejectedValueOnce(new Error("offline"))
+    const out = await getPluginStatus({ refresh: true })
+    expect(out.installed).toBe(true)
+    expect(out.release).toBeNull()
+    expect(out.releaseError).toBe(HOTCLONE_TAGS_UNAVAILABLE)
+    expect(out.problem).toBeNull()
   })
 })
 
@@ -227,43 +262,51 @@ describe("runPluginAction", () => {
 })
 
 describe("update", () => {
-  it("installs the pinned release over an official 0.1.0 install", async () => {
-    const res = await runPluginAction({ action: "update" }, "admin")
-    expect(hostOps.installPinned).toHaveBeenCalledWith("v0.2.0")
+  const expectRelease = { tag: "v0.2.0", commit: PUBLISHED }
+
+  it("installs the resolved release over an official 0.1.0 install", async () => {
+    const res = await runPluginAction({ action: "update", expect: expectRelease }, "admin")
+    expect(hostOps.installPinned).toHaveBeenCalledWith("v0.2.0", PUBLISHED)
     expect(hostOps.installSigned).not.toHaveBeenCalled()
     expect(res.ok).toBe(true)
-    expect(writeAppLog).toHaveBeenCalledWith(expect.objectContaining({ event: "hotclone_plugin_update", outcome: "success", detail: "pinned v0.2.0" }))
+    expect(writeAppLog).toHaveBeenCalledWith(expect.objectContaining({
+      event: "hotclone_plugin_update",
+      outcome: "success",
+      detail: `pinned v0.2.0 ${PUBLISHED}`,
+    }))
   })
 
-  it("updates an official same-version install when its pinned commit changed", async () => {
+  it("updates an official 0.2.0 install whose commit is the pre-release build", async () => {
     status.mockResolvedValue({
       ...ready(),
       version: "0.2.0",
-      source: { repo: "https://github.com/ryokubaka/pve-hotclone", tag: "v0.2.0", commit: "e9a9ffd9a795dddde85af482c2489364e9d4d724" },
+      source: { repo: HOTCLONE_DEFAULT_REPO, tag: "v0.2.0", commit: PRERELEASE },
     })
-    const res = await runPluginAction({ action: "update" }, "admin")
-    expect(hostOps.installPinned).toHaveBeenCalledWith("v0.2.0")
+    const res = await runPluginAction({ action: "update", expect: expectRelease }, "admin")
+    expect(hostOps.installPinned).toHaveBeenCalledWith("v0.2.0", PUBLISHED)
     expect(res.ok).toBe(true)
   })
 
-  it("refuses a custom source and an install that is already the pin", async () => {
+  it("refuses a custom source, a current install, a moved tag, and a missing install", async () => {
     status.mockResolvedValue({
       ...ready(),
       source: { repo: "https://example.com/me/pve-hotclone", tag: "v0.1.0", commit: PIN },
     })
-    expect(await codeOf(runPluginAction({ action: "update" }, "admin"))).toBe("bad_request")
+    expect(await codeOf(runPluginAction({ action: "update", expect: expectRelease }, "admin"))).toBe("bad_request")
     status.mockResolvedValue({
       ...ready(),
       version: "0.2.0",
-      source: { repo: "https://github.com/ryokubaka/pve-hotclone", tag: "v0.2.0", commit: "8ea01f44e1133e1fa50b674296500efd5243c199" },
+      source: { repo: HOTCLONE_DEFAULT_REPO, tag: "v0.2.0", commit: PUBLISHED },
     })
-    expect(await codeOf(runPluginAction({ action: "update" }, "admin"))).toBe("bad_request")
-    expect(hostOps.installPinned).not.toHaveBeenCalled()
-  })
-
-  it("refuses update when pve-hotclone is not installed", async () => {
+    expect(await codeOf(runPluginAction({ action: "update", expect: expectRelease }, "admin"))).toBe("bad_request")
+    status.mockResolvedValue(ready())
+    const movedCommit = { ...RELEASE, commit: "d".repeat(40) }
+    resolveDefaultRelease.mockResolvedValueOnce(movedCommit)
+    resolveDefaultRelease.mockResolvedValueOnce(movedCommit)
+    const moved = (await runPluginAction({ action: "update", expect: expectRelease }, "admin").catch((e: unknown) => e)) as HotcloneError
+    expect(moved.message).toBe(HOTCLONE_TAG_MOVED)
     status.mockResolvedValue({ ...ready(), installed: false, version: null })
-    expect(await codeOf(runPluginAction({ action: "update" }, "admin"))).toBe("bad_request")
+    expect(await codeOf(runPluginAction({ action: "update", expect: expectRelease }, "admin"))).toBe("bad_request")
     expect(hostOps.installPinned).not.toHaveBeenCalled()
   })
 })
@@ -274,6 +317,14 @@ describe("parsePluginActionRequest", () => {
     const source = { repo: "https://example.com/x", tag: "v0.2.0", commit: "c".repeat(40) }
     expect(parsePluginActionRequest({ action: "install", source })).toEqual({ action: "install", source })
     expect(parsePluginActionRequest({ action: "update" })).toEqual({ action: "update" })
+    expect(parsePluginActionRequest({ action: "update", expect: { tag: "v0.2.0", commit: PUBLISHED } })).toEqual({
+      action: "update",
+      expect: { tag: "v0.2.0", commit: PUBLISHED },
+    })
+    expect(parsePluginActionRequest({ action: "resolve", source: { repo: "https://example.com/x", tag: "v0.2.0" } })).toEqual({
+      action: "resolve",
+      source: { repo: "https://example.com/x", tag: "v0.2.0", commit: "" },
+    })
     expect(() => parsePluginActionRequest({ action: "repair", source })).toThrow(/Only install/)
     expect(() => parsePluginActionRequest({ action: "update", source })).toThrow(/Only install/)
     expect(() => parsePluginActionRequest({ action: "reboot" })).toThrow(/action/)

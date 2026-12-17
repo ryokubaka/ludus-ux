@@ -4,14 +4,14 @@ import { describe, expect, it } from "vitest"
 import {
   HOTCLONE_ALLOWED_NIC_MODELS,
   HOTCLONE_DEFAULT_REPO,
-  HOTCLONE_DEFAULT_TAG,
-  HOTCLONE_PIN_REFS,
-  HOTCLONE_PINS,
+  HOTCLONE_MAX_TAG,
+  HOTCLONE_MIN_TAG,
   HOTCLONE_SOURCE_RANGE_ID,
   HOTCLONE_TARGET_RANGE_ID,
   HOTCLONE_VMID_MAX,
   HOTCLONE_VMID_MIN,
 } from "@/lib/hotclone/constants"
+import { isHotcloneTagAllowed } from "@/lib/hotclone/plugin-tags"
 
 const helper = readFileSync(path.join(process.cwd(), "scripts/lux-host/lux-host"), "utf8")
 
@@ -21,19 +21,17 @@ function helperConstant(name: string): string | undefined {
   return match ? (match[1] ?? match[2]) : undefined
 }
 
-/**
- * Slice A adds the HC_* constants to the helper. Until the helper has them these
- * four checks are reported as todo. They run from the commit that adds HC_PINS.
- */
-const helperIt = helperConstant("HC_PINS") === undefined ? it.todo : it
-
 describe("Hot Clone constants", () => {
-  it("pins the default tag to a full commit", () => {
-    expect(HOTCLONE_PINS[HOTCLONE_DEFAULT_TAG]).toMatch(/^[0-9a-f]{40}$/)
-    for (const [tag, commit] of Object.entries(HOTCLONE_PINS)) {
-      expect(tag).toMatch(/^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$/)
-      expect(commit).toMatch(/^[0-9a-f]{40}$/)
-    }
+  it("accepts 0.2.x and refuses older and breaking tags", () => {
+    expect(isHotcloneTagAllowed(HOTCLONE_MIN_TAG)).toBe(true)
+    expect(isHotcloneTagAllowed("v0.2.1")).toBe(true)
+    expect(isHotcloneTagAllowed("v0.2.99")).toBe(true)
+    expect(isHotcloneTagAllowed("v0.1.0")).toBe(false)
+    expect(isHotcloneTagAllowed(HOTCLONE_MAX_TAG)).toBe(false)
+    expect(isHotcloneTagAllowed("v1.0.0")).toBe(false)
+    expect(isHotcloneTagAllowed("main")).toBe(false)
+    expect(helper).not.toContain("HC_PINS=")
+    expect(helper).not.toContain("HC_PIN_REFS=")
   })
 
   it("keeps the VMID band inside the Proxmox range and away from Ludus", () => {
@@ -61,35 +59,20 @@ describe("Hot Clone constants", () => {
 })
 
 describe("Hot Clone constants match scripts/lux-host/lux-host", () => {
-  helperIt("HC_PIN_REFS equals HOTCLONE_PIN_REFS", () => {
-    const refs = Object.fromEntries(
-      (helperConstant("HC_PIN_REFS") ?? "")
-        .split(/\s+/)
-        .filter(Boolean)
-        .map((pair) => pair.split("=") as [string, string]),
-    )
-    expect(refs).toEqual({ ...HOTCLONE_PIN_REFS })
+  it("HC_TAG_MIN and HC_TAG_MAX equal the TypeScript bounds", () => {
+    expect(helperConstant("HC_TAG_MIN")).toBe(HOTCLONE_MIN_TAG)
+    expect(helperConstant("HC_TAG_MAX")).toBe(HOTCLONE_MAX_TAG)
   })
 
-  helperIt("HC_PINS equals HOTCLONE_PINS", () => {
-    const pins = Object.fromEntries(
-      (helperConstant("HC_PINS") ?? "")
-        .split(/\s+/)
-        .filter(Boolean)
-        .map((pair) => pair.split("=") as [string, string]),
-    )
-    expect(pins).toEqual({ ...HOTCLONE_PINS })
-  })
-
-  helperIt("HC_DEFAULT_REPO equals HOTCLONE_DEFAULT_REPO", () => {
+  it("HC_DEFAULT_REPO equals HOTCLONE_DEFAULT_REPO", () => {
     expect(helperConstant("HC_DEFAULT_REPO")).toBe(HOTCLONE_DEFAULT_REPO)
   })
 
-  helperIt("HC_VMID_MIN equals HOTCLONE_VMID_MIN", () => {
+  it("HC_VMID_MIN equals HOTCLONE_VMID_MIN", () => {
     expect(Number(helperConstant("HC_VMID_MIN"))).toBe(HOTCLONE_VMID_MIN)
   })
 
-  helperIt("HC_VMID_MAX equals HOTCLONE_VMID_MAX", () => {
+  it("HC_VMID_MAX equals HOTCLONE_VMID_MAX", () => {
     expect(Number(helperConstant("HC_VMID_MAX"))).toBe(HOTCLONE_VMID_MAX)
   })
 })

@@ -70,8 +70,11 @@
 #   release-refs <repo>              (vX.Y.Z heads and tags on this clone's remote)
 #   ludus-upgrade <version>          (GitLab package for that version, then --update)
 #   ludus-upgrade-log                (upgrade unit state and the last log lines)
-#   hotclone-status                  (pve-hotclone parts, source pin, host check JSON)
-#   hotclone-install pinned <tag>    (tag from HC_PINS, default repo, commit checked)
+#   hotclone-status                  (pve-hotclone parts, recorded source, host check JSON)
+#   hotclone-tags                    (latest compatible tag on the default repo; ok=no when git fails)
+#   hotclone-tags tag <tag>          (that vX.Y.Z tag on the default repo, inside 0.2.x)
+#   hotclone-tags signed             (HMAC line, then repo=, tag= lines, on stdin)
+#   hotclone-install pinned <tag> <commit>  (default repo; commit must match a fresh ls-remote)
 #   hotclone-install signed <tag>    (HMAC line, then repo=, commit=, tag= lines, on stdin)
 #   hotclone-repair
 #   hotclone-uninstall
@@ -1660,7 +1663,7 @@ list_origin_release_refs() {
 
 # ── Hot Clone (pve-hotclone) ─────────────────────────────────────────────────
 # Keep LUX_HOST_VERSION equal to what `version` prints.
-LUX_HOST_VERSION=13
+LUX_HOST_VERSION=14
 HC_BIN=/usr/local/bin/hotclone
 HC_PREFIX=/usr/local/lib/hotclone
 HC_SHARE=/usr/local/share/lux-hotclone
@@ -1673,15 +1676,30 @@ HC_NODES_PM=/usr/share/perl5/PVE/API2/Nodes.pm
 HC_VMID_MIN=800000
 HC_VMID_MAX=899999
 HC_DEFAULT_REPO=https://github.com/ryokubaka/pve-hotclone
-# tag=commit pins for the default repo. A new plugin release adds a pair here.
-# HC_PIN_REFS is the git branch to clone when that tag does not exist yet.
-HC_PINS="v0.1.0=d95a99500741e2bdf47cffe7cfcecfccfe1472b3 v0.2.0=8ea01f44e1133e1fa50b674296500efd5243c199"
-HC_PIN_REFS="v0.2.0=cursor/release-0.2.0-8a24"
+# Inclusive floor and exclusive ceiling. The helper resolves vX.Y.Z itself.
+# A 0.3 or 1.x tag needs a newer LUX build before it can be installed.
+HC_TAG_MIN=v0.2.0
+HC_TAG_MAX=v0.3.0
 
 is_hc_tag() { [[ "$1" =~ ^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]]; }
-is_hc_ref() { [[ "$1" =~ ^[A-Za-z0-9._/-]{1,200}$ && "$1" != *..* && "$1" != -* && "$1" != */.* ]]; }
 is_hc_commit() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
 is_hc_repo() { [[ "$1" =~ ^https://[A-Za-z0-9.-]{1,253}/[A-Za-z0-9._/-]{1,200}$ && "$1" != *..* ]]; }
+
+# 10# so 08 is eight, not an octal error. Components stay inside is_hc_tag's four digits.
+hc_ver_num() {
+  local v="${1#v}" a b c
+  IFS=. read -r a b c <<< "$v"
+  printf '%d\n' $((10#$a * 100000000 + 10#$b * 10000 + 10#$c))
+}
+
+hc_tag_allowed() {
+  local n min max
+  is_hc_tag "$1" || return 1
+  n=$(hc_ver_num "$1")
+  min=$(hc_ver_num "$HC_TAG_MIN")
+  max=$(hc_ver_num "$HC_TAG_MAX")
+  (( n >= min && n < max ))
+}
 is_vmid_csv() { [[ "$1" =~ ^[1-9][0-9]{0,8}(,[1-9][0-9]{0,8}){0,63}$ ]]; }
 is_hc_band() { is_vmid "$1" && [[ "$1" -ge $HC_VMID_MIN && "$1" -le $HC_VMID_MAX ]]; }
 is_hc_source_range_id() { [[ "$1" =~ ^HC[0-9A-Z]{6}$ ]]; }
@@ -1694,27 +1712,89 @@ hc_busy() { systemctl list-units --type=service --state=active,activating --no-l
 # Install and repair restart pvedaemon and pveproxy. A Ludus deploy in flight would fail.
 hc_heavy_busy() { pgrep -x ansible-playbook >/dev/null 2>&1 || pgrep -x packer >/dev/null 2>&1; }
 
-hc_pin_commit() {
-  local pair
-  for pair in $HC_PINS; do
-    if [[ "${pair%%=*}" == "$1" ]]; then
-      printf '%s' "${pair#*=}"
-      return 0
-    fi
-  done
-  return 1
+# True when tag $1 is newer than tag $2. Both are already vX.Y.Z.
+hc_tag_newer() {
+  local a b
+  a=$(hc_ver_num "$1")
+  b=$(hc_ver_num "$2")
+  (( a > b ))
 }
 
-# Branch or tag to clone for a pinned version. Falls back to the version tag.
-hc_pin_ref() {
-  local pair
-  for pair in $HC_PIN_REFS; do
-    if [[ "${pair%%=*}" == "$1" ]]; then
-      printf '%s' "${pair#*=}"
+# stdin: `git ls-remote --tags` lines. stdout: one `commit<TAB>tag` line.
+# `want` is a tag, or `-` for the newest tag inside the floor and ceiling.
+# An annotated tag's peeled commit (`^{}`) wins over the tag object.
+hc_pick_tag() {
+  local want="$1" sha ref name best="" bestsha=""
+  local -A tagsha=() have_peeled=() names=()
+  while IFS=$'\t' read -r sha ref; do
+    case "$ref" in
+      refs/tags/*^{})
+        name=${ref#refs/tags/}
+        name=${name%'^{}'}
+        hc_tag_allowed "$name" || continue
+        names["$name"]=1
+        have_peeled["$name"]=$sha
+        ;;
+      refs/tags/*)
+        name=${ref#refs/tags/}
+        hc_tag_allowed "$name" || continue
+        names["$name"]=1
+        [[ -n ${tagsha[$name]+x} ]] || tagsha["$name"]=$sha
+        ;;
+    esac
+  done
+  for name in "${!names[@]}"; do
+    if [[ "$want" != "-" && "$name" != "$want" ]]; then continue; fi
+    if [[ -n ${have_peeled[$name]+x} ]]; then sha=${have_peeled[$name]}; else sha=${tagsha[$name]}; fi
+    is_hc_commit "$sha" || continue
+    if [[ "$want" != "-" ]]; then
+      printf '%s\t%s\n' "$sha" "$name"
       return 0
     fi
+    if [[ -z "$best" ]] || hc_tag_newer "$name" "$best"; then
+      best=$name
+      bestsha=$sha
+    fi
   done
-  printf '%s' "$1"
+  if [[ -n "$best" ]]; then
+    printf '%s\t%s\n' "$bestsha" "$best"
+  fi
+}
+
+# Print `commit<TAB>tag`, or return 1 when git cannot be read. Args are already checked.
+hc_read_tags() {
+  local repo="$1" want="$2" raw
+  command -v git >/dev/null 2>&1 || return 1
+  local -a cmd
+  cmd=(git -c protocol.file.allow=never -c core.hooksPath=/dev/null ls-remote --tags -- "$repo")
+  if command -v timeout >/dev/null 2>&1; then
+    raw=$(GIT_TERMINAL_PROMPT=0 timeout 15 "${cmd[@]}" 2>/dev/null) || return 1
+  else
+    raw=$(GIT_TERMINAL_PROMPT=0 "${cmd[@]}" 2>/dev/null) || return 1
+  fi
+  printf '%s\n' "$raw" | hc_pick_tag "$want"
+}
+
+# ok=yes and the tag, or ok=no when the host cannot reach the repository.
+hc_tags_report() {
+  local repo="$1" want="$2" line rc commit tag
+  line=$(hc_read_tags "$repo" "$want")
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    printf 'ok=no\nreason=offline\nrepo=%s\n' "$repo"
+    return 0
+  fi
+  if [[ -z "$line" ]]; then
+    printf 'ok=no\nreason=no_tag\nrepo=%s\n' "$repo"
+    return 0
+  fi
+  commit=${line%%$'\t'*}
+  tag=${line#*$'\t'}
+  if ! is_hc_commit "$commit" || ! is_hc_tag "$tag"; then
+    printf 'ok=no\nreason=no_tag\nrepo=%s\n' "$repo"
+    return 0
+  fi
+  printf 'ok=yes\nrepo=%s\ntag=%s\ncommit=%s\n' "$repo" "$tag" "$commit"
 }
 
 hc_version() {
@@ -2903,19 +2983,34 @@ hc_in_pool() {
   grep -qx -- "$2" <<< "$members"
 }
 
-# Shared by both install forms (spec §1.3).
+# Resolve the tag again and refuse when it is not the commit the caller was shown.
+hc_install_resolved() {
+  local repo="$1" tag="$2" expect="$3" line got
+  is_hc_repo "$repo" || die "repo"
+  is_hc_tag "$tag" || die "tag"
+  hc_tag_allowed "$tag" || die "tag"
+  is_hc_commit "$expect" || die "commit"
+  line=$(hc_read_tags "$repo" "$tag") || die "could not read tags"
+  [[ -n "$line" ]] || die "no compatible tag"
+  got=${line%%$'\t'*}
+  [[ "$got" == "$expect" ]] || die "tag moved"
+  hc_install "$repo" "$got" "$tag"
+}
+
+# Shared by both install forms. `commit` is the commit `hc_read_tags` just returned.
+# The clone checks out the tag, then refuses to run install.sh unless HEAD is that commit.
 hc_install() {
-  local repo="$1" commit="$2" tag="$3" ref="${4:-$3}" tmp f rc head
-  is_hc_ref "$ref" || die "ref"
+  local repo="$1" commit="$2" tag="$3" tmp f rc head
+  is_hc_tag "$tag" || die "tag"
+  is_hc_commit "$commit" || die "commit"
   hc_busy && die "busy"
   hc_heavy_busy && die "busy"
   command -v git >/dev/null 2>&1 || die "git is required"
   command -v python3 >/dev/null 2>&1 || die "python3 is required"
   command -v perl >/dev/null 2>&1 || die "perl is required"
   hc_tmpdir tmp
-  # `ref` is the version tag, or a branch when that tag is not published yet.
   GIT_TERMINAL_PROMPT=0 git -c protocol.file.allow=never -c core.hooksPath=/dev/null \
-    clone --quiet --depth 1 --branch "$ref" -- "$repo" "$tmp/src" || hc_fail "git clone failed"
+    clone --quiet --depth 1 --branch "$tag" -- "$repo" "$tmp/src" || hc_fail "git clone failed"
   head=$(git -C "$tmp/src" rev-parse HEAD) || hc_fail "git rev-parse failed"
   [[ "$head" == "$commit" ]] || die "commit: $tag is $head, expected $commit"
   for f in install.sh repair.sh uninstall.sh src/hotclone/__init__.py scripts/patch-nodes.py \
@@ -2949,7 +3044,7 @@ shift || true
 
 case "$op" in
   version)
-    echo 13
+    echo 14
     ;;
   revision)
     [[ $# -eq 0 ]] || die "revision"
@@ -4177,20 +4272,52 @@ LUX_UPGRADE_EOF
       "$source_repo" "$source_tag" "$source_commit" "$busy" "$LUX_HOST_VERSION" "$node"
     printf 'check_json=%s\n' "${check_json//$'\n'/}"
     ;;
-  hotclone-install)
-    # pinned <tag>: the tag must be in HC_PINS and is fetched from HC_DEFAULT_REPO.
-    # signed <tag>: stdin is an HMAC line made with /etc/lux-host.update-key, then
-    # exactly "repo=<url>\ncommit=<sha>\ntag=<tag>\n". Either way the checkout
-    # must be the expected commit before any of its scripts runs.
-    [[ $# -eq 2 ]] || die "hotclone-install"
-    [[ "$1" == pinned || "$1" == signed ]] || die "install form"
-    is_hc_tag "$2" || die "tag"
-    tag="$2"
-    if [[ "$1" == pinned ]]; then
-      commit=$(hc_pin_commit "$tag") || die "tag $tag is not pinned"
-      repo="$HC_DEFAULT_REPO"
-      ref=$(hc_pin_ref "$tag")
+  hotclone-tags)
+    # Read-only. A failed lookup prints ok=no so Host Tools can still show the install.
+    # Install below fails closed on the same failure.
+    if [[ $# -eq 0 ]]; then
+      hc_tags_report "$HC_DEFAULT_REPO" "-"
+    elif [[ $# -eq 2 && "$1" == tag ]]; then
+      is_hc_tag "$2" || die "tag"
+      hc_tag_allowed "$2" || die "tag"
+      hc_tags_report "$HC_DEFAULT_REPO" "$2"
+    elif [[ $# -eq 1 && "$1" == signed ]]; then
+      hc_tmpfile raw
+      hc_tmpfile body
+      head -c 1025 > "$raw"
+      [[ -s "$raw" ]] || die "empty"
+      [[ "$(wc -c < "$raw")" -le 1024 ]] || die "too large"
+      verify_update_hmac "$raw" "$body"
+      [[ "$(wc -l < "$body")" -eq 2 ]] || die "body"
+      repo=$(sed -n '1s/^repo=//p' "$body")
+      tag=$(sed -n '2s/^tag=//p' "$body")
+      is_hc_repo "$repo" || die "repo"
+      is_hc_tag "$tag" || die "tag"
+      hc_tag_allowed "$tag" || die "tag"
+      printf 'repo=%s\ntag=%s\n' "$repo" "$tag" | cmp -s - "$body" || die "body"
+      hc_tags_report "$repo" "$tag"
     else
+      die "hotclone-tags"
+    fi
+    ;;
+  hotclone-install)
+    # pinned <tag> <commit>: default repo. signed <tag>: HMAC, then
+    # exactly "repo=<url>\ncommit=<sha>\ntag=<tag>\n".
+    # The commit is an equality check against a fresh `git ls-remote` of that
+    # tag. It is not a ref the caller can check out. A mismatch is "tag moved"
+    # and nothing is cloned. Git failure fails closed.
+    [[ "$1" == pinned || "$1" == signed ]] || die "install form"
+    if [[ "$1" == pinned ]]; then
+      [[ $# -eq 3 ]] || die "hotclone-install"
+      is_hc_tag "$2" || die "tag"
+      hc_tag_allowed "$2" || die "tag"
+      is_hc_commit "$3" || die "commit"
+      hc_install_resolved "$HC_DEFAULT_REPO" "$2" "$3"
+    else
+      [[ $# -eq 2 ]] || die "hotclone-install"
+      is_hc_tag "$2" || die "tag"
+      hc_tag_allowed "$2" || die "tag"
+      tag="$2"
       hc_tmpfile raw
       hc_tmpfile body
       head -c 1025 > "$raw"
@@ -4203,11 +4330,12 @@ LUX_UPGRADE_EOF
       body_tag=$(sed -n '3s/^tag=//p' "$body")
       is_hc_repo "$repo" || die "repo"
       is_hc_commit "$commit" || die "commit"
+      is_hc_tag "$body_tag" || die "tag"
+      hc_tag_allowed "$body_tag" || die "tag"
       [[ "$body_tag" == "$tag" ]] || die "tag"
       printf 'repo=%s\ncommit=%s\ntag=%s\n' "$repo" "$commit" "$tag" | cmp -s - "$body" || die "body"
-      ref="$tag"
+      hc_install_resolved "$repo" "$tag" "$commit"
     fi
-    hc_install "$repo" "$commit" "$tag" "$ref"
     ;;
   hotclone-repair)
     [[ $# -eq 0 ]] || die "hotclone-repair"

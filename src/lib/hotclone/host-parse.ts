@@ -247,6 +247,20 @@ function parseCheckJson(text: string | undefined): HotclonePluginStatus["host"] 
   }
 }
 
+/** `hotclone-tags`. Null when the host reported `ok=no`. Throws when the lines are not a status. */
+export function parseHotcloneTags(stdout: string): { repo: string; tag: string; commit: string } | null {
+  const kv = parseKeyValues(stdout)
+  if (kv.ok !== "yes" && kv.ok !== "no") throw shapeError("hotclone-tags", "no ok= line")
+  if (kv.ok === "no") return null
+  const repo = kv.repo?.trim() ?? ""
+  const tag = kv.tag?.trim() ?? ""
+  const commit = kv.commit?.trim().toLowerCase() ?? ""
+  if (!repo || !/^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$/.test(tag) || !/^[0-9a-f]{40}$/.test(commit)) {
+    throw shapeError("hotclone-tags", "missing tag")
+  }
+  return { repo, tag, commit }
+}
+
 /** `hotclone-status`. `checkedAt` is now. */
 export function parsePluginStatus(stdout: string, now: number = Date.now()): HotclonePluginStatus {
   const kv = parseKeyValues(stdout)

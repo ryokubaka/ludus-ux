@@ -8,7 +8,7 @@ Hot Clones depend on **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)
 
 ## Dependency: `pve-hotclone`
 
-LUX does not clone VMs itself. It orchestrates **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)** on the Proxmox host over SSH through `/usr/local/sbin/lux-host` v12+ (directly as `root`, or via `sudo -n` for non-root SSH accounts). **Settings → Host Tools** manages both `lux-host` (status, version, update key, Sync/Reinstall) and `pve-hotclone`.
+LUX does not clone VMs itself. It orchestrates **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)** on the Proxmox host over SSH through `/usr/local/sbin/lux-host` v14+ (directly as `root`, or via `sudo -n` for non-root SSH accounts). **Settings → Host Tools** manages both `lux-host` (status, version, update key, Sync/Reinstall) and `pve-hotclone`.
 
 ### Host requirements
 
@@ -23,7 +23,7 @@ LUX does not clone VMs itself. It orchestrates **[pve-hotclone](https://github.c
 
 1. Open **Administration → Hot Clones** (`/admin/hotclones`). LUX automatically checks whether `pve-hotclone` is installed and ready on the host; when it is missing or needs repair, a banner links straight to **Settings → Host Tools**.
 2. Open **Settings → Host Tools** (`/settings?tab=host-tools`).
-3. Click **Install** when pve-hotclone is missing, or **Update to v0.2.0** when an older official install (such as 0.1.0) is already there. LUX checks out the pinned release and verifies its commit before replacing the CLI, helper, and Proxmox API module. A plugin installed from a custom repository is not replaced.
+3. Click **Install** when pve-hotclone is missing, or **Update** when an older official install (such as 0.1.0, or a pre-release 0.2.0) is already there. Host Tools shows the newest 0.2.x tag and the commit the host just resolved. Install and update look that tag up again and stop if it moved. A plugin installed from a custom repository is not replaced. A custom repository uses the same check and needs the lux-host update key.
 4. If a Proxmox upgrade later drops the API registration, **Settings → Host Tools** reports **Needs repair** and offers one-click **Repair**.
 
 Install, update, repair, and uninstall refuse to run while an Ansible deploy, Packer build, or Hot Clone job is active. Uninstall is also blocked while any Hot Clone source still exists. Update is allowed while sources exist: it replaces the plugin and leaves those sources in place.
@@ -76,6 +76,6 @@ Published sources show **Hot Clone Ready** badges across LUX:
 ## Security & host trust model
 
 - Non-root SSH accounts execute only fixed, argument-validated `lux-host` operations (`scripts/lux-host/lux-host`).
-- `hotclone-install pinned` accepts only pinned tags and verifies the commit hash embedded in `lux-host`; custom sources require an HMAC-SHA256 signature verified against `/etc/lux-host.update-key`.
+- `hotclone-install pinned` installs a `v0.2.x` tag from the default repository. `lux-host` resolves that tag with `git ls-remote` and refuses the install when the commit Host Tools showed no longer matches, or when the host cannot reach the repository. Custom sources use `hotclone-install signed`, which checks an HMAC-SHA256 signature against `/etc/lux-host.update-key` and then applies the same tag check. The UI cannot name an arbitrary commit for the helper to check out.
 - Guest execution and cleanup operations for deploys restrict VMIDs to the `800000–899999` Hot Clone band inside the target range pool and can never reach source VMs. Source conversion uses dedicated `hotclone-source-*` operations scoped to an active, unfinalized conversion job UUID, non-band VMIDs (`100–799999`), and `HC*` target pools, then seals the job handle with `hotclone-source-finalize`.
 - Non-admin users only see published sources they have permission to deploy, and source range IDs, configs, and host facts are never exposed to non-admins.

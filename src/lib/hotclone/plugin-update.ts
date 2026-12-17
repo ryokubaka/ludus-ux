@@ -1,9 +1,10 @@
 /**
- * Whether Settings → Host Tools should offer an in-place update to the pinned
- * pve-hotclone release. Official installs only. A custom source is left alone.
+ * Whether Settings → Host Tools should offer an in-place update to the tag
+ * the host just resolved. Official installs only. A custom source is left alone.
  */
-import { HOTCLONE_DEFAULT_REPO, HOTCLONE_DEFAULT_TAG, HOTCLONE_PINS } from "@/lib/hotclone/constants"
-import type { HotclonePluginStatus } from "@/lib/hotclone/types"
+import { HOTCLONE_DEFAULT_REPO } from "@/lib/hotclone/constants"
+import { compareHotcloneTags } from "@/lib/hotclone/plugin-tags"
+import type { HotclonePluginStatus, HotcloneRelease } from "@/lib/hotclone/types"
 
 export interface HotcloneUpdateOffer {
   targetTag: string
@@ -11,49 +12,35 @@ export interface HotcloneUpdateOffer {
   installedVersion: string | null
 }
 
-function normalizeRepo(repo: string): string {
+export function normalizePluginRepo(repo: string): string {
   return repo.trim().replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase()
-}
-
-function parseSemver(value: string | null | undefined): [number, number, number] | null {
-  if (!value) return null
-  const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(value.trim())
-  if (!match) return null
-  return [Number(match[1]), Number(match[2]), Number(match[3])]
-}
-
-function compareSemver(left: [number, number, number], right: [number, number, number]): number {
-  for (let i = 0; i < 3; i++) {
-    if (left[i] !== right[i]) return left[i]! - right[i]!
-  }
-  return 0
 }
 
 /** True when this install came from the default pve-hotclone repo, or recorded no repo. */
 export function isOfficialPluginSource(source: HotclonePluginStatus["source"]): boolean {
   const repo = source.repo?.trim() ?? ""
   if (!repo) return true
-  return normalizeRepo(repo) === normalizeRepo(HOTCLONE_DEFAULT_REPO)
+  return normalizePluginRepo(repo) === normalizePluginRepo(HOTCLONE_DEFAULT_REPO)
 }
 
 /**
- * An installed official plugin that is older than the pin, or on the pin's
+ * An installed official plugin that is older than `release`, or on the same
  * version with a different commit. Null when it is current, not installed,
- * newer than the pin, or from a custom repository.
+ * newer than the release, from a custom repository, or when no release was resolved.
  */
 export function pluginUpdateOffer(
   status: Pick<HotclonePluginStatus, "installed" | "version" | "source">,
+  release: Pick<HotcloneRelease, "tag" | "commit"> | null,
 ): HotcloneUpdateOffer | null {
-  if (!status.installed) return null
+  if (!status.installed || !release) return null
   if (!isOfficialPluginSource(status.source)) return null
-  const targetTag = HOTCLONE_DEFAULT_TAG
-  const targetCommit = HOTCLONE_PINS[targetTag]
+  const targetTag = release.tag
+  const targetCommit = release.commit.trim().toLowerCase()
   if (!targetCommit) return null
   const installedCommit = status.source.commit?.trim().toLowerCase() ?? ""
   if (installedCommit === targetCommit) return null
-  const installed = parseSemver(status.version)
-  const target = parseSemver(targetTag)
-  if (installed && target && compareSemver(installed, target) > 0) return null
-  if (!installedCommit && installed && target && compareSemver(installed, target) === 0) return null
+  const installed = compareHotcloneTags(`v${(status.version ?? "").replace(/^v/, "")}`, targetTag)
+  if (installed !== null && installed > 0) return null
+  if (!installedCommit && installed === 0) return null
   return { targetTag, targetCommit, installedVersion: status.version }
 }

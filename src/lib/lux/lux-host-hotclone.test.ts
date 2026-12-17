@@ -117,15 +117,15 @@ afterAll(() => {
 })
 
 describe("lux-host Hot Clone operations", () => {
-  it("is version 13 and reports a host without the plugin", () => {
-    expect(run(["version"]).stdout.trim()).toBe("13")
+  it("is version 14 and reports a host without the plugin", () => {
+    expect(run(["version"]).stdout.trim()).toBe("14")
     const out = run(["hotclone-status"])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stdout).toMatch(/^installed=no$/m)
     expect(out.stdout).toMatch(/^cli=missing$/m)
     expect(out.stdout).toMatch(/^api=skipped$/m)
     expect(out.stdout).toMatch(/^needs_repair=no$/m)
-    expect(out.stdout).toMatch(/^lux_host_version=13$/m)
+    expect(out.stdout).toMatch(/^lux_host_version=14$/m)
     expect(out.stdout).toMatch(/^check_json=$/m)
   })
 
@@ -133,10 +133,16 @@ describe("lux-host Hot Clone operations", () => {
     denied(["hotclone-status", "extra"])
     denied(["hotclone-install"])
     denied(["hotclone-install", "pinned"])
-    denied(["hotclone-install", "latest", "v0.1.0"])
-    denied(["hotclone-install", "pinned", "0.1.0"])
-    denied(["hotclone-install", "pinned", "v0.1.0;id"])
-    denied(["hotclone-install", "signed", "v0.1.0", "extra"])
+    denied(["hotclone-install", "latest", "v0.2.0"])
+    denied(["hotclone-install", "pinned", "0.2.0"])
+    denied(["hotclone-install", "pinned", "v0.2.0;id"])
+    denied(["hotclone-install", "pinned", "v0.2.0"])
+    denied(["hotclone-install", "signed", "v0.2.0", "extra"])
+    denied(["hotclone-tags", "extra"])
+    denied(["hotclone-tags", "tag"])
+    denied(["hotclone-tags", "tag", "v0.1.0"], "", /tag/)
+    denied(["hotclone-tags", "tag", "v0.3.0"], "", /tag/)
+    denied(["hotclone-tags", "signed", "extra"])
     denied(["hotclone-repair", "extra"])
     denied(["hotclone-uninstall", "--force"])
     denied(["hotclone-facts"])
@@ -220,41 +226,70 @@ describe("lux-host Hot Clone operations", () => {
     denied(["goad-remove-workspace", "/opt/lux-hc-no-such-root", "inst", JOB], "", /missing/)
   })
 
-  it("installs only a pinned tag from the default repo and checks the commit", () => {
-    denied(["hotclone-install", "pinned", "v9.9.9"], "", /not pinned/)
+  it("resolves a 0.2.x tag on the host and refuses a commit the caller names", () => {
+    const published = "bc1e397c9780dad88c3e432032227602e8df4e18"
+    const prerelease = "8ea01f44e1133e1fa50b674296500efd5243c199"
     const git = `#!/bin/sh
 echo "git $*" >> "$LUX_HOST_STUB_LOG"
 for a in "$@"; do last="$a"; done
 case " $* " in
+  *" ls-remote "*)
+    printf '%s\\trefs/tags/v0.1.0\\n' '${"d".repeat(40)}'
+    printf '%s\\trefs/tags/v0.2.0\\n' "$LUX_FAKE_REMOTE"
+    printf '%s\\trefs/tags/v0.2.1\\n' '${"e".repeat(40)}'
+    printf '%s\\trefs/tags/v0.2.1^{}\\n' '${"f".repeat(40)}'
+    printf '%s\\trefs/tags/v0.3.0\\n' '${"1".repeat(40)}'
+    exit 0 ;;
   *" clone "*) /bin/mkdir -p "$last"; exit 0 ;;
   *" rev-parse "*) echo "$LUX_FAKE_HEAD"; exit 0 ;;
 esac
 exit 0
 `
-    const out = run(
-      ["hotclone-install", "pinned", "v0.1.0"],
+    denied(["hotclone-install", "pinned", "v0.1.0", published], "", /tag/)
+    denied(["hotclone-install", "pinned", "v0.3.0", published], "", /tag/)
+    denied(["hotclone-install", "pinned", "v9.9.9", published], "", /tag/)
+    const moved = run(
+      ["hotclone-install", "pinned", "v0.2.0", prerelease],
       "",
       { git, pgrep: "#!/bin/sh\nexit 1\n" },
-      { LUX_FAKE_HEAD: "0".repeat(40) },
+      { LUX_FAKE_REMOTE: published, LUX_FAKE_HEAD: published },
     )
-    expect(out.status, out.stderr).toBe(2)
-    expect(out.stderr).toMatch(/commit/)
-    expect(out.log).toContain(
-      "clone --quiet --depth 1 --branch v0.1.0 -- https://github.com/ryokubaka/pve-hotclone",
+    expect(moved.status, moved.stderr).toBe(2)
+    expect(moved.stderr).toMatch(/tag moved/)
+    expect(moved.log).toContain("ls-remote --tags")
+    expect(moved.log).toContain("-c protocol.file.allow=never")
+    expect(moved.log).not.toContain(" clone ")
+    const offline = run(
+      ["hotclone-install", "pinned", "v0.2.0", published],
+      "",
+      { git: "#!/bin/sh\necho \"git $*\" >> \"$LUX_HOST_STUB_LOG\"\nexit 1\n", pgrep: "#!/bin/sh\nexit 1\n" },
     )
-    const untagged = run(
-      ["hotclone-install", "pinned", "v0.2.0"],
+    expect(offline.status, offline.stderr).toBe(2)
+    expect(offline.stderr).toMatch(/could not read tags/)
+    expect(offline.log).not.toContain(" clone ")
+    const listed = run(["hotclone-tags"], "", { git })
+    expect(listed.status, listed.stderr).toBe(0)
+    expect(listed.stdout).toMatch(/^ok=yes$/m)
+    expect(listed.stdout).toMatch(/^tag=v0\.2\.1$/m)
+    expect(listed.stdout).toMatch(new RegExp(`^commit=${"f".repeat(40)}$`, "m"))
+    expect(listed.stdout).not.toContain("v0.1.0")
+    expect(listed.stdout).not.toContain("v0.3.0")
+    const down = run(["hotclone-tags"], "", { git: "#!/bin/sh\nexit 1\n" })
+    expect(down.status, down.stderr).toBe(0)
+    expect(down.stdout).toMatch(/^ok=no$/m)
+    expect(down.stdout).toMatch(/^reason=offline$/m)
+    const mismatch = run(
+      ["hotclone-install", "pinned", "v0.2.0", published],
       "",
       { git, pgrep: "#!/bin/sh\nexit 1\n" },
-      { LUX_FAKE_HEAD: "0".repeat(40) },
+      { LUX_FAKE_REMOTE: published, LUX_FAKE_HEAD: "0".repeat(40) },
     )
-    expect(untagged.status, untagged.stderr).toBe(2)
-    expect(untagged.log).toContain(
-      "clone --quiet --depth 1 --branch cursor/release-0.2.0-8a24 -- https://github.com/ryokubaka/pve-hotclone",
+    expect(mismatch.status, mismatch.stderr).toBe(2)
+    expect(mismatch.log).toContain(
+      "clone --quiet --depth 1 --branch v0.2.0 -- https://github.com/ryokubaka/pve-hotclone",
     )
-    expect(out.log).toContain("-c protocol.file.allow=never")
-    expect(out.log).not.toContain("install -d")
-    expect(out.log).not.toContain("install.sh")
+    expect(mismatch.log).not.toContain("cursor/release-0.2.0-8a24")
+    expect(mismatch.log).not.toContain("install.sh")
   })
 
   it("refuses a signed install whose HMAC does not verify", () => {
@@ -288,7 +323,23 @@ exit 0
     expect(extra.log).not.toContain("git")
 
     const ok = runWithUpdateKey(["hotclone-install", "signed", "v0.2.0"], sign(body("v0.2.0"), key), key)
-    expect(ok.log).toContain(`clone --quiet --depth 1 --branch v0.2.0 -- ${repo}`)
+    expect(ok.log, ok.stderr).toContain(`clone --quiet --depth 1 --branch v0.2.0 -- ${repo}`)
+
+    const moved = runWithUpdateKey(
+      ["hotclone-install", "signed", "v0.2.0"],
+      sign(body("v0.2.0"), key),
+      key,
+      "b".repeat(40),
+    )
+    expect(moved.status, moved.stderr).toBe(2)
+    expect(moved.stderr).toMatch(/tag moved/)
+    expect(moved.log).toContain("ls-remote")
+    expect(moved.log).not.toContain(" clone ")
+
+    const low = runWithUpdateKey(["hotclone-install", "signed", "v0.1.0"], sign(body("v0.1.0"), key), key)
+    expect(low.status, low.stderr).toBe(2)
+    expect(low.stderr).toMatch(/tag/)
+    expect(low.log).not.toContain("git")
   })
 
   it("validates the clone plan draft before it touches the host", () => {
@@ -717,11 +768,19 @@ print(json.dumps({"tpl": hits_tpl, "lvm": hits_lvm}))
 })
 
 /** Run with a real /etc/lux-host.update-key inside a user namespace (tmpfs over /etc). */
-function runWithUpdateKey(args: string[], stdin: string, updateKey: string): RunResult {
+function runWithUpdateKey(args: string[], stdin: string, updateKey: string, remote = "a".repeat(40)): RunResult {
   const bin = fakeRootBin({
     python3: REAL_PYTHON,
     pgrep: "#!/bin/sh\nexit 1\n",
-    git: LOGGING("git").replace("exit 0", "exit 1"),
+    git: `#!/bin/sh
+echo "git $*" >> "$LUX_HOST_STUB_LOG"
+case " $* " in
+  *" ls-remote "*) printf '%s\\trefs/tags/v0.2.0\\n' "$LUX_FAKE_REMOTE"; exit 0 ;;
+  *" clone "*) exit 0 ;;
+  *" rev-parse "*) printf '%s\\n' "$LUX_FAKE_REMOTE"; exit 0 ;;
+esac
+exit 1
+`,
   })
   const log = path.join(bin, "stub.log")
   writeFileSync(log, "")
@@ -734,7 +793,13 @@ exec bash ${JSON.stringify(helper)} "$@"
   const result = spawnSync("unshare", ["--user", "--map-root-user", "--mount", "bash", "-c", script, "bash", ...args], {
     input: stdin,
     encoding: "utf8",
-    env: { ...process.env, PATH: bashPath(bin), LUX_HOST_STUB_LOG: posixPath(log), LUX_TEST_UPDATE_KEY: updateKey },
+    env: {
+      ...process.env,
+      PATH: bashPath(bin),
+      LUX_HOST_STUB_LOG: posixPath(log),
+      LUX_TEST_UPDATE_KEY: updateKey,
+      LUX_FAKE_REMOTE: remote,
+    },
   })
   return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", log: readFileSync(log, "utf8") }
 }

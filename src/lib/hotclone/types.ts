@@ -76,14 +76,37 @@ export interface HotclonePluginStatus {
   problem: string | null
   luxHostVersion: number | null
   checkedAt: number
+  /**
+   * Newest compatible tag the host just resolved on the default repository.
+   * Null when that lookup failed. Absent on a status that did not look tags up.
+   */
+  release?: HotcloneRelease | null
+  /** Set when tag lookup failed. The rest of the status is still valid. */
+  releaseError?: string | null
 }
-export type HotclonePluginAction = "install" | "update" | "repair" | "uninstall" | "check"
+/** A vX.Y.Z tag and the commit `git ls-remote` says it points at. */
+export interface HotcloneRelease {
+  repo: string
+  tag: string
+  commit: string
+}
+export type HotclonePluginAction = "install" | "update" | "repair" | "uninstall" | "check" | "resolve"
 export interface HotclonePluginActionRequest {
   action: HotclonePluginAction
-  /** install only. Omitted → default repo and tag from the pin table. */
+  /**
+   * install of a custom repository, or resolve of one tag.
+   * `commit` is the commit Host Tools showed. The helper checks it against a fresh lookup.
+   */
   source?: { repo: string; tag: string; commit: string }
+  /** install or update of the default repository. The tag and commit Host Tools showed. */
+  expect?: { tag: string; commit: string }
 }
-export interface HotclonePluginActionResponse { ok: boolean; status: HotclonePluginStatus; log: string }
+export interface HotclonePluginActionResponse {
+  ok: boolean
+  status: HotclonePluginStatus
+  log: string
+  release?: HotcloneRelease | null
+}
 
 // ── Host facts ───────────────────────────────────────────────────────────────
 export interface HotcloneNic {
@@ -390,7 +413,13 @@ export interface HotcloneConversionPreflightResponse {
 // ── Host op interface (implemented in host-ops.ts) ───────────────────────────
 export interface HotcloneHostOps {
   status(): Promise<HotclonePluginStatus>
-  installPinned(tag: string): Promise<string>
+  /** Latest compatible tag on the default repository. Null when the host cannot read tags. */
+  resolveDefaultRelease(): Promise<HotcloneRelease | null>
+  /** One allowed tag on the default repository. Null when it is missing or the host is offline. */
+  resolveDefaultTag(tag: string): Promise<HotcloneRelease | null>
+  /** One allowed tag on a custom https repository. Requires the lux-host update key. */
+  resolveSignedTag(repo: string, tag: string): Promise<HotcloneRelease | null>
+  installPinned(tag: string, commit: string): Promise<string>
   installSigned(source: { repo: string; tag: string; commit: string }): Promise<string>
   repair(): Promise<string>
   uninstall(): Promise<string>

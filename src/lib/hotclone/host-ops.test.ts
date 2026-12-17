@@ -93,8 +93,8 @@ describe("hostOps", () => {
     await hostOps.repair()
     reply("installed=no\n")
     await hostOps.uninstall()
-    reply("installed=yes\nversion=0.1.0\n")
-    await hostOps.installPinned("v0.1.0")
+    reply("installed=yes\nversion=0.2.0\n")
+    await hostOps.installPinned("v0.2.0", "bc1e397c9780dad88c3e432032227602e8df4e18")
 
     expect(ssh).toHaveBeenCalledTimes(17)
     for (const call of ssh.mock.calls) {
@@ -117,7 +117,9 @@ describe("hostOps", () => {
     ])
     expect(ssh.mock.calls[12][0]).toEqual(["hotclone-guest-exec", "LAB7", "800000", "sh", "120"])
     expect(ssh.mock.calls[12][2]).toEqual({ stdin: "echo ok\n" })
-    expect(ssh.mock.calls[16][0]).toEqual(["hotclone-install", "pinned", "v0.1.0"])
+    expect(ssh.mock.calls[16][0]).toEqual([
+      "hotclone-install", "pinned", "v0.2.0", "bc1e397c9780dad88c3e432032227602e8df4e18",
+    ])
     expect(ssh.mock.calls[16][2]).toBeUndefined()
     expect(sync).toHaveBeenCalledTimes(1)
   })
@@ -204,7 +206,10 @@ describe("hostOps", () => {
   })
 
   it("validates arguments locally before calling the host", async () => {
-    expect(await codeOf(hostOps.installPinned("v9.9.9"))).toBe("bad_request")
+    expect(await codeOf(hostOps.installPinned("v9.9.9", "a".repeat(40)))).toBe("bad_request")
+    expect(await codeOf(hostOps.installPinned("v0.1.0", "a".repeat(40)))).toBe("bad_request")
+    expect(await codeOf(hostOps.installPinned("v0.3.0", "a".repeat(40)))).toBe("bad_request")
+    expect(await codeOf(hostOps.installPinned("v0.2.0", "abc"))).toBe("bad_request")
     expect(await codeOf(hostOps.installSigned({ repo: "http://example.com/x", tag: "v0.2.0", commit: "a".repeat(40) }))).toBe("bad_request")
     expect(await codeOf(hostOps.cleanup("LAB7", [150]))).toBe("bad_request")
     expect(await codeOf(hostOps.guestExec("LAB7", 150, "sh", "echo"))).toBe("bad_request")

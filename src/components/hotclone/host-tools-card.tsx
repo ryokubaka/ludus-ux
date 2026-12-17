@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, type ReactNode } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import Link from "next/link"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ChevronDown, ChevronRight, Loader2, RefreshCw } from "lucide-react"
@@ -15,14 +15,10 @@ import { LuxHostSection } from "@/components/settings/lux-host-section"
 import { useConfirm } from "@/hooks/use-confirm"
 import { getPluginStatus, runPluginAction } from "@/lib/hotclone/client"
 import { isPluginStorageWarning, storageListNote, storageProblemReplacesWarnings } from "@/lib/hotclone/host-parse"
-import { pluginUpdateOffer } from "@/lib/hotclone/plugin-update"
-import {
-  HOTCLONE_DEFAULT_REPO,
-  HOTCLONE_DEFAULT_TAG,
-  HOTCLONE_MIN_LUX_HOST_VERSION,
-  HOTCLONE_PINS,
-} from "@/lib/hotclone/constants"
-import type { HotclonePluginAction, HotclonePluginStatus } from "@/lib/hotclone/types"
+import { normalizePluginRepo, pluginUpdateOffer } from "@/lib/hotclone/plugin-update"
+import { HOTCLONE_TAGS_UNAVAILABLE, isHotcloneTagAllowed } from "@/lib/hotclone/plugin-tags"
+import { HOTCLONE_DEFAULT_REPO, HOTCLONE_MIN_LUX_HOST_VERSION } from "@/lib/hotclone/constants"
+import type { HotclonePluginStatus, HotcloneRelease } from "@/lib/hotclone/types"
 import { cn } from "@/lib/core/utils"
 import { splitLogText } from "@/lib/logs/strip-ansi"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
@@ -57,20 +53,20 @@ interface SourceForm {
 
 const DEFAULT_SOURCE: SourceForm = {
   repo: HOTCLONE_DEFAULT_REPO,
-  tag: HOTCLONE_DEFAULT_TAG,
-  commit: HOTCLONE_PINS[HOTCLONE_DEFAULT_TAG] ?? "",
+  tag: "",
+  commit: "",
 }
 
-function isDefaultSource(form: SourceForm): boolean {
-  return form.repo.trim() === HOTCLONE_DEFAULT_REPO && HOTCLONE_PINS[form.tag.trim()] === form.commit.trim().toLowerCase()
+function isDefaultRepo(repo: string): boolean {
+  return normalizePluginRepo(repo) === normalizePluginRepo(HOTCLONE_DEFAULT_REPO)
 }
 
 function sourceErrors(form: SourceForm): Partial<Record<keyof SourceForm, string>> {
-  if (isDefaultSource(form)) return {}
+  if (isDefaultRepo(form.repo)) return {}
   const errors: Partial<Record<keyof SourceForm, string>> = {}
   if (!/^https:\/\/\S+$/.test(form.repo.trim())) errors.repo = "Enter an https:// repository URL."
-  if (!form.tag.trim()) errors.tag = "Enter a release tag, such as v0.2.0."
-  if (!COMMIT_RE.test(form.commit.trim())) errors.commit = "Enter the full 40-character commit hash."
+  if (!isHotcloneTagAllowed(form.tag.trim())) errors.tag = "Use a 0.2.x tag, such as v0.2.0."
+  if (!COMMIT_RE.test(form.commit.trim())) errors.commit = "Look up the tag to fill the commit."
   return errors
 }
 
@@ -123,16 +119,24 @@ export function HostToolsCard() {
   })
 
   const action = useMutation({
-    mutationFn: (kind: Exclude<HotclonePluginAction, "check">) => {
-      const custom = kind === "install" && !isDefaultSource(source)
-      return runPluginAction(
-        custom
-          ? {
-              action: kind,
-              source: { repo: source.repo.trim(), tag: source.tag.trim(), commit: source.commit.trim().toLowerCase() },
-            }
-          : { action: kind },
-      )
+    mutationFn: (kind: "install" | "update" | "repair" | "uninstall") => {
+      const custom = kind === "install" && !isDefaultRepo(source.repo)
+      if (custom) {
+        return runPluginAction({
+          action: "install",
+          source: {
+            repo: source.repo.trim().replace(/\/+$/, "").replace(/\.git$/, ""),
+            tag: source.tag.trim(),
+            commit: source.commit.trim().toLowerCase(),
+          },
+        })
+      }
+      if (kind === "install" || kind === "update") {
+        const shown: HotcloneRelease | null = statusQuery.data?.release ?? null
+        if (!shown) throw new Error(HOTCLONE_TAGS_UNAVAILABLE)
+        return runPluginAction({ action: kind, expect: { tag: shown.tag, commit: shown.commit } })
+      }
+      return runPluginAction({ action: kind })
     },
     onMutate: () => {
       setActionError(null)
@@ -150,13 +154,39 @@ export function HostToolsCard() {
   })
 
   const status = statusQuery.data ?? null
-  const working = check.isPending || action.isPending
+  const release = status?.release ?? null
+
+  const lookup = useMutation({
+    mutationFn: () =>
+      runPluginAction({
+        action: "resolve",
+        source: { repo: source.repo.trim(), tag: source.tag.trim(), commit: "" },
+      }),
+    onMutate: () => setActionError(null),
+    onSuccess: (res) => {
+      if (!res.release) {
+        setActionError(HOTCLONE_TAGS_UNAVAILABLE)
+        return
+      }
+      setSource((current) => ({ ...current, tag: res.release?.tag ?? current.tag, commit: res.release?.commit ?? "" }))
+    },
+    onError: (err) => setActionError(errorMessage(err)),
+  })
+
+  const working = check.isPending || action.isPending || lookup.isPending
   const errors = sourceErrors(source)
   const sourceValid = Object.keys(errors).length === 0
   const hostBusy = !!status?.busy
-  const updateOffer = status ? pluginUpdateOffer(status) : null
+  const updateOffer = status ? pluginUpdateOffer(status, release) : null
 
-  const runConfirmed = (kind: Exclude<HotclonePluginAction, "check">, label: string) => {
+  useEffect(() => {
+    if (!release) return
+    setSource((current) =>
+      isDefaultRepo(current.repo) ? { repo: HOTCLONE_DEFAULT_REPO, tag: release.tag, commit: release.commit } : current,
+    )
+  }, [release])
+
+  const runConfirmed = (kind: "install" | "update" | "repair" | "uninstall", label: string) => {
     confirm(`${label}: ${HOST_RESTART_WARNING}`, () => action.mutate(kind))
   }
 
@@ -208,21 +238,23 @@ export function HostToolsCard() {
             <p className="text-sm text-destructive">{errorMessage(statusQuery.error)}</p>
           ) : null}
 
+          {status?.releaseError && !release ? (
+            <p className={cn("text-sm", statusText("warning"))}>{status.releaseError}</p>
+          ) : null}
+
+          {release ? (
+            <p className="text-sm text-muted-foreground">
+              Latest compatible release {release.tag}{" "}
+              <span className="font-mono text-xs">({release.commit.slice(0, 12)})</span>
+            </p>
+          ) : null}
+
           {updateOffer ? (
             <p className={cn("text-sm", statusText("warning"))}>
               Installed{" "}
               {updateOffer.installedVersion ?? "an older build"}
-              {updateOffer.installedVersion &&
-              `v${updateOffer.installedVersion.replace(/^v/, "")}` === updateOffer.targetTag &&
-              status?.source.commit
-                ? ` (${status.source.commit.slice(0, 8)})`
-                : ""}
-              . This LUX build targets {updateOffer.targetTag}
-              {updateOffer.installedVersion &&
-              `v${updateOffer.installedVersion.replace(/^v/, "")}` === updateOffer.targetTag
-                ? ` (${updateOffer.targetCommit.slice(0, 8)})`
-                : ""}
-              . Update replaces the plugin on the host.
+              {status?.source.commit ? ` (${status.source.commit.slice(0, 8)})` : ""}. The repository&apos;s{" "}
+              {updateOffer.targetTag} is {updateOffer.targetCommit.slice(0, 8)}. Update replaces the plugin on the host.
             </p>
           ) : null}
 
@@ -245,6 +277,15 @@ export function HostToolsCard() {
           {status ? (
             <dl className="grid grid-cols-[max-content_1fr] items-baseline gap-x-6 gap-y-1.5">
               <Field label="Version">{status.version ?? "—"}</Field>
+              <Field label="Available">
+                {release ? (
+                  <span className="font-mono text-xs">
+                    {release.tag} ({release.commit.slice(0, 12)})
+                  </span>
+                ) : (
+                  "—"
+                )}
+              </Field>
               <Field label="Source">
                 {status.source.repo ? (
                   <span className="font-mono text-xs">
@@ -297,7 +338,12 @@ export function HostToolsCard() {
               <Button
                 type="button"
                 size="sm"
-                onClick={() => runConfirmed("update", `Update pve-hotclone to ${updateOffer.targetTag}`)}
+                onClick={() =>
+                  runConfirmed(
+                    "update",
+                    `Update pve-hotclone to ${updateOffer.targetTag} (${updateOffer.targetCommit.slice(0, 12)})`,
+                  )
+                }
                 disabled={working || hostBusy}
               >
                 {action.isPending && action.variables === "update" ? <Loader2 className="animate-spin" aria-hidden /> : null}
@@ -308,8 +354,15 @@ export function HostToolsCard() {
               <Button
                 type="button"
                 size="sm"
-                onClick={() => runConfirmed("install", "Install pve-hotclone")}
-                disabled={working || hostBusy || !sourceValid}
+                onClick={() =>
+                  runConfirmed(
+                    "install",
+                    isDefaultRepo(source.repo) && release
+                      ? `Install pve-hotclone ${release.tag} (${release.commit.slice(0, 12)})`
+                      : `Install pve-hotclone ${source.tag.trim()}`,
+                  )
+                }
+                disabled={working || hostBusy || !sourceValid || (isDefaultRepo(source.repo) ? !release : false)}
               >
                 {action.isPending && action.variables === "install" ? <Loader2 className="animate-spin" aria-hidden /> : null}
                 Install
@@ -375,7 +428,8 @@ export function HostToolsCard() {
                     <Input
                       id="hotclone-source-tag"
                       value={source.tag}
-                      onChange={(e) => setSource((s) => ({ ...s, tag: e.target.value }))}
+                      onChange={(e) => setSource((s) => ({ ...s, tag: e.target.value, commit: isDefaultRepo(s.repo) ? s.commit : "" }))}
+                      readOnly={isDefaultRepo(source.repo)}
                       className="font-mono text-xs"
                       autoComplete="off"
                       spellCheck={false}
@@ -387,7 +441,7 @@ export function HostToolsCard() {
                     <Input
                       id="hotclone-source-commit"
                       value={source.commit}
-                      onChange={(e) => setSource((s) => ({ ...s, commit: e.target.value }))}
+                      readOnly
                       className="font-mono text-xs"
                       autoComplete="off"
                       spellCheck={false}
@@ -396,12 +450,24 @@ export function HostToolsCard() {
                   </div>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  A source other than the default needs the lux-host update key. Sync or reinstall lux-host in the section above.
+                  The host resolves the tag and shows its commit. A repository other than the default needs the lux-host update key. Sync or reinstall lux-host in the section above.
                 </p>
-                {!isDefaultSource(source) ? (
-                  <Button type="button" variant="ghost" size="sm" onClick={() => setSource(DEFAULT_SOURCE)}>
-                    Use the default source
-                  </Button>
+                {!isDefaultRepo(source.repo) ? (
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => lookup.mutate()}
+                      disabled={working || !isHotcloneTagAllowed(source.tag.trim()) || !/^https:\/\/\S+$/.test(source.repo.trim())}
+                    >
+                      {lookup.isPending ? <Loader2 className="animate-spin" aria-hidden /> : null}
+                      Look up tag
+                    </Button>
+                    <Button type="button" variant="ghost" size="sm" onClick={() => setSource(release ? { repo: HOTCLONE_DEFAULT_REPO, tag: release.tag, commit: release.commit } : DEFAULT_SOURCE)}>
+                      Use the default source
+                    </Button>
+                  </div>
                 ) : null}
               </div>
             ) : null}

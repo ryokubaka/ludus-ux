@@ -4241,9 +4241,29 @@ paths:
               properties:
                 action:
                   type: string
-                  enum: [install, update, repair, uninstall, check]
-                tag:
-                  type: string
+                  enum: [install, update, repair, uninstall, check, resolve]
+                  description: >
+                    resolve looks up one tag and does not install it. install and update
+                    send the tag and commit Host Tools showed. lux-host resolves the tag
+                    again and refuses the install when that commit no longer matches.
+                source:
+                  type: object
+                  description: Custom repository install, or the tag to resolve. commit is the commit Host Tools showed.
+                  properties:
+                    repo:
+                      type: string
+                    tag:
+                      type: string
+                    commit:
+                      type: string
+                expect:
+                  type: object
+                  description: Default-repository install or update. The tag and commit Host Tools showed.
+                  properties:
+                    tag:
+                      type: string
+                    commit:
+                      type: string
               required: [action]
       responses:
         '200':

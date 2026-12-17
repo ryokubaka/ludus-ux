@@ -31,6 +31,7 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 - [Fix] **Windows Sysprep .NET Native reboot** — The reboot after removing `Microsoft.NET.Native.Framework.2.2` follows `result.present` or `changed` from `win_powershell`. An already patched play that still checks `.present` is rewritten on the next deploy.
 - [Fix] **Windows Sysprep verification** — `Verify Sysprep succeeded` resets WinRM and retries while the connection resets after Sysprep. A VM that stays unreachable still fails the play.
 - [Fix] **GOAD pending network** — A failed GOAD task does not consume the saved network snapshot or start `tags=network`. A snapshot that already matches the range config does not start another network deploy.
+- [Security] **Vite dev server RCE (GHSA-p4f5-76q4-ffq7)** — Bumped the `vite` override from `8.2.4` to `8.4.4` to resolve Dependabot alert #38.
 
 **GOAD**
 

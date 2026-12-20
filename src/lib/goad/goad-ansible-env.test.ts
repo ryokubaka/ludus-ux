@@ -196,6 +196,8 @@ describe("buildGoadGitSafeDirectoryShell", () => {
                 NODE_ENV: process.env.NODE_ENV,
                 PATH: process.env.PATH ?? "/usr/bin:/bin",
                 HOME: base,
+                GIT_CONFIG_NOSYSTEM: "1",
+                GIT_CONFIG_GLOBAL: "/dev/null",
                 GIT_CONFIG_COUNT: "1",
                 GIT_CONFIG_KEY_0: "user.name",
                 GIT_CONFIG_VALUE_0: "preserved-user",

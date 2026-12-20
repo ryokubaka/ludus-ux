@@ -1230,9 +1230,11 @@ patch_router_single_clone() {
 # installs Chocolatey, then looks up choco.exe in that stale PATH and fails.
 # Install first, record the machine PATH, and reboot once so the next SSH
 # session can see choco.exe. When no Nexus cache is reachable (choco_test.failed),
-# serialize Chocolatey bootstrap and package installs across hosts (throttle: 1),
-# pace package loops, and retry HTTP 429 (Too Many Requests) with backoff so
-# multi-VM Windows deploys do not trip community.chocolatey.org rate limits.
+# pace Chocolatey bootstrap (throttle: 1, >=15s min interval -> <=4/min vs CCR's
+# ~5/min chocolatey.nupkg limit) and package installs (throttle: 2 with 5s loop
+# pause on multi-package tasks, throttle: 3 on single-package tasks -> safely
+# under CCR's ~20/min package limit while overlapping slow vendor installs), and
+# retry HTTP 429 (Too Many Requests) with backoff.
 # LUX_CHOCOLATEY_PLAYBOOK and LUX_CHOCOLATEY_EXTRA_PLAYBOOK are for tests only.
 patch_chocolatey_openssh() {
   local -a targets=()
@@ -1297,11 +1299,14 @@ BOOTSTRAP_RE = re.compile(r'^([ \t]*)- name:[ \t]*"?Bootstrap chocolatey by hand
 TASK_NAME_RE = re.compile(r'^([ \t]*)- name:[ \t]*"?(.+?)"?[ \t]*$')
 SYSINTERNALS_RE = re.compile(r'^[ \t]*- name:[ \t]*"?Install sysinternals')
 
+# (task prefix, register name, cache-less throttle, loop pause seconds)
+# CCR rate limits (docs.chocolatey.org): ~5/min for chocolatey.nupkg, ~20/min
+# for all other packages per IP (1-hour temporary ban on HTTP 429 / Error 1015).
 TARGET_TASKS = (
-    ("Install Additional Tools", "lux_choco_additional_tools", True),
-    ("Install Google Chrome", "lux_choco_google_chrome", False),
-    ("Install sysinternals", "lux_choco_sysinternals", False),
-    ("Install custom chocolatey packages", "lux_choco_custom_packages", True),
+    ("Install Additional Tools", "lux_choco_additional_tools", 2, 5),
+    ("Install Google Chrome", "lux_choco_google_chrome", 3, 0),
+    ("Install sysinternals", "lux_choco_sysinternals", 3, 0),
+    ("Install custom chocolatey packages", "lux_choco_custom_packages", 2, 5),
 )
 
 
@@ -1332,7 +1337,7 @@ def bootstrap_block_lines(indent):
             "$onPath = $null -ne (Get-Command choco.exe -ErrorAction SilentlyContinue)",
         ]
         if paced:
-            lines.append("$downloaded = $false")
+            lines.append("$downloadStart = $null")
         lines.extend([
             "if (-not (Test-Path -LiteralPath $choco)) {",
             "  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12",
@@ -1341,12 +1346,12 @@ def bootstrap_block_lines(indent):
             "  $installed = $false",
             "  for ($attempt = 0; $attempt -le $delays.Length; $attempt++) {",
             "    try {",
-            "      Invoke-Expression ((New-Object Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))",
-            "      $installed = $true",
         ])
         if paced:
-            lines.append("      $downloaded = $true")
+            lines.append("      $downloadStart = Get-Date")
         lines.extend([
+            "      Invoke-Expression ((New-Object Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))",
+            "      $installed = $true",
             "      break",
             "    } catch {",
             "      $msg = ($_ | Out-String)",
@@ -1378,7 +1383,12 @@ def bootstrap_block_lines(indent):
             "[Environment]::SetEnvironmentVariable('ChocolateyInstall', $root, 'Machine')",
         ])
         if paced:
-            lines.append("if ($downloaded) { Start-Sleep -Seconds 15 }")
+            lines.extend([
+                "if ($null -ne $downloadStart) {",
+                "  $rem = [int][Math]::Ceiling(15 - ((Get-Date) - $downloadStart).TotalSeconds)",
+                "  if ($rem -gt 0) { Start-Sleep -Seconds $rem }",
+                "}",
+            ])
         lines.extend([
             "if ($onPath) { exit 0 }",
             "exit 10",
@@ -1436,10 +1446,10 @@ def line_indent(line):
 
 
 def match_target_task(name):
-    for prefix, reg, allow_pause in TARGET_TASKS:
+    for prefix, reg, throttle, pause_secs in TARGET_TASKS:
         if name == prefix or (prefix == "Install sysinternals" and name.startswith(prefix)):
-            return reg, allow_pause
-    return None, False
+            return reg, throttle, pause_secs
+    return None, 0, 0
 
 
 def patch_package_tasks(lines):
@@ -1455,7 +1465,8 @@ def patch_package_tasks(lines):
         indent = m.group(1)
         ind = len(indent)
         task_name = m.group(2).strip()
-        reg, allow_pause = match_target_task(task_name)
+        reg, throttle, pause_secs = match_target_task(task_name)
+        allow_pause = pause_secs > 0
         if reg is None:
             out.append(lines[i])
             i += 1
@@ -1562,7 +1573,7 @@ def patch_package_tasks(lines):
 
         if has_loop and allow_pause and not has_loop_control:
             twin.append(key_pad + "loop_control:")
-            twin.append(key_pad + "  pause: 10")
+            twin.append(key_pad + f"  pause: {pause_secs}")
 
         expr = (
             f"((({reg}.stdout | default('')) ~ ' ' ~ "
@@ -1570,7 +1581,7 @@ def patch_package_tasks(lines):
             f"({reg}.msg | default(''))) | lower)"
         )
         twin.extend([
-            key_pad + "throttle: 1",
+            key_pad + f"throttle: {throttle}",
             key_pad + "when: choco_test.failed | default(true) | bool",
             key_pad + f"register: {reg}",
             key_pad + "retries: 6",

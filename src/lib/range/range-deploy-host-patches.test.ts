@@ -931,9 +931,12 @@ EOF
     const reboot = toolsTasks.find((t) => t.name === "LUX reboot so OpenSSH sessions see Chocolatey on PATH")
     expect(cachedBoot?.throttle).toBeUndefined()
     expect(cachedBoot?.when).toBe("not (choco_test.failed | default(true) | bool)")
+    expect(String(cachedBoot?.win_shell)).not.toContain("$downloadStart")
     expect(directBoot?.throttle).toBe(1)
     expect(directBoot?.when).toBe("choco_test.failed | default(true) | bool")
     expect(String(directBoot?.win_shell)).toContain("too many requests")
+    expect(String(directBoot?.win_shell)).toContain("$downloadStart = Get-Date")
+    expect(String(directBoot?.win_shell)).toContain("15 - ((Get-Date) - $downloadStart).TotalSeconds")
     expect(String(reboot?.when)).toContain("lux_choco_bootstrap_cached.rc")
     expect(String(reboot?.when)).toContain("lux_choco_bootstrap.rc")
 
@@ -941,7 +944,7 @@ EOF
     const throttledTools = toolsTasks.find((t) => t.name === "Install Additional Tools (throttled without cache)")
     expect(cachedTools?.throttle).toBeUndefined()
     expect(cachedTools?.when).toBe("not (choco_test.failed | default(true) | bool)")
-    expect(throttledTools?.throttle).toBe(1)
+    expect(throttledTools?.throttle).toBe(2)
     expect(throttledTools?.when).toBe("choco_test.failed | default(true) | bool")
     expect(throttledTools?.retries).toBe(6)
     expect(throttledTools?.delay).toBe(90)
@@ -957,16 +960,16 @@ EOF
       "ilspy",
       "croc",
     ])
-    expect(throttledTools?.loop_control).toEqual({ pause: 10 })
+    expect(throttledTools?.loop_control).toEqual({ pause: 5 })
     expect(String(throttledTools?.until)).toContain("429")
     expect(String(throttledTools?.until)).toContain("too many requests")
 
     const throttledChrome = toolsTasks.find((t) => t.name === "Install Google Chrome (throttled without cache)")
-    expect(throttledChrome?.throttle).toBe(1)
+    expect(throttledChrome?.throttle).toBe(3)
     expect(throttledChrome?.retries).toBe(6)
 
     const throttledSys = toolsTasks.find((t) => t.name === "Install sysinternals to C:\\Tools (throttled without cache)")
-    expect(throttledSys?.throttle).toBe(1)
+    expect(throttledSys?.throttle).toBe(3)
     expect(throttledSys?.retries).toBe(6)
     expect((throttledSys?.["chocolatey.chocolatey.win_chocolatey"] as Record<string, unknown>)?.ignore_checksums).toBe(true)
 
@@ -974,10 +977,10 @@ EOF
     const throttledExtra = extraTasks.find((t) => t.name === "Install custom chocolatey packages (throttled without cache)")
     expect(cachedExtra?.throttle).toBeUndefined()
     expect(cachedExtra?.when).toBe("not (choco_test.failed | default(true) | bool)")
-    expect(throttledExtra?.throttle).toBe(1)
+    expect(throttledExtra?.throttle).toBe(2)
     expect(throttledExtra?.when).toBe("choco_test.failed | default(true) | bool")
     expect(throttledExtra?.loop).toBe("{{ chocolatey_packages }}")
-    expect(throttledExtra?.loop_control).toEqual({ pause: 10 })
+    expect(throttledExtra?.loop_control).toEqual({ pause: 5 })
     expect(throttledExtra?.retries).toBe(6)
     expect(throttledExtra?.delay).toBe(90)
     expect(String(throttledExtra?.until)).toContain("429")
@@ -1038,6 +1041,73 @@ EOF
     const tasks = yaml.load(file) as Array<Record<string, unknown>>
     expect(tasks.some((t) => t.name === "Install Additional Tools (throttled without cache)")).toBe(true)
     expect(tasks.some((t) => t.name === "Install sysinternals to C:\\Tools (throttled without cache)")).toBe(true)
+    const throttledTools = tasks.find((t) => t.name === "Install Additional Tools (throttled without cache)")
+    const throttledSys = tasks.find((t) => t.name === "Install sysinternals to C:\\Tools (throttled without cache)")
+    expect(throttledTools?.throttle).toBe(2)
+    expect(throttledTools?.loop_control).toEqual({ pause: 5 })
+    expect(throttledSys?.throttle).toBe(3)
+  })
+
+  it("upgrades an existing LUX-CHOCOLATEY-THROTTLE v1 (throttle: 1 / pause: 10) playbook in place", () => {
+    const result = bash(
+      `
+      set -euo pipefail
+      dir=$(mktemp -d)
+      play="$dir/add-additional-windows-tools.yml"
+      cat > "$play" <<'EOF'
+---
+# BEGIN LUX-CHOCOLATEY-OPENSSH
+- name: LUX install Chocolatey before the module bootstrap
+  win_shell: |
+    if ($downloaded) { Start-Sleep -Seconds 15 }
+  when: choco_test.failed | default(true) | bool
+  throttle: 1
+# END LUX-CHOCOLATEY-OPENSSH
+- name: Bootstrap chocolatey by hand
+  chocolatey.chocolatey.win_chocolatey:
+    name:
+      - chocolatey
+  when: not choco_test.failed
+- name: Install Additional Tools
+  chocolatey.chocolatey.win_chocolatey:
+    name:
+      - 7zip
+      - firefox
+    state: present
+  # BEGIN LUX-CHOCOLATEY-THROTTLE
+  when: not (choco_test.failed | default(true) | bool)
+  # END LUX-CHOCOLATEY-THROTTLE
+# BEGIN LUX-CHOCOLATEY-THROTTLE
+- name: Install Additional Tools (throttled without cache)
+  chocolatey.chocolatey.win_chocolatey:
+    name: "{{ item }}"
+    state: present
+  loop:
+    - 7zip
+    - firefox
+  loop_control:
+    pause: 10
+  throttle: 1
+  when: choco_test.failed | default(true) | bool
+# END LUX-CHOCOLATEY-THROTTLE
+EOF
+      export LUX_CHOCOLATEY_PLAYBOOK="$play"
+      bash "$LUX_HOST_HELPER" patch-chocolatey-openssh
+      echo "---FILE---"
+      cat "$play"
+      echo "---AGAIN---"
+      bash "$LUX_HOST_HELPER" patch-chocolatey-openssh
+      `,
+    )
+    expect(result.status, result.stderr + result.stdout).toBe(0)
+    expect(result.stdout).toContain("status=ok\nchanged=yes")
+    expect(result.stdout.split("---AGAIN---")[1]).toContain("status=ok\nchanged=no")
+    const file = result.stdout.split("---FILE---")[1]?.split("---AGAIN---")[0] ?? ""
+    const tasks = yaml.load(file) as Array<Record<string, unknown>>
+    const twins = tasks.filter((t) => t.name === "Install Additional Tools (throttled without cache)")
+    expect(twins).toHaveLength(1)
+    expect(twins[0]?.throttle).toBe(2)
+    expect(twins[0]?.loop_control).toEqual({ pause: 5 })
   })
 
   it("can patch install-extra-choco-packages.yml directly via LUX_CHOCOLATEY_EXTRA_PLAYBOOK", () => {

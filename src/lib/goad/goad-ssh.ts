@@ -33,7 +33,7 @@ import { asPrivilegedShell, effectivePrivilegedSshUser, formatLuxHost, isPrivile
 import { filterLudusDeployTags } from "@/lib/ludus/ludus-deploy-tags"
 import { ensureUserDefinedRolesTag } from "@/lib/ludus/ludus-deploy-only-roles"
 import { stripAnsi } from "@/lib/logs/strip-ansi"
-import { buildEnsureGoadVenvShell } from "@/lib/goad/goad-ansible-env"
+import { buildEnsureGoadVenvShell, buildGoadGitSafeDirectoryShell } from "@/lib/goad/goad-ansible-env"
 import {
   buildAnsibleCpPreamble,
   resolveGoadLinuxUser,
@@ -949,11 +949,18 @@ export async function streamGoadCommand(
     // Root SSH may not be configured; writability check in preamble below handles it
   }
 
-  // Checkout Security Onion roles as root, then give the GOAD user the
-  // submodule gitdir. Otherwise provision_extension's `git submodule update`
-  // cannot lock .git/modules/.../config (Permission denied) and LUX records
-  // that failure as a user abort.
-  if (ansibleLinuxUser && /^[a-z_][a-z0-9_-]{0,31}$/.test(ansibleLinuxUser)) {
+  // Checkout extension submodules as root, then give the GOAD user the
+  // submodule gitdir and worktrees. Otherwise provision_extension's
+  // `git submodule update` cannot lock .git/modules/.../config (Permission
+  // denied) and LUX records that failure as a user abort.
+  const prepareGoadSubmodules = async (): Promise<void> => {
+    if (
+      !ansibleLinuxUser ||
+      ansibleLinuxUser === "root" ||
+      !/^[a-z_][a-z0-9_-]{0,31}$/.test(ansibleLinuxUser)
+    ) {
+      return
+    }
     try {
       await import("@/lib/lux/lux-host-sync").then((m) => m.ensureLuxHostCurrent())
       const prep = await sshExec(["prepare-goad-submodule", goadPath, ansibleLinuxUser])
@@ -965,6 +972,7 @@ export async function streamGoadCommand(
       // Privileged SSH missing; GOAD will report a missing role if it cannot update.
     }
   }
+  await prepareGoadSubmodules()
 
   // range-deploy-host-patches imports sshExec from this module, so the import
   // stays inside the function. `provide` / `install` call `ludus range deploy`
@@ -1059,9 +1067,13 @@ export async function streamGoadCommand(
   const pythonEnvSetup =
     `if [ ! -f "$HOME/.goad/.venv/bin/activate" ]; then echo "[-] GOAD venv missing ($HOME/.goad/.venv/bin/activate)."; exit 1; fi; . "$HOME/.goad/.venv/bin/activate"`
 
+  const goadGitSafeDir = buildGoadGitSafeDirectoryShell(goadPath)
+  const safeGoadPath = goadPath.replace(/'/g, "'\\''")
+
   const setupPreamble = [
     `grep -qxF 'export LUDUS_VERSION=2' ~/.bashrc 2>/dev/null || echo 'export LUDUS_VERSION=2' >> ~/.bashrc 2>/dev/null || true`,
     `if [ ! -d '${GOAD_WORKSPACE}' ] || [ ! -w '${GOAD_WORKSPACE}' ]; then echo "[-] GOAD workspace '${GOAD_WORKSPACE}' is not writable by $(whoami). Set PROXMOX_SSH_PASSWORD or mount a private key for PROXMOX_SSH_USER (./ssh) for workspace setup."; exit 1; fi`,
+    ...(goadGitSafeDir ? [goadGitSafeDir] : []),
     ensureGoadVenv,
     buildAnsibleCpPreamble(),
     pythonEnvSetup,
@@ -1142,8 +1154,8 @@ export async function streamGoadCommand(
       buildInnerCommand = (envFile) => [
         setupPreamble,
         sourceGoadEnvFile(envFile),
-        `cd ${goadPath}`,
-        afterGoad(`printf '${esc1}\n' | bash '${goadPath}/goad.sh'`, { cleanup: false }),
+        `cd '${safeGoadPath}'`,
+        afterGoad(`printf '${esc1}\n' | bash '${safeGoadPath}/goad.sh'`, { cleanup: false }),
       ].join("; ")
       replSplitTail = { extensionLines: split.extensionLines, allParts: split.allParts }
     } else {
@@ -1152,16 +1164,16 @@ export async function streamGoadCommand(
       buildInnerCommand = (envFile) => [
         setupPreamble,
         sourceGoadEnvFile(envFile),
-        `cd ${goadPath}`,
-        afterGoad(`printf '${escaped}\nexit\n' | bash '${goadPath}/goad.sh'`),
+        `cd '${safeGoadPath}'`,
+        afterGoad(`printf '${escaped}\nexit\n' | bash '${safeGoadPath}/goad.sh'`),
       ].join("; ")
     }
   } else {
     buildInnerCommand = (envFile) => [
       setupPreamble,
       sourceGoadEnvFile(envFile),
-      `cd ${goadPath}`,
-      afterGoad(`bash '${goadPath}/goad.sh' ${goadArgs}`),
+      `cd '${safeGoadPath}'`,
+      afterGoad(`bash '${safeGoadPath}/goad.sh' ${goadArgs}`),
     ].join("; ")
   }
 
@@ -1273,17 +1285,21 @@ export async function streamGoadCommand(
           .join("\n")
           .replace(/'/g, "'\\''")
         const captured2: string[] = []
-        writeEnvFile((envFile2) => {
-          const inner2 = [
+        // Re-ensure submodule ownership right before Phase 2 in case another
+        // user ran GOAD during a long Phase 1 lab deploy.
+        void prepareGoadSubmodules().then(() => {
+          writeEnvFile((envFile2) => {
+            const inner2 = [
               setupPreamble,
               sourceGoadEnvFile(envFile2),
-              `cd ${goadPath}`,
-              afterGoad(`printf '${esc2}\n' | bash '${goadPath}/goad.sh'`),
+              `cd '${safeGoadPath}'`,
+              afterGoad(`printf '${esc2}\n' | bash '${safeGoadPath}/goad.sh'`),
             ].join("; ")
-          runPtySession(wrapInnerForSudo(inner2), { captureStrippedLines: captured2 }, (code2) => {
-            const failed = goadLogShowsFailure(captured2.join("\n"))
-            conn.end()
-            onClose(failed && code2 === 0 ? 1 : code2)
+            runPtySession(wrapInnerForSudo(inner2), { captureStrippedLines: captured2 }, (code2) => {
+              const failed = goadLogShowsFailure(captured2.join("\n"))
+              conn.end()
+              onClose(failed && code2 === 0 ? 1 : code2)
+            })
           })
         })
       }))

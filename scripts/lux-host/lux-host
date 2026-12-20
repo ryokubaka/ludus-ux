@@ -2002,6 +2002,65 @@ is_octet() { [[ "$1" =~ ^([1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])$ ]]; }
 is_range_number() { [[ "$1" =~ ^[1-9][0-9]{0,3}$ ]]; }
 is_goad_instance() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]]; }
 is_goad_root() { is_abs_path "$1" && [[ "$1" == /opt/* && "$1" != /opt/ludus && "$1" != /opt/ludus/* ]]; }
+
+goad_add_safe_dir() {
+  local dir="$1" n i k v
+  [[ -n "$dir" && "$dir" == /* && "$dir" != "/" && "$dir" != "*" ]] || return 0
+  n=${GIT_CONFIG_COUNT:-0}
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  for ((i = 0; i < n; i++)); do
+    k="GIT_CONFIG_KEY_${i}"
+    v="GIT_CONFIG_VALUE_${i}"
+    if [[ "${!k:-}" == "safe.directory" && "${!v:-}" == "$dir" ]]; then
+      return 0
+    fi
+  done
+  printf -v "GIT_CONFIG_KEY_${n}" '%s' safe.directory
+  printf -v "GIT_CONFIG_VALUE_${n}" '%s' "$dir"
+  export "GIT_CONFIG_KEY_${n}" "GIT_CONFIG_VALUE_${n}"
+  GIT_CONFIG_COUNT=$((n + 1))
+  export GIT_CONFIG_COUNT
+}
+
+# Export per-process safe.directory entries for a GOAD repo root and every
+# submodule (recursively) plus its .git/modules gitdir, without using '*'.
+goad_export_safe_dirs() {
+  local root="$1" safe_root="$2"
+  goad_add_safe_dir "$safe_root"
+  if [[ "$root" != "$safe_root" ]]; then
+    goad_add_safe_dir "$root"
+  fi
+  local queue=("$safe_root") qidx=0 dir gm entry rel sub sub_real gd gd_real
+  while (( qidx < ${#queue[@]} && qidx < 64 )); do
+    dir="${queue[qidx]}"
+    qidx=$((qidx + 1))
+    gm="$dir/.gitmodules"
+    [[ -f "$gm" ]] || continue
+    while IFS= read -r -d '' entry; do
+      [[ "$entry" == *$'\n'* ]] || continue
+      rel="${entry#*$'\n'}"
+      [[ -n "$rel" && "$rel" != /* && "/$rel/" != */../* ]] || continue
+      sub="$dir/$rel"
+      sub_real="$(cd "$sub" 2>/dev/null && pwd -P || printf '%s' "$sub")"
+      if [[ "$sub_real" == "$safe_root"/* ]]; then
+        goad_add_safe_dir "$sub_real"
+        queue+=("$sub_real")
+      fi
+      if [[ "$sub" != "$sub_real" && "$sub" == "$safe_root"/* ]]; then
+        goad_add_safe_dir "$sub"
+      fi
+      if [[ -f "$sub/.git" ]]; then
+        gd="$(sed -n 's/^gitdir:[[:space:]]*//p' "$sub/.git" 2>/dev/null | head -n 1)"
+        if [[ -n "$gd" ]]; then
+          gd_real="$(cd "$sub" 2>/dev/null && cd "$gd" 2>/dev/null && pwd -P || true)"
+          if [[ "$gd_real" == "$safe_root/.git/modules"/* ]]; then
+            goad_add_safe_dir "$gd_real"
+          fi
+        fi
+      fi
+    done < <(git config --file "$gm" --null --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)
+  done
+}
 hc_busy() { systemctl list-units --type=service --state=active,activating --no-legend 'lux-hotclone-*' 2>/dev/null | grep -q .; }
 # Install and repair restart pvedaemon and pveproxy. A Ludus deploy in flight would fail.
 hc_heavy_busy() { pgrep -x ansible-playbook >/dev/null 2>&1 || pgrep -x packer >/dev/null 2>&1; }
@@ -4158,29 +4217,46 @@ PY
     is_login "$2" || die "user"
     [[ "$2" != "root" ]] || die "user"
     id -u "$2" >/dev/null 2>&1 || die "user"
-    root="$1"
+    root="${1%/}"
     [[ -d "$root/.git" && -f "$root/.gitmodules" ]] || exit 0
+    safe_root="$(cd "$root" && pwd -P)" || die "goad path"
+    [[ "$safe_root" != "/" && "$safe_root" != "/opt/ludus" && "$safe_root" != /opt/ludus/* ]] || die "goad path"
+    # Trust this GOAD checkout and its submodules even when owned by a non-root
+    # user or previously chowned to a different GOAD Linux user.
+    goad_export_safe_dirs "$root" "$safe_root"
     # The extension roles are a submodule pin. Fast-forward a clean main
     # checkout, or a detached checkout of an older main commit, so a new pin
     # is used without a manual git pull.
-    branch="$(git -C "$root" rev-parse --abbrev-ref HEAD)"
-    if git -C "$root" diff --quiet && git -C "$root" diff --cached --quiet; then
+    branch="$(git -C "$safe_root" rev-parse --abbrev-ref HEAD)"
+    if git -C "$safe_root" diff --quiet && git -C "$safe_root" diff --cached --quiet; then
       # Provide moves a clean checkout to origin/main so published role updates are used. A dirty checkout is not moved.
-      GIT_TERMINAL_PROMPT=0 git -C "$root" fetch origin main || true
-      if git -C "$root" merge-base --is-ancestor HEAD origin/main; then
+      GIT_TERMINAL_PROMPT=0 git -C "$safe_root" fetch origin main || true
+      if git -C "$safe_root" merge-base --is-ancestor HEAD origin/main 2>/dev/null; then
         if [[ "$branch" == "main" ]]; then
-          GIT_TERMINAL_PROMPT=0 git -C "$root" merge --ff-only origin/main || true
+          GIT_TERMINAL_PROMPT=0 git -C "$safe_root" merge --ff-only origin/main || true
         elif [[ "$branch" == "HEAD" ]]; then
-          git -C "$root" checkout --detach origin/main || true
+          git -C "$safe_root" checkout --detach origin/main || true
         fi
       fi
     fi
-    git -C "$root" submodule update --init --recursive
-    if [[ -d "$root/.git/modules" ]]; then
-      chown -R "$2:$2" -- "$root/.git/modules"
+    # Re-scan .gitmodules in case fast-forward added or moved a submodule.
+    goad_export_safe_dirs "$root" "$safe_root"
+    git -C "$safe_root" submodule update --init --recursive || exit $?
+    if [[ -d "$safe_root/.git/modules" && ! -L "$safe_root/.git/modules" ]]; then
+      chown -R "$2:$2" -- "$safe_root/.git/modules"
     fi
-    vendor="$root/extensions/securityonion/vendor/ludus-source-meow"
-    if [[ -d "$vendor" ]]; then
+    while IFS= read -r -d '' entry; do
+      [[ "$entry" == *$'\n'* ]] || continue
+      rel="${entry#*$'\n'}"
+      [[ -n "$rel" && "$rel" != /* && "/$rel/" != */../* ]] || continue
+      sub="$safe_root/$rel"
+      if [[ -d "$sub" && ! -L "$sub" ]]; then
+        realpath_under "$sub" "$safe_root" >/dev/null
+        chown -R "$2:$2" -- "$sub"
+      fi
+    done < <(git config --file "$safe_root/.gitmodules" --null --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)
+    vendor="$safe_root/extensions/securityonion/vendor/ludus-source-meow"
+    if [[ -d "$vendor" && ! -L "$vendor" ]]; then
       chown -R "$2:$2" -- "$vendor"
     fi
     ;;

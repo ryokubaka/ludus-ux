@@ -399,6 +399,74 @@ printf 'PLAY %s\\n' "$(/bin/cat "$play")" >> "$LUX_HOST_STUB_LOG"
     expect(out.log).not.toContain("-a @")
     expect(out.log).not.toContain("uid=")
   })
+
+  it.skipIf(lacks("userns"))(
+    "prepare-goad-submodule exports scoped safe.directory entries and chowns all submodule worktrees",
+    () => {
+      const bin = fakeRootBin({
+        stubs: {
+          git: `#!/bin/sh
+if [ "$1" = "config" ]; then
+  exec /usr/bin/git "$@"
+fi
+printf 'GIT_ARGS=%s COUNT=%s' "$*" "\${GIT_CONFIG_COUNT:-0}" >> "$LUX_HOST_STUB_LOG"
+i=0
+n=\${GIT_CONFIG_COUNT:-0}
+while [ "$i" -lt "$n" ]; do
+  eval "k=\\\$GIT_CONFIG_KEY_\${i}; v=\\\$GIT_CONFIG_VALUE_\${i}"
+  printf ' %s=%s' "$k" "$v" >> "$LUX_HOST_STUB_LOG"
+  i=$((i + 1))
+done
+printf '\\n' >> "$LUX_HOST_STUB_LOG"
+if [ "$1" = "-C" ] && [ "$3" = "rev-parse" ]; then
+  echo main
+  exit 0
+fi
+exit 0
+`,
+        },
+      })
+      const log = path.join(bin, "stub.log")
+      writeFileSync(log, "")
+      const script = `
+set -e
+mount -t tmpfs tmpfs /opt
+/bin/mkdir -p /opt/goad-mod/.git/modules/ext-a /opt/goad-mod/extensions/securityonion/vendor/ludus-source-meow /opt/goad-mod/extensions/custom/vendor/role-b
+/bin/cat > /opt/goad-mod/.gitmodules <<'EOF'
+[submodule "meow"]
+  path = extensions/securityonion/vendor/ludus-source-meow
+  url = https://example.invalid/meow.git
+[submodule "role-b"]
+  path = extensions/custom/vendor/role-b
+  url = https://example.invalid/role-b.git
+EOF
+printf 'gitdir: ../../../../.git/modules/ext-a\\n' > /opt/goad-mod/extensions/securityonion/vendor/ludus-source-meow/.git
+exec bash ${JSON.stringify(helper)} prepare-goad-submodule /opt/goad-mod luxuser
+`
+      const result = spawnSync(
+        "unshare",
+        ["--user", "--map-root-user", "--mount", "bash", "-c", script],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            PATH: bashPath(bin),
+            LUX_HOST_STUB_LOG: posixPath(log),
+          },
+        },
+      )
+      const stubLog = readFileSync(log, "utf8")
+      expect(result.status, `${result.stderr}\n${stubLog}`).toBe(0)
+      expect(stubLog).toContain("safe.directory=/opt/goad-mod")
+      expect(stubLog).toContain("safe.directory=/opt/goad-mod/extensions/securityonion/vendor/ludus-source-meow")
+      expect(stubLog).toContain("safe.directory=/opt/goad-mod/.git/modules/ext-a")
+      expect(stubLog).toContain("safe.directory=/opt/goad-mod/extensions/custom/vendor/role-b")
+      expect(stubLog).not.toContain("safe.directory=*")
+      expect(stubLog).toContain("chown -R luxuser:luxuser -- /opt/goad-mod/.git/modules")
+      expect(stubLog).toContain("chown -R luxuser:luxuser -- /opt/goad-mod/extensions/securityonion/vendor/ludus-source-meow")
+      expect(stubLog).toContain("chown -R luxuser:luxuser -- /opt/goad-mod/extensions/custom/vendor/role-b")
+    },
+  )
 })
 
 function runUpgrade(

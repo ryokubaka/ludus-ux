@@ -39,6 +39,7 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 **GOAD**
 
 - [Security] **GOAD impersonation usernames** — Validate Linux usernames before passing them to `sudo -H -u` for root-host GOAD execution and environment file creation, and reject invalid or `root` Linux usernames returned for the hotclone operator.
+- [Fix] **GOAD extension submodule ownership (`dubious ownership`)** — Export scoped per-process `GIT_CONFIG_*` `safe.directory` entries for the configured GOAD checkout (canonical path, symlink path, recursive `.gitmodules` worktrees, and `.git/modules` gitdirs — never wildcard `*`) in every GOAD SSH session and in `lux-host prepare-goad-submodule`, re-prepare submodule ownership before split extension phases, and skip `prepare-goad-submodule` when running directly as `root`. Fixes Hot Clone (`hotclone`) and non-root user extension provisioning failing with `fatal: detected dubious ownership in repository at '/opt/goad-mod'` on both fresh and existing installs without requiring a GOAD reinstall.
 
 ## [1.7.3] - 2026-12-04
 

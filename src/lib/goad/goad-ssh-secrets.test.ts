@@ -167,4 +167,33 @@ describe("streamGoadCommand keeps secrets out of remote argv", () => {
     assertSecretsOffArgv("bob-ludus-secret")
     expect(execs.some((e) => e.command === "sudo -H -u 'bob' bash -s")).toBe(true)
   })
+
+  it("exports GIT_CONFIG safe.directory in both phases of split lab+extension REPL runs and prepares submodules for hotclone", async () => {
+    const result = await runGoad(
+      `--repl "use 3afced-goad-light-ludus;provide;provision_lab;provision_extension w11-25h2"`,
+      { impersonateAs: { username: "hotclone", apiKey: "hotclone-ludus-secret" } },
+    )
+    expect(result.code).toBe(0)
+    assertSecretsOffArgv("hotclone-ludus-secret")
+    const pty = execs.filter((e) => e.pty)
+    expect(pty).toHaveLength(2)
+    for (const session of pty) {
+      expect(session.command).toContain("safe.directory")
+      expect(session.command).toContain("_LUX_GOAD_GIT_DIR=")
+      expect(session.command).not.toMatch(/safe\.directory=\*/)
+    }
+    const prepCalls = execs.filter((e) => e.command.includes("'prepare-goad-submodule' '/opt/GOAD' 'hotclone'"))
+    expect(prepCalls).toHaveLength(2)
+  })
+
+  it("skips prepare-goad-submodule when running GOAD directly as root", async () => {
+    const result = await runGoad(`--repl "use abc123-goad-mini-ludus;status"`, {
+      creds: { username: "root", password: "root-pw" },
+    })
+    expect(result.code).toBe(0)
+    expect(execs.some((e) => e.command.includes("prepare-goad-submodule"))).toBe(false)
+    const pty = execs.filter((e) => e.pty)
+    expect(pty).toHaveLength(1)
+    expect(pty[0]!.command).toContain("safe.directory")
+  })
 })

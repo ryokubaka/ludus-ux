@@ -62,5 +62,12 @@ describe("deploy-log-stream-cursor", () => {
       "https://lux.local/api/logs/stream?rangeId=HCGLZIBJ&ludusOffset=340&goadOffset=18&wasDeploying=true",
     )
     expect(resumed).not.toContain("snapshotStart")
+
+    const adminScoped = buildDeployLogStreamUrl("https://lux.local", {
+      rangeId: "admin-shared",
+      snapshotStart: false,
+      adminScope: true,
+    })
+    expect(adminScoped).toBe("https://lux.local/api/logs/stream?rangeId=admin-shared&adminScope=1")
   })
 })

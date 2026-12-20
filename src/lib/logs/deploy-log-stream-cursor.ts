@@ -45,11 +45,15 @@ export function buildDeployLogStreamUrl(
     snapshotStart: boolean
     cursor?: DeployLogStreamCursor | null
     wasDeploying?: boolean
+    adminScope?: boolean
   },
 ): string {
   const url = new URL("/api/logs/stream", origin)
   if (opts.rangeId) {
     url.searchParams.set("rangeId", opts.rangeId)
+  }
+  if (opts.adminScope) {
+    url.searchParams.set("adminScope", "1")
   }
   if (opts.cursor) {
     url.searchParams.set("ludusOffset", String(opts.cursor.ludusOffset))

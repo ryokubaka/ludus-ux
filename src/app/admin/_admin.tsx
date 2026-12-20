@@ -48,6 +48,10 @@ import { saveImpersonation } from "@/lib/session/impersonation-context"
 import { ludusImpersonationFields } from "@/lib/ludus/ludus-user-from-profile"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { VmInventoryTab } from "@/components/admin/vm-inventory-tab"
+import {
+  SharedServiceLogPanel,
+  type ActiveSharedServiceDeploy,
+} from "@/components/admin/shared-service-log-panel"
 
 interface ImpersonateTarget {
   fields: ReturnType<typeof ludusImpersonationFields>
@@ -142,6 +146,8 @@ export function AdminPageClient() {
 
   // ── Shared services (Nexus cache + Ludus Share) ───────────────────────────
   const [deployingShared, setDeployingShared] = useState<"nexus" | "share" | null>(null)
+  const [activeSharedDeploy, setActiveSharedDeploy] = useState<ActiveSharedServiceDeploy | null>(null)
+  const sharedDeployRunRef = useRef(0)
   // vmName → action currently in flight ("poweron" | "poweroff" | "delete")
   const [vmActionLoading, setVmActionLoading] = useState<Map<string, string>>(new Map())
 
@@ -185,10 +191,11 @@ export function AdminPageClient() {
 
   const deploySharedService = async (service: "nexus" | "share") => {
     setDeployingShared(service)
+    const label = service === "nexus" ? "Nexus Cache" : "Ludus File Share"
     try {
-      // Use the dedicated admin endpoint — it calls Ludus directly with the
-      // admin's own session API key (no impersonation headers), sends only the
-      // requested tag, and logs the exact Ludus request server-side for tracing.
+      // Dedicated admin endpoint: always uses the admin's own API key,
+      // resolves an idle admin-only execution range (auto-creating
+      // `admin-shared` if needed), and verifies template + Ansible deps.
       const res = await fetch("/api/admin/deploy-shared-service", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -196,26 +203,38 @@ export function AdminPageClient() {
       })
       const data = await res.json() as {
         ok?: boolean
+        rangeId?: string
+        createdRange?: boolean
         error?: string
         debug?: { ludusPath: string; ludusBody: unknown; adminUser: string; ludusResponse?: unknown }
       }
       if (!res.ok || data.error) {
-        // Surface the debug info so the user can see exactly what was sent
         const debugStr = data.debug
           ? ` (called Ludus: POST ${data.debug.ludusPath} body=${JSON.stringify(data.debug.ludusBody)})`
           : ""
         toast({
           variant: "destructive",
-          title: `Failed to start ${service} deployment`,
+          title: `Failed to start ${label} deployment`,
           description: `${data.error || `HTTP ${res.status}`}${debugStr}`,
         })
       } else {
-        const label = service === "nexus" ? "Nexus cache" : "Ludus Share"
-        console.log(`[${label}] deploy triggered:`, data.debug)
-        toast({ title: `${label} deployment started`, description: `Running: ludus range deploy -t ${service} — redirecting to logs…` })
-        // Refresh pool detection after returning so the new VM shows up
-        setTimeout(() => fetchAdminPoolVMs(), 15_000)
-        router.push("/")
+        const rangeId = data.rangeId || "admin-shared"
+        sharedDeployRunRef.current += 1
+        setActiveSharedDeploy({
+          service,
+          rangeId,
+          createdRange: data.createdRange,
+          runId: sharedDeployRunRef.current,
+        })
+        toast({
+          title: `${label} deployment started`,
+          description: data.createdRange
+            ? `Created admin range "${rangeId}" and started ludus range deploy -t ${service}.`
+            : `Running ludus range deploy -t ${service} on range "${rangeId}".`,
+        })
+        if (data.createdRange) {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.adminRangesData(scopeTag) })
+        }
       }
     } catch (err) {
       toast({ variant: "destructive", title: "Error", description: (err as Error).message })
@@ -224,11 +243,68 @@ export function AdminPageClient() {
     }
   }
 
+  const abortSharedServiceDeploy = useCallback(
+    async (rangeId: string) => {
+      try {
+        const res = await fetch(
+          `/api/admin/deploy-shared-service?rangeId=${encodeURIComponent(rangeId)}`,
+          { method: "DELETE" },
+        )
+        const data = await res.json().catch(() => ({})) as { ok?: boolean; error?: string }
+        if (!res.ok || data.error) {
+          toast({
+            variant: "destructive",
+            title: "Failed to abort deployment",
+            description: data.error || `HTTP ${res.status}`,
+          })
+          return
+        }
+        toast({ title: "Abort requested", description: `Stopping deployment on ${rangeId}…` })
+      } catch (err) {
+        toast({ variant: "destructive", title: "Abort failed", description: (err as Error).message })
+      }
+    },
+    [toast],
+  )
+
+  const handleSharedDeployComplete = useCallback(
+    (finalState: string) => {
+      fetchAdminPoolVMs()
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminRangesData(scopeTag) })
+      const service = activeSharedDeploy?.service
+      const label =
+        service === "nexus"
+          ? "Nexus Cache"
+          : service === "share"
+            ? "Ludus File Share"
+            : "Shared service"
+      if (finalState === "SUCCESS") {
+        toast({
+          title: `${label} deployed`,
+          description:
+            service === "nexus"
+              ? "Open http://192.0.2.2:8081 and switch chocolatey-proxy to NuGet V2."
+              : service === "share"
+                ? "SMB shares are ready at \\\\192.0.2.3\\readonlyshare and \\\\192.0.2.3\\readwriteshare."
+                : "Shared service deployment completed.",
+        })
+      } else {
+        toast({
+          variant: "destructive",
+          title: `${label} deployment ended (${finalState})`,
+          description: "Review the deploy log below for details.",
+        })
+      }
+    },
+    [activeSharedDeploy?.service, fetchAdminPoolVMs, queryClient, scopeTag, toast],
+  )
+
   const handleVmPower = async (vm: SharedAdminVM, action: "start" | "stop") => {
     setVmActionLoading((m) => new Map(m).set(vm.name, action))
     try {
+      const nodeParam = vm.node ? `&node=${encodeURIComponent(vm.node)}` : ""
       const res = await fetch(
-        `/api/admin/vm?proxmoxId=${encodeURIComponent(String(vm.vmid))}&action=${action}`,
+        `/api/admin/vm?proxmoxId=${encodeURIComponent(String(vm.vmid))}&action=${action}${nodeParam}`,
         { method: "PUT" },
       )
       const data = await res.json() as { ok?: boolean; error?: string }
@@ -254,7 +330,11 @@ export function AdminPageClient() {
     if (!window.confirm(`Delete VM "${vm.name}" from Proxmox? This cannot be undone.`)) return
     setVmActionLoading((m) => new Map(m).set(vm.name, "delete"))
     try {
-      const res = await fetch(`/api/admin/vm?proxmoxId=${encodeURIComponent(String(vm.vmid))}`, { method: "DELETE" })
+      const nodeParam = vm.node ? `&node=${encodeURIComponent(vm.node)}` : ""
+      const res = await fetch(
+        `/api/admin/vm?proxmoxId=${encodeURIComponent(String(vm.vmid))}${nodeParam}`,
+        { method: "DELETE" },
+      )
       const data = await res.json() as { ok?: boolean; error?: string }
       if (!res.ok || data.error) {
         toast({ variant: "destructive", title: "Delete failed", description: data.error || `HTTP ${res.status}` })
@@ -649,13 +729,14 @@ export function AdminPageClient() {
           </div>
         </CardHeader>
         <CardContent>
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {(
               [
                 {
                   key: "nexus" as const,
                   label: "Nexus Cache",
                   description: "Caches packages, ISOs, and apt/yum repos to speed up all range deployments.",
+                  hint: "UI at http://192.0.2.2:8081 — after deploy, sign in with admin (password in deploy log or /opt/ludus/install/nexus-admin-password) and switch chocolatey-proxy to NuGet V2.",
                   icon: <Database className="h-5 w-5 text-status-info shrink-0" />,
                   vms: nexusVMs,
                 },
@@ -663,11 +744,12 @@ export function AdminPageClient() {
                   key: "share" as const,
                   label: "Ludus File Share",
                   description: "Exposes read-only and read-write SMB shares accessible from all range VMs.",
-                  icon: <Share2 className="h-5 w-5 text-purple-400 shrink-0" />,
+                  hint: "Shares at \\\\192.0.2.3\\readonlyshare and \\\\192.0.2.3\\readwriteshare — run the allow-share-access tag on Windows ranges for anonymous access.",
+                  icon: <Share2 className="h-5 w-5 text-primary shrink-0" />,
                   vms: shareVMs,
                 },
               ] as const
-            ).map(({ key, label, description, icon, vms: svcVMs }) => (
+            ).map(({ key, label, description, hint, icon, vms: svcVMs }) => (
               <div key={key} className="rounded-lg border border-border p-3 space-y-2">
                 {/* Header row */}
                 <div className="flex items-center gap-2">
@@ -676,19 +758,24 @@ export function AdminPageClient() {
                     <p className="text-sm font-medium">{label}</p>
                     <p className="text-xs text-muted-foreground leading-tight">{description}</p>
                   </div>
-                  {svcVMs.length === 0 && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-7 text-xs px-2.5 shrink-0"
-                      disabled={!!deployingShared}
-                      onClick={() => deploySharedService(key)}
-                    >
-                      {deployingShared === key
-                        ? <><Loader2 className="h-3 w-3 animate-spin" /> Deploying…</>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs px-2.5 shrink-0"
+                    disabled={!!deployingShared}
+                    onClick={() => deploySharedService(key)}
+                    title={
+                      svcVMs.length > 0
+                        ? `Re-run ludus range deploy -t ${key} to finish or update configuration`
+                        : `Deploy ${label} (ludus range deploy -t ${key})`
+                    }
+                  >
+                    {deployingShared === key
+                      ? <><Loader2 className="h-3 w-3 animate-spin" /> Starting…</>
+                      : svcVMs.length > 0
+                        ? <><RefreshCw className="h-3 w-3" /> Redeploy</>
                         : <><Play className="h-3 w-3" /> Deploy</>}
-                    </Button>
-                  )}
+                  </Button>
                 </div>
 
                 {/* VM rows when deployed */}
@@ -714,7 +801,7 @@ export function AdminPageClient() {
                           <span
                             className={cn(
                               "h-1.5 w-1.5 rounded-full shrink-0",
-                              poweredOn ? "bg-status-success" : "bg-zinc-500",
+                              poweredOn ? "bg-status-success" : "bg-muted-foreground/50",
                             )}
                           />
                           {/* VM info */}
@@ -778,9 +865,49 @@ export function AdminPageClient() {
                     })}
                   </div>
                 )}
+
+                <p className="text-[11px] text-muted-foreground leading-snug">{hint}</p>
               </div>
             ))}
           </div>
+
+          {!activeSharedDeploy &&
+          ranges.some(
+            (r) =>
+              r.rangeID.toLowerCase() === "admin-shared" &&
+              (r.rangeState === "DEPLOYING" || r.rangeState === "WAITING"),
+          ) ? (
+            <div className="mt-3 flex items-center justify-between gap-2 rounded-md border border-border bg-muted/20 px-3 py-2 text-xs">
+              <span className="flex items-center gap-1.5 text-muted-foreground">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-status-info" />
+                A shared-service deployment is running on <code className="font-mono text-foreground">admin-shared</code>.
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs px-2.5"
+                onClick={() => {
+                  sharedDeployRunRef.current += 1
+                  setActiveSharedDeploy({
+                    service: "shared",
+                    rangeId: "admin-shared",
+                    runId: sharedDeployRunRef.current,
+                  })
+                }}
+              >
+                View live logs
+              </Button>
+            </div>
+          ) : null}
+
+          {activeSharedDeploy ? (
+            <SharedServiceLogPanel
+              deploy={activeSharedDeploy}
+              onComplete={handleSharedDeployComplete}
+              onAbort={abortSharedServiceDeploy}
+              onDismiss={() => setActiveSharedDeploy(null)}
+            />
+          ) : null}
         </CardContent>
       </Card>
 

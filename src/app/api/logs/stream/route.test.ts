@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { NextRequest } from "next/server"
 import { GET } from "@/app/api/logs/stream/route"
 import { resolveSession } from "@/lib/session/session"
+import { liveSessionIsAdmin } from "@/lib/session/session-admin-check"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { ludusGet } from "@/lib/ludus/ludus-client"
 import { getSettings } from "@/lib/settings/settings-store"
@@ -14,6 +15,10 @@ import {
 
 vi.mock("@/lib/session/session", () => ({
   resolveSession: vi.fn(),
+}))
+
+vi.mock("@/lib/session/session-admin-check", () => ({
+  liveSessionIsAdmin: vi.fn(),
 }))
 
 vi.mock("@/lib/admin/admin-impersonation-request", () => ({
@@ -92,6 +97,7 @@ describe("GET /api/logs/stream", () => {
       apiKey: "HOT.secret",
       isAdmin: true,
     } as never)
+    vi.mocked(liveSessionIsAdmin).mockResolvedValue(true)
     vi.mocked(resolveAdminImpersonationFromRequest).mockResolvedValue({
       apiKey: null,
       userId: null,
@@ -258,5 +264,39 @@ describe("GET /api/logs/stream", () => {
     const frames = parseSseFrames(await readStreamText(res))
     expect(frames.dataLines.some((l) => l.startsWith("[ERROR] "))).toBe(true)
     expect(frames.comments).not.toContain(DEPLOY_LOG_ROTATE_COMMENT)
+  })
+
+  it("uses the admin session key and ignores impersonation when adminScope=1", async () => {
+    vi.mocked(resolveAdminImpersonationFromRequest).mockResolvedValue({
+      apiKey: "IMP.other",
+      userId: "ALICE",
+    } as never)
+    vi.mocked(ludusGet).mockImplementation(async (endpoint: string) => {
+      if (endpoint.startsWith("/range/logs")) {
+        return { data: { cursor: 0, result: "nexus task ok" }, status: 200 }
+      }
+      return { data: { rangeState: "SUCCESS", rangeID: "admin-shared" }, status: 200 }
+    })
+
+    const res = await GET(
+      new NextRequest("http://localhost/api/logs/stream?rangeId=admin-shared&adminScope=1&wasDeploying=true"),
+    )
+    expect(res.status).toBe(200)
+    await readStreamText(res)
+    expect(resolveAdminImpersonationFromRequest).not.toHaveBeenCalled()
+    expect(ludusGet).toHaveBeenCalledWith(
+      "/range/logs?rangeID=admin-shared",
+      expect.objectContaining({ apiKey: "HOT.secret" }),
+    )
+  })
+
+  it("rejects adminScope=1 with 403 for non-admin callers", async () => {
+    vi.mocked(liveSessionIsAdmin).mockResolvedValue(false)
+
+    const res = await GET(
+      new NextRequest("http://localhost/api/logs/stream?rangeId=admin-shared&adminScope=1"),
+    )
+    expect(res.status).toBe(403)
+    expect(ludusGet).not.toHaveBeenCalled()
   })
 })

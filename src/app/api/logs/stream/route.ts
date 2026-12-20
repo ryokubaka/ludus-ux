@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server"
 import { resolveSession } from "@/lib/session/session"
+import { liveSessionIsAdmin } from "@/lib/session/session-admin-check"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { ludusGet } from "@/lib/ludus/ludus-client"
 import { getSettings } from "@/lib/settings/settings-store"
@@ -88,10 +89,22 @@ export async function GET(request: NextRequest) {
   const snapshotStart = !hasExplicitOffset && searchParams.get("snapshotStart") === "true"
   const settings = getSettings()
 
-  // Use the impersonated user's API key when an admin is impersonating; falls
-  // back to the session's own key. Both apiKey and userId from cookie.
-  const { apiKey: impersonateApiKey } = await resolveAdminImpersonationFromRequest(session, request)
-  const effectiveApiKey = impersonateApiKey || session.apiKey
+  // When adminScope=1, verify the caller is an admin and use their own session
+  // API key (ignoring any active impersonation cookie). Used by Admin Shared
+  // Services log streaming so impersonating another user does not break logs.
+  const adminScope = searchParams.get("adminScope") === "1"
+  let effectiveApiKey: string
+  if (adminScope) {
+    if (!(await liveSessionIsAdmin(session))) {
+      return new Response("data: [ERROR] Admin access required\n\n", { status: 403 })
+    }
+    effectiveApiKey = session.apiKey
+  } else {
+    // Use the impersonated user's API key when an admin is impersonating; falls
+    // back to the session's own key. Both apiKey and userId from cookie.
+    const { apiKey: impersonateApiKey } = await resolveAdminImpersonationFromRequest(session, request)
+    effectiveApiKey = impersonateApiKey || session.apiKey
+  }
 
   // A client cancel (new stream, navigation) flips this controller so the poll
   // loop stops without waiting for the next interval or an in-flight read.
@@ -221,8 +234,12 @@ export async function GET(request: NextRequest) {
             break
           }
 
-          const logPath = `/range/logs${rangeId ? `?rangeID=${rangeId}` : userId ? `?userID=${userId}` : ""}`
-          const rangeQuery = rangeId ? `?rangeID=${rangeId}` : userId ? `?userID=${userId}` : ""
+          const rangeQuery = rangeId
+            ? `?rangeID=${encodeURIComponent(rangeId)}`
+            : userId
+              ? `?userID=${encodeURIComponent(userId)}`
+              : ""
+          const logPath = `/range/logs${rangeQuery}`
 
           // The SSH clock sample must not hold the first log bytes. Stamp with
           // the last known Ludus time (or UTC) and refresh the clock in the background.

@@ -1980,6 +1980,13 @@ paths:
           schema:
             type: boolean
           description: Indicates the client is resuming a deploy that had already entered `DEPLOYING` / `WAITING` before rotation or disconnect.
+        - name: adminScope
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ['1']
+          description: Admin-only. Uses the admin's own session API key and ignores any active impersonation cookie (used by Admin Shared Services live deploy logs).
         - $ref: '#/components/parameters/impersonateApikey'
       responses:
         '200':
@@ -2147,6 +2154,218 @@ paths:
                   message:
                     type: string
                 required: [apiKey]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/admin/deploy-shared-service:
+    post:
+      tags: [Admin]
+      summary: Deploy Nexus Cache or Ludus File Share
+      description: |
+        Starts a Ludus shared-service deployment (`nexus` or `share`) using the
+        admin's own session API key (never impersonated). Resolves an idle
+        admin-only execution range (auto-creating `admin-shared` when the admin
+        has none), verifies the required Packer template (`debian-13-x64-server-template`
+        for Nexus on Ludus 2.3.2+, `debian-11-x64-server-template` on older Ludus,
+        `debian-12-x64-server-template` for File Share) and Ansible dependency,
+        then calls `POST /range/deploy?rangeID=<id>` with `tags: nexus|share`.
+        Admin required.
+      operationId: adminDeploySharedService
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                service:
+                  type: string
+                  enum: [nexus, share]
+                rangeId:
+                  type: string
+                  description: Optional explicit admin-only Ludus rangeID override.
+              required: [service]
+      responses:
+        '200':
+          description: Shared-service deployment started.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  service:
+                    type: string
+                    enum: [nexus, share]
+                  rangeId:
+                    type: string
+                  createdRange:
+                    type: boolean
+                  template:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Required template is not built, target range is busy/testing/shared with non-admins, or a shared-service deploy is already in progress.
+    delete:
+      tags: [Admin]
+      summary: Abort a running shared-service deployment
+      description: |
+        Calls Ludus `POST /range/abort?rangeID=<rangeId>` using the admin's own
+        session API key. Admin required.
+      operationId: adminAbortSharedService
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: rangeId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Abort requested.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  rangeId:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/admin/shared-vms:
+    get:
+      tags: [Admin]
+      summary: List VMs in the Proxmox ADMIN pool
+      description: |
+        Discovers shared-service VMs (`ADMIN-nexus-3-oss`, `ADMIN-share`, etc.)
+        in the Proxmox `ADMIN` pool via host SSH (`pvesh`). Returns an empty
+        list when the `ADMIN` pool does not exist yet. Admin required.
+      operationId: adminListSharedVms
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: refresh
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ['1']
+          description: Bypass the short server discovery cache.
+      responses:
+        '200':
+          description: Discovered ADMIN pool VMs.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vms:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        vmid:
+                          type: integer
+                        name:
+                          type: string
+                        node:
+                          type: string
+                        status:
+                          type: string
+                          enum: [running, stopped, unknown]
+                        ip:
+                          type: string
+                        serviceType:
+                          type: string
+                          enum: [nexus, share, other]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/admin/vm:
+    put:
+      tags: [Admin]
+      summary: Start or stop a Proxmox VM directly
+      description: |
+        Starts or stops a Proxmox VM via `pvesh`. Accepts an optional `node`
+        query parameter validated against `/nodes` for multi-node clusters.
+        Admin required.
+      operationId: adminVmPower
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: proxmoxId
+          in: query
+          required: true
+          schema:
+            type: integer
+        - name: action
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [start, stop]
+        - name: node
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Optional Proxmox node name hosting the VM.
+      responses:
+        '200':
+          description: Power action submitted.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    delete:
+      tags: [Admin]
+      summary: Stop and destroy a Proxmox VM directly
+      description: |
+        Stops and destroys a specific Proxmox VM via `pvesh`. Accepts an
+        optional `node` query parameter validated against `/nodes` for
+        multi-node clusters. Admin required.
+      operationId: adminVmDelete
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: proxmoxId
+          in: query
+          required: true
+          schema:
+            type: integer
+        - name: node
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Optional Proxmox node name hosting the VM.
+      responses:
+        '200':
+          description: VM deleted.
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':

@@ -68,7 +68,7 @@
 ### Admin panel
 
 - **Ranges overview** — All ranges, ownership hints persisted in SQLite
-- **Shared services** — ADMIN pool VMs (Nexus, Ludus Share), deploy/start/stop/console/delete
+- **Shared services** — ADMIN pool VMs (Nexus Cache and Ludus File Share): deploy, redeploy, abort, live inline deploy logs, start/stop/console/delete (including multi-node Proxmox). Any admin can deploy even without an existing default range; LUX resolves an idle admin-only execution range (auto-creating `admin-shared` when needed so non-admin ranges are never modified and Nexus credentials stay in admin-only logs), checks the service's required Packer template (`debian-13-x64-server-template` for Nexus on Ludus 2.3.2+, `debian-11-x64-server-template` on older Ludus, `debian-12-x64-server-template` for File Share), and installs the required Ansible role or collection before starting `POST /range/deploy`.
 
 ### Admin impersonation
 

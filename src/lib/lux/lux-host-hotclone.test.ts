@@ -117,15 +117,15 @@ afterAll(() => {
 })
 
 describe("lux-host Hot Clone operations", () => {
-  it("is version 15 and reports a host without the plugin", () => {
-    expect(run(["version"]).stdout.trim()).toBe("15")
+  it("is version 16 and reports a host without the plugin", () => {
+    expect(run(["version"]).stdout.trim()).toBe("16")
     const out = run(["hotclone-status"])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stdout).toMatch(/^installed=no$/m)
     expect(out.stdout).toMatch(/^cli=missing$/m)
     expect(out.stdout).toMatch(/^api=skipped$/m)
     expect(out.stdout).toMatch(/^needs_repair=no$/m)
-    expect(out.stdout).toMatch(/^lux_host_version=15$/m)
+    expect(out.stdout).toMatch(/^lux_host_version=16$/m)
     expect(out.stdout).toMatch(/^check_json=$/m)
   })
 
@@ -417,6 +417,99 @@ exit 0
     expect(convertEnd).toBeGreaterThan(convertStart)
     expect(helperText.slice(validateStart, validateEnd)).not.toContain("has snapshots")
     expect(helperText.slice(convertStart, convertEnd)).toContain('fail("VM %d has snapshots" % vmid)')
+  })
+
+  it("waits up to 15 minutes for a slow conversion guest agent and still fails if it never answers", { timeout: 20_000 }, () => {
+    const helperText = readFileSync(helper, "utf8")
+    const pyStart = helperText.indexOf("cat >\"$dir/source-clone.py\" <<'LUX_SC_PY'\n")
+    const pyEnd = helperText.indexOf("\nLUX_SC_PY\n", pyStart)
+    expect(pyStart).toBeGreaterThan(-1)
+    expect(pyEnd).toBeGreaterThan(pyStart)
+    const production = helperText.slice(pyStart, pyEnd)
+    expect(production).toContain("agent_wait_s = 900")
+    expect(production).not.toContain("did not respond within 360s")
+
+    const dir = mkdtempSync(path.join(tmpdir(), "lux-sc-agent-"))
+    cleanup.push(dir)
+    const shortened = production
+      .slice(production.indexOf("\n") + 1)
+      .replace("agent_wait_s = 900", "agent_wait_s = 3")
+      .replace("agent_poll_s = 3", "agent_poll_s = 1")
+      .replace("started_wait >= 360", "started_wait >= 2")
+    const script = path.join(dir, "source-clone.py")
+    writeFileSync(script, shortened)
+    const plan = path.join(dir, "plan.json")
+    writeFileSync(
+      plan,
+      JSON.stringify({
+        kind: "source_convert",
+        target_range: "HCGLCAIR",
+        storage_type: "cifs",
+        targets: [
+          {
+            source_vmid: 800004,
+            target_vmid: 124,
+            name: "HCGLCAIR-GOAD-W11-25H2",
+            pool: "HCGLCAIR",
+            storage: "ludus",
+            description: "",
+            net: [{ model: "virtio", mac: "BC:24:11:08:FB:44", bridge: "vmbr1002", tag: 10 }],
+          },
+        ],
+      }),
+    )
+
+    const runClone = (qmBody: string) => {
+      const bin = mkdtempSync(path.join(tmpdir(), "lux-sc-qm-"))
+      cleanup.push(bin)
+      writeFileSync(path.join(bin, "qm"), qmBody, { mode: 0o755 })
+      return spawnSync("python3", [script, plan], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
+      })
+    }
+
+    const late = runClone(`#!/bin/sh
+echo "qm $*" >> "${posixPath(path.join(dir, "late.log"))}"
+case "$1" in
+  config) exit 0 ;;
+  status) echo "status: running"; exit 0 ;;
+  guest)
+    nfile="${posixPath(path.join(dir, "late.pings"))}"
+    n=0
+    [ -f "$nfile" ] && n=$(cat "$nfile")
+    n=$((n + 1))
+    echo "$n" > "$nfile"
+    [ "$n" -ge 4 ] && exit 0
+    exit 1
+    ;;
+esac
+exit 0
+`)
+    expect(late.status, late.stdout + late.stderr).toBe(0)
+    expect(late.stdout).toMatch(/Guest agent ready on VM 124/)
+    expect(late.stdout).not.toMatch(/Timed out waiting for guest agent/)
+
+    const silent = runClone(`#!/bin/sh
+case "$1" in
+  status) echo "status: running"; exit 0 ;;
+  guest) exit 1 ;;
+esac
+exit 0
+`)
+    expect(silent.status).toBe(1)
+    expect(silent.stdout).toMatch(/Timed out waiting for guest agent on VM 124/)
+    expect(silent.stdout).toMatch(/"error": "QEMU guest agent did not respond within 3s"/)
+
+    const stopped = runClone(`#!/bin/sh
+case "$1" in
+  status) echo "status: stopped"; exit 0 ;;
+  guest) exit 1 ;;
+esac
+exit 0
+`)
+    expect(stopped.status).toBe(1)
+    expect(stopped.stdout).toMatch(/VM 124 \(HCGLCAIR-GOAD-W11-25H2\) stopped before the guest agent responded/)
   })
 
   it("collects facts with decoded descriptions in the shape parseHostFacts reads", () => {

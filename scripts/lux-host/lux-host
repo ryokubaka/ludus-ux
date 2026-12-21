@@ -1958,7 +1958,7 @@ list_origin_release_refs() {
 
 # ── Hot Clone (pve-hotclone) ─────────────────────────────────────────────────
 # Keep LUX_HOST_VERSION equal to what `version` prints.
-LUX_HOST_VERSION=15
+LUX_HOST_VERSION=16
 HC_BIN=/usr/local/bin/hotclone
 HC_PREFIX=/usr/local/lib/hotclone
 HC_SHARE=/usr/local/share/lux-hotclone
@@ -3663,7 +3663,7 @@ shift || true
 
 case "$op" in
   version)
-    echo 15
+    echo 16
     ;;
   revision)
     [[ $# -eq 0 ]] || die "revision"
@@ -5257,22 +5257,43 @@ def main():
                         "elapsed_ms": elapsed, "error": None})
 
     if not failed and created:
+        # Windows 11 cold boot after a full clone can take well over 6 minutes.
+        # Keep pinging, with one immediate retry, until this ceiling. A guest
+        # that never answers still fails with that reason.
+        agent_wait_s = 900
+        agent_poll_s = 3
         print("Waiting for QEMU guest agent on %d cloned VM(s)..." % len(created), flush=True)
         pending = {r["target_vmid"]: r for r in results if r["ok"]}
-        deadline = time.monotonic() + 360
+        started_wait = time.monotonic()
+        deadline = started_wait + agent_wait_s
+        warned_slow = False
         while pending and time.monotonic() < deadline:
             for tgt in list(pending):
+                rc_st, st_out, _ = run(["qm", "status", str(tgt)], 15)
+                if rc_st == 0 and "status: stopped" in st_out:
+                    row = pending[tgt]
+                    row["ok"] = False
+                    row["error"] = "VM stopped before the QEMU guest agent responded"
+                    print("VM %d (%s) stopped before the guest agent responded." % (tgt, row["name"]), flush=True)
+                    del pending[tgt]
+                    failed = True
+                    continue
                 rc, _, _ = run(["qm", "guest", "cmd", str(tgt), "ping"], 10)
+                if rc != 0:
+                    rc, _, _ = run(["qm", "guest", "cmd", str(tgt), "ping"], 10)
                 if rc == 0:
                     print("Guest agent ready on VM %d (%s)." % (tgt, pending[tgt]["name"]), flush=True)
                     del pending[tgt]
             if pending:
-                time.sleep(3)
+                if not warned_slow and time.monotonic() - started_wait >= 360:
+                    print("Still waiting for QEMU guest agent; Windows guests can take longer than 360s to answer.", flush=True)
+                    warned_slow = True
+                time.sleep(agent_poll_s)
         if pending:
             failed = True
             for tgt, row in pending.items():
                 row["ok"] = False
-                row["error"] = "QEMU guest agent did not respond within 360s"
+                row["error"] = "QEMU guest agent did not respond within %ds" % agent_wait_s
                 print("Timed out waiting for guest agent on VM %d (%s)." % (tgt, row["name"]), flush=True)
 
     if failed:

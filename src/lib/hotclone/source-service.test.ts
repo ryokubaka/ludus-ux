@@ -405,6 +405,52 @@ describe("source_create (GOAD)", () => {
     expect((await reconcileGoadSource(source.id, null))!.status).toBe("verifying")
     expect((await reconcileGoadSource(source.id, "admin-key-123456"))!.status).toBe("ready")
   })
+
+  it("does not mark a converting GOAD source Failed while the conversion job is still running", async () => {
+    const source = insertSource({
+      kind: "goad",
+      goadLab: "GOAD-Light",
+      goadExtensions: ["Win11-25H2"],
+      matchKey: "goad:GOAD-Light|Win11-25H2",
+      label: "GOAD-Light",
+      rangeId: "HCGLCAIR",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    getDb()
+      .prepare("UPDATE hotclone_sources SET created_at = ? WHERE id = ?")
+      .run(Date.now() - 16 * 60_000, source.id)
+    insertJob({
+      kind: "source_convert",
+      sourceId: source.id,
+      username: "hotclone",
+      actorUsername: "admin",
+      targetRangeId: "HCGLCAIR",
+      payload: {},
+    })
+    const after = await reconcileGoadSource(source.id, "admin-key-123456")
+    expect(after?.status).toBe("deploying")
+    expect(after?.statusDetail).toBeNull()
+  })
+
+  it("still marks a GOAD source Failed after 15 minutes when no workspace exists and conversion is not running", async () => {
+    const source = insertSource({
+      kind: "goad",
+      goadLab: "GOAD-Mini",
+      goadExtensions: [],
+      matchKey: "goad:GOAD-Mini|",
+      label: "GOAD-Mini",
+      rangeId: "HCABC125",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    getDb()
+      .prepare("UPDATE hotclone_sources SET created_at = ? WHERE id = ?")
+      .run(Date.now() - 16 * 60_000, source.id)
+    const after = await reconcileGoadSource(source.id, "admin-key-123456")
+    expect(after?.status).toBe("error")
+    expect(after?.statusDetail).toBe("No GOAD workspace was created for this range.")
+  })
 })
 
 describe("runReadiness", () => {

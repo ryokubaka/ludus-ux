@@ -23,15 +23,14 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 
 **LUX**
 
-- [Security] **semver** 7.8.6 — [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6). Bumps the transitive `semver` 7.x override from 7.8.5 to 7.8.6 so crafted version ranges cannot cause quadratic CPU use.
-- [Fix] **Hot Clone conversion of ranges with snapshots** — Converting an existing range into a Hot Clone source no longer fails when VMs still have snapshots, including the snapshots Ludus creates the first time testing mode is turned on. Full clone copies current VM state onto the new `HC*` source and leaves the original range's snapshots in place. Testing mode must still be off, and ready Hot Clone sources still cannot have snapshots.
-- [Fix] **Hot Clone conversion testing-mode recheck** — The conversion job re-reads testing mode after it starts and again before cloning. If testing mode was turned on after the job was queued, conversion stops and reports that testing mode is on.
-- [Fix] **Hot Clone convert picker existing sources** — **From Existing Range** lists ranges that are already Hot Clone sources as ineligible and says they are already a Hot Clone source, instead of hiding them.
-- [Fix] **Hot Clone conversion Windows guest-agent wait** — After a full clone, conversion watches the virtio-serial guest-agent port for up to 15 minutes and does not send a guest command until that port is open. Windows 11 with qemu-ga 106 often never opens the port on the first boot after this clone; conversion resets that VM once so the agent can open it, and still fails if the port stays closed. Requires lux-host v17.
-- [Fix] **Hot Clone GOAD conversion status** — While a conversion job is still running, LUX leaves the new GOAD source in its in-progress status. It no longer marks that source Failed just because the GOAD workspace has not been copied yet.
-- [Perf] **Hot Clones source list** — **Administration → Hot Clones** shows the stored source list immediately. The host plugin check no longer blocks that first paint. Create stays disabled until plugin readiness is known. Stored source status is unchanged until the background reconcile finishes.
-- [Perf] **Hot Clone convert preflight** — Convert-from-existing reads plugin status, the Ludus range, range config, and Proxmox facts together, and starts the router-template check as soon as the config is available. Eligibility rules are unchanged.
-- [Perf] **Hot Clone convert preflight host facts** — Checking VMs, disks, storage, and config reads each VM from its Proxmox config file and one guest status list, instead of three `pvesh` calls per VM. Plugin tag lookup and the GOAD workspace list run with the other preflight reads. Eligibility rules are unchanged.
+- [Security] **semver** 7.8.6 — [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6). Bumps the transitive `semver` 7.x override from 7.8.5 to 7.8.6.
+- [Fix] **Hot Clone snapshot eligibility** — Converting an existing range no longer fails when its VMs still have snapshots, including snapshots from the first time testing mode was turned on. Testing mode must still be off, and a ready Hot Clone source still cannot have snapshots.
+- [Fix] **Hot Clone testing mode** — If testing mode is turned on after a conversion is queued, the job stops and reports that testing mode is on.
+- [Fix] **Hot Clone convert picker** — **From Existing Range** keeps ranges that are already Hot Clone sources in the list and says they are already a Hot Clone source, instead of hiding them.
+- [Fix] **Hot Clone Windows guest agent** — Conversion waits for the guest agent after the clone and resets that VM once when the virtio port stays closed. It still fails if the agent never comes up. Requires lux-host v17.
+- [Fix] **Hot Clone conversion status** — A GOAD source stays in progress while its conversion is still running. It is no longer marked Failed only because the workspace has not been copied yet.
+- [Perf] **Hot Clones source list** — **Administration → Hot Clones** shows the stored source list immediately. Create stays disabled until the host plugin check finishes.
+- [Perf] **Hot Clone convert preflight** — Checking an existing range before conversion is faster. Eligibility rules are unchanged.
 
 ## [1.7.4] - 2026-12-20
 

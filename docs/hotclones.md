@@ -4,6 +4,8 @@
 
 Hot Clones depend on **[pve-hotclone](https://github.com/ryokubaka/pve-hotclone)** installed on your Proxmox/Ludus host. Admins can check, install, repair, and uninstall `pve-hotclone` directly from LUX under **Settings → Host Tools** (`/settings?tab=host-tools`).
 
+> **Measured deploy time:** In testing, a full deployment of **GOAD-Light with the `Win11-25H2` extension** took **2h 12m**, while a **Hot Clone** deployment of the same range completed in **12m**.
+
 ---
 
 ## Dependency: `pve-hotclone`

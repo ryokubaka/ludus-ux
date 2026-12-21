@@ -49,23 +49,20 @@ function helperOutdatedStatus(): HotclonePluginStatus {
   })
 }
 
-async function attachRelease(status: HotclonePluginStatus): Promise<HotclonePluginStatus> {
-  try {
-    const release = await hostOps.resolveDefaultRelease()
-    status.release = release
-    status.releaseError = release ? null : HOTCLONE_TAGS_UNAVAILABLE
-  } catch {
-    status.release = null
-    status.releaseError = HOTCLONE_TAGS_UNAVAILABLE
-  }
-  return status
-}
-
 async function readStatus(): Promise<HotclonePluginStatus> {
   try {
     // Re-derive `problem` and `ready` here so the §5.1 order holds whatever the parser did.
     // Tag lookup is separate: a dead git remote must not hide the installed plugin.
-    const next = await attachRelease(withPluginVerdict(await hostOps.status()))
+    const [raw, releaseOutcome] = await Promise.all([
+      hostOps.status(),
+      hostOps.resolveDefaultRelease().then(
+        (release) => ({ release, releaseError: release ? null : HOTCLONE_TAGS_UNAVAILABLE }),
+        () => ({ release: null, releaseError: HOTCLONE_TAGS_UNAVAILABLE }),
+      ),
+    ])
+    const next = withPluginVerdict(raw)
+    next.release = releaseOutcome.release
+    next.releaseError = releaseOutcome.releaseError
     lastKnownStatus = { value: next, at: Date.now() }
     return next
   } catch (err) {

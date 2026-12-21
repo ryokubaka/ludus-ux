@@ -2210,7 +2210,7 @@ hc_fail() {
 hc_py() {
   local src
   IFS= read -r -d '' src <<'LUX_HC_PY' || true
-import fcntl, glob, json, os, re, subprocess, sys, time
+import fcntl, glob, json, os, re, subprocess, sys, time, urllib.parse
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SOURCE_RANGE_RE = re.compile(r"^HC[0-9A-Z]{6}$")
@@ -2355,10 +2355,10 @@ def images_subdir(row):
     return clean
 
 
-def file_storages():
+def file_storages(rows=None):
     """name → image directory (<root>/<content-dirs.images or images>) for dir, cifs, and nfs."""
     out = {}
-    for row in storage_rows():
+    for row in storage_rows() if rows is None else rows:
         root = file_storage_root(row)
         name = str(row.get("storage") or "")
         if name and root:
@@ -2541,22 +2541,101 @@ def memory_mb(value):
     return int(m.group(1)) if m else 512
 
 
-def vm_facts(node, vmid, dirs, storage_types=None):
-    base = "/nodes/%s/qemu/%d" % (node, vmid)
-    cfg = pvesh_json(base + "/config")
-    if not isinstance(cfg, dict):
-        fail("cannot read the config of VM %d" % vmid, 3)
-    st = pvesh_json(base + "/status/current")
-    st = st if isinstance(st, dict) else {}
-    snaps = pvesh_json(base + "/snapshot")
+def decode_pve_text(value):
+    try:
+        return urllib.parse.unquote(str(value or ""))
+    except Exception:
+        return str(value or "")
+
+
+def read_qemu_conf(path):
+    """Current VM config, decoded description, and snapshot names from a qemu-server conf.
+
+    Returns None when the file cannot be read so the caller can fall back to pvesh.
+    """
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None
+    cfg = {}
+    desc_lines = []
+    snaps = []
+    in_current = True
+    for line in text.splitlines():
+        if line.startswith("[") and line.endswith("]"):
+            name = line[1:-1].strip()
+            if name and name != "current":
+                snaps.append(name)
+            in_current = False
+            continue
+        if not in_current:
+            continue
+        if line.startswith("#"):
+            desc_lines.append(decode_pve_text(line[1:]))
+            continue
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        cfg[key.strip()] = value.strip()
+    if desc_lines:
+        cfg["description"] = "\n".join(desc_lines)
+    elif "description" not in cfg:
+        cfg["description"] = ""
+    return cfg, snaps
+
+
+def qemu_status_by_vmid(node):
+    """One node VM list with qmpstatus. None when pvesh cannot list guests."""
+    data = pvesh_json("/nodes/%s/qemu" % node, "--full", "1")
+    if not isinstance(data, list):
+        return None
+    out = {}
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        vmid = as_int(row.get("vmid"))
+        if vmid:
+            out[vmid] = row
+    return out
+
+
+def vm_runtime_status(st):
     qmp = str(st.get("qmpstatus") or "")
     raw = str(st.get("status") or "")
     if qmp in ("paused", "suspended") or raw == "paused":
-        status = "paused"
-    elif raw in ("running", "stopped"):
-        status = raw
-    else:
-        status = "unknown"
+        return "paused"
+    if raw in ("running", "stopped"):
+        return raw
+    return "unknown"
+
+
+def vm_facts(node, vmid, dirs, storage_types=None, conf_paths=None, status_by_vmid=None):
+    base = "/nodes/%s/qemu/%d" % (node, vmid)
+    cfg = None
+    names = None
+    path = (conf_paths or {}).get(vmid)
+    if path:
+        parsed = read_qemu_conf(path)
+        if parsed:
+            cfg, names = parsed
+    if not isinstance(cfg, dict):
+        cfg = pvesh_json(base + "/config")
+        if not isinstance(cfg, dict):
+            fail("cannot read the config of VM %d" % vmid, 3)
+        snaps = pvesh_json(base + "/snapshot")
+        names = []
+        for snap in snaps if isinstance(snaps, list) else []:
+            name = str(snap.get("name") or "") if isinstance(snap, dict) else ""
+            if name and name != "current":
+                names.append(name)
+    st = None
+    if status_by_vmid is not None:
+        row = status_by_vmid.get(vmid)
+        if isinstance(row, dict):
+            st = row
+    if st is None:
+        st = pvesh_json(base + "/status/current")
+        st = st if isinstance(st, dict) else {}
     nics = []
     for key in cfg:
         m = re.match(r"^net([0-9]+)$", key)
@@ -2564,15 +2643,10 @@ def vm_facts(node, vmid, dirs, storage_types=None):
             nics.append(parse_nic(int(m.group(1)), str(cfg[key])))
     nics.sort(key=lambda n: n["index"])
     disks = [parse_disk(key, str(cfg[key]), dirs, storage_types) for key in sorted(cfg) if DISK_KEY.match(key)]
-    names = []
-    for snap in snaps if isinstance(snaps, list) else []:
-        name = str(snap.get("name") or "") if isinstance(snap, dict) else ""
-        if name and name != "current":
-            names.append(name)
     return {
         "vmid": vmid,
         "name": str(cfg.get("name") or ""),
-        "status": status,
+        "status": vm_runtime_status(st),
         "template": str(cfg.get("template") or "0") == "1",
         "lock": (str(cfg.get("lock") or st.get("lock") or "") or None),
         "ostype": str(cfg.get("ostype") or ""),
@@ -2581,7 +2655,7 @@ def vm_facts(node, vmid, dirs, storage_types=None):
         "description": str(cfg.get("description") or ""),
         "nics": nics,
         "disks": disks,
-        "snapshots": names,
+        "snapshots": names or [],
     }
 
 
@@ -2595,8 +2669,9 @@ def cmd_facts(range_id):
     for row in status_rows if isinstance(status_rows, list) else []:
         if isinstance(row, dict):
             status_by[str(row.get("storage"))] = row
+    rows = storage_rows()
     storage = []
-    for row in storage_rows():
+    for row in rows:
         name = str(row.get("storage") or "")
         if not name:
             continue
@@ -2609,8 +2684,13 @@ def cmd_facts(range_id):
             "supported": storage_supported(row),
         })
     storage_types = {s["name"]: s["type"] for s in storage}
-    dirs = dir_storages()
-    vms = [vm_facts(node, vmid, dirs, storage_types) for vmid in vmids]
+    dirs = file_storages(rows)
+    conf_paths = conf_files()
+    # Live hosts have qemu-server conf files. One guest list then replaces
+    # per-VM config, status, and snapshot pvesh calls. Tests stub pvesh and
+    # have no /etc/pve, so they keep the original per-VM reads.
+    status_by_vmid = qemu_status_by_vmid(node) if any(vmid in conf_paths for vmid in vmids) else None
+    vms = [vm_facts(node, vmid, dirs, storage_types, conf_paths, status_by_vmid) for vmid in vmids]
     print(json.dumps({
         "node": node, "rangeId": range_id, "pool": range_id, "vms": vms, "storage": storage,
         "memAvailableMb": mem_available_mb(), "collectedAt": int(time.time() * 1000),

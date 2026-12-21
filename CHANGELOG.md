@@ -31,6 +31,7 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 - [Fix] **Hot Clone GOAD conversion status** — While a conversion job is still running, LUX leaves the new GOAD source in its in-progress status. It no longer marks that source Failed just because the GOAD workspace has not been copied yet.
 - [Perf] **Hot Clones source list** — **Administration → Hot Clones** shows the stored source list immediately. The host plugin check no longer blocks that first paint. Create stays disabled until plugin readiness is known. Stored source status is unchanged until the background reconcile finishes.
 - [Perf] **Hot Clone convert preflight** — Convert-from-existing reads plugin status, the Ludus range, range config, and Proxmox facts together, and starts the router-template check as soon as the config is available. Eligibility rules are unchanged.
+- [Perf] **Hot Clone convert preflight host facts** — Checking VMs, disks, storage, and config reads each VM from its Proxmox config file and one guest status list, instead of three `pvesh` calls per VM. Plugin tag lookup and the GOAD workspace list run with the other preflight reads. Eligibility rules are unchanged.
 
 ## [1.7.4] - 2026-12-20
 

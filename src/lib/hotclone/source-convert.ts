@@ -242,20 +242,21 @@ async function listGoadInstancesSafe(): Promise<GoadInstance[]> {
 async function resolveGoadInstanceForRange(
   rangeId: string,
   rangeNumber: number | null | undefined,
+  instances?: GoadInstance[],
 ): Promise<GoadInstance | null> {
-  const instances = await listGoadInstancesSafe()
+  const list = instances ?? (await listGoadInstancesSafe())
   const localId = getInstanceIdForRange(rangeId)
   if (localId) {
-    const found = instances.find((i) => i.instanceId === localId)
+    const found = list.find((i) => i.instanceId === localId)
     if (found) return found
   }
-  const byRange = instances.find((i) => i.ludusRangeId === rangeId)
+  const byRange = list.find((i) => i.ludusRangeId === rangeId)
   if (byRange) {
     setInstanceRangeLocal(byRange.instanceId, rangeId)
     return byRange
   }
   if (rangeNumber != null) {
-    const byIp = instances.find((i) => i.ipRange && i.ipRange.split(".")[1] === String(rangeNumber))
+    const byIp = list.find((i) => i.ipRange && i.ipRange.split(".")[1] === String(rangeNumber))
     if (byIp) {
       setInstanceRangeLocal(byIp.instanceId, rangeId)
       return byIp
@@ -405,7 +406,7 @@ async function runConversionPreflight(
   }
 
   // Independent host and Ludus reads. Eligibility still requires every result.
-  const [plugin, rangeRead, configRead, factsRead] = await Promise.all([
+  const [plugin, rangeRead, configRead, factsRead, goadInstances] = await Promise.all([
     getPluginStatus(),
     getRange(caller.apiKey, rangeId).then(
       (value) => ({ ok: true as const, value }),
@@ -419,6 +420,7 @@ async function runConversionPreflight(
       (value) => ({ ok: true as const, value }),
       (err: unknown) => ({ ok: false as const, err }),
     ),
+    listGoadInstancesSafe(),
   ])
   if (!plugin.ready) {
     block("plugin_not_ready", null, plugin.problem ?? "The Hot Clone plugin is not ready on the Ludus host.")
@@ -469,7 +471,7 @@ async function runConversionPreflight(
         }
       }
     }
-    const goad = range ? await resolveGoadInstanceForRange(rangeId, range.rangeNumber) : null
+    const goad = range ? await resolveGoadInstanceForRange(rangeId, range.rangeNumber, goadInstances) : null
     if (goad) {
       block("goad_range_as_blueprint", null, `Range ${rangeId} is a GOAD range (${goad.lab}). Convert it as a GOAD source instead.`)
     }
@@ -484,7 +486,7 @@ async function runConversionPreflight(
     if (!isGoadConfigured()) {
       block("goad_not_configured", null, "GOAD is not configured on this LUX server.")
     }
-    const goad = range ? await resolveGoadInstanceForRange(rangeId, range.rangeNumber) : null
+    const goad = range ? await resolveGoadInstanceForRange(rangeId, range.rangeNumber, goadInstances) : null
     if (!goad) {
       block(
         "goad_workspace_missing",

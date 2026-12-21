@@ -10,6 +10,7 @@ import { insertLuxDeployTagRun, updateLuxDeployTagRunLudusLogId } from "@/lib/lo
 import { ludusRangeCreateApiKey, ludusRequest } from "@/lib/ludus/ludus-client"
 import { revalidateLudusResource } from "@/lib/ludus/ludus-cache-revalidate"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
+import { isLudusRangeRouterVmName } from "@/lib/ludus/ludus-range-router-vm"
 import { ludusCallerFromGetUser } from "@/lib/ludus/ludus-user-from-profile"
 import { correlateLudusLogIdAfterRangeAction } from "@/lib/range/range-ludus-log-correlate"
 import { removeOwnership, setOwnership } from "@/lib/range/range-ownership-store"
@@ -326,6 +327,71 @@ export async function deleteRangeAndWait(apiKey: string, rangeId: string): Promi
   }
   if (!gone) throw new LudusRangeError(`Range ${rangeId} is still listed after the delete.`, 0)
   removeOwnership(rangeId)
+  revalidateLudusResource("ranges")
+  bustAdminCache()
+}
+
+/**
+ * `DELETE /range/{rangeID}/vms`, then polls `GET /range` until Ludus finishes
+ * destroying non-router VMs while preserving the range itself. A 404 counts as done.
+ */
+export async function deleteRangeVmsAndWait(
+  apiKey: string,
+  rangeId: string,
+  opts?: { onPoll?: (remaining: number, state: string) => void },
+): Promise<void> {
+  const deadline = Date.now() + ludusRangeTiming.deleteMaxMs
+  const del = await ludusRequest(`/range/${encodeURIComponent(rangeId)}/vms`, {
+    method: "DELETE",
+    apiKey,
+    timeout: 120_000,
+  })
+  if (del.status !== 404 && (del.error || del.status >= 400)) {
+    fail(`Ludus could not destroy VMs in ${rangeId}`, del)
+  }
+
+  if (del.status !== 404) {
+    let remaining = 0
+    let lastState = ""
+    let settled = false
+    while (Date.now() < deadline) {
+      const res = await ludusRequest<RangeObject>(`/range?${rangeQuery(rangeId)}`, { apiKey, timeout: 45_000 })
+      if (res.status === 404) {
+        settled = true
+        break
+      }
+      if (res.error || res.status >= 400) {
+        fail(`Ludus could not read range ${rangeId} while waiting for VM teardown`, res)
+      }
+      const state = String(res.data?.rangeState ?? "").trim().toUpperCase()
+      lastState = state
+      const vms = Array.isArray(res.data?.VMs)
+        ? res.data.VMs
+        : Array.isArray(res.data?.vms)
+          ? res.data.vms
+          : []
+      const nonRouter = vms.filter((vm) => !isLudusRangeRouterVmName(vm.name || vm.vmName))
+      const routerCount = vms.length - nonRouter.length
+      const counted = typeof res.data?.numberOfVMs === "number" ? res.data.numberOfVMs : vms.length
+      const extraCounted = counted > vms.length ? Math.max(0, counted - routerCount) : 0
+      remaining = Math.max(nonRouter.length, extraCounted)
+      opts?.onPoll?.(remaining, state)
+      if (state !== "DESTROYING" && !IN_FLIGHT.has(state) && remaining === 0) {
+        settled = true
+        break
+      }
+      await sleep(ludusRangeTiming.pollMs)
+    }
+    if (!settled) {
+      throw new LudusRangeError(
+        remaining > 0
+          ? `Range ${rangeId} still has ${remaining} VM(s) after waiting for VM teardown.`
+          : `Range ${rangeId} is still ${lastState || "busy"} after waiting for VM teardown.`,
+        0,
+      )
+    }
+  }
+
   revalidateLudusResource("ranges")
   bustAdminCache()
 }

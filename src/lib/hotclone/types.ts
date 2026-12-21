@@ -268,6 +268,20 @@ export interface HotcloneReadyCatalog {
   pluginReady: boolean
   items: HotcloneReadyItem[]
 }
+export interface HotcloneTargetRange {
+  rangeId: string
+  name: string
+  rangeNumber: number | null
+  rangeState: string
+  testingEnabled: boolean
+  /** Count of non-router VMs currently deployed in this range. */
+  vmCount: number
+  /** True when the range has a router VM but no other VMs. */
+  routerOnly: boolean
+}
+export interface HotcloneTargetRangesResponse {
+  ranges: HotcloneTargetRange[]
+}
 export interface HotcloneJob {
   id: string; kind: HotcloneJobKind; sourceId: string
   status: HotcloneJobStatus

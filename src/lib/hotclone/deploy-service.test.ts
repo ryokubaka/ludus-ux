@@ -24,7 +24,15 @@ const m = vi.hoisted(() => ({
   rangeExists: false,
   rangeNumber: 28,
   settle: "SUCCESS" as string,
-  targetRange: { rangeNumber: 28, rangeState: "SUCCESS", VMs: [] as Array<{ name: string }>, numberOfVMs: 0 as number | undefined },
+  targetRange: {
+    rangeNumber: 28,
+    rangeState: "SUCCESS",
+    testingEnabled: false,
+    VMs: [] as Array<{ name: string }>,
+    numberOfVMs: 0 as number | undefined,
+  },
+  keepProbeVmsAfterDelete: false,
+  dropBridgeOnDelete: false,
   verifyVmCount: 3,
   sourceVmStatus: {} as Record<number, string>,
   targetVmStatus: "running",
@@ -150,6 +158,8 @@ vi.mock("@/lib/hotclone/host-ops", () => ({
         throw new HotcloneError("plugin_busy", "busy")
       }
       boom("cleanup")
+      const set = new Set(vmids)
+      m.probe = { ...m.probe, poolVms: m.probe.poolVms.filter((v) => !set.has(v.vmid)) }
     }),
     guestReboot: vi.fn(async (_r: string, vmid: number) => {
       m.calls.push(`guestReboot:${vmid}`)
@@ -216,6 +226,9 @@ vi.mock("@/lib/hotclone/ludus-range", () => ({
   deployRange: vi.fn(async (_k: string, rangeId: string, tags: string | null) => {
     m.calls.push(`deploy:${rangeId}:${tags}`)
     boom("deploy")
+    if (tags === "network") {
+      m.probe = { ...m.probe, bridgeVmbr: true }
+    }
     return { requestedAt: 1000 }
   }),
   waitRangeSettled: vi.fn(async (_k: string, rangeId: string) => {
@@ -226,6 +239,30 @@ vi.mock("@/lib/hotclone/ludus-range", () => ({
   deleteRangeAndWait: vi.fn(async (_k: string, rangeId: string) => {
     m.calls.push(`deleteRange:${rangeId}`)
     boom("deleteRange")
+  }),
+  deleteRangeVmsAndWait: vi.fn(async (_k: string, rangeId: string) => {
+    m.calls.push(`deleteRangeVms:${rangeId}`)
+    boom("deleteRangeVms")
+    if (!m.keepProbeVmsAfterDelete) {
+      m.probe = {
+        ...m.probe,
+        poolVms: m.probe.poolVms.filter((v) => /-router-/i.test(v.name)),
+        ...(m.dropBridgeOnDelete ? { bridgeVmbr: false, bridgeSdn: false } : {}),
+      }
+    }
+  }),
+}))
+vi.mock("@/lib/hotclone/target-ranges", () => ({
+  verifyOwnedTargetRange: vi.fn(async (caller: { ownerUsername: string }, rangeId: string) => {
+    m.calls.push(`verifyTarget:${caller.ownerUsername}:${rangeId}`)
+    boom("verifyOwnedTargetRange")
+    try {
+      boom("getRange")
+    } catch {
+      const { HotcloneError } = await import("@/lib/hotclone/errors")
+      throw new HotcloneError("target_invalid", `Range ${rangeId} does not exist or is not yours.`, 404)
+    }
+    return m.targetRange
   }),
 }))
 vi.mock("@/lib/hotclone/plugin-service", () => ({ getPluginStatus: vi.fn(async () => m.plugin) }))
@@ -328,7 +365,9 @@ beforeEach(() => {
     macMismatch: 0, readdressExit: 0, cleanupExit: 0, addressScript: [], cleanupBusy: 0, healBusy: 0, appLog: [],
   })
   m.plugin = { ready: true, installed: true, needsRepair: false, version: "0.1.0", problem: null }
-  m.targetRange = { rangeNumber: TGT_N, rangeState: "SUCCESS", VMs: [], numberOfVMs: 0 }
+  m.targetRange = { rangeNumber: TGT_N, rangeState: "SUCCESS", testingEnabled: false, VMs: [], numberOfVMs: 0 }
+  m.keepProbeVmsAfterDelete = false
+  m.dropBridgeOnDelete = false
   m.probe = { poolExists: true, poolVms: [], bridgeVmbr: true, bridgeSdn: false, memAvailableMb: 64000, node: "ludus" }
   Object.assign(deployServiceTiming, {
     clonePollMs: 1, cloneMaxMs: 5_000, clonePollErrorLimit: 3, hostJobWaitMs: 2_000, hostJobPollMs: 1, busyRetryMs: 1, busyMaxMs: 2_000,
@@ -383,10 +422,10 @@ async function deploy(sourceId: string, caller: HotcloneCaller = bob, over: Part
 
 /** The calls that change something, in order, without the read-only polls. */
 function milestones(): string[] {
-  return m.calls.filter((c) => !/^(cloneStatus|getRange|facts:HC|hostPatches|reconcilePb)/.test(c))
+  return m.calls.filter((c) => !/^(cloneStatus|getRange|verifyTarget|facts:HC|hostPatches|reconcilePb)/.test(c))
 }
 function rollbackCalls(): string[] {
-  return m.calls.filter((c) => /^(cleanup|unregisterGoad|deleteRange|restoreConfig|sourceHeal)/.test(c))
+  return m.calls.filter((c) => /^(cleanup:|unregisterGoad:|deleteRange:|restoreConfig:|sourceHeal:)/.test(c))
 }
 function indexOfCall(prefix: string): number {
   return m.calls.findIndex((c) => c.startsWith(prefix))
@@ -504,16 +543,20 @@ describe("startHotcloneDeploy preflight", () => {
     await expectCode(startHotcloneDeploy(bob, newRequest(stopped)), "plugin_needs_repair")
   })
 
-  it("refuses a new target that exists, a source range as target, and an existing target with VMs", async () => {
+  it("refuses a new target that exists, a source range as target, busy/testing existing targets, and unowned ranges", async () => {
     const id = makeSource()
     m.rangeExists = true
     await expectCode(startHotcloneDeploy(bob, newRequest(id)), "target_exists")
     m.rangeExists = false
     await expectCode(startHotcloneDeploy(bob, newRequest(id, { target: { mode: "existing", rangeId: SRC } })), "target_invalid")
-    m.targetRange = { ...m.targetRange, VMs: [{ name: "LAB7-ws1" }], numberOfVMs: 1 }
-    await expectCode(startHotcloneDeploy(bob, newRequest(id, { target: { mode: "existing", rangeId: TGT } })), "target_not_empty")
     m.targetRange = { ...m.targetRange, VMs: [], numberOfVMs: 0, rangeState: "DEPLOYING" }
     await expectCode(startHotcloneDeploy(bob, newRequest(id, { target: { mode: "existing", rangeId: TGT } })), "target_busy")
+    m.targetRange = { ...m.targetRange, VMs: [], numberOfVMs: 0, rangeState: "SUCCESS", testingEnabled: true }
+    await expectCode(startHotcloneDeploy(bob, newRequest(id, { target: { mode: "existing", rangeId: TGT } })), "target_busy")
+    m.targetRange = { ...m.targetRange, testingEnabled: false }
+    m.fail.verifyOwnedTargetRange = new HotcloneError("target_invalid", `Range ${TGT} does not exist or is not yours.`, 404)
+    await expectCode(startHotcloneDeploy(admin, newRequest(id, { target: { mode: "existing", rangeId: TGT } })), "target_invalid")
+    delete m.fail.verifyOwnedTargetRange
     m.fail.getRange = new HotcloneError("ludus_error", "404")
     await expectCode(startHotcloneDeploy(bob, newRequest(id, { target: { mode: "existing", rangeId: TGT } })), "target_invalid")
   })
@@ -525,6 +568,53 @@ describe("startHotcloneDeploy preflight", () => {
     const job = await deploy(id, bob, { target: { mode: "existing", rangeId: TGT } })
     expect(job.status).toBe("succeeded")
     expect(m.calls.some((c) => c.startsWith("createRange"))).toBe(false)
+    expect(m.calls.some((c) => c.startsWith("deleteRangeVms"))).toBe(false)
+  })
+
+  it("overwrites a non-empty existing range owned by the caller by tearing down existing VMs first", async () => {
+    const id = makeSource()
+    m.targetRange = {
+      ...m.targetRange,
+      VMs: [{ name: `${TGT}-router-debian13-x64` }, { name: `${TGT}-old-ws1` }],
+      numberOfVMs: 2,
+    }
+    m.probe = {
+      ...m.probe,
+      poolVms: [
+        { name: `${TGT}-router-debian13-x64`, vmid: 300 },
+        { name: `${TGT}-old-ws1`, vmid: 301 },
+      ],
+    }
+    m.dropBridgeOnDelete = true
+    const job = await deploy(id, bob, { target: { mode: "existing", rangeId: TGT } })
+    expect(job.status).toBe("succeeded")
+    expect(m.calls).toContain(`verifyTarget:bob:${TGT}`)
+    expect(m.calls).toContain(`deleteRangeVms:${TGT}`)
+    expect(m.calls).toContain(`deploy:${TGT}:network`)
+    expect(indexOfCall(`deleteRangeVms:${TGT}`)).toBeLessThan(indexOfCall(`cloneStart:`))
+    expect(m.calls.some((c) => c.startsWith("createRange"))).toBe(false)
+  })
+
+  it("cleans up leftover Hot Clone band VMs in an existing range after Ludus VM teardown", async () => {
+    const id = makeSource()
+    m.targetRange = { ...m.targetRange, VMs: [{ name: `${TGT}-prev-hc` }], numberOfVMs: 1 }
+    m.probe = { ...m.probe, poolVms: [{ name: `${TGT}-prev-hc`, vmid: 800099 }] }
+    m.keepProbeVmsAfterDelete = true
+    const job = await deploy(id, bob, { target: { mode: "existing", rangeId: TGT } })
+    expect(job.status).toBe("succeeded")
+    expect(m.calls).toContain(`deleteRangeVms:${TGT}`)
+    expect(m.calls).toContain(`cleanup:${TGT}:800099`)
+    expect(indexOfCall(`cleanup:${TGT}:800099`)).toBeLessThan(indexOfCall(`cloneStart:`))
+  })
+
+  it("fails with target_not_empty and restores config if non-band VMs remain after teardown on an existing range", async () => {
+    const id = makeSource()
+    m.targetRange = { ...m.targetRange, VMs: [{ name: `${TGT}-stuck` }], numberOfVMs: 1 }
+    m.probe = { ...m.probe, poolVms: [{ name: `${TGT}-stuck`, vmid: 305 }] }
+    m.keepProbeVmsAfterDelete = true
+    const job = await deploy(id, bob, { target: { mode: "existing", rangeId: TGT } })
+    expect(job).toMatchObject({ status: "rolled_back", errorCode: "target_not_empty", step: "probe_target" })
+    expect(rollbackCalls()).toEqual([`restoreConfig:${TGT}`])
   })
 
   it("answers target_busy for a second active job on the same range", async () => {

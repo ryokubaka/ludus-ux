@@ -46,9 +46,9 @@ A **Hot Clone source** is a running Ludus range kept warm on Proxmox so its memo
 
 When a user deploys from a Hot Clone source, LUX runs an 11-step durable job in the background job runner (started from `src/instrumentation.ts`):
 
-1. **Create / prepare target** — Creates the new Ludus range (or backs up the existing empty/router-only range's config for rollback).
+1. **Create / prepare target** — Creates the new Ludus range (or verifies ownership and backs up the existing range's config for rollback).
 2. **Write range config** — Generates the target `range-config.yml` (remapping VM names, `10.<octet>.*` subnets, DNS servers, and any custom firewall rules while preserving guest hostnames).
-3. **Check target network** — Verifies target pool, host memory headroom, and bridge/SDN presence (asking Ludus to build the router/network first if needed).
+3. **Check target network** — Verifies target pool, host memory headroom, and bridge/SDN presence. When overwriting an existing range that already has deployed VMs, LUX destroys those VMs first (via Ludus and, for any leftover Hot Clone band VMs, `pve-hotclone` cleanup) and rebuilds the range network if needed. Protected Hot Clone source ranges cannot be overwritten.
 4. **Acquire source lock** — Re-checks source compatibility under a per-host FIFO lock and host `flock` (`/run/lock/lux-hotclone.lock`).
 5. **Clone VMs** — Launches `pve-hotclone` as a detached `systemd-run` unit allocating target VMIDs in the `800000–899999` band with fresh `BC:24:11:*` MACs. Once Step 5 starts, LUX redirects to the new range's Dashboard where a live progress panel (with elapsed timer, step checklist, and SSE logs) stays visible across refreshes until completion.
 6. **Reboot Linux VMs** — Reboots cloned Linux guests so NIC MACs match Proxmox config cleanly.
@@ -66,7 +66,7 @@ If any step fails or is cancelled, LUX rolls back target VMs, cloned GOAD worksp
 
 Published sources show **Hot Clone Ready** badges across LUX:
 
-- **Deploy New Range → Hot Clone Ready** (`/range/new`) — Browse all ready Blueprint and GOAD sources with included VMs, RAM, VLANs, and extensions; pick a new or empty existing range, add firewall rules, and optionally queue extra GOAD extensions.
+- **Deploy New Range → Hot Clone Ready** (`/range/new`) — Browse all ready Blueprint and GOAD sources with included VMs, RAM, VLANs, and extensions; pick a new range or overwrite an existing range owned by the effective user (with a confirmation warning when it has deployed VMs), add firewall rules, and optionally queue extra GOAD extensions.
 - **Blueprints** (`/blueprints` and **Deploy New Range → From Blueprint**) — Apply and deploy directly from a matching ready source.
 - **GOAD → Deploy New Instance** (`/goad/new`) — Clone an exact matching lab + extension set, or clone a ready base lab and automatically install extra selected extensions afterward.
 - **Range Builder** (`/range/builder`) — Empty ranges offer Hot Clone deployment for ready Blueprints and GOAD labs (including base + extra extensions).

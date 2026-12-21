@@ -35,6 +35,7 @@ test.describe("Hot Clone API (unauthenticated)", () => {
     "/api/hotclone/plugin",
     "/api/hotclone/sources",
     "/api/hotclone/ready",
+    "/api/hotclone/targets",
     "/api/hotclone/deploys",
     "/api/hotclone/available?kind=blueprint&blueprintId=x",
     "/api/hotclone/jobs/hcj_1_aaaaaaaa",

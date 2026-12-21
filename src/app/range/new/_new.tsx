@@ -884,7 +884,6 @@ export function NewRangePageClient() {
 
       {configMethod === "hotclone" && (
         <HotcloneReadyWizard
-          accessibleRanges={allRanges}
           onBackToMethods={() => {
             setConfigMethod(null)
             setStep(0)
@@ -1693,14 +1692,7 @@ export function NewRangePageClient() {
             </CardContent>
           </Card>
 
-          {hotcloneChosen && mode === "existing" && existingDeployedVMs.length > 0 && (
-            <p className="text-sm text-destructive">
-              A Hot Clone deploys only into an empty range. Range {selectedExistingRange} has{" "}
-              {existingDeployedVMs.length} VM{existingDeployedVMs.length !== 1 ? "s" : ""}. Remove them or create a new range.
-            </p>
-          )}
-
-          {!hotcloneChosen && mode === "existing" && existingDeployedVMs.length > 0 && (
+          {mode === "existing" && existingDeployedVMs.length > 0 && (
             <Alert variant="destructive">
               <AlertTriangle className="h-4 w-4" />
               <AlertDescription className="text-xs space-y-1">
@@ -1708,8 +1700,9 @@ export function NewRangePageClient() {
                   <strong>Range {selectedExistingRange} has {existingDeployedVMs.length} deployed VM{existingDeployedVMs.length !== 1 ? "s" : ""}.</strong>
                 </p>
                 <p>
-                  Deploying will <strong>destroy all existing VMs</strong> in this range before provisioning
-                  the new configuration. This cannot be undone.
+                  Deploying will <strong>destroy all existing VMs</strong> in this range before{" "}
+                  {hotcloneChosen ? "cloning from the Hot Clone source" : "provisioning the new configuration"}.
+                  {" "}This cannot be undone.
                 </p>
               </AlertDescription>
             </Alert>
@@ -1758,7 +1751,7 @@ export function NewRangePageClient() {
                   (configMethod === "wizard" &&
                     (!reviewConfigYaml.trim() || !wizardYamlValidation.valid)) ||
                   (configMethod === "blueprint" && !hotcloneChosen && (!selectedBlueprintId || !blueprintDepsReady)) ||
-                  (hotcloneChosen && (!effectiveRangeId || (mode === "existing" && existingDeployedVMs.length > 0)))
+                  (hotcloneChosen && !effectiveRangeId)
                 }
                 className="min-w-36"
               >

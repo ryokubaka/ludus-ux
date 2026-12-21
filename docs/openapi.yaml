@@ -4819,6 +4819,19 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /api/hotclone/targets:
+    get:
+      tags: [Hot Clones]
+      summary: List existing ranges owned by the effective user that can be overwritten by a Hot Clone deploy
+      operationId: listHotcloneTargetRanges
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Existing ranges owned by the effective user (even for admins; honors impersonation), excluding protected Hot Clone sources and group-shared ranges.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   /api/hotclone/deploys:
     get:
       tags: [Hot Clones]
@@ -4847,7 +4860,7 @@ paths:
           $ref: '#/components/responses/Unauthorized'
     post:
       tags: [Hot Clones]
-      summary: Start a Hot Clone deploy into a new or empty existing range
+      summary: Start a Hot Clone deploy into a new range or overwrite an existing range owned by the effective user
       operationId: startHotcloneDeploy
       security:
         - sessionCookie: []
@@ -4880,9 +4893,9 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: Source not found or inaccessible.
+          description: Source not found, or existing target range does not exist or is not owned by the effective user.
         '409':
-          description: Target range already exists, is busy, or is not empty.
+          description: Target range already exists, is busy or in testing mode, or could not be cleared.
 
   /api/hotclone/jobs/{jobId}:
     get:

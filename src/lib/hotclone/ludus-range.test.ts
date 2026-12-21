@@ -28,6 +28,7 @@ vi.mock("@/lib/ludus/ludus-cache-revalidate", () => ({ revalidateLudusResource: 
 import {
   createRangeForOwner,
   deleteRangeAndWait,
+  deleteRangeVmsAndWait,
   deployRange,
   extractLudusLogFailureTail,
   getRange,
@@ -192,6 +193,46 @@ describe("powerRange and deleteRangeAndWait", () => {
     await deleteRangeAndWait("k", "LAB7")
     expect(deleted).toBe(true)
     expect(mocks.removeOwnership).toHaveBeenCalledWith("LAB7")
+  })
+})
+
+describe("deleteRangeVmsAndWait", () => {
+  it("destroys range VMs and waits until only router or zero VMs remain", async () => {
+    const snapshots = [
+      { rangeState: "DESTROYING", VMs: [{ name: "LAB7-router-debian13-x64" }, { name: "LAB7-dc01" }] },
+      { rangeState: "DESTROYING", VMs: [{ name: "LAB7-router-debian13-x64" }] },
+      { rangeState: "SUCCESS", VMs: [{ name: "LAB7-router-debian13-x64" }] },
+    ]
+    let calledDelete = false
+    route([
+      ["DELETE /range/LAB7/vms", () => {
+        calledDelete = true
+        return { status: 200, data: {} }
+      }],
+      ["GET /range?", () => ({ status: 200, data: snapshots.shift() ?? { rangeState: "SUCCESS", VMs: [] } })],
+    ])
+    await deleteRangeVmsAndWait("k", "LAB7")
+    expect(calledDelete).toBe(true)
+    expect(snapshots).toHaveLength(0)
+  })
+
+  it("handles 404 from DELETE gracefully", async () => {
+    route([["DELETE /range/LAB7/vms", () => ({ status: 404, error: "not found" })]])
+    await deleteRangeVmsAndWait("k", "LAB7")
+  })
+
+  it("throws when Ludus rejects the destroy request", async () => {
+    route([["DELETE /range/LAB7/vms", () => ({ status: 500, error: "proxmox locked" })]])
+    await expect(deleteRangeVmsAndWait("k", "LAB7")).rejects.toMatchObject({ code: "ludus_error" })
+  })
+
+  it("throws on timeout if non-router VMs remain", async () => {
+    ludusRangeTiming.deleteMaxMs = 10
+    route([
+      ["DELETE /range/LAB7/vms", () => ({ status: 200, data: {} })],
+      ["GET /range?", () => ({ status: 200, data: { rangeState: "SUCCESS", VMs: [{ name: "LAB7-stuck" }] } })],
+    ])
+    await expect(deleteRangeVmsAndWait("k", "LAB7")).rejects.toMatchObject({ code: "ludus_error" })
   })
 })
 

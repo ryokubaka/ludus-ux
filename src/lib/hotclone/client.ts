@@ -30,6 +30,7 @@ import type {
   HotcloneSourceKind,
   HotcloneSourcePatchRequest,
   HotcloneSourcesResponse,
+  HotcloneTargetRangesResponse,
 } from "@/lib/hotclone/types"
 
 const BASE = "/api/hotclone"
@@ -172,6 +173,10 @@ export function getAvailability(query: HotcloneAvailabilityQuery): Promise<Hotcl
 
 export function listReadyCatalog(): Promise<HotcloneReadyCatalog> {
   return request("GET", "/ready")
+}
+
+export function listTargetRanges(): Promise<HotcloneTargetRangesResponse> {
+  return request("GET", "/targets")
 }
 
 // ── Deploys and jobs ─────────────────────────────────────────────────────────

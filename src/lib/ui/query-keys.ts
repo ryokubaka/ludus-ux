@@ -142,6 +142,7 @@ export const queryKeys = {
   /** `ref` is the blueprint ID, or `<lab>|<sorted extensions csv>` (`availabilityRef` in hotclone/client.ts). */
   hotcloneAvailable: (scopeTag: string, kind: string, ref: string) => sc(scopeTag, ["hotclone", "available", kind, ref]),
   hotcloneReady: (scopeTag: string) => sc(scopeTag, ["hotclone", "ready"]),
+  hotcloneTargets: (scopeTag: string) => sc(scopeTag, ["hotclone", "targets"]),
   hotcloneDeploys: (scopeTag: string, targetRangeId?: string | null) =>
     targetRangeId ? sc(scopeTag, ["hotclone", "deploys", targetRangeId]) : sc(scopeTag, ["hotclone", "deploys"]),
   hotcloneJob: (scopeTag: string, id: string) => sc(scopeTag, ["hotclone", "jobs", id]),

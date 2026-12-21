@@ -6,6 +6,7 @@
 import "server-only"
 import { randomUUID } from "node:crypto"
 import { getAdminData } from "@/lib/admin/admin-data"
+import { fetchPbRangeStatus } from "@/lib/core/pocketbase-client"
 import { ludusBlueprintPath } from "@/lib/blueprints/blueprint-api-path"
 import { mapWithConcurrency } from "@/lib/core/concurrency"
 import { resolveGoadPath } from "@/lib/core/runtime-paths"
@@ -190,6 +191,22 @@ function checkCancel(ctx: HotcloneJobContext): void {
   if (ctx.cancelled()) throw new HotcloneError("cancelled", "Cancelled.")
 }
 
+const TESTING_MODE_CONVERT_REASON = "Testing mode is on for this range. Turn off testing mode before converting."
+
+/** Live testing-mode read. PocketBase is authoritative; Ludus is the fallback. */
+async function originalRangeTestingEnabled(rangeId: string, apiKey: string): Promise<boolean> {
+  const pb = await fetchPbRangeStatus(rangeId)
+  if (pb && typeof pb.testingEnabled === "boolean") return pb.testingEnabled
+  const range = await getRange(apiKey, rangeId)
+  return range.testingEnabled === true
+}
+
+async function assertOriginalRangeNotTesting(rangeId: string, apiKey: string): Promise<void> {
+  if (await originalRangeTestingEnabled(rangeId, apiKey)) {
+    throw new HotcloneError("source_incompatible", TESTING_MODE_CONVERT_REASON)
+  }
+}
+
 async function readBlueprintConfig(apiKey: string, blueprintId: string): Promise<string> {
   const res = await ludusRequest<unknown>(ludusBlueprintPath(blueprintId, "config"), { apiKey })
   if (res.error || res.status >= 400) {
@@ -282,7 +299,7 @@ export async function listConversionCandidates(
   for (const range of adminData.ranges) {
     const rangeId = (range.rangeID || "").trim()
     if (!rangeId) continue
-    if (existingSourceRangeIds.has(rangeId)) continue
+    const alreadySource = existingSourceRangeIds.has(rangeId)
 
     const ownerUserId = (
       adminData.ownership[rangeId] ||
@@ -308,6 +325,9 @@ export async function listConversionCandidates(
       null
 
     const reasons: string[] = []
+    if (alreadySource) {
+      reasons.push("This range is already a Hot Clone source.")
+    }
     if (rangeState !== "SUCCESS") {
       reasons.push(`Range state is ${rangeState || "unknown"} (must be SUCCESS).`)
     }
@@ -380,33 +400,49 @@ async function runConversionPreflight(
   const warnings: HotcloneCompatIssue[] = []
   const block = (code: string, vm: string | null, message: string) => blockers.push({ code, vm, message })
 
-  const plugin = await getPluginStatus()
+  if (getSourceByRangeId(rangeId)) {
+    block("already_source", null, `Range ${rangeId} is already a Hot Clone source.`)
+  }
+
+  // Independent host and Ludus reads. Eligibility still requires every result.
+  const [plugin, rangeRead, configRead, factsRead] = await Promise.all([
+    getPluginStatus(),
+    getRange(caller.apiKey, rangeId).then(
+      (value) => ({ ok: true as const, value }),
+      (err: unknown) => ({ ok: false as const, err }),
+    ),
+    getRangeConfigYaml(caller.apiKey, rangeId).then(
+      (value) => ({ ok: true as const, value }),
+      (err: unknown) => ({ ok: false as const, err }),
+    ),
+    hostOps.facts(rangeId).then(
+      (value) => ({ ok: true as const, value }),
+      (err: unknown) => ({ ok: false as const, err }),
+    ),
+  ])
   if (!plugin.ready) {
     block("plugin_not_ready", null, plugin.problem ?? "The Hot Clone plugin is not ready on the Ludus host.")
   }
 
   let range: RangeObject | null = null
-  try {
-    range = await getRange(caller.apiKey, rangeId)
-  } catch (err) {
-    block("range_not_found", null, isHotcloneError(err) ? err.message : `Range ${rangeId} could not be read from Ludus.`)
+  if (rangeRead.ok) range = rangeRead.value
+  else {
+    block("range_not_found", null, isHotcloneError(rangeRead.err) ? rangeRead.err.message : `Range ${rangeId} could not be read from Ludus.`)
   }
 
   let configYaml: string | null = null
   if (range) {
-    try {
-      configYaml = await getRangeConfigYaml(caller.apiKey, rangeId)
-    } catch (err) {
-      block("config_unreadable", null, isHotcloneError(err) ? err.message : `Could not read range-config.yml for ${rangeId}.`)
+    if (configRead.ok) configYaml = configRead.value
+    else {
+      block("config_unreadable", null, isHotcloneError(configRead.err) ? configRead.err.message : `Could not read range-config.yml for ${rangeId}.`)
     }
   }
 
   let facts: HotcloneHostFacts | null = null
   if (range) {
-    try {
-      facts = await hostOps.facts(rangeId)
-    } catch (err) {
-      block("host_facts_failed", null, isHotcloneError(err) ? err.message : `Could not inspect Proxmox pool ${rangeId}.`)
+    if (factsRead.ok) facts = factsRead.value
+    else {
+      block("host_facts_failed", null, isHotcloneError(factsRead.err) ? factsRead.err.message : `Could not inspect Proxmox pool ${rangeId}.`)
     }
   }
 
@@ -415,6 +451,10 @@ async function runConversionPreflight(
   let goadLab: string | null = null
   let goadExtensions: string[] = []
   let dnsPlan: HotcloneDnsPlan = []
+
+  const routerCheckPromise = configYaml
+    ? assertRouterTemplateReady(caller.apiKey, { configYaml })
+    : Promise.resolve(null)
 
   if (input.kind === "blueprint") {
     const blueprintId = (input.blueprintId ?? "").trim()
@@ -519,9 +559,8 @@ async function runConversionPreflight(
       )
     }
 
-    // Up-front router template check so unbuilt router templates surface before starting the job.
-    const routerCheck = await assertRouterTemplateReady(caller.apiKey, { configYaml })
-    if (!routerCheck.ok) {
+    const routerCheck = await routerCheckPromise
+    if (routerCheck && !routerCheck.ok) {
       block("router_template_missing", null, routerTemplateBlockMessage(routerCheck))
     }
 
@@ -1208,6 +1247,8 @@ export async function runSourceConvertJob(
   }
 
   try {
+    await assertOriginalRangeNotTesting(payload.sourceRangeId, ctx.apiKey())
+
     await step("create_range", async () => {
       const apiKey = ctx.apiKey()
       const state = st(ctx)
@@ -1327,6 +1368,8 @@ export async function runSourceConvertJob(
     await step("clone", async () => {
       const tgtOctet = st(ctx).targetRangeNumber
       if (!tgtOctet) throw new HotcloneError("ludus_error", "Missing target range number.")
+      await assertOriginalRangeNotTesting(payload.sourceRangeId, ctx.apiKey())
+      ctx.log(`Testing mode is off for ${payload.sourceRangeId}.`)
       await withHostCloneLock(ctx.job.id, ctx.log, () => runHostSourceClone(ctx, payload, tgtOctet))
     })
 

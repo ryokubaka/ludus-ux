@@ -20,6 +20,10 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 ## Unreleased
 
 - [Fix] **Hot Clone conversion of ranges with snapshots** — Converting an existing range into a Hot Clone source no longer fails when VMs still have snapshots, including the snapshots Ludus creates the first time testing mode is turned on. Full clone copies current VM state onto the new `HC*` source and leaves the original range's snapshots in place. Testing mode must still be off, and ready Hot Clone sources still cannot have snapshots.
+- [Fix] **Hot Clone conversion testing-mode recheck** — The conversion job re-reads testing mode after it starts and again before cloning. If testing mode was turned on after the job was queued, conversion stops and reports that testing mode is on.
+- [Fix] **Hot Clone convert picker existing sources** — **From Existing Range** lists ranges that are already Hot Clone sources as ineligible and says they are already a Hot Clone source, instead of hiding them.
+- [Perf] **Hot Clones source list** — **Administration → Hot Clones** shows the stored source list immediately. The host plugin check no longer blocks that first paint. Create stays disabled until plugin readiness is known. Stored source status is unchanged until the background reconcile finishes.
+- [Perf] **Hot Clone convert preflight** — Convert-from-existing reads plugin status, the Ludus range, range config, and Proxmox facts together, and starts the router-template check as soon as the config is available. Eligibility rules are unchanged.
 
 ## [1.7.4] - 2026-12-20
 

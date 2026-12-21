@@ -89,6 +89,7 @@
 #   hotclone-dependents <vmidCsv>
 #   hotclone-source-heal <srcRangeId>
 #   hotclone-source-gc <vmidCsv>
+#   hotclone-convert-efi <srcRangeId> <vmid> <storage>         (convert raw efidisk0 to qcow2 on file storage)
 #   hotclone-ensure-storage-acl <hotclone> [storageId]         (grant PVEDatastoreUser to hotclone@pam on VM storage)
 #   goad-clone-workspace <goadPath> <srcInstance> <dstInstance> <dstUser> <srcRangeId> <dstRangeId> <srcOctet> <dstOctet> <jobUuid>
 #   goad-remove-workspace <goadPath> <instanceId> <jobUuid>
@@ -2209,7 +2210,7 @@ hc_fail() {
 hc_py() {
   local src
   IFS= read -r -d '' src <<'LUX_HC_PY' || true
-import glob, json, os, re, subprocess, sys, time
+import fcntl, glob, json, os, re, subprocess, sys, time
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SOURCE_RANGE_RE = re.compile(r"^HC[0-9A-Z]{6}$")
@@ -3237,6 +3238,274 @@ def cmd_gc(csv):
     print("skipped=%s" % ",".join(skipped))
 
 
+def rewrite_conf_disk_volume(conf_path, disk_key, new_volume):
+    """Atomically replace only the volume prefix of ``disk_key:`` in a Proxmox VM config."""
+    text = open(conf_path, encoding="utf-8", errors="replace").read()
+    lines = text.splitlines(keepends=True)
+    in_pending = False
+    changed = False
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_pending = stripped == "[PENDING]"
+            continue
+        if in_pending or stripped.startswith("#") or ":" not in stripped:
+            continue
+        k, sep, val = stripped.partition(":")
+        if not sep or k.strip() != disk_key:
+            continue
+        parts = val.strip().split(",")
+        parts[0] = new_volume
+        ending = "\n" if line.endswith("\n") else ""
+        lines[idx] = "%s: %s%s" % (disk_key, ",".join(parts), ending)
+        changed = True
+        break
+    if not changed:
+        fail("VM config %s has no %s entry" % (conf_path, disk_key), 3)
+    st = os.stat(conf_path)
+    tmp = os.path.join(os.path.dirname(conf_path), ".%s.lux-efi.tmp" % os.path.basename(conf_path))
+    try:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchown(fh.fileno(), st.st_uid, st.st_gid)
+            os.fchmod(fh.fileno(), st.st_mode & 0o777)
+            fh.write("".join(lines))
+        os.replace(tmp, conf_path)
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        fail("cannot rewrite VM config %s: %s" % (conf_path, exc), 3)
+
+
+def disk_index_from_volume(volume):
+    m = re.search(r"-disk-([0-9]+)(?:\.[A-Za-z0-9]+)?$", str(volume or "").strip())
+    return int(m.group(1)) if m else None
+
+
+def avoid_efi_disk_index_collision(vmid, disk_key, storage, new_volume, other_indices, dirs):
+    """Avoid a VM-wide -disk-N collision between LVM disks and a moved qcow2 EFI disk.
+
+    pve-hotclone 0.2.0 derives overlay filenames and QMP node names from the
+    source disk's -disk-N suffix. Moving efidisk0 from LVM onto an empty
+    file-storage directory makes Proxmox allocate vm-<vmid>-disk-0.qcow2, which
+    would collide with virtio0's vm-<vmid>-disk-0 on the scratch file storage.
+    """
+    if not other_indices or storage not in dirs:
+        return disk_index_from_volume(new_volume)
+    rel = new_volume.split(":", 1)[1] if ":" in new_volume else ""
+    base = os.path.basename(rel)
+    m = re.match(r"^vm-%d-disk-([0-9]+)\.qcow2$" % vmid, base)
+    if not m:
+        return disk_index_from_volume(new_volume)
+    cur_idx = int(m.group(1))
+    if cur_idx not in other_indices:
+        return cur_idx
+    vm_dir = os.path.join(dirs[storage], str(vmid))
+    old_path = os.path.join(vm_dir, base)
+    conf_path = conf_files("qemu-server").get(vmid)
+    if not conf_path or not os.path.isfile(old_path) or os.path.islink(old_path):
+        return cur_idx
+    dir_indices = set()
+    try:
+        for entry in os.listdir(vm_dir):
+            dm = re.match(r"^vm-%d-disk-([0-9]+)(?:\.[A-Za-z0-9]+)?$" % vmid, entry)
+            if dm:
+                dir_indices.add(int(dm.group(1)))
+    except OSError:
+        pass
+    safe_idx = max(other_indices | dir_indices | {cur_idx}) + 1
+    new_name = "vm-%d-disk-%d.qcow2" % (vmid, safe_idx)
+    new_path = os.path.join(vm_dir, new_name)
+    if os.path.lexists(new_path):
+        return cur_idx
+    rel_dir = os.path.dirname(rel)
+    new_rel = ("%s/%s" % (rel_dir, new_name)) if rel_dir else new_name
+    new_vol = "%s:%s" % (storage, new_rel)
+
+    lock_fh = None
+    lock_dir = "/var/lock/qemu-server"
+    if os.path.isdir(lock_dir):
+        try:
+            lock_fh = open(os.path.join(lock_dir, "lock-%d.conf" % vmid), "a+")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            lock_fh = None
+    try:
+        os.rename(old_path, new_path)
+        try:
+            rewrite_conf_disk_volume(conf_path, disk_key, new_vol)
+        except SystemExit:
+            try:
+                os.rename(new_path, old_path)
+            except OSError:
+                pass
+            raise
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                lock_fh.close()
+            except OSError:
+                pass
+    return safe_idx
+
+
+def cmd_convert_efi(range_id, vmid_str, storage):
+    if not SOURCE_RANGE_RE.match(range_id):
+        fail("source range %s must be an HC source range" % range_id)
+    if not vmid_str.isdigit():
+        fail("invalid vmid %s" % vmid_str)
+    vmid = int(vmid_str)
+    if not (100 <= vmid < 800000):
+        fail("vmid %d is outside 100-799999" % vmid)
+    if not NAME_RE.match(storage):
+        fail("invalid storage %s" % storage)
+
+    node = node_name()
+    rows = storage_rows()
+    row = next((r for r in rows if str(r.get("storage")) == storage), None)
+    if not row or not storage_supported(row) or str(row.get("type") or "") not in FILE_STORAGE_TYPES:
+        fail("storage %s cannot hold qcow2 EFI disks" % storage)
+    status_rows = pvesh_json("/nodes/%s/storage" % node)
+    if isinstance(status_rows, list) and status_rows:
+        st_row = next((r for r in status_rows if isinstance(r, dict) and str(r.get("storage")) == storage), None)
+        if st_row is not None:
+            active = str(st_row.get("active", "")) in ("1", "True", "true") or st_row.get("status") == "active"
+            if not active:
+                fail("storage %s is not active" % storage)
+
+    members = pool_vmids(range_id)
+    if members is None:
+        fail("pool %s not found" % range_id)
+    if vmid not in members:
+        fail("VM %d is not in pool %s" % (vmid, range_id))
+
+    base = "/nodes/%s/qemu/%d" % (node, vmid)
+    cfg = pvesh_json(base + "/config")
+    if not isinstance(cfg, dict) or str(cfg.get("template") or "0") == "1":
+        fail("VM %d is a template or has no config" % vmid)
+    st = pvesh_json(base + "/status/current")
+    st = st if isinstance(st, dict) else {}
+    if cfg.get("lock") or st.get("lock"):
+        fail("VM %d is locked" % vmid)
+    qmp = str(st.get("qmpstatus") or "")
+    raw_status = str(st.get("status") or "")
+    if qmp in ("paused", "suspended") or raw_status not in ("running", "stopped"):
+        fail("VM %d must be running or stopped" % vmid)
+    snaps = pvesh_json(base + "/snapshot")
+    for snap in snaps if isinstance(snaps, list) else []:
+        sname = str(snap.get("name") or "") if isinstance(snap, dict) else ""
+        if sname and sname != "current":
+            fail("VM %d has snapshots" % vmid)
+
+    hits, dirs = scan_dependents([vmid])
+    if hits.get(vmid):
+        fail("VM %d has active Hot Clone dependents" % vmid, 3)
+
+    storage_types = {str(r.get("storage")): str(r.get("type") or "") for r in rows if r.get("storage")}
+    efi_keys = []
+    other_indices = set()
+    for key in sorted(cfg):
+        if not DISK_KEY.match(key):
+            continue
+        disk = parse_disk(key, str(cfg[key]), dirs, storage_types)
+        if disk["cdrom"] or not disk["volume"]:
+            continue
+        if re.match(r"^efidisk[0-9]+$", key):
+            if disk["format"] != "qcow2":
+                efi_keys.append(key)
+        else:
+            idx = disk_index_from_volume(disk["volume"])
+            if idx is not None:
+                other_indices.add(idx)
+
+    if not efi_keys:
+        print("converted=0")
+        print("vmid=%d" % vmid)
+        print("restarted=no")
+        print("agent_ready=no")
+        return
+
+    was_running = raw_status == "running"
+    if was_running:
+        run(["qm", "shutdown", str(vmid), "--timeout", "120"], 150)
+        cur = pvesh_json(base + "/status/current")
+        cur_status = str((cur if isinstance(cur, dict) else {}).get("status") or "")
+        if cur_status != "stopped":
+            run(["qm", "stop", str(vmid), "--timeout", "30"], 60)
+            cur = pvesh_json(base + "/status/current")
+            cur_status = str((cur if isinstance(cur, dict) else {}).get("status") or "")
+        if cur_status != "stopped":
+            fail("could not stop VM %d to convert EFI disk" % vmid, 3)
+
+    converted = 0
+    try:
+        for key in efi_keys:
+            rc, _, err = run(
+                ["qm", "move-disk", str(vmid), key, storage, "--format", "qcow2", "--delete", "1"],
+                300,
+            )
+            if rc != 0:
+                fail(
+                    "qm move-disk %d %s -> %s failed: %s"
+                    % (vmid, key, storage, (err.strip() or ("exit %d" % rc))[:300]),
+                    3,
+                )
+            new_cfg = pvesh_json(base + "/config")
+            new_disk = (
+                parse_disk(key, str(new_cfg[key]), dirs, storage_types)
+                if isinstance(new_cfg, dict) and key in new_cfg
+                else None
+            )
+            if not new_disk or new_disk["format"] != "qcow2" or new_disk["storage"] != storage:
+                fail("VM %d %s is still not qcow2 on %s after move-disk" % (vmid, key, storage), 3)
+            final_idx = avoid_efi_disk_index_collision(
+                vmid, key, storage, new_disk["volume"], other_indices, dirs
+            )
+            if final_idx is not None:
+                other_indices.add(final_idx)
+            converted += 1
+    except SystemExit:
+        if was_running:
+            run(["qm", "start", str(vmid)], 180)
+        raise
+
+    restarted = False
+    agent_ready = False
+    if was_running:
+        rc, _, err = run(["qm", "start", str(vmid)], 180)
+        if rc != 0:
+            fail(
+                "converted EFI disk on VM %d, but qm start failed: %s"
+                % (vmid, (err.strip() or ("exit %d" % rc))[:300]),
+                3,
+            )
+        restarted = True
+        if agent_enabled(cfg.get("agent")):
+            wait_s = as_int(os.environ.get("LUX_EFI_AGENT_WAIT_S"), 180)
+            wait_s = max(0, min(wait_s if wait_s is not None else 180, 300))
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() <= deadline:
+                rc, _, _ = run(["qm", "guest", "cmd", str(vmid), "ping"], 10)
+                if rc == 0:
+                    agent_ready = True
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(3)
+
+    print("converted=%d" % converted)
+    print("vmid=%d" % vmid)
+    print("restarted=%s" % ("yes" if restarted else "no"))
+    print("agent_ready=%s" % ("yes" if agent_ready else "no"))
+
+
 def cmd_unpatch_nodes(path):
     blocks = (("# BEGIN hotclone-use\n", "# END hotclone-use\n"), ("# BEGIN hotclone-api\n", "# END hotclone-api\n"))
     text = open(path, encoding="utf-8").read()
@@ -3319,7 +3588,7 @@ COMMANDS = {
     "verify-source-job": cmd_verify_source_job, "finalize-source-job": cmd_finalize_source_job,
     "source-cleanup": cmd_source_cleanup,
     "macs": cmd_macs, "ipv4": cmd_ipv4, "exec-json": cmd_exec_json, "strip-check": strip_check_json,
-    "dependents": cmd_dependents, "gc": cmd_gc, "unpatch-nodes": cmd_unpatch_nodes,
+    "dependents": cmd_dependents, "gc": cmd_gc, "convert-efi": cmd_convert_efi, "unpatch-nodes": cmd_unpatch_nodes,
     "workspace-rewrite": cmd_workspace_rewrite,
 }
 
@@ -5397,6 +5666,16 @@ LUX_ACL_PY
     [[ $# -eq 1 ]] || die "hotclone-source-gc"
     is_vmid_csv "$1" || die "vmids"
     hc_py gc "$1"
+    ;;
+  hotclone-convert-efi)
+    # Converts raw efidisk0 on an HC* source VM to qcow2 on an active file
+    # storage (stopping and restarting the VM around qm move-disk).
+    [[ $# -eq 3 ]] || die "hotclone-convert-efi"
+    is_hc_source_range_id "$1" || die "source range"
+    is_non_band_vmid "$2" || die "vmid outside 100-799999"
+    [[ "$3" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "storage"
+    hc_busy && die "busy"
+    hc_py convert-efi "$1" "$2" "$3"
     ;;
   goad-clone-workspace)
     [[ $# -eq 9 ]] || die "goad-clone-workspace"

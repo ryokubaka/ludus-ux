@@ -1,11 +1,13 @@
 "use client"
 
 import dynamic from "next/dynamic"
-import { AlertTriangle, Check, Loader2, Server, Shield } from "lucide-react"
+import { AlertTriangle, Check, CheckCircle2, ExternalLink, Loader2, Server, Shield } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
 import { TabsContent } from "@/components/ui/tabs"
 import { cn } from "@/lib/core/utils"
+import { statusSurface } from "@/lib/ui/status-colors"
 import type { GoadDeployTabProps } from "./types"
 
 const GoadTerminal = dynamic(
@@ -36,6 +38,7 @@ export function GoadDeployTab({
   goadElapsed,
   postProcessingStep,
   deletingRange,
+  hotcloneSourceBanner,
 }: GoadDeployTabProps) {
   const goadFinished = exitCode !== null && !isRunning
   return (
@@ -121,6 +124,72 @@ export function GoadDeployTab({
               Step 2 — Firewall redeploy{" "}
               {postProcessingStep === "network-deploying" ? "running" : "pending"}
             </span>
+          </div>
+        </div>
+      )}
+
+      {!deletingRange && hotcloneSourceBanner && (
+        <div
+          role="status"
+          className={cn(
+            "mb-3 flex-shrink-0 flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3 py-2.5 text-xs",
+            statusSurface(
+              hotcloneSourceBanner.phase === "ready"
+                ? "success"
+                : hotcloneSourceBanner.phase === "failed"
+                  ? "error"
+                  : hotcloneSourceBanner.phase === "stopped"
+                    ? "warning"
+                    : "info",
+            ),
+          )}
+        >
+          <div className="flex min-w-0 items-start gap-2">
+            {hotcloneSourceBanner.phase === "building" || hotcloneSourceBanner.phase === "verifying" ? (
+              <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
+            ) : hotcloneSourceBanner.phase === "ready" ? (
+              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            )}
+            <div className="min-w-0 space-y-0.5">
+              <div className="font-medium text-foreground">
+                {hotcloneSourceBanner.phase === "building"
+                  ? `Building Hot Clone source${hotcloneSourceBanner.label ? `: ${hotcloneSourceBanner.label}` : ""} (${hotcloneSourceBanner.rangeId})`
+                  : hotcloneSourceBanner.phase === "verifying"
+                    ? `Verifying Hot Clone source readiness (${hotcloneSourceBanner.rangeId})…`
+                    : hotcloneSourceBanner.phase === "ready"
+                      ? `Hot Clone source ready${hotcloneSourceBanner.label ? `: ${hotcloneSourceBanner.label}` : ""} (${hotcloneSourceBanner.rangeId})`
+                      : hotcloneSourceBanner.phase === "stopped"
+                        ? `Hot Clone source stopped (${hotcloneSourceBanner.rangeId})`
+                        : `Hot Clone source needs attention (${hotcloneSourceBanner.rangeId})`}
+              </div>
+              <div className="text-muted-foreground break-words">
+                {hotcloneSourceBanner.phase === "building"
+                  ? "When GOAD finishes, LUX automatically checks compatibility (converting raw EFI disks to qcow2 if needed) and updates Hot Clone status."
+                  : hotcloneSourceBanner.phase === "verifying"
+                    ? "Checking VM disks and compatibility on the Proxmox host (converting raw EFI disks to qcow2 if needed)."
+                    : hotcloneSourceBanner.phase === "ready"
+                      ? hotcloneSourceBanner.redirectCountdown !== null
+                        ? `All VM disks and compatibility checks passed. Opening Hot Clones in ${hotcloneSourceBanner.redirectCountdown}s…`
+                        : "All VM disks and compatibility checks passed. Ready to clone."
+                      : hotcloneSourceBanner.statusDetail ??
+                        "Open Hot Clone status to inspect compatibility details or recheck the source."}
+              </div>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {hotcloneSourceBanner.redirectCountdown !== null && (
+              <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={hotcloneSourceBanner.onStayOnLogs}>
+                Stay on logs
+              </Button>
+            )}
+            <Button size="sm" variant="outline" className="h-7 gap-1.5 text-xs" onClick={hotcloneSourceBanner.onOpenStatus}>
+              <ExternalLink className="h-3 w-3" />
+              {hotcloneSourceBanner.redirectCountdown !== null
+                ? `Open Hot Clones (${hotcloneSourceBanner.redirectCountdown}s)`
+                : "Open Hot Clone Status"}
+            </Button>
           </div>
         </div>
       )}

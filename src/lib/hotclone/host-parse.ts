@@ -8,6 +8,7 @@
 import { HOTCLONE_MIN_LUX_HOST_VERSION } from "@/lib/hotclone/constants"
 import type {
   HotcloneCloneResult,
+  HotcloneConvertEfiResult,
   HotcloneDependents,
   HotcloneDisk,
   HotcloneGuestAddresses,
@@ -626,6 +627,22 @@ export function parseCleanup(stdout: string): Array<{ vmid: number; status: stri
     }
     return { vmid: raw.vmid, status: raw.status }
   })
+}
+
+/** `hotclone-convert-efi`. */
+export function parseConvertEfi(stdout: string): HotcloneConvertEfiResult {
+  const kv = parseKeyValues(stdout)
+  const converted = toInt(kv.converted)
+  const vmid = toInt(kv.vmid)
+  if (converted == null || converted < 0 || vmid == null || vmid <= 0) {
+    throw shapeError("hotclone-convert-efi", "missing converted= or vmid= line")
+  }
+  return {
+    converted,
+    vmid,
+    restarted: kv.restarted === "yes",
+    agentReady: kv.agent_ready === "yes",
+  }
 }
 
 /** `hotclone-ensure-storage-acl`. */

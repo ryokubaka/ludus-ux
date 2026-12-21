@@ -92,7 +92,20 @@ import {
   isDeployActionCommand,
   DEPLOY_TAB_ACTIONS,
 } from "@/components/goad/goad-instance-tab-utils"
-import type { GoadPostProcessingStep } from "@/components/goad/goad-instance-tabs/types"
+import { getSourceByRange } from "@/lib/hotclone/client"
+import {
+  HOTCLONE_READY_REDIRECT_SECONDS,
+  deriveGoadHotclonePhase,
+  hotcloneSourceStatusHref,
+  isHotcloneSourceRangeId,
+  shouldAutoRedirectHotcloneSource,
+  shouldPollHotcloneSource,
+} from "@/lib/hotclone/goad-source-followup"
+import type { HotcloneSource } from "@/lib/hotclone/types"
+import type {
+  GoadHotcloneSourceBannerProps,
+  GoadPostProcessingStep,
+} from "@/components/goad/goad-instance-tabs/types"
 
 // ── Template readiness helpers ────────────────────────────────────────────────
 
@@ -155,7 +168,7 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
     staleTime: STALE.long,
   })
   const { abortRange: abortRangeUnified, isAborting } = useAbortRange(scopeTag)
-  const { impersonation, impersonationHeaders } = useImpersonation()
+  const { impersonation, impersonationHeaders, exitImpersonation } = useImpersonation()
   const { lines, isRunning, exitCode, taskId, run, resumeTask, stop, clear } = useGoadStream({
     getExtraHeaders: impersonationHeaders,
   })
@@ -798,6 +811,173 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
       .catch(() => {})
   }, [shell])
 
+  // ── Hot Clone GOAD source follow-up (verify readiness + redirect on completion) ──
+  const [urlHotcloneSourceId, setUrlHotcloneSourceId] = useState<string | null>(null)
+  const [urlHotcloneRangeId, setUrlHotcloneRangeId] = useState<string | null>(null)
+  const [hotcloneSource, setHotcloneSource] = useState<HotcloneSource | null>(null)
+  const [hotcloneReconciling, setHotcloneReconciling] = useState(false)
+  const [hotcloneStayOnLogs, setHotcloneStayOnLogs] = useState(false)
+  const [hotcloneRedirectCountdown, setHotcloneRedirectCountdown] = useState<number | null>(null)
+  const [observedHotcloneDeploy, setObservedHotcloneDeploy] = useState(false)
+  const hotcloneToastedRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    setObservedHotcloneDeploy(false)
+    setHotcloneStayOnLogs(false)
+    hotcloneToastedRef.current = null
+    try {
+      const sp = new URLSearchParams(window.location.search)
+      const sid = sp.get("hotcloneSourceId")?.trim() || null
+      const rid = sp.get("rangeId")?.trim() || null
+      setUrlHotcloneSourceId(sid)
+      setUrlHotcloneRangeId(rid)
+      if (sid) setObservedHotcloneDeploy(true)
+    } catch {
+      /* ignore */
+    }
+  }, [instanceId])
+
+  useEffect(() => {
+    if (isRunning) setObservedHotcloneDeploy(true)
+  }, [isRunning])
+
+  const hotcloneRangeId = isHotcloneSourceRangeId(instance?.ludusRangeId)
+    ? instance!.ludusRangeId!
+    : isHotcloneSourceRangeId(urlHotcloneRangeId)
+      ? urlHotcloneRangeId!
+      : null
+  const trackHotcloneSource = isAdmin && Boolean(hotcloneRangeId)
+
+  useEffect(() => {
+    if (!trackHotcloneSource || !hotcloneRangeId) {
+      setHotcloneSource(null)
+      setHotcloneReconciling(false)
+      return
+    }
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let attempts = 0
+
+    const runCheck = async (reconcile: boolean) => {
+      if (cancelled) return
+      if (reconcile) setHotcloneReconciling(true)
+      try {
+        const fetched = await getSourceByRange(hotcloneRangeId, { reconcile })
+        if (cancelled) return
+        setHotcloneSource(fetched)
+        setHotcloneReconciling(false)
+        const needsMore =
+          !isRunning &&
+          postProcessingStep === "idle" &&
+          attempts < 60 &&
+          (fetched?.status === "verifying" ||
+            shouldPollHotcloneSource(fetched, { isRunning, exitCode, reconciling: false }))
+        if (needsMore) {
+          attempts += 1
+          timer = setTimeout(() => {
+            void runCheck(true)
+          }, 3000)
+        }
+      } catch {
+        if (!cancelled) setHotcloneReconciling(false)
+      }
+    }
+
+    const shouldReconcileNow =
+      !isRunning &&
+      postProcessingStep === "idle" &&
+      (exitCode !== null || hotcloneSource?.status === "verifying")
+    void runCheck(shouldReconcileNow)
+
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trackHotcloneSource, hotcloneRangeId, isRunning, exitCode, postProcessingStep])
+
+  const hotclonePhase = trackHotcloneSource
+    ? deriveGoadHotclonePhase({
+        source: hotcloneSource,
+        isRunning,
+        exitCode,
+        reconciling: hotcloneReconciling,
+      })
+    : null
+
+  const openHotcloneStatus = useCallback(() => {
+    const href = hotcloneSourceStatusHref(hotcloneSource?.id ?? urlHotcloneSourceId)
+    if (impersonation?.username?.trim().toLowerCase() === "hotclone") {
+      exitImpersonation(href)
+      return
+    }
+    router.push(href)
+  }, [exitImpersonation, hotcloneSource?.id, impersonation?.username, router, urlHotcloneSourceId])
+
+  useEffect(() => {
+    if (!trackHotcloneSource || !observedHotcloneDeploy || !hotcloneSource) return
+    const key = `${hotcloneSource.id}:${hotcloneSource.status}`
+    if (hotcloneToastedRef.current === key) return
+    if (hotcloneSource.status === "ready") {
+      hotcloneToastedRef.current = key
+      toast({
+        title: "Hot Clone source ready",
+        description: `${hotcloneSource.label} (${hotcloneSource.rangeId}) passed compatibility checks and is ready to clone.`,
+      })
+    } else if (hotcloneSource.status === "error" || hotcloneSource.status === "degraded") {
+      hotcloneToastedRef.current = key
+      toast({
+        variant: "destructive",
+        title: "Hot Clone source failed readiness",
+        description: hotcloneSource.statusDetail ?? "Open Hot Clone status to inspect compatibility details.",
+      })
+    }
+  }, [hotcloneSource, observedHotcloneDeploy, toast, trackHotcloneSource])
+
+  const canAutoRedirectHotclone = shouldAutoRedirectHotcloneSource({
+    phase: hotclonePhase,
+    observedDeployFinish: observedHotcloneDeploy,
+    exitCode,
+    stayOnLogs: hotcloneStayOnLogs,
+  })
+
+  useEffect(() => {
+    if (!canAutoRedirectHotclone) {
+      setHotcloneRedirectCountdown(null)
+      return
+    }
+    let remaining = HOTCLONE_READY_REDIRECT_SECONDS
+    setHotcloneRedirectCountdown(remaining)
+    const interval = setInterval(() => {
+      remaining -= 1
+      if (remaining <= 0) {
+        clearInterval(interval)
+        setHotcloneRedirectCountdown(null)
+        openHotcloneStatus()
+        return
+      }
+      setHotcloneRedirectCountdown(remaining)
+    }, 1000)
+    return () => clearInterval(interval)
+  }, [canAutoRedirectHotclone, openHotcloneStatus])
+
+  const hotcloneSourceBanner: GoadHotcloneSourceBannerProps | null =
+    trackHotcloneSource && hotcloneRangeId && hotclonePhase
+      ? {
+          phase: hotclonePhase,
+          label: hotcloneSource?.label ?? null,
+          rangeId: hotcloneRangeId,
+          statusDetail:
+            hotcloneSource?.statusDetail ??
+            (exitCode !== null && exitCode !== 0
+              ? `GOAD exited with code ${exitCode}. Fix the issue here or open Hot Clone status.`
+              : null),
+          redirectCountdown: hotcloneRedirectCountdown,
+          onOpenStatus: openHotcloneStatus,
+          onStayOnLogs: () => setHotcloneStayOnLogs(true),
+        }
+      : null
+
   // ── Reassign dialog ───────────────────────────────────────────────────────
   const [showReassign, setShowReassign] = useState(false)
   const [reassignUsers, setReassignUsers] = useState<{ userID: string }[]>([])
@@ -1374,6 +1554,7 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
           deletingRange={
             deletion === "range" || currentAction === "destroy" || rangeState === "DESTROYING"
           }
+          hotcloneSourceBanner={hotcloneSourceBanner}
         />
         <GoadTerminalTab
           active={activeTab === "terminal"}

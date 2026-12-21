@@ -6,8 +6,8 @@ import { NextResponse, type NextRequest } from "next/server"
 import { requireSourceAdmin } from "@/lib/hotclone/access"
 import { HotcloneError, hotcloneErrorResponse } from "@/lib/hotclone/errors"
 import { getPluginStatus } from "@/lib/hotclone/plugin-service"
-import { createSource, reconcileSources, scheduleSourceReconcile } from "@/lib/hotclone/source-service"
-import { listSources as listStoredSources } from "@/lib/hotclone/store"
+import { createSource, reconcileGoadSource, reconcileSources, scheduleSourceReconcile } from "@/lib/hotclone/source-service"
+import { getSourceByRangeId, listSources as listStoredSources } from "@/lib/hotclone/store"
 import type { HotcloneSourceCreateRequest, HotcloneSourcesResponse } from "@/lib/hotclone/types"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { finishAdminResponse } from "@/lib/session/require-admin"
@@ -16,10 +16,21 @@ export async function GET(request: NextRequest) {
   const gate = await requireSourceAdmin(request, { mutating: false })
   if (!gate.ok) return gate.response
   try {
+    const rangeIdParam = request.nextUrl.searchParams.get("rangeId")?.trim() || ""
+    const reconcile = request.nextUrl.searchParams.get("reconcile") === "1"
     const refresh = request.nextUrl.searchParams.get("refresh") === "1"
-    if (refresh) await reconcileSources(gate.caller.apiKey, { force: true })
-    else scheduleSourceReconcile(gate.caller.apiKey)
-    const sources = listStoredSources()
+    let sources
+    if (rangeIdParam) {
+      let source = getSourceByRangeId(rangeIdParam)
+      if (source && reconcile && source.kind === "goad") {
+        source = (await reconcileGoadSource(source.id, gate.caller.apiKey)) ?? source
+      }
+      sources = source ? [source] : []
+    } else {
+      if (refresh) await reconcileSources(gate.caller.apiKey, { force: true })
+      else scheduleSourceReconcile(gate.caller.apiKey)
+      sources = listStoredSources()
+    }
     let pluginReady = false
     try {
       pluginReady = (await getPluginStatus()).ready

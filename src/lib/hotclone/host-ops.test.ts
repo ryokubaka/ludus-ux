@@ -95,8 +95,16 @@ describe("hostOps", () => {
     await hostOps.uninstall()
     reply("installed=yes\nversion=0.2.0\n")
     await hostOps.installPinned("v0.2.0", "bc1e397c9780dad88c3e432032227602e8df4e18")
+    reply("converted=1\nvmid=118\nrestarted=yes\nagent_ready=yes\n")
+    const efiRes = await hostOps.convertEfiDisk("HC1A2B3C", 118, "local")
+    expect(efiRes).toEqual({
+      converted: 1,
+      vmid: 118,
+      restarted: true,
+      agentReady: true,
+    })
 
-    expect(ssh).toHaveBeenCalledTimes(17)
+    expect(ssh).toHaveBeenCalledTimes(18)
     for (const call of ssh.mock.calls) {
       expect(Array.isArray(call[0])).toBe(true)
       expect(call[1]).toBeUndefined()
@@ -107,7 +115,7 @@ describe("hostOps", () => {
       "hotclone-status", "hotclone-facts", "hotclone-target-probe", "hotclone-clone-start", "hotclone-clone-status",
       "hotclone-cleanup", "hotclone-guest-reboot", "hotclone-dependents", "hotclone-source-heal", "hotclone-source-gc",
       "goad-clone-workspace", "goad-remove-workspace", "hotclone-guest-exec", "hotclone-guest-addrs", "hotclone-repair",
-      "hotclone-uninstall", "hotclone-install",
+      "hotclone-uninstall", "hotclone-install", "hotclone-convert-efi",
     ])
     expect(ssh.mock.calls[3][0]).toEqual(["hotclone-clone-start", JOB, "HC1A2B3C", "LAB7"])
     expect(JSON.parse(ssh.mock.calls[3][2]?.stdin ?? "")).toEqual(DRAFT)

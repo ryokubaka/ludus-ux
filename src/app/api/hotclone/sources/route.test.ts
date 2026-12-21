@@ -10,6 +10,7 @@ const m = vi.hoisted(() => ({
   impersonating: false,
   service: {
     reconcileSources: vi.fn(),
+    reconcileGoadSource: vi.fn(),
     scheduleSourceReconcile: vi.fn(),
     createSource: vi.fn(),
     getSourceDetail: vi.fn(),
@@ -59,7 +60,12 @@ vi.mock("@/lib/hotclone/source-convert", () => ({
     goadExtensions: [],
   })),
 }))
-vi.mock("@/lib/hotclone/store", () => ({ listSources: vi.fn(() => [{ id: "hcs_aaaaaaaaaaaa" }]) }))
+vi.mock("@/lib/hotclone/store", () => ({
+  listSources: vi.fn(() => [{ id: "hcs_aaaaaaaaaaaa" }]),
+  getSourceByRangeId: vi.fn((rangeId: string) =>
+    rangeId === "HCGLFSTL" ? { id: "hcs_aaaaaaaaaaaa", kind: "goad", rangeId: "HCGLFSTL", status: "deploying" } : null,
+  ),
+}))
 
 import { HotcloneError } from "@/lib/hotclone/errors"
 import { GET as listGET, POST as createPOST } from "./route"
@@ -95,6 +101,7 @@ beforeEach(() => {
   m.admin = true
   m.impersonating = false
   m.service.reconcileSources.mockResolvedValue([{ id: SID }])
+  m.service.reconcileGoadSource.mockResolvedValue({ id: SID, kind: "goad", rangeId: "HCGLFSTL", status: "ready" })
   m.service.createSource.mockResolvedValue({ source: { id: SID, kind: "blueprint", rangeId: "HC1A2B3C" }, jobId: "hcj_1_aaaaaaaa" })
   m.service.getSourceDetail.mockReturnValue({ source: { id: SID }, clones: [], jobs: [], facts: null })
   m.service.patchSource.mockReturnValue({ id: SID, published: true })
@@ -133,6 +140,17 @@ describe("responses", () => {
   it("GET lists sources with pluginReady", async () => {
     const res = await calls.list()
     expect(await res.json()).toEqual({ sources: [{ id: SID }], pluginReady: true })
+  })
+
+  it("GET ?rangeId=...&reconcile=1 reconciles a GOAD source even while impersonating", async () => {
+    m.impersonating = true
+    const res = await listGET(req("GET", "?rangeId=HCGLFSTL&reconcile=1"))
+    expect(res.status).toBe(200)
+    expect(m.service.reconcileGoadSource).toHaveBeenCalledWith(SID, "admin-key")
+    expect(await res.json()).toEqual({
+      sources: [{ id: SID, kind: "goad", rangeId: "HCGLFSTL", status: "ready" }],
+      pluginReady: true,
+    })
   })
 
   it("POST answers 201 and passes the admin caller", async () => {

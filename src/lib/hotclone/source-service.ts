@@ -24,7 +24,13 @@ import {
   type HotcloneCaller,
 } from "@/lib/hotclone/access"
 import { TtlCache } from "@/lib/core/server-cache"
-import { evaluateSourceCompatibility, sourceStatusFromReport } from "@/lib/hotclone/compat"
+import {
+  chooseEfiFileStorage,
+  evaluateSourceCompatibility,
+  findRawEfiDiskVms,
+  hasActiveFileStorage,
+  sourceStatusFromReport,
+} from "@/lib/hotclone/compat"
 import { HOTCLONE_SOURCE_RANGE_ID, HOTCLONE_STATUS_TTL_MS } from "@/lib/hotclone/constants"
 import { ensureHotcloneOperator, HOTCLONE_USERNAME } from "@/lib/hotclone/hotclone-operator"
 import { hotcloneSourceRangeId } from "@/lib/hotclone/source-range-id"
@@ -85,6 +91,7 @@ import {
 import type {
   HotcloneAvailability,
   HotcloneAvailabilityQuery,
+  HotcloneCompatIssue,
   HotcloneCompatReport,
   HotcloneDependents,
   HotcloneDnsPlan,
@@ -149,15 +156,27 @@ function cleanLabel(raw: unknown, fallback: string): string {
   return label
 }
 
-async function assertPluginReady(): Promise<void> {
-  let ready = false
+async function assertPluginReady(opts?: { requireFileStorage?: boolean }): Promise<void> {
+  let status = null
   try {
-    ready = (await getPluginStatus()).ready
+    status = await getPluginStatus()
   } catch {
-    ready = false
+    status = null
   }
-  if (!ready) {
+  if (!status?.ready) {
     throw new HotcloneError("plugin_not_installed", "pve-hotclone is not ready on the Ludus host. Open Settings → Host Tools.")
+  }
+  if (
+    opts?.requireFileStorage &&
+    status.host &&
+    Array.isArray(status.host.storage) &&
+    status.host.storage.length > 0 &&
+    !hasActiveFileStorage(status.host.storage)
+  ) {
+    throw new HotcloneError(
+      "source_incompatible",
+      "Hot Clone requires an active file storage (dir, cifs, or nfs) with VM disk images enabled for overlays and EFI disks. Enable Disk image content on a directory storage in Proxmox before building a source.",
+    )
   }
 }
 
@@ -265,7 +284,7 @@ async function createBlueprintSource(
   const label = cleanLabel(req.label, blueprintId)
   const pred = predecessorFor(req.replacesSourceId, (p) => p.kind === "blueprint" && p.blueprintId === blueprintId)
 
-  await assertPluginReady()
+  await assertPluginReady({ requireFileStorage: true })
   if (!(await callerCanUseBlueprint(caller, blueprintId, { fresh: true }))) {
     throw new HotcloneError("source_not_found", "That blueprint is not in your Ludus account.")
   }
@@ -347,7 +366,7 @@ async function createGoadSource(
   const label = cleanLabel(req.label, extensions.length ? `${lab} + ${extensions.join(", ")}` : lab)
   const pred = predecessorFor(req.replacesSourceId, (p) => p.kind === "goad" && p.goadLab === lab)
 
-  await assertPluginReady()
+  await assertPluginReady({ requireFileStorage: true })
   if (!isGoadConfigured()) throw new HotcloneError("bad_request", "GOAD is not configured on this LUX server.")
   if (getSourceByRangeId(rangeId)) throw new HotcloneError("target_exists", `A Hot Clone source already uses range ${rangeId}.`)
   await ensureHotcloneOperator(caller.apiKey)
@@ -380,10 +399,31 @@ const KEEP_STATUS_ON_CHECK: ReadonlySet<HotcloneSourceStatus> = new Set(["ready"
 
 /**
  * §5.3. Reads the range, its config, and host facts; evaluates compatibility; stores the
- * result. A host or Ludus failure (other than a missing range) restores the previous
+ * result. When an unready source (`readyAt == null`) on a ready plugin has raw `efidisk*`
+ * volumes on eligible member VMs, converts them to `qcow2` on an active file storage and
+ * re-checks. A host or Ludus failure (other than a missing range) restores the previous
  * status and rethrows.
  */
-export async function runReadiness(sourceId: string, apiKey: string): Promise<HotcloneSource> {
+export async function runReadiness(
+  sourceId: string,
+  apiKey: string,
+  opts?: { log?: (line: string) => void },
+): Promise<HotcloneSource> {
+  const inflight = readinessInflight()
+  const existing = inflight.get(sourceId)
+  if (existing) return existing
+  const promise = runReadinessInner(sourceId, apiKey, opts).finally(() => {
+    if (inflight.get(sourceId) === promise) inflight.delete(sourceId)
+  })
+  inflight.set(sourceId, promise)
+  return promise
+}
+
+async function runReadinessInner(
+  sourceId: string,
+  apiKey: string,
+  opts?: { log?: (line: string) => void },
+): Promise<HotcloneSource> {
   const source = requireSource(sourceId)
   const previous = source.status
   if (!KEEP_STATUS_ON_CHECK.has(previous)) updateSource(sourceId, { status: "verifying" })
@@ -402,11 +442,11 @@ export async function runReadiness(sourceId: string, apiKey: string): Promise<Ho
       throw err
     }
     const configYaml = await getRangeConfigYaml(apiKey, source.rangeId)
-    const facts = await hostOps.facts(source.rangeId)
+    let facts = await hostOps.facts(source.rangeId)
     const plugin = await getPluginStatus()
     const dnsPlan = source.kind === "goad" ? await goadDnsPlan(source, configYaml) : deriveDnsPlanFromLudusConfig(configYaml)
 
-    const evaluated = evaluateSourceCompatibility({
+    let evaluated = evaluateSourceCompatibility({
       facts,
       configYaml,
       sourceRangeId: source.rangeId,
@@ -415,7 +455,56 @@ export async function runReadiness(sourceId: string, apiKey: string): Promise<Ho
       testingEnabled: range.testingEnabled === true,
       rangeState: String(range.rangeState ?? ""),
     })
-    const { members, errors } = cloneMembersFromConfig(configYaml, facts, dnsPlan)
+    let { members, errors } = cloneMembersFromConfig(configYaml, facts, dnsPlan)
+
+    const efiConvertErrors: HotcloneCompatIssue[] = []
+    if (
+      source.readyAt == null &&
+      plugin.ready &&
+      String(range.rangeState ?? "") === "SUCCESS" &&
+      range.testingEnabled !== true &&
+      typeof hostOps.convertEfiDisk === "function"
+    ) {
+      const candidateVmids = new Set(members.map((m) => m.sourceVmid))
+      const rawEfiVms = findRawEfiDiskVms(facts, candidateVmids)
+      let convertedAny = false
+      for (const vm of rawEfiVms) {
+        const targetStorage = chooseEfiFileStorage(facts.storage, vm.preferredStorage)
+        if (!targetStorage) {
+          const msg = `Cannot convert \`${vm.name}\` raw EFI disk to qcow2: no active file storage (dir, cifs, or nfs) with VM disk images is available on the host.`
+          opts?.log?.(msg)
+          efiConvertErrors.push({ code: "efi_storage_missing", vm: vm.name, message: msg })
+          continue
+        }
+        opts?.log?.(`Converting raw EFI disk on ${vm.name} (VMID ${vm.vmid}) to qcow2 on ${targetStorage}…`)
+        try {
+          const res = await hostOps.convertEfiDisk(source.rangeId, vm.vmid, targetStorage)
+          if (res.converted > 0) {
+            convertedAny = true
+            opts?.log?.(`Converted ${res.converted} EFI disk(s) on ${vm.name} to qcow2 on ${targetStorage}.`)
+          }
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err)
+          const msg = `Automatic EFI disk conversion to qcow2 on ${targetStorage} failed for \`${vm.name}\`: ${reason}`
+          opts?.log?.(msg)
+          efiConvertErrors.push({ code: "efi_convert_failed", vm: vm.name, message: msg })
+        }
+      }
+      if (convertedAny) {
+        facts = await hostOps.facts(source.rangeId)
+        evaluated = evaluateSourceCompatibility({
+          facts,
+          configYaml,
+          sourceRangeId: source.rangeId,
+          rangeNumber: range.rangeNumber,
+          plugin,
+          testingEnabled: false,
+          rangeState: String(range.rangeState ?? ""),
+        })
+        ;({ members, errors } = cloneMembersFromConfig(configYaml, facts, dnsPlan))
+      }
+    }
+
     const resolvedGoadInstanceId =
       source.kind === "goad" ? (source.goadInstanceId ?? getInstanceIdForRange(source.rangeId)) : null
     const goadBlockers =
@@ -430,12 +519,13 @@ export async function runReadiness(sourceId: string, apiKey: string): Promise<Ho
         : []
     const report: HotcloneCompatReport = {
       blockers: [
+        ...efiConvertErrors,
         ...evaluated.blockers,
         ...errors.map((message) => ({ code: "config_member", vm: null, message })),
         ...goadBlockers,
       ],
       warnings: evaluated.warnings,
-      ok: evaluated.ok && errors.length === 0 && goadBlockers.length === 0,
+      ok: efiConvertErrors.length === 0 && evaluated.ok && errors.length === 0 && goadBlockers.length === 0,
     }
     const memberVmids = new Set(members.map((m) => m.sourceVmid))
     const ramMb = facts.vms.filter((vm) => memberVmids.has(vm.vmid)).reduce((sum, vm) => sum + (vm.memoryMb || 0), 0)
@@ -500,7 +590,7 @@ export async function reconcileGoadSource(sourceId: string, apiKey: string | nul
   }
   const task = getLatestTaskForInstance(instanceId)
   if (!task || task.status === "running") return getSource(sourceId)
-  if (task.status === "error" || task.status === "aborted") {
+  if (task.status === "error" || task.status === "aborted" || (task.status === "completed" && (task.exitCode ?? 0) !== 0)) {
     return updateSource(sourceId, {
       status: "error",
       statusDetail: "The GOAD install failed. Open the instance page, fix it, then choose Recheck.",
@@ -520,6 +610,7 @@ const gs = globalThis as typeof globalThis & {
   __luxHotcloneDepScan?: Map<string, number>
   __luxHotcloneGoadSub?: boolean
   __luxHotcloneOnbootDone?: Set<number>
+  __luxHotcloneReadiness?: Map<string, Promise<HotcloneSource>>
 }
 function depScans(): Map<string, number> {
   if (!gs.__luxHotcloneDepScan) gs.__luxHotcloneDepScan = new Map()
@@ -528,6 +619,10 @@ function depScans(): Map<string, number> {
 function onbootDone(): Set<number> {
   if (!gs.__luxHotcloneOnbootDone) gs.__luxHotcloneOnbootDone = new Set()
   return gs.__luxHotcloneOnbootDone
+}
+function readinessInflight(): Map<string, Promise<HotcloneSource>> {
+  if (!gs.__luxHotcloneReadiness) gs.__luxHotcloneReadiness = new Map()
+  return gs.__luxHotcloneReadiness
 }
 
 /** One host scan: live dependent count and `released_at` on clone rows whose VMs are gone. */
@@ -959,7 +1054,7 @@ async function sourceCreateJobHandler(ctx: HotcloneJobContext): Promise<void> {
       }
     })
     await ctx.step("readiness", 5, total, async () => {
-      const checked = await runReadiness(id, ctx.apiKey())
+      const checked = await runReadiness(id, ctx.apiKey(), { log: ctx.log })
       if (checked.status !== "ready") {
         throw new HotcloneError(
           "source_incompatible",

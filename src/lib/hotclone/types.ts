@@ -457,8 +457,17 @@ export interface HotcloneHostOps {
   ): Promise<HotcloneGuestExecResult>
   sourceGuestAddresses(jobUuid: string, tgtRangeId: string, vmids: number[]): Promise<HotcloneGuestAddresses[]>
   sourceFinalize(jobUuid: string, tgtRangeId: string): Promise<void>
+  /** Converts raw `efidisk*` disks on an `HC*` source VM to `qcow2` on an active file storage. */
+  convertEfiDisk(rangeId: string, vmid: number, storage: string): Promise<HotcloneConvertEfiResult>
   /** Ensures `hotclone@pam` has `Datastore.AllocateSpace` (`PVEDatastoreUser`) on Proxmox VM storage. */
   ensureStorageAcl(linuxUser: string, storageId?: string): Promise<HotcloneStorageAclResult>
+}
+
+export interface HotcloneConvertEfiResult {
+  converted: number
+  vmid: number
+  restarted: boolean
+  agentReady: boolean
 }
 
 export interface HotcloneStorageAclResult {

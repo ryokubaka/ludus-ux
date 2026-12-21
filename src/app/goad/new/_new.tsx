@@ -487,6 +487,7 @@ export function NewGoadInstancePageClient({
     rangeId: string | null
     handoffId: string | null
     networkRulesJson?: string
+    hotcloneSourceId?: string | null
   } | null>(null)
 
   const redirectToFreshInstance = useCallback((newId: string) => {
@@ -531,6 +532,7 @@ export function NewGoadInstancePageClient({
     const taskQ = new URLSearchParams({ tab: "deploy" })
     if (taskId) taskQ.set("goadTaskId", taskId)
     if (ctx.rangeId) taskQ.set("rangeId", ctx.rangeId)
+    if (ctx.hotcloneSourceId) taskQ.set("hotcloneSourceId", ctx.hotcloneSourceId)
     router.push(`/goad/${encodeURIComponent(newId)}?${taskQ.toString()}`)
   }, [refreshRanges, router, selectRange])
 
@@ -935,12 +937,12 @@ export function NewGoadInstancePageClient({
       return
     }
 
+    let createdHotcloneSourceId: string | null = null
     if (hotcloneSourceMode) {
       if (rangeMode === "existing" && !selectedExistingRange) {
         toast({ variant: "destructive", title: "Choose the range to convert as the source" })
         return
       }
-      let createdSourceId: string | null = null
       try {
         const created = await createSource({
           kind: "goad",
@@ -949,7 +951,7 @@ export function NewGoadInstancePageClient({
           ...(rangeMode === "existing" ? { existingRangeId: selectedExistingRange } : { rangeId: autoRangeId }),
           ...(hotcloneSourceMode.replacesSourceId ? { replacesSourceId: hotcloneSourceMode.replacesSourceId } : {}),
         })
-        createdSourceId = created.source.id
+        createdHotcloneSourceId = created.source.id
       } catch (err) {
         toast({
           variant: "destructive",
@@ -959,7 +961,9 @@ export function NewGoadInstancePageClient({
         return
       }
       if (rangeMode === "existing") {
-        const targetHref = createdSourceId ? `/admin/hotclones?source=${encodeURIComponent(createdSourceId)}` : "/admin/hotclones"
+        const targetHref = createdHotcloneSourceId
+          ? `/admin/hotclones?source=${encodeURIComponent(createdHotcloneSourceId)}`
+          : "/admin/hotclones"
         toast({
           title: "Hot Clone conversion started",
           description: `Full-cloning ${selectedExistingRange} into a new HC* source owned by hotclone. Original range stays intact.`,
@@ -974,9 +978,18 @@ export function NewGoadInstancePageClient({
       }
       toast({
         title: "Hot Clone source recorded",
-        description: "The GOAD install starts now. The source is ready when it finishes.",
+        description: "The GOAD install starts now. LUX will verify Hot Clone readiness when it finishes.",
         action: (
-          <ToastAction altText="Open Hot Clones" onClick={() => router.push("/admin/hotclones")}>
+          <ToastAction
+            altText="Open Hot Clones"
+            onClick={() =>
+              router.push(
+                createdHotcloneSourceId
+                  ? `/admin/hotclones?source=${encodeURIComponent(createdHotcloneSourceId)}`
+                  : "/admin/hotclones",
+              )
+            }
+          >
             Open Hot Clones
           </ToastAction>
         ),
@@ -1258,6 +1271,7 @@ export function NewGoadInstancePageClient({
       const taskQ = new URLSearchParams({ tab: "deploy" })
       if (taskIdForRedirect) taskQ.set("goadTaskId", taskIdForRedirect)
       if (rangeId) taskQ.set("rangeId", rangeId)
+      if (createdHotcloneSourceId) taskQ.set("hotcloneSourceId", createdHotcloneSourceId)
       router.push(`/goad/${encodeURIComponent(existingId)}?${taskQ.toString()}`)
 
     } else {
@@ -1337,6 +1351,7 @@ export function NewGoadInstancePageClient({
         rangeId,
         handoffId,
         networkRulesJson,
+        hotcloneSourceId: createdHotcloneSourceId,
       }
       const idFromLog = extractGoadInstanceIdFromOutput(lines.join("\n"))
       if (idFromLog) redirectToFreshInstance(idFromLog)

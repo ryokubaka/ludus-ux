@@ -14,7 +14,7 @@ LUX does not clone VMs itself. It orchestrates **[pve-hotclone](https://github.c
 
 - **Proxmox VE 9.x** with **QEMU 11** and the incoming-migration helper required by `pve-hotclone`
 - **Single Proxmox node** (source and target VMs run on the same node)
-- **VM disks on storage pve-hotclone 0.2.0 accepts:** directory, CIFS, or NFS with the `images` content type, LVM-thin, or thick LVM. Raw disks are cloned as well as qcow2. LVM clones use a temporary qcow2 overlay on a file storage (CIFS, NFS, or a directory that allows disk images), then move onto a native volume. EFI and TPM disks still have to be qcow2. A directory store that only holds ISOs, such as the default `local`, is not a disk store.
+- **VM disks on storage pve-hotclone 0.2.0 accepts:** directory, CIFS, or NFS with the `images` content type, LVM-thin, or thick LVM. Raw disks are cloned as well as qcow2. LVM clones use a temporary qcow2 overlay on a file storage (CIFS, NFS, or a directory that allows disk images), then move onto a native volume. EFI and TPM disks still have to be qcow2; during initial source readiness checks, LUX automatically converts raw `efidisk*` volumes on eligible source VMs to `qcow2` on an active file storage (avoiding disk-index collisions with other VM disks) and restarts the VM before marking the source ready. A directory store that only holds ISOs, such as the default `local`, is not a disk store.
 - **QEMU guest agent** installed and enabled on every source VM
 - **Supported guest OS types:** Linux (`l26`) and Windows (`win10`, `win11`, `w2k*`)
 - **Not supported on source VMs:** TPM state, active VM snapshots, mounted CD-ROM/ISO media, or locked/template VMs (`qcow2` EFI disks emit a warning but remain cloneable)

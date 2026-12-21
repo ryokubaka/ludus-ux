@@ -17,6 +17,7 @@ import {
   parseCleanup,
   parseCloneStart,
   parseCloneStatus,
+  parseConvertEfi,
   parseDependents,
   parseGuestAddresses,
   parseGuestExec,
@@ -30,6 +31,7 @@ import {
   parseTargetProbe,
 } from "@/lib/hotclone/host-parse"
 import type {
+  HotcloneConvertEfiResult,
   HotcloneDependents,
   HotcloneGuestAddresses,
   HotcloneGuestExecResult,
@@ -505,6 +507,16 @@ export const hostOps: HotcloneHostOps = {
     if (!/^finalized=yes$/m.test(stdout)) {
       throw new HotcloneError("host_op_failed", "lux-host hotclone-source-finalize did not confirm finalization.")
     }
+  },
+
+  async convertEfiDisk(rangeId: string, vmid: number, storage: string): Promise<HotcloneConvertEfiResult> {
+    const s = storage.trim()
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(s)) throw badRequest("Invalid Proxmox storage ID.")
+    const stdout = await runStdout(
+      ["hotclone-convert-efi", checkSourceRangeId(rangeId), checkNonBandVmid(vmid), s],
+      { timeoutMs: 480_000 },
+    )
+    return parsed("hotclone-convert-efi", () => parseConvertEfi(stdout))
   },
 
   async ensureStorageAcl(linuxUser: string, storageId?: string): Promise<HotcloneStorageAclResult> {

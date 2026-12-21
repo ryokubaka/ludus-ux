@@ -5,7 +5,11 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
 import type { HotcloneCompatReport, HotcloneHostFacts, HotcloneSourceStatus } from "@/lib/hotclone/types"
 
 const m = vi.hoisted(() => ({
-  plugin: { ready: true, version: "0.1.0" },
+  plugin: { ready: true, version: "0.2.0" } as {
+    ready: boolean
+    version: string
+    host?: null | { storage: Array<{ name: string; type: string; path: string | null; active: boolean; snapshotCapable: boolean; supported: boolean }> }
+  },
   blueprints: ["bp-1"] as string[],
   blueprintYaml: "blueprint yaml v1",
   report: { ok: true, blockers: [], warnings: [] } as HotcloneCompatReport,
@@ -18,6 +22,10 @@ const m = vi.hoisted(() => ({
   goadConfigured: true,
   goadTask: null as null | { status: string; exitCode?: number },
   vmStatus: "running" as "running" | "stopped",
+  rawEfiVms: [] as Array<{ vmid: number; name: string; preferredStorage: string | null }>,
+  efiStorage: "local" as string | null,
+  convertEfiErr: null as string | null,
+  hasFileStorage: true,
 }))
 
 function facts(over: Partial<HotcloneHostFacts> = {}): HotcloneHostFacts {
@@ -60,6 +68,12 @@ vi.mock("@/lib/hotclone/host-ops", () => ({
     sourceHeal: vi.fn(async () => []),
     setOnboot: vi.fn(async () => {}),
     ensureStorageAcl: vi.fn(async () => ({ status: "ok" as const, checked: ["ludus"], granted: [] })),
+    convertEfiDisk: vi.fn(async (rangeId: string, vmid: number, storage: string) => {
+      m.calls.push(`convertEfi:${rangeId}:${vmid}:${storage}`)
+      if (m.convertEfiErr) throw new Error(m.convertEfiErr)
+      m.rawEfiVms = m.rawEfiVms.filter((v) => v.vmid !== vmid)
+      return { vmid, converted: 1, storage, disks: ["efidisk0"], restarted: true, agentReady: true }
+    }),
   },
 }))
 vi.mock("@/lib/hotclone/range-config", () => ({
@@ -89,6 +103,9 @@ vi.mock("@/lib/hotclone/compat", () => ({
     stoppedVmCount: 0,
   })),
   sourceStatusFromReport: vi.fn(() => m.status),
+  hasActiveFileStorage: vi.fn(() => m.hasFileStorage),
+  chooseEfiFileStorage: vi.fn(() => m.efiStorage),
+  findRawEfiDiskVms: vi.fn(() => m.rawEfiVms),
 }))
 vi.mock("@/lib/hotclone/ludus-range", () => ({
   createRangeForOwner: vi.fn(async (args: { rangeId: string }) => {
@@ -185,7 +202,7 @@ beforeEach(() => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "lux-hotclone-src-"))
   dirs.push(dir)
   process.env.DATA_DIR = dir
-  m.plugin = { ready: true, version: "0.1.0" }
+  m.plugin = { ready: true, version: "0.2.0", host: null }
   m.blueprints = ["bp-1"]
   m.blueprintYaml = "blueprint yaml v1"
   m.report = { ok: true, blockers: [], warnings: [] }
@@ -198,6 +215,10 @@ beforeEach(() => {
   m.goadConfigured = true
   m.goadTask = null
   m.vmStatus = "running"
+  m.rawEfiVms = []
+  m.efiStorage = "local"
+  m.convertEfiErr = null
+  m.hasFileStorage = true
   sourceServiceTiming.factsPollMs = 1
   registerSourceJobHandlers()
 })
@@ -403,6 +424,53 @@ describe("runReadiness", () => {
     expect(await runReadiness(fresh.id, "k")).toMatchObject({ status: "error", statusDetail: "src-dc is locked." })
     const old = readySource()
     expect((await runReadiness(old.id, "k")).status).toBe("degraded")
+  })
+
+  it("auto-converts raw efidisk0 on an unready source and re-checks facts before marking ready", async () => {
+    const fresh = readySource({ status: "verifying" })
+    updateSource(fresh.id, { readyAt: null })
+    m.rawEfiVms = [{ vmid: 101, name: "src-dc", preferredStorage: "local-lvm" }]
+    m.efiStorage = "local"
+    const after = await runReadiness(fresh.id, "k")
+    expect(after.status).toBe("ready")
+    expect(m.calls).toContain(`convertEfi:${fresh.rangeId}:101:local`)
+    expect(m.calls.filter((c) => c === `facts:${fresh.rangeId}`)).toHaveLength(2)
+  })
+
+  it("records a clear error blocker when automatic EFI conversion fails", async () => {
+    const fresh = readySource({ status: "verifying" })
+    updateSource(fresh.id, { readyAt: null })
+    m.rawEfiVms = [{ vmid: 101, name: "src-dc", preferredStorage: "local-lvm" }]
+    m.efiStorage = "local"
+    m.convertEfiErr = "no space left on device"
+    const after = await runReadiness(fresh.id, "k")
+    expect(after.status).toBe("error")
+    expect(after.statusDetail).toContain("Automatic EFI disk conversion to qcow2 on local failed")
+    expect(after.statusDetail).toContain("no space left on device")
+  })
+
+  it("skips automatic EFI conversion on a source that already reached ready", async () => {
+    const existing = readySource({ status: "ready" })
+    m.rawEfiVms = [{ vmid: 101, name: "src-dc", preferredStorage: "local-lvm" }]
+    await runReadiness(existing.id, "k")
+    expect(m.calls.some((c) => c.startsWith("convertEfi:"))).toBe(false)
+  })
+
+  it("fails fast before fresh source creation when the host has no active file storage", async () => {
+    m.plugin = {
+      ready: true,
+      version: "0.2.0",
+      host: {
+        storage: [{ name: "local-lvm", type: "lvmthin", path: null, active: true, snapshotCapable: true, supported: true }],
+      },
+    }
+    m.hasFileStorage = false
+    await expect(createSource(admin, { kind: "blueprint", blueprintId: "bp-1" })).rejects.toMatchObject({
+      code: "source_incompatible",
+    })
+    await expect(
+      createSource(admin, { kind: "goad", lab: "GOAD-Light", extensions: ["w11-25h2"], rangeId: "HCGLFSTL" }),
+    ).rejects.toMatchObject({ code: "source_incompatible" })
   })
 })
 

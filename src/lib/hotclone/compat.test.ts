@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest"
 import {
   chooseConversionTargetStorage,
+  chooseEfiFileStorage,
   evaluateConversionCompatibility,
   evaluateSourceCompatibility,
+  findRawEfiDiskVms,
+  hasActiveFileStorage,
   sourceStatusFromReport,
 } from "@/lib/hotclone/compat"
 import type {
@@ -481,5 +484,48 @@ describe("evaluateConversionCompatibility & chooseConversionTargetStorage", () =
     expect(codes.has("snapshots_present")).toBe(true)
     expect(codes.has("tpm_state")).toBe(true)
     expect(codes.has("cdrom_media")).toBe(true)
+  })
+})
+
+describe("EFI disk file storage helpers", () => {
+  it("detects active file storage and prefers existing file storage or local", () => {
+    const stores = [
+      { name: "local-lvm", type: "lvmthin", path: null, active: true, snapshotCapable: true, supported: true },
+      { name: "nas", type: "nfs", path: "/mnt/pve/nas", active: true, snapshotCapable: true, supported: true },
+      { name: "local", type: "dir", path: "/var/lib/vz", active: true, snapshotCapable: true, supported: true },
+    ]
+    expect(hasActiveFileStorage(stores)).toBe(true)
+    expect(hasActiveFileStorage([stores[0]!])).toBe(false)
+    expect(chooseEfiFileStorage(stores, "nas")).toBe("nas")
+    expect(chooseEfiFileStorage(stores, "local-lvm")).toBe("local")
+    expect(chooseEfiFileStorage([stores[0]!], "local-lvm")).toBeNull()
+  })
+
+  it("finds eligible member VMs with raw efidisk0 and skips qcow2, non-members, templates, and locked VMs", () => {
+    const vms = [
+      vm(113, "router-debian13-x64", { ostype: "l26" }),
+      vm(114, "DC01", { disks: [disk({ format: "raw", storage: "local-lvm" })] }),
+      vm(118, "W11-25H2", {
+        ostype: "win11",
+        disks: [
+          disk({ key: "efidisk0", volume: "local-lvm:vm-118-disk-1", storage: "local-lvm", format: "raw" }),
+          disk({ key: "virtio0", volume: "local-lvm:vm-118-disk-0", storage: "local-lvm", format: "raw" }),
+        ],
+      }),
+      vm(119, "W11-OK", {
+        ostype: "win11",
+        disks: [
+          disk({ key: "efidisk0", volume: "local:119/vm-119-disk-1.qcow2", storage: "local", format: "qcow2" }),
+          disk({ key: "virtio0", volume: "local-lvm:vm-119-disk-0", storage: "local-lvm", format: "raw" }),
+        ],
+      }),
+      vm(120, "W11-LOCKED", {
+        ostype: "win11",
+        lock: "backup",
+        disks: [disk({ key: "efidisk0", volume: "local-lvm:vm-120-disk-1", storage: "local-lvm", format: "raw" })],
+      }),
+    ]
+    const hits = findRawEfiDiskVms(facts(vms), new Set([114, 118, 119, 120]))
+    expect(hits).toEqual([{ vmid: 118, name: `${SRC}-W11-25H2`, preferredStorage: "local-lvm" }])
   })
 })

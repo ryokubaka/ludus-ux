@@ -726,7 +726,7 @@ esac
 
   it("scan_dependents skips Proxmox template VMs and unrelated file scans when source has no file-storage dir", () => {
     const src = readFileSync(helper, "utf8")
-    const pyStart = src.indexOf("import glob, json, os, re, subprocess, sys, time")
+    const pyStart = src.indexOf("import fcntl, glob, json, os, re, subprocess, sys, time")
     const pyEnd = src.indexOf("\nLUX_HC_PY\n", pyStart)
     expect(pyStart).toBeGreaterThan(0)
     expect(pyEnd).toBeGreaterThan(pyStart)
@@ -764,6 +764,173 @@ print(json.dumps({"tpl": hits_tpl, "lvm": hits_lvm}))
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it("hotclone-convert-efi validates arguments and rejects band VMIDs or non-source ranges", () => {
+    denied(["hotclone-convert-efi", "BADRANGE", "118", "local"])
+    denied(["hotclone-convert-efi", "HCGLFSTL", "800001", "local"])
+    denied(["hotclone-convert-efi", "HCGLFSTL", "99", "local"])
+    denied(["hotclone-convert-efi", "HCGLFSTL", "118", "../etc"])
+  })
+
+  it("cmd_convert_efi converts raw efidisk0 to qcow2, avoids disk-index collisions, and restarts a running VM", () => {
+    const src = readFileSync(helper, "utf8")
+    const pyStart = src.indexOf("import fcntl, glob, json, os, re, subprocess, sys, time")
+    const pyEnd = src.indexOf("\nLUX_HC_PY\n", pyStart)
+    const root = mkdtempSync(path.join(tmpdir(), "lux-hc-efi-"))
+    try {
+      const confDir = path.join(root, "qemu-server")
+      const storeRoot = path.join(root, "local")
+      const vmDir = path.join(storeRoot, "images", "118")
+      mkdirSync(confDir, { recursive: true })
+      mkdirSync(vmDir, { recursive: true })
+      const confPath = path.join(confDir, "118.conf")
+      writeFileSync(
+        confPath,
+        "name: HCGLFSTL-GOAD-W11-25H2\nefidisk0: local-lvm:vm-118-disk-1,efitype=4m,pre-enrolled-keys=1,size=4M\nvirtio0: local-lvm:vm-118-disk-0,size=64G\n",
+      )
+      const moduleCode = src.slice(pyStart, pyEnd).split("\nCOMMANDS = {")[0]
+      const probe = `${moduleCode}
+state = {"running": True, "calls": [], "moved": False, "conf": ${JSON.stringify(confPath)}, "vm_dir": ${JSON.stringify(vmDir)}}
+pvesh_json = lambda p: (
+    {"members": [{"type": "qemu", "vmid": 118}]} if p == "/pools/HCGLFSTL" else
+    [{"storage": "local", "active": 1, "status": "active"}] if p == "/nodes/ludus/storage" else
+    {"status": "running" if state["running"] else "stopped"} if p.endswith("/status/current") else
+    ([] if p.endswith("/snapshot") else
+     ({"agent": "1", "efidisk0": "local:118/vm-118-disk-0.qcow2,efitype=4m,pre-enrolled-keys=1,size=4M", "virtio0": "local-lvm:vm-118-disk-0,size=64G"}
+      if state["moved"] else
+      {"agent": "1", "efidisk0": "local-lvm:vm-118-disk-1,efitype=4m,pre-enrolled-keys=1,size=4M", "virtio0": "local-lvm:vm-118-disk-0,size=64G"}))
+)
+storage_rows = lambda: [
+    {"storage": "local", "type": "dir", "path": ${JSON.stringify(storeRoot)}, "content": "images,iso"},
+    {"storage": "local-lvm", "type": "lvmthin", "content": "images"},
+]
+scan_dependents = lambda vmids: ({v: [] for v in vmids}, {"local": os.path.join(${JSON.stringify(storeRoot)}, "images")})
+node_name = lambda: "ludus"
+conf_files = lambda kind="qemu-server": {118: state["conf"]}
+def fake_run(cmd, timeout=180):
+    state["calls"].append(cmd)
+    if cmd[:2] == ["qm", "shutdown"]:
+        state["running"] = False
+        return (0, "", "")
+    if cmd[:2] == ["qm", "move-disk"]:
+        # Simulate Proxmox allocating colliding vm-118-disk-0.qcow2 on empty file storage
+        open(os.path.join(state["vm_dir"], "vm-118-disk-0.qcow2"), "w").write("qcow2")
+        open(state["conf"], "w").write(
+            "name: HCGLFSTL-GOAD-W11-25H2\\nefidisk0: local:118/vm-118-disk-0.qcow2,efitype=4m,pre-enrolled-keys=1,size=4M\\nvirtio0: local-lvm:vm-118-disk-0,size=64G\\n"
+        )
+        state["moved"] = True
+        return (0, "", "")
+    if cmd[:2] == ["qm", "start"]:
+        state["running"] = True
+        return (0, "", "")
+    if cmd[:2] == ["qm", "guest"]:
+        return (0, "", "")
+    return (0, "", "")
+run = fake_run
+import io, contextlib
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    cmd_convert_efi("HCGLFSTL", "118", "local")
+kv = dict(line.split("=", 1) for line in buf.getvalue().strip().splitlines() if "=" in line)
+print(json.dumps({
+    "out": kv,
+    "conf": open(state["conf"]).read(),
+    "files": sorted(os.listdir(state["vm_dir"])),
+    "calls": state["calls"],
+}))
+`
+      const out = spawnSync("python3", ["-c", probe], { encoding: "utf8" })
+      expect(out.status, out.stderr).toBe(0)
+      const res = JSON.parse(out.stdout) as {
+        out: Record<string, string>
+        conf: string
+        files: string[]
+        calls: string[][]
+      }
+      expect(res.out).toEqual({ converted: "1", vmid: "118", restarted: "yes", agent_ready: "yes" })
+      // Renamed from colliding vm-118-disk-0.qcow2 to vm-118-disk-1.qcow2!
+      expect(res.files).toEqual(["vm-118-disk-1.qcow2"])
+      expect(res.conf).toContain("efidisk0: local:118/vm-118-disk-1.qcow2,efitype=4m,pre-enrolled-keys=1,size=4M")
+      expect(res.calls.some((c) => c[0] === "qm" && c[1] === "move-disk" && c.includes("--format") && c.includes("qcow2"))).toBe(true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("cmd_convert_efi is a no-op when efidisk0 is already qcow2 and restarts VM if move-disk fails", () => {
+    const src = readFileSync(helper, "utf8")
+    const pyStart = src.indexOf("import fcntl, glob, json, os, re, subprocess, sys, time")
+    const pyEnd = src.indexOf("\nLUX_HC_PY\n", pyStart)
+    const moduleCode = src.slice(pyStart, pyEnd).split("\nCOMMANDS = {")[0]
+    const probe = `${moduleCode}
+import io, contextlib
+storage_rows = lambda: [
+    {"storage": "local", "type": "dir", "path": "/var/lib/vz", "content": "images,iso"},
+    {"storage": "local-lvm", "type": "lvmthin", "content": "images"},
+]
+scan_dependents = lambda vmids: ({v: [] for v in vmids}, {"local": "/var/lib/vz/images"})
+node_name = lambda: "ludus"
+
+# Case 1: already qcow2 -> no-op
+calls1 = []
+run = lambda cmd, timeout=180: (calls1.append(cmd), (0, "", ""))[1]
+pvesh_json = lambda p: (
+    {"members": [{"type": "qemu", "vmid": 118}]} if p == "/pools/HCGLFSTL" else
+    [{"storage": "local", "active": 1, "status": "active"}] if p == "/nodes/ludus/storage" else
+    {"status": "running"} if p.endswith("/status/current") else
+    ([] if p.endswith("/snapshot") else {"efidisk0": "local:118/vm-118-disk-1.qcow2,efitype=4m"})
+)
+buf1 = io.StringIO()
+with contextlib.redirect_stdout(buf1):
+    cmd_convert_efi("HCGLFSTL", "118", "local")
+kv1 = dict(line.split("=", 1) for line in buf1.getvalue().strip().splitlines() if "=" in line)
+
+# Case 2: move-disk fails -> restarts VM and exits non-zero
+calls2 = []
+running2 = {"on": True}
+def run2(cmd, timeout=180):
+    calls2.append(cmd)
+    if cmd[:2] == ["qm", "shutdown"]:
+        running2["on"] = False
+        return (0, "", "")
+    if cmd[:2] == ["qm", "move-disk"]:
+        return (1, "", "no space left on device")
+    if cmd[:2] == ["qm", "start"]:
+        running2["on"] = True
+        return (0, "", "")
+    return (0, "", "")
+run = run2
+pvesh_json = lambda p: (
+    {"members": [{"type": "qemu", "vmid": 118}]} if p == "/pools/HCGLFSTL" else
+    [{"storage": "local", "active": 1, "status": "active"}] if p == "/nodes/ludus/storage" else
+    {"status": "running" if running2["on"] else "stopped"} if p.endswith("/status/current") else
+    ([] if p.endswith("/snapshot") else {"efidisk0": "local-lvm:vm-118-disk-1,efitype=4m"})
+)
+err2 = io.StringIO()
+rc2 = 0
+try:
+    with contextlib.redirect_stderr(err2):
+        cmd_convert_efi("HCGLFSTL", "118", "local")
+except SystemExit as e:
+    rc2 = int(e.code or 0)
+
+print(json.dumps({"out1": kv1, "calls1": calls1, "rc2": rc2, "calls2": calls2, "err2": err2.getvalue()}))
+`
+    const out = spawnSync("python3", ["-c", probe], { encoding: "utf8" })
+    expect(out.status, out.stderr).toBe(0)
+    const res = JSON.parse(out.stdout) as {
+      out1: Record<string, string>
+      calls1: string[][]
+      rc2: number
+      calls2: string[][]
+      err2: string
+    }
+    expect(res.out1).toEqual({ converted: "0", vmid: "118", restarted: "no", agent_ready: "no" })
+    expect(res.calls1.some((c) => c[0] === "qm")).toBe(false)
+    expect(res.rc2).toBe(3)
+    expect(res.calls2.some((c) => c[0] === "qm" && c[1] === "start" && c[2] === "118")).toBe(true)
+    expect(res.err2).toContain("no space left on device")
   })
 })
 

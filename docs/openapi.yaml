@@ -4535,6 +4535,19 @@ paths:
           schema:
             type: string
             enum: ['1']
+        - name: rangeId
+          in: query
+          required: false
+          description: Filter response to the source with this Ludus range ID (`HC*`).
+          schema:
+            type: string
+        - name: reconcile
+          in: query
+          required: false
+          description: When paired with `rangeId` for a GOAD source, reconciles its task state and runs readiness verification before returning.
+          schema:
+            type: string
+            enum: ['1']
       responses:
         '200':
           description: List of Hot Clone sources and `pluginReady` flag (admin only).

@@ -17,6 +17,7 @@ import type {
   HotcloneHostFacts,
   HotclonePluginStatus,
   HotcloneSourceStatus,
+  HotcloneStorageInfo,
   HotcloneVmFacts,
 } from "@/lib/hotclone/types"
 
@@ -199,6 +200,57 @@ export function isFileStorageType(type: string | null | undefined): boolean {
 
 export function isBlockStorageType(type: string | null | undefined): boolean {
   return !!type && BLOCK_STORAGE_TYPES.has(type.trim().toLowerCase())
+}
+
+/** True when at least one active supported file storage (`dir`/`cifs`/`nfs`) is available. */
+export function hasActiveFileStorage(storage: readonly HotcloneStorageInfo[] | null | undefined): boolean {
+  return (storage ?? []).some((s) => s.active && s.supported && isFileStorageType(s.type))
+}
+
+/**
+ * Picks an active supported file storage (`dir`/`cifs`/`nfs`) to hold a `qcow2` EFI disk.
+ * Prefers `preferredStorage` when it is already an active supported file storage, then `local`,
+ * then the first active supported file storage.
+ */
+export function chooseEfiFileStorage(
+  storage: readonly HotcloneStorageInfo[],
+  preferredStorage?: string | null,
+): string | null {
+  const fileStorages = storage.filter((s) => s.active && s.supported && isFileStorageType(s.type))
+  if (fileStorages.length === 0) return null
+  if (preferredStorage) {
+    const same = fileStorages.find((s) => s.name === preferredStorage)
+    if (same) return same.name
+  }
+  return (fileStorages.find((s) => s.name === "local") ?? fileStorages[0])!.name
+}
+
+export interface RawEfiVmTarget {
+  vmid: number
+  name: string
+  preferredStorage: string | null
+}
+
+/**
+ * Returns eligible member VMs whose `efidisk*` volume is not `qcow2` and can be converted
+ * via `lux-host hotclone-convert-efi`.
+ */
+export function findRawEfiDiskVms(
+  facts: HotcloneHostFacts,
+  memberVmids: ReadonlySet<number>,
+): RawEfiVmTarget[] {
+  const out: RawEfiVmTarget[] = []
+  for (const vm of facts.vms) {
+    if (!memberVmids.has(vm.vmid)) continue
+    if (vm.template || vm.lock || vm.snapshots.length > 0) continue
+    if (vm.status !== "running" && vm.status !== "stopped") continue
+    const rawEfi = vm.disks.find(
+      (d) => !d.cdrom && isEfiDisk(d.key) && hasVolume(d.volume) && d.format !== "qcow2",
+    )
+    if (!rawEfi) continue
+    out.push({ vmid: vm.vmid, name: vm.name, preferredStorage: rawEfi.storage })
+  }
+  return out
 }
 
 export interface ConversionStorageChoice {

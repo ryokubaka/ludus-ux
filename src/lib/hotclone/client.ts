@@ -97,6 +97,16 @@ export function listSources(refresh = false): Promise<HotcloneSourcesResponse> {
   return request("GET", refresh ? "/sources?refresh=1" : "/sources")
 }
 
+export async function getSourceByRange(
+  rangeId: string,
+  opts?: { reconcile?: boolean },
+): Promise<HotcloneSource | null> {
+  const params = new URLSearchParams({ rangeId: rangeId.trim() })
+  if (opts?.reconcile) params.set("reconcile", "1")
+  const res = await request<HotcloneSourcesResponse>("GET", `/sources?${params.toString()}`)
+  return res.sources[0] ?? null
+}
+
 export function createSource(req: HotcloneSourceCreateRequest): Promise<HotcloneSourceCreateResponse> {
   return request("POST", "/sources", req)
 }

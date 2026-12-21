@@ -117,15 +117,15 @@ afterAll(() => {
 })
 
 describe("lux-host Hot Clone operations", () => {
-  it("is version 14 and reports a host without the plugin", () => {
-    expect(run(["version"]).stdout.trim()).toBe("14")
+  it("is version 15 and reports a host without the plugin", () => {
+    expect(run(["version"]).stdout.trim()).toBe("15")
     const out = run(["hotclone-status"])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stdout).toMatch(/^installed=no$/m)
     expect(out.stdout).toMatch(/^cli=missing$/m)
     expect(out.stdout).toMatch(/^api=skipped$/m)
     expect(out.stdout).toMatch(/^needs_repair=no$/m)
-    expect(out.stdout).toMatch(/^lux_host_version=14$/m)
+    expect(out.stdout).toMatch(/^lux_host_version=15$/m)
     expect(out.stdout).toMatch(/^check_json=$/m)
   })
 
@@ -403,6 +403,20 @@ exit 0
     const unverifiedFinalize = run(["hotclone-source-finalize", JOB, "HCBP1234"], "", hostStubs())
     expect(unverifiedFinalize.status).toBe(0)
     expect(unverifiedFinalize.stdout.trim()).toBe("finalized=yes")
+  })
+
+  it("lets source conversion ignore snapshots and still refuses EFI conversion when snapshots exist", () => {
+    const helperText = readFileSync(helper, "utf8")
+    const validateStart = helperText.indexOf("def cmd_validate_source_draft")
+    const validateEnd = helperText.indexOf("def used_vmids")
+    const convertStart = helperText.indexOf("def cmd_convert_efi")
+    const convertEnd = helperText.indexOf("def cmd_unpatch_nodes")
+    expect(validateStart).toBeGreaterThan(-1)
+    expect(validateEnd).toBeGreaterThan(validateStart)
+    expect(convertStart).toBeGreaterThan(-1)
+    expect(convertEnd).toBeGreaterThan(convertStart)
+    expect(helperText.slice(validateStart, validateEnd)).not.toContain("has snapshots")
+    expect(helperText.slice(convertStart, convertEnd)).toContain('fail("VM %d has snapshots" % vmid)')
   })
 
   it("collects facts with decoded descriptions in the shape parseHostFacts reads", () => {

@@ -339,6 +339,8 @@ export interface ConversionCompatResult extends HotcloneCompatReport {
  * Eligibility rules for full-cloning an existing range into a fresh `HC*` Hot Clone source.
  * Unlike in-place source readiness, stopped VMs are allowed (they boot after full clone) and
  * disks on unsupported or mixed storage can be migrated onto a compatible active storage.
+ * Snapshots on the original range are ignored: `qm clone --full` copies current VM state and
+ * does not copy snapshot history onto the new source. Testing mode must still be off.
  */
 export function evaluateConversionCompatibility(input: {
   facts: HotcloneHostFacts
@@ -433,9 +435,6 @@ export function evaluateConversionCompatibility(input: {
     }
     if (vm.lock) block("vm_locked", name, `\`${name}\` is locked (${vm.lock}).`)
     if (vm.template) block("vm_template", name, `\`${name}\` is a template.`)
-    if (vm.snapshots.length > 0) {
-      block("snapshots_present", name, `\`${name}\` has snapshots (${vm.snapshots.join(", ")}). Delete them first.`)
-    }
     if (!vm.agentEnabled) {
       block("agent_disabled", name, `Enable the QEMU guest agent on \`${name}\`. Without it the new source cannot be re-addressed.`)
     }

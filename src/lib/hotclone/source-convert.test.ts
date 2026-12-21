@@ -23,7 +23,7 @@ const m = vi.hoisted(() => ({
     },
     ready: true,
     problem: null,
-    luxHostVersion: 14,
+    luxHostVersion: 15,
     checkedAt: 1,
   } as HotclonePluginStatus,
   adminData: { ranges: [] as Record<string, unknown>[], users: [] as Record<string, unknown>[], ownership: {} as Record<string, string>, ts: 1 },
@@ -439,6 +439,15 @@ describe("preflightSourceConversion & startSourceConversion", () => {
     expect(created.source.blueprintId).toBeNull()
     expect(created.source.matchKey).toBe(`range:${created.source.rangeId}`)
     expect(created.source.ownerUsername).toBe("hotclone")
+  })
+
+  it("allows conversion when original range VMs still have snapshots", async () => {
+    m.rangeConfigYaml = `ludus:\n  - vm_name: "ALICE-dc01"\n    hostname: dc01\n    template: win2022-server-x64-template\n    vlan: 10\n    ip_last_octet: 10\n  - vm_name: "ALICE-kali"\n    hostname: kali\n    template: kali-x64-desktop-template\n    vlan: 10\n    ip_last_octet: 20\n    linux: true\n`
+    m.facts = makeFacts("ALICE", 12)
+    m.facts.vms = m.facts.vms.map((vm) => (vm.name.endsWith("-dc01") ? { ...vm, snapshots: ["testing"] } : vm))
+    const pre = await preflightSourceConversion(adminCaller, { kind: "blueprint", rangeId: "ALICE" })
+    expect(pre.eligible).toBe(true)
+    expect(pre.blockers.map((b) => b.code)).not.toContain("snapshots_present")
   })
 
   it("still enforces blueprint match when an explicit blueprintId is supplied", async () => {

@@ -1958,7 +1958,7 @@ list_origin_release_refs() {
 
 # ── Hot Clone (pve-hotclone) ─────────────────────────────────────────────────
 # Keep LUX_HOST_VERSION equal to what `version` prints.
-LUX_HOST_VERSION=14
+LUX_HOST_VERSION=15
 HC_BIN=/usr/local/bin/hotclone
 HC_PREFIX=/usr/local/lib/hotclone
 HC_SHARE=/usr/local/share/lux-hotclone
@@ -2778,11 +2778,8 @@ def cmd_validate_source_draft(path, src, tgt, node):
             fail("VM %d must be running or stopped" % vmid)
         if not agent_enabled(cfg.get("agent")):
             fail("VM %d has QEMU guest agent disabled" % vmid)
-        snaps = pvesh_json(base + "/snapshot")
-        for snap in snaps if isinstance(snaps, list) else []:
-            sname = str(snap.get("name") or "") if isinstance(snap, dict) else ""
-            if sname and sname != "current":
-                fail("VM %d has snapshots" % vmid)
+        # Snapshots stay on the original range. `qm clone --full` copies current
+        # VM state and does not copy snapshot history onto the new source.
         for key in cfg:
             if re.match(r"^tpmstate\d*$", key):
                 fail("VM %d has TPM state" % vmid)
@@ -3666,7 +3663,7 @@ shift || true
 
 case "$op" in
   version)
-    echo 14
+    echo 15
     ;;
   revision)
     [[ $# -eq 0 ]] || die "revision"

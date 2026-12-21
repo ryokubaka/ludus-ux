@@ -19,6 +19,8 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 
 ## Unreleased
 
+- [Fix] **Hot Clone conversion of ranges with snapshots** — Converting an existing range into a Hot Clone source no longer fails when VMs still have snapshots, including the snapshots Ludus creates the first time testing mode is turned on. Full clone copies current VM state onto the new `HC*` source and leaves the original range's snapshots in place. Testing mode must still be off, and ready Hot Clone sources still cannot have snapshots.
+
 ## [1.7.4] - 2026-12-20
 
 **LUX**

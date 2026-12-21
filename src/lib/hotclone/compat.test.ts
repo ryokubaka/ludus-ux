@@ -453,7 +453,7 @@ describe("evaluateConversionCompatibility & chooseConversionTargetStorage", () =
     expect(res.blockers.map((b) => b.code)).toContain("no_compatible_storage")
   })
 
-  it("enforces hostname_has_range_id, agent_disabled, tpm_state, snapshots_present, cdrom_media, and os_unsupported blockers", () => {
+  it("enforces hostname_has_range_id, agent_disabled, tpm_state, cdrom_media, and os_unsupported blockers", () => {
     const bad = evaluateConversionCompatibility(
       input({
         configYaml: CONFIG.replace("hostname: WS01", `hostname: ${SRC}-WS01`),
@@ -481,9 +481,25 @@ describe("evaluateConversionCompatibility & chooseConversionTargetStorage", () =
     expect(codes.has("hostname_has_range_id")).toBe(true)
     expect(codes.has("agent_disabled")).toBe(true)
     expect(codes.has("os_unsupported")).toBe(true)
-    expect(codes.has("snapshots_present")).toBe(true)
+    expect(codes.has("snapshots_present")).toBe(false)
     expect(codes.has("tpm_state")).toBe(true)
     expect(codes.has("cdrom_media")).toBe(true)
+  })
+
+  it("allows conversion when member VMs still have snapshots", () => {
+    const res = evaluateConversionCompatibility(
+      input({
+        facts: facts(baseVms().map((v) => (v.vmid === 101 ? { ...v, snapshots: ["testing", "clean"] } : v))),
+      }),
+    )
+    expect(res.ok).toBe(true)
+    expect(res.blockers.map((b) => b.code)).not.toContain("snapshots_present")
+  })
+
+  it("still blocks conversion while testing mode is on", () => {
+    const res = evaluateConversionCompatibility(input({ testingEnabled: true }))
+    expect(res.ok).toBe(false)
+    expect(res.blockers.map((b) => b.code)).toContain("testing_mode")
   })
 })
 

@@ -14,25 +14,24 @@ const HotClonesPageClient = dynamicPageClient(
 )
 
 /**
- * Both sources and recent deploys come straight from SQLite, so the page paints
- * immediately without waiting on host SSH probes. Client refetch reconciles in
- * the background when stale.
+ * Sources and recent deploys come straight from SQLite, so the page paints
+ * immediately without waiting on host SSH probes. Plugin readiness uses the
+ * last known host check when one exists; otherwise Create stays disabled until
+ * the client plugin query finishes. Client refetch reconciles in the background.
  */
 function prefetchHotclonesPage(session: ResolvedSession) {
   const queryClient = new QueryClient()
   try {
     const scopeTag = effectiveScopeTagFromSession(session)
     const cachedPlugin = peekPluginStatus()
-    // Only seed hotcloneSources on SSR when plugin readiness is already known.
-    // On a cold start, let the client fetch `/api/hotclone/sources` so Create
-    // stays disabled until the host plugin check completes.
-    if (cachedPlugin) {
-      const sourcesData: HotcloneSourcesResponse = {
-        sources: listSources(),
-        pluginReady: cachedPlugin.ready,
-      }
-      queryClient.setQueryData(queryKeys.hotcloneSources(scopeTag), sourcesData)
+    // Sources come from SQLite. Seed them even when plugin status is still unknown
+    // so the table can paint before the host SSH check finishes. Create stays
+    // disabled until pluginReady is true.
+    const sourcesData: HotcloneSourcesResponse = {
+      sources: listSources(),
+      pluginReady: cachedPlugin?.ready === true,
     }
+    queryClient.setQueryData(queryKeys.hotcloneSources(scopeTag), sourcesData)
     // An impersonating admin sees the impersonated user's deploys through the route.
     if (!session.impersonationUserId) {
       const data: HotcloneDeploysResponse = { jobs: listJobs({ kind: "deploy", limit: 20 }) }

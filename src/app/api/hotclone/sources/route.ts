@@ -5,7 +5,7 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { requireSourceAdmin } from "@/lib/hotclone/access"
 import { HotcloneError, hotcloneErrorResponse } from "@/lib/hotclone/errors"
-import { getPluginStatus } from "@/lib/hotclone/plugin-service"
+import { getPluginStatus, peekPluginStatus } from "@/lib/hotclone/plugin-service"
 import { createSource, reconcileGoadSource, reconcileSources, scheduleSourceReconcile } from "@/lib/hotclone/source-service"
 import { getSourceByRangeId, listSources as listStoredSources } from "@/lib/hotclone/store"
 import type { HotcloneSourceCreateRequest, HotcloneSourcesResponse } from "@/lib/hotclone/types"
@@ -31,12 +31,11 @@ export async function GET(request: NextRequest) {
       else scheduleSourceReconcile(gate.caller.apiKey)
       sources = listStoredSources()
     }
-    let pluginReady = false
-    try {
-      pluginReady = (await getPluginStatus()).ready
-    } catch {
-      pluginReady = false
-    }
+    const peeked = peekPluginStatus()
+    const pluginReady = peeked?.ready === true
+    // Never hold the source list on host SSH. Refresh plugin status in the
+    // background; the page fetches `/api/hotclone/plugin` while pluginReady is false.
+    void getPluginStatus().catch(() => undefined)
     const body: HotcloneSourcesResponse = { sources, pluginReady }
     return finishAdminResponse(NextResponse.json(body), gate.admin)
   } catch (err) {

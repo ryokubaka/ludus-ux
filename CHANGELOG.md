@@ -19,6 +19,8 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 
 ## Unreleased
 
+- [Security] **semver** 7.8.6 — [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6). Bumps the transitive `semver` 7.x override from 7.8.5 to 7.8.6 so crafted version ranges cannot cause quadratic CPU use.
+
 ## [1.7.4] - 2026-12-20
 
 **LUX**

@@ -209,6 +209,15 @@ const FINDINGS: Record<string, Finding> = {
       ],
     },
   },
+  "semver 7.8.6 closes GHSA-rfgr-cjwv-66j6": {
+    source: "advisory",
+    tests: {
+      "src/security/dependency-pins.test.ts": [
+        "pins every semver 7.x copy at 7.8.6 or newer",
+        "parses a long run of v or = in a semver range without quadratic delay",
+      ],
+    },
+  },
   "Next.js 16.4.5 and ws 8.23.0 close the November 2026 advisories": {
     source: "advisory",
     tests: {

@@ -19,6 +19,11 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 
 ## Unreleased
 
+## [1.7.5] - 2026-12-21
+
+**LUX**
+
+- [Security] **semver** 7.8.6 — [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6). Bumps the transitive `semver` 7.x override from 7.8.5 to 7.8.6 so crafted version ranges cannot cause quadratic CPU use.
 - [Fix] **Hot Clone conversion of ranges with snapshots** — Converting an existing range into a Hot Clone source no longer fails when VMs still have snapshots, including the snapshots Ludus creates the first time testing mode is turned on. Full clone copies current VM state onto the new `HC*` source and leaves the original range's snapshots in place. Testing mode must still be off, and ready Hot Clone sources still cannot have snapshots.
 - [Fix] **Hot Clone conversion testing-mode recheck** — The conversion job re-reads testing mode after it starts and again before cloning. If testing mode was turned on after the job was queued, conversion stops and reports that testing mode is on.
 - [Fix] **Hot Clone convert picker existing sources** — **From Existing Range** lists ranges that are already Hot Clone sources as ineligible and says they are already a Hot Clone source, instead of hiding them.

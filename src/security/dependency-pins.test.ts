@@ -40,6 +40,33 @@ describe("December 2026 dependency advisories", () => {
 
     expect(atLeast(lock.packages["node_modules/tar"]?.version ?? "0", "8.0.5")).toBe(true)
   })
+
+  it("pins every semver 7.x copy at 7.8.6 or newer", () => {
+    const lock = JSON.parse(readFileSync("package-lock.json", "utf8")) as {
+      packages: Record<string, { version?: string }>
+    }
+    const copies = Object.entries(lock.packages).filter(
+      ([name, pkg]) =>
+        (name === "node_modules/semver" || name.endsWith("/node_modules/semver")) &&
+        (pkg.version ?? "").startsWith("7."),
+    )
+    expect(copies.length).toBeGreaterThan(0)
+    for (const [, pkg] of copies) {
+      expect(atLeast(pkg.version ?? "0", "7.8.6")).toBe(true)
+    }
+  })
+
+  it("parses a long run of v or = in a semver range without quadratic delay", () => {
+    const semver = createRequire(import.meta.url)("semver") as {
+      validRange: (range: string) => string | null
+    }
+    for (const ch of ["v", "="]) {
+      const attack = `${ch.repeat(32_000)}!`
+      const started = Date.now()
+      expect(semver.validRange(attack)).toBeNull()
+      expect(Date.now() - started).toBeLessThan(100)
+    }
+  })
 })
 
 describe("November 2026 dependency advisories", () => {

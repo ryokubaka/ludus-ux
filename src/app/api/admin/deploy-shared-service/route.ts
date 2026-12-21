@@ -1,117 +1,163 @@
 /**
- * POST /api/admin/deploy-shared-service
+ * /api/admin/deploy-shared-service
  *
- * Dedicated endpoint for deploying the Nexus cache or Ludus File Share as a
- * one-time admin operation.  This route bypasses the generic /api/proxy so
- * that:
- *   1. The request ALWAYS uses the admin's own session API key — never an
- *      impersonated user's key that might be lurking in the proxy headers.
- *   2. The Ludus call is explicit and traceable in server logs.
- *   3. The exact URL + body sent to Ludus is returned in the response so
- *      the caller can verify what ran.
+ * Dedicated admin endpoint for deploying (POST) or aborting (DELETE) Ludus
+ * shared infrastructure services (`nexus` for Nexus Cache, `share` for Ludus
+ * File Share).
  *
- * Ludus API: POST /range/deploy  body: { "tags": ["nexus"|"share"] }
- * Optional query param: rangeID — if omitted Ludus uses the API key's
- * default range (which for an admin key is the admin's own range).
+ * Always uses the admin's own session API key (never an impersonated user's
+ * key), resolves a safe idle admin-only execution range (auto-creating
+ * `admin-shared` when the admin has none), verifies the exact Packer template
+ * and Ansible dependency required by `ludus.yml`, and calls
+ * `POST /range/deploy?rangeID=<id>` with `{ tags: service, verbose }`.
  */
 
 import { NextRequest, NextResponse } from "next/server"
-import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
+import { bustAdminCache } from "@/lib/admin/admin-data"
+import {
+  assertSharedServiceTemplateReady,
+  ensureSharedServiceAnsibleDeps,
+  isSharedServiceKind,
+  isValidLudusRangeId,
+  resolveSharedServiceDeployRange,
+} from "@/lib/admin/shared-service-deploy"
+import { logInfo, logWarn } from "@/lib/logs/log-safe"
+import { revalidateLudusResource } from "@/lib/ludus/ludus-cache-revalidate"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
-import { getSettings } from "@/lib/settings/settings-store"
-import { logInfo } from "@/lib/logs/log-safe"
-import {
-  assertRouterTemplateReady,
-} from "@/lib/ludus/ludus-router-template-assert"
-import {
-  routerTemplateBlockMessage,
-} from "@/lib/ludus/ludus-router-template"
 import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patches"
-
+import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
+import { getSettings } from "@/lib/settings/settings-store"
 
 export async function POST(request: NextRequest) {
   const admin = await requireAdmin(request)
   if (!admin.ok) return admin.response
   const { session } = admin
 
-  let body: { service?: string; rangeId?: string }
-  try { body = await request.json() } catch { body = {} }
+  let body: { service?: unknown; rangeId?: unknown }
+  try {
+    body = await request.json()
+  } catch {
+    body = {}
+  }
 
-  const { service, rangeId } = body
+  const service = body.service
+  const requestedRangeId = typeof body.rangeId === "string" ? body.rangeId.trim() || undefined : undefined
 
-  if (service !== "nexus" && service !== "share") {
+  if (!isSharedServiceKind(service)) {
     return NextResponse.json(
       { error: "service must be 'nexus' or 'share'" },
       { status: 400 },
     )
   }
 
-  // Build the Ludus API path.  Include rangeID only when explicitly supplied
-  // so the caller can override which range the VMs are created in.
-  const ludusPath = rangeId
-    ? `/range/deploy?rangeID=${encodeURIComponent(rangeId)}`
-    : "/range/deploy"
-
-  // Ludus expects tags as a comma-separated string — NOT a JSON array.
-  // Sending an array causes Go JSON unmarshaling to silently ignore the field
-  // and fall back to "all" (full deploy with no tag filter).
-  const ludusBody = {
-    tags: service,
-    verbose: getSettings().ludusAnsibleVerbose,
-  }
-
-  logInfo(
-    `[deploy-shared-service] Calling Ludus: POST ${ludusPath} body=${JSON.stringify(ludusBody)} user=${session.username}`,
-  )
-
-  const router = await assertRouterTemplateReady(session.apiKey)
-  if (!router.ok) {
-    logLuxRouteAction(request, session, { outcome: "failure", detail: router.error })
+  // 1. Check the exact Packer template Ludus's `ludus.yml` clones for this service.
+  const templateCheck = await assertSharedServiceTemplateReady(service, session.apiKey)
+  if (!templateCheck.ok) {
+    logLuxRouteAction(request, session, { outcome: "failure", detail: templateCheck.error })
     return NextResponse.json(
       {
-        error: routerTemplateBlockMessage(router),
-        code: "router_template_required",
-        template: router.template,
-        reason: router.reason,
+        error: templateCheck.error,
+        code: "shared_service_template_required",
+        template: templateCheck.template,
+        reason: templateCheck.reason,
       },
       { status: 409 },
     )
   }
 
-  const patches = await ensureRangeDeployHostPatches(ludusBody, { configText: router.template })
+  // 2. Resolve an idle, admin-only execution range (auto-creating `admin-shared` if needed).
+  const resolvedRange = await resolveSharedServiceDeployRange({
+    apiKey: session.apiKey,
+    sessionUsername: session.username,
+    service,
+    requestedRangeId,
+  })
+  if (!resolvedRange.ok) {
+    logLuxRouteAction(request, session, { outcome: "failure", detail: resolvedRange.error })
+    return NextResponse.json(
+      {
+        error: resolvedRange.error,
+        code: resolvedRange.code,
+      },
+      { status: resolvedRange.status },
+    )
+  }
+
+  const { rangeId, createdRange, reason: rangeReason, callerLinuxUser } = resolvedRange
+
+  // 3. Ensure required Ansible role/collection is installed for this admin.
+  const deps = await ensureSharedServiceAnsibleDeps(service, session.apiKey, callerLinuxUser)
+  if (!deps.ok) {
+    logLuxRouteAction(request, session, { outcome: "failure", detail: deps.error })
+    return NextResponse.json(
+      {
+        error: deps.error,
+        code: "shared_service_ansible_dependency",
+      },
+      { status: 502 },
+    )
+  }
+
+  // Ludus expects tags as a comma-separated string — NOT a JSON array.
+  const ludusBody = {
+    tags: service,
+    verbose: getSettings().ludusAnsibleVerbose,
+  }
+
+  const patches = await ensureRangeDeployHostPatches(ludusBody, { configText: templateCheck.template })
   if (!patches.ok) {
     logLuxRouteAction(request, session, { outcome: "failure", detail: patches.error })
     return NextResponse.json({ error: patches.error, code: "deploy_host_patch" }, { status: 503 })
   }
 
+  const ludusPath = `/range/deploy?rangeID=${encodeURIComponent(rangeId)}`
+
+  logInfo(
+    `[deploy-shared-service] Calling Ludus: POST ${ludusPath} body=${JSON.stringify(ludusBody)} user=${session.username} rangeReason=${rangeReason}`,
+  )
+
   const result = await ludusRequest(ludusPath, {
     method: "POST",
     body: ludusBody,
-    apiKey: session.apiKey,   // admin's own key — never impersonated
+    apiKey: session.apiKey, // admin's own key — never impersonated
   })
 
-  console.log(
-    `[deploy-shared-service] Ludus response: status=${result.status}`,
-    result.error ? `error=${result.error}` : `data=${JSON.stringify(result.data)}`,
-  )
-
   if (result.error) {
+    logWarn(
+      `[deploy-shared-service] Ludus returned status=${result.status} error=${result.error}`,
+    )
     logLuxRouteAction(request, session, { outcome: "failure", detail: result.error })
     return NextResponse.json(
       {
         error: result.error,
+        rangeId,
+        createdRange,
         debug: { ludusPath, ludusBody, adminUser: session.username },
       },
       { status: result.status || 500 },
     )
   }
 
-  logLuxRouteAction(request, session, { detail: `service=${service}${rangeId ? ` rangeId=${rangeId}` : ""}` })
+  logInfo(
+    `[deploy-shared-service] Started service=${service} rangeId=${rangeId} createdRange=${createdRange} status=${result.status}`,
+  )
+
+  bustAdminCache()
+  revalidateLudusResource("ranges")
+  logLuxRouteAction(request, session, {
+    detail: `service=${service} rangeId=${rangeId}${createdRange ? " (created)" : ""}`,
+  })
+
   return finishAdminResponse(
     NextResponse.json({
       ok: true,
       service,
+      rangeId,
+      createdRange,
+      rangeReason,
+      template: templateCheck.template,
+      installedAnsible: deps.installed,
       debug: {
         ludusPath,
         ludusBody,
@@ -121,4 +167,39 @@ export async function POST(request: NextRequest) {
     }),
     admin,
   )
+}
+
+/**
+ * DELETE /api/admin/deploy-shared-service?rangeId=<id>
+ *
+ * Abort a running shared-service deployment using the admin's own session key.
+ */
+export async function DELETE(request: NextRequest) {
+  const admin = await requireAdmin(request)
+  if (!admin.ok) return admin.response
+  const { session } = admin
+
+  const rangeId = request.nextUrl.searchParams.get("rangeId")?.trim() ?? ""
+  if (!isValidLudusRangeId(rangeId)) {
+    return NextResponse.json({ error: "Valid rangeId is required" }, { status: 400 })
+  }
+
+  const result = await ludusRequest(`/range/abort?rangeID=${encodeURIComponent(rangeId)}`, {
+    method: "POST",
+    apiKey: session.apiKey,
+  })
+
+  if (result.error) {
+    logLuxRouteAction(request, session, { outcome: "failure", detail: `abort rangeId=${rangeId}: ${result.error}` })
+    return NextResponse.json(
+      { error: result.error },
+      { status: result.status || 500 },
+    )
+  }
+
+  bustAdminCache()
+  revalidateLudusResource("ranges")
+  logLuxRouteAction(request, session, { detail: `abort rangeId=${rangeId}` })
+
+  return finishAdminResponse(NextResponse.json({ ok: true, rangeId }), admin)
 }

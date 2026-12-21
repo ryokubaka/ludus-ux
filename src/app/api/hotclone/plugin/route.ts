@@ -1,6 +1,6 @@
 /**
  * GET  /api/hotclone/plugin — pve-hotclone status on the Ludus host (admin). `?refresh=1` skips the 30 s cache.
- * POST /api/hotclone/plugin — install, repair, uninstall, or check (admin). Body: HotclonePluginActionRequest.
+ * POST /api/hotclone/plugin — install, update, resolve, repair, uninstall, or check (admin). Body: HotclonePluginActionRequest.
  */
 import { NextRequest, NextResponse } from "next/server"
 import { hotcloneErrorResponse } from "@/lib/hotclone/errors"

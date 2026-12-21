@@ -47,6 +47,7 @@ import { HotcloneReadyBadge, useHotcloneReadyCatalog } from "@/components/hotclo
 import { describeReadyExtensionSets, findReadyGoadSourcesForLab, matchBestGoadHotclone } from "@/lib/hotclone/ready-match"
 import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
 import { useCanManageHotClones } from "@/components/hotclone/create-hot-clone-button"
+import { ExistingRangePicker } from "@/components/hotclone/existing-range-picker"
 import { createSource } from "@/lib/hotclone/client"
 import { deployRequestForBuilder, deployRequestForGoadWizard } from "@/lib/hotclone/deploy-request"
 import type { HotcloneAvailabilityQuery, HotcloneDeployRequest, HotcloneJob } from "@/lib/hotclone/types"
@@ -306,6 +307,7 @@ export function NewGoadInstancePageClient({
   // review step may offer to clone a published source instead of running the install.
   const [hotcloneSourceMode, setHotcloneSourceMode] = useState<{ replacesSourceId: string | null } | null>(null)
   const [hotcloneSourceDeployStarted, setHotcloneSourceDeployStarted] = useState(false)
+  const [existingConversionEligible, setExistingConversionEligible] = useState(false)
   const canManageHotClones = useCanManageHotClones()
   const [hotcloneSelected, setHotcloneSelected] = useState(false)
   const [hotcloneRequest, setHotcloneRequest] = useState<HotcloneDeployRequest | null>(null)
@@ -485,6 +487,7 @@ export function NewGoadInstancePageClient({
     rangeId: string | null
     handoffId: string | null
     networkRulesJson?: string
+    hotcloneSourceId?: string | null
   } | null>(null)
 
   const redirectToFreshInstance = useCallback((newId: string) => {
@@ -529,6 +532,7 @@ export function NewGoadInstancePageClient({
     const taskQ = new URLSearchParams({ tab: "deploy" })
     if (taskId) taskQ.set("goadTaskId", taskId)
     if (ctx.rangeId) taskQ.set("rangeId", ctx.rangeId)
+    if (ctx.hotcloneSourceId) taskQ.set("hotcloneSourceId", ctx.hotcloneSourceId)
     router.push(`/goad/${encodeURIComponent(newId)}?${taskQ.toString()}`)
   }, [refreshRanges, router, selectRange])
 
@@ -737,7 +741,7 @@ export function NewGoadInstancePageClient({
       const data = (await res.json()) as { yaml?: string; error?: string }
       if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`)
       let existingRangeYaml: string | null = null
-      if (rangeMode === "existing" && selectedExistingRange) {
+      if (rangeMode === "existing" && selectedExistingRange && !hotcloneSourceMode) {
         const cfg = await ludusApi.getRangeConfig(selectedExistingRange)
         if (cfg.error) throw new Error(cfg.error)
         existingRangeYaml = cfg.data?.result ?? ""
@@ -774,7 +778,7 @@ export function NewGoadInstancePageClient({
       setNetworkRulesLoading(false)
       setPreviewSettled(true)
     }
-  }, [selectedLab, selectedExtensions, rangeMode, selectedExistingRange, applyPreviewYaml])
+  }, [selectedLab, selectedExtensions, rangeMode, selectedExistingRange, hotcloneSourceMode, applyPreviewYaml])
 
   useEffect(() => {
     if ((step !== 3 && step !== 4) || !selectedLab) return
@@ -933,19 +937,21 @@ export function NewGoadInstancePageClient({
       return
     }
 
+    let createdHotcloneSourceId: string | null = null
     if (hotcloneSourceMode) {
       if (rangeMode === "existing" && !selectedExistingRange) {
-        toast({ variant: "destructive", title: "Choose the range to use as the source" })
+        toast({ variant: "destructive", title: "Choose the range to convert as the source" })
         return
       }
       try {
-        await createSource({
+        const created = await createSource({
           kind: "goad",
           lab: selectedLab,
           extensions: Array.from(selectedExtensions),
           ...(rangeMode === "existing" ? { existingRangeId: selectedExistingRange } : { rangeId: autoRangeId }),
           ...(hotcloneSourceMode.replacesSourceId ? { replacesSourceId: hotcloneSourceMode.replacesSourceId } : {}),
         })
+        createdHotcloneSourceId = created.source.id
       } catch (err) {
         toast({
           variant: "destructive",
@@ -955,23 +961,35 @@ export function NewGoadInstancePageClient({
         return
       }
       if (rangeMode === "existing") {
+        const targetHref = createdHotcloneSourceId
+          ? `/admin/hotclones?source=${encodeURIComponent(createdHotcloneSourceId)}`
+          : "/admin/hotclones"
         toast({
-          title: "Hot Clone source registered",
-          description: `${selectedExistingRange} is the source. Its VMs were left in place.`,
+          title: "Hot Clone conversion started",
+          description: `Full-cloning ${selectedExistingRange} into a new HC* source owned by hotclone. Original range stays intact.`,
           action: (
-            <ToastAction altText="Open Hot Clones" onClick={() => router.push("/admin/hotclones")}>
+            <ToastAction altText="Open Hot Clones" onClick={() => router.push(targetHref)}>
               Open Hot Clones
             </ToastAction>
           ),
         })
-        router.push("/admin/hotclones")
+        router.push(targetHref)
         return
       }
       toast({
         title: "Hot Clone source recorded",
-        description: "The GOAD install starts now. The source is ready when it finishes.",
+        description: "The GOAD install starts now. LUX will verify Hot Clone readiness when it finishes.",
         action: (
-          <ToastAction altText="Open Hot Clones" onClick={() => router.push("/admin/hotclones")}>
+          <ToastAction
+            altText="Open Hot Clones"
+            onClick={() =>
+              router.push(
+                createdHotcloneSourceId
+                  ? `/admin/hotclones?source=${encodeURIComponent(createdHotcloneSourceId)}`
+                  : "/admin/hotclones",
+              )
+            }
+          >
             Open Hot Clones
           </ToastAction>
         ),
@@ -1253,6 +1271,7 @@ export function NewGoadInstancePageClient({
       const taskQ = new URLSearchParams({ tab: "deploy" })
       if (taskIdForRedirect) taskQ.set("goadTaskId", taskIdForRedirect)
       if (rangeId) taskQ.set("rangeId", rangeId)
+      if (createdHotcloneSourceId) taskQ.set("hotcloneSourceId", createdHotcloneSourceId)
       router.push(`/goad/${encodeURIComponent(existingId)}?${taskQ.toString()}`)
 
     } else {
@@ -1332,6 +1351,7 @@ export function NewGoadInstancePageClient({
         rangeId,
         handoffId,
         networkRulesJson,
+        hotcloneSourceId: createdHotcloneSourceId,
       }
       const idFromLog = extractGoadInstanceIdFromOutput(lines.join("\n"))
       if (idFromLog) redirectToFreshInstance(idFromLog)
@@ -1848,7 +1868,7 @@ export function NewGoadInstancePageClient({
                 </Button>
                 <Button variant={rangeMode === "existing" ? "default" : "outline"} size="sm"
                   onClick={() => setRangeMode("existing")}>
-                  Use an existing range
+                  Convert an existing range
                 </Button>
               </div>
               {rangeMode === "new" ? (
@@ -1865,31 +1885,14 @@ export function NewGoadInstancePageClient({
                   </div>
                 </div>
               ) : (
-                <div className="space-y-3">
-                  <p className="text-xs text-muted-foreground">
-                    Register a range that is already deployed. Its VMs stay in place, and the GOAD install does not run again.
-                  </p>
-                  {accessibleRanges.length === 0 ? (
-                    <p className="text-sm text-muted-foreground">No accessible ranges found. Deploy a new source range instead.</p>
-                  ) : (
-                    <div className="grid gap-2">
-                      {accessibleRanges.map((r) => (
-                        <button key={r.rangeID} type="button" onClick={() => setSelectedExistingRange(r.rangeID)}
-                          className={cn(
-                            "text-left p-3 rounded-lg border-2 transition-all",
-                            selectedExistingRange === r.rangeID
-                              ? "border-primary bg-primary/10"
-                              : "border-border hover:border-primary/50"
-                          )}>
-                          <div className="flex items-center justify-between">
-                            <code className="font-mono font-bold text-primary text-sm">{r.rangeID}</code>
-                            {selectedExistingRange === r.rangeID && <Check className="h-4 w-4 text-primary" />}
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <ExistingRangePicker
+                  id="goad-hotclone-existing-range"
+                  kind="goad"
+                  lab={selectedLab ?? undefined}
+                  value={selectedExistingRange}
+                  onChange={setSelectedExistingRange}
+                  onEligibleChange={setExistingConversionEligible}
+                />
               )}
             </CardContent>
             ) : (
@@ -1969,7 +1972,7 @@ export function NewGoadInstancePageClient({
             </Button>
             <Button
               onClick={() => setStep(hotcloneSourceMode ? 4 : 3)}
-              disabled={rangeMode === "existing" && !selectedExistingRange}
+              disabled={rangeMode === "existing" && (!selectedExistingRange || (!!hotcloneSourceMode && !existingConversionEligible))}
             >
               Next <ChevronRight className="h-4 w-4" />
             </Button>
@@ -2280,8 +2283,9 @@ export function NewGoadInstancePageClient({
           {hotcloneSourceMode && rangeMode === "existing" ? (
             <Alert>
               <AlertDescription className="text-xs">
-                Range <code className="font-mono">{selectedExistingRange}</code> is registered as the Hot Clone source.
-                Its VMs stay in place, and the GOAD install does not run.
+                Range <code className="font-mono">{selectedExistingRange}</code> will be full-cloned into a fresh{" "}
+                <code className="font-mono">HC*</code> Hot Clone source owned by <code className="font-mono">hotclone</code>,
+                with its guests re-addressed and GOAD workspace cloned. The original range is left untouched.
               </AlertDescription>
             </Alert>
           ) : rangeMode === "existing" ? (
@@ -2344,7 +2348,7 @@ export function NewGoadInstancePageClient({
                 : hotcloneChosen
                 ? <><Play className="h-4 w-4" /> Deploy from Hot Clone</>
                 : hotcloneSourceMode && rangeMode === "existing"
-                ? "Register source"
+                ? "Convert to source"
                 : <><Play className="h-4 w-4" /> Deploy Instance</>}
             </Button>
           </div>

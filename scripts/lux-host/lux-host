@@ -53,7 +53,7 @@
 #   upgrade-probe [repo]             (HMAC line, then upgrade.sh, on stdin)
 #   upgrade-start <repo> <tag>       (HMAC line, then upgrade.sh, on stdin)
 #   patch-debian11-apt               (no args; rewrites one Ludus playbook task)
-#   patch-chocolatey-openssh         (no args; rewrites the Windows Chocolatey bootstrap)
+#   patch-chocolatey-openssh         (no args; Chocolatey bootstrap + cache-less 429 throttle/retry)
 #   patch-adguard-host-dns           (no args; points AdGuard upstream at 192.0.2.254)
 #   patch-linux-reboot-wait         (no args; wait for SSH to drop after a Linux reboot)
 #   patch-adws-wait                  (no args; wait for ADWS before default OU creation)
@@ -61,6 +61,7 @@
 #   patch-dns-server                 (no args; install the DNS Server role before forwarding)
 #   patch-windows-static-ip          (no args; longer Windows async startup; netsh if it fails)
 #   patch-windows-sysprep-netnative  (no args; drop .NET Native 2.2 only when installed)
+#   patch-windows-sysprep-verify     (no args; retry Verify Sysprep after a WinRM reset)
 #   patch-router-single-clone        (no args; do not clone a second router; one VMID)
 #   chocolatey-checksums on|off      (group_vars: ignore_chocolatey_checksums for every deploy)
 #   ansible-speedups on|off          (systemd drop-in: pipelining and forks; no playbook edit)
@@ -69,8 +70,11 @@
 #   release-refs <repo>              (vX.Y.Z heads and tags on this clone's remote)
 #   ludus-upgrade <version>          (GitLab package for that version, then --update)
 #   ludus-upgrade-log                (upgrade unit state and the last log lines)
-#   hotclone-status                  (pve-hotclone parts, source pin, host check JSON)
-#   hotclone-install pinned <tag>    (tag from HC_PINS, default repo, commit checked)
+#   hotclone-status                  (pve-hotclone parts, recorded source, host check JSON)
+#   hotclone-tags                    (latest compatible tag on the default repo; ok=no when git fails)
+#   hotclone-tags tag <tag>          (that vX.Y.Z tag on the default repo, inside 0.2.x)
+#   hotclone-tags signed             (HMAC line, then repo=, tag= lines, on stdin)
+#   hotclone-install pinned <tag> <commit>  (default repo; commit must match a fresh ls-remote)
 #   hotclone-install signed <tag>    (HMAC line, then repo=, commit=, tag= lines, on stdin)
 #   hotclone-repair
 #   hotclone-uninstall
@@ -85,6 +89,8 @@
 #   hotclone-dependents <vmidCsv>
 #   hotclone-source-heal <srcRangeId>
 #   hotclone-source-gc <vmidCsv>
+#   hotclone-convert-efi <srcRangeId> <vmid> <storage>         (convert raw efidisk0 to qcow2 on file storage)
+#   hotclone-ensure-storage-acl <hotclone> [storageId]         (grant PVEDatastoreUser to hotclone@pam on VM storage)
 #   goad-clone-workspace <goadPath> <srcInstance> <dstInstance> <dstUser> <srcRangeId> <dstRangeId> <srcOctet> <dstOctet> <jobUuid>
 #   goad-remove-workspace <goadPath> <instanceId> <jobUuid>
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -985,7 +991,7 @@ patch_windows_sysprep_netnative() {
     printf '%s  ignore_errors: true\n' "$indent"
     printf '%s- name: Reboot after removing Microsoft.NET.Native.Framework.2.2\n' "$indent"
     printf '%s  ansible.windows.win_reboot:\n' "$indent"
-    printf '%s  when: lux_sysprep_netnative.present | default(false) | bool\n' "$indent"
+    printf '%s  when: (lux_sysprep_netnative.result.present | default(false) | bool) or (lux_sysprep_netnative.changed | default(false) | bool)\n' "$indent"
     printf '%s# END LUX-SYSPREP-NETNATIVE\n' "$indent"
   } > "$task"
   if ! awk -v taskfile="$task" -v re="$start_re" '
@@ -996,6 +1002,118 @@ patch_windows_sysprep_netnative() {
     }
     { print }
     END { if (!inserted) exit 2 }
+  ' "$stripped" > "$out"; then
+    printf 'status=skipped\nreason=task\n'
+    return 0
+  fi
+  if cmp -s "$out" "$playbook"; then
+    printf 'status=ok\nchanged=no\n'
+    return 0
+  fi
+  cat "$out" > "$playbook"
+  printf 'status=ok\nchanged=yes\n'
+}
+
+# After Sysprep, WinRM can answer once and then reset. Verify Sysprep succeeded
+# is a single win_stat with no retry, so that reset marks the VM unreachable.
+# Retry while the host is unreachable, then fail if it never comes back.
+# register stays whatever the play already uses (stock: sysprep_succeeded).
+# LUX_WINDOWS_SYSPREP_PLAYBOOK is for tests; sudo env_reset drops it.
+patch_windows_sysprep_verify() {
+  local playbook
+  if [[ -n "${LUX_WINDOWS_SYSPREP_PLAYBOOK:-}" ]]; then
+    playbook=$LUX_WINDOWS_SYSPREP_PLAYBOOK
+    is_abs_path "$playbook" || die "bad playbook path"
+    [[ "$playbook" == /tmp/* ]] || die "bad playbook path"
+    [[ "$(basename -- "$playbook")" == "sysprep.yml" ]] || die "bad playbook path"
+  else
+    playbook=/opt/ludus/ansible/range-management/tasks/windows/sysprep.yml
+    if [[ -e "$playbook" || -L "$playbook" ]]; then
+      realpath_under "$playbook" /opt/ludus/ansible >/dev/null
+    fi
+  fi
+  if [[ ! -f "$playbook" ]]; then
+    printf 'status=skipped\nreason=missing\n'
+    return 0
+  fi
+  assert_not_symlink "$playbook"
+  local stripped out
+  stripped=$(mktemp)
+  out=$(mktemp)
+  # shellcheck disable=SC2064
+  trap "rm -f $(printf '%q' "$stripped") $(printf '%q' "$out")" RETURN
+  awk '
+    /^[[:space:]]*# BEGIN LUX-SYSPREP-VERIFY$/ { skip=1; next }
+    /^[[:space:]]*# END LUX-SYSPREP-VERIFY$/ { skip=0; next }
+    skip { next }
+    { print }
+  ' "$playbook" > "$stripped"
+  if ! awk '
+    function task_indent(s,    n) {
+      if (match(s, /^[[:space:]]*/)) n = RLENGTH
+      else n = 0
+      return n
+    }
+    function is_task(s) {
+      return s ~ /^[[:space:]]*- name:/
+    }
+    function next_task(start, limit,    i) {
+      for (i = start; i <= n; i++) {
+        if (is_task(line[i]) && task_indent(line[i]) <= limit) return i
+      }
+      return n + 1
+    }
+    { line[++n] = $0 }
+    END {
+      at = 0
+      for (i = 1; i <= n; i++) {
+        if (is_task(line[i]) && index(line[i], "Verify Sysprep succeeded")) { at = i; break }
+      }
+      if (!at) exit 2
+      ind = task_indent(line[at])
+      end = next_task(at + 1, ind)
+      reg = "sysprep_succeeded"
+      for (i = at + 1; i < end; i++) {
+        if (line[i] ~ /^[[:space:]]*register:[[:space:]]*[A-Za-z_][A-Za-z0-9_]*/) {
+          reg = line[i]
+          sub(/^[[:space:]]*register:[[:space:]]*/, "", reg)
+          sub(/[^A-Za-z0-9_].*$/, "", reg)
+          break
+        }
+      }
+      pad = substr(line[at], 1, ind)
+      key = pad "  "
+      until = "not (" reg ".unreachable | default(false) | bool)"
+      for (i = 1; i <= n; i++) {
+        if (i == at) {
+          print pad "# BEGIN LUX-SYSPREP-VERIFY"
+          print pad "- name: Reset WinRM before verifying Sysprep"
+          print key "ansible.builtin.meta: reset_connection"
+          print pad "# END LUX-SYSPREP-VERIFY"
+          print line[i]
+          for (j = at + 1; j < end; j++) {
+            if (line[j] ~ /^[[:space:]]*ignore_unreachable:/) continue
+            if (line[j] ~ /^[[:space:]]*retries:/) continue
+            if (line[j] ~ /^[[:space:]]*delay:/) continue
+            if (line[j] ~ /^[[:space:]]*until:.*unreachable/) continue
+            print line[j]
+          }
+          print key "ignore_unreachable: true"
+          print key "retries: 8"
+          print key "delay: 15"
+          print key "until: " until
+          print pad "# BEGIN LUX-SYSPREP-VERIFY"
+          print pad "- name: Fail when Sysprep verification stayed unreachable"
+          print key "ansible.builtin.fail:"
+          print key "  msg: WinRM reset during Sysprep verification and did not recover."
+          print key "when: " reg ".unreachable | default(false) | bool"
+          print pad "# END LUX-SYSPREP-VERIFY"
+          i = end - 1
+          continue
+        }
+        print line[i]
+      }
+    }
   ' "$stripped" > "$out"; then
     printf 'status=skipped\nreason=task\n'
     return 0
@@ -1112,127 +1230,421 @@ patch_router_single_clone() {
 # OpenSSH on Windows keeps the PATH from when sshd started. win_chocolatey
 # installs Chocolatey, then looks up choco.exe in that stale PATH and fails.
 # Install first, record the machine PATH, and reboot once so the next SSH
-# session can see choco.exe. LUX_CHOCOLATEY_PLAYBOOK is for tests only.
-chocolatey_openssh_tasks() {
-  local indent="$1"
-  cat <<'LUX_CHOCO_TASKS_EOF' | sed "s/^/${indent}/"
-# BEGIN LUX-CHOCOLATEY-OPENSSH
-- name: LUX install Chocolatey before the module bootstrap
-  win_shell: |
-    $ErrorActionPreference = 'Stop'
-    $root = 'C:\ProgramData\chocolatey'
-    $bin = Join-Path $root 'bin'
-    $choco = Join-Path $bin 'choco.exe'
-    $onPath = $null -ne (Get-Command choco.exe -ErrorAction SilentlyContinue)
-    if (-not (Test-Path -LiteralPath $choco)) {
-      [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-      Set-ExecutionPolicy Bypass -Scope Process -Force
-      Invoke-Expression ((New-Object Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
-    }
-    if (-not (Test-Path -LiteralPath $choco)) {
-      Write-Error 'choco.exe was not installed'
-      exit 1
-    }
-    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-    if ($machinePath -notlike ('*' + $bin + '*')) {
-      if ([string]::IsNullOrEmpty($machinePath)) {
-        $machinePath = $bin
-      } else {
-        $machinePath = $machinePath + ';' + $bin
-      }
-      [Environment]::SetEnvironmentVariable('Path', $machinePath, 'Machine')
-    }
-    [Environment]::SetEnvironmentVariable('ChocolateyInstall', $root, 'Machine')
-    if ($onPath) { exit 0 }
-    exit 10
-  register: lux_choco_bootstrap
-  changed_when: lux_choco_bootstrap.rc == 10
-  failed_when: lux_choco_bootstrap.rc not in [0, 10]
-- name: LUX reboot so OpenSSH sessions see Chocolatey on PATH
-  win_reboot:
-    reboot_timeout: 900
-  when: lux_choco_bootstrap.rc | default(0) | int == 10
-# END LUX-CHOCOLATEY-OPENSSH
-LUX_CHOCO_TASKS_EOF
-}
-
+# session can see choco.exe. When no Nexus cache is reachable (choco_test.failed),
+# pace Chocolatey bootstrap (throttle: 1, >=15s min interval -> <=4/min vs CCR's
+# ~5/min chocolatey.nupkg limit) and package installs (throttle: 2 with 5s loop
+# pause on multi-package tasks, throttle: 3 on single-package tasks -> safely
+# under CCR's ~20/min package limit while overlapping slow vendor installs), and
+# retry HTTP 429 (Too Many Requests) with backoff.
+# LUX_CHOCOLATEY_PLAYBOOK and LUX_CHOCOLATEY_EXTRA_PLAYBOOK are for tests only.
 patch_chocolatey_openssh() {
-  local playbook indent line task_re
+  local -a targets=()
+  local playbook extra sibling
   if [[ -n "${LUX_CHOCOLATEY_PLAYBOOK:-}" ]]; then
     playbook=$LUX_CHOCOLATEY_PLAYBOOK
     is_abs_path "$playbook" || die "bad playbook path"
     [[ "$playbook" == /tmp/* ]] || die "bad playbook path"
     [[ "$(basename -- "$playbook")" == "add-additional-windows-tools.yml" ]] || die "bad playbook path"
+    targets+=("$playbook")
+    if [[ -n "${LUX_CHOCOLATEY_EXTRA_PLAYBOOK:-}" ]]; then
+      extra=$LUX_CHOCOLATEY_EXTRA_PLAYBOOK
+      is_abs_path "$extra" || die "bad playbook path"
+      [[ "$extra" == /tmp/* ]] || die "bad playbook path"
+      [[ "$(basename -- "$extra")" == "install-extra-choco-packages.yml" ]] || die "bad playbook path"
+      targets+=("$extra")
+    else
+      sibling="$(dirname -- "$playbook")/install-extra-choco-packages.yml"
+      if [[ -f "$sibling" || -L "$sibling" ]]; then
+        targets+=("$sibling")
+      fi
+    fi
+  elif [[ -n "${LUX_CHOCOLATEY_EXTRA_PLAYBOOK:-}" ]]; then
+    extra=$LUX_CHOCOLATEY_EXTRA_PLAYBOOK
+    is_abs_path "$extra" || die "bad playbook path"
+    [[ "$extra" == /tmp/* ]] || die "bad playbook path"
+    [[ "$(basename -- "$extra")" == "install-extra-choco-packages.yml" ]] || die "bad playbook path"
+    targets+=("$extra")
   else
     playbook=/opt/ludus/ansible/range-management/tasks/windows/add-additional-windows-tools.yml
+    extra=/opt/ludus/ansible/range-management/tasks/windows/install-extra-choco-packages.yml
     if [[ -e "$playbook" || -L "$playbook" ]]; then
       realpath_under "$playbook" /opt/ludus/ansible >/dev/null
     fi
+    if [[ -e "$extra" || -L "$extra" ]]; then
+      realpath_under "$extra" /opt/ludus/ansible >/dev/null
+    fi
+    targets+=("$playbook" "$extra")
   fi
-  if [[ ! -f "$playbook" ]]; then
+
+  local -a existing=()
+  local f
+  for f in "${targets[@]}"; do
+    if [[ -f "$f" || -L "$f" ]]; then
+      assert_not_symlink "$f"
+      existing+=("$f")
+    fi
+  done
+  if [[ ${#existing[@]} -eq 0 ]]; then
     printf 'status=skipped\nreason=missing\n'
     return 0
   fi
-  assert_not_symlink "$playbook"
-  task_re='^[[:space:]]*- name:[[:space:]]*"?Bootstrap chocolatey by hand"?[[:space:]]*$'
-  local stripped task out
-  stripped=$(mktemp)
-  task=$(mktemp)
-  out=$(mktemp)
-  # shellcheck disable=SC2064
-  trap "rm -f $(printf '%q' "$stripped") $(printf '%q' "$task") $(printf '%q' "$out")" RETURN
-  awk '
-    /^[[:space:]]*# BEGIN LUX-CHOCOLATEY-OPENSSH$/ { skip=1; next }
-    /^[[:space:]]*# END LUX-CHOCOLATEY-OPENSSH$/ { skip=0; next }
-    /^[[:space:]]*# BEGIN LUX-CHOCOLATEY-CACHE$/ { skip=1; next }
-    /^[[:space:]]*# END LUX-CHOCOLATEY-CACHE$/ { skip=0; next }
-    skip { next }
-    { print }
-  ' "$playbook" > "$stripped"
-  line=$(grep -E "$task_re" "$stripped" | head -n 1 || true)
-  if [[ -z "$line" ]]; then
-    printf 'status=skipped\nreason=task\n'
-    return 0
-  fi
-  indent=${line%%-*}
-  chocolatey_openssh_tasks "$indent" > "$task"
-  if ! awk -v taskfile="$task" -v re="$task_re" '
-    !inserted && $0 ~ re {
-      while ((getline line < taskfile) > 0) print line
-      close(taskfile)
-      inserted=1
-    }
-    { print }
-    END { if (!inserted) exit 2 }
-  ' "$stripped" > "$out"; then
-    printf 'status=skipped\nreason=task\n'
-    return 0
-  fi
-  # SysinternalsSuite.zip has no version in the URL. The package checksum is
-  # the zip from when the package was built, not the file Microsoft serves now.
-  local sysout
-  sysout=$(mktemp)
-  awk '
-    $0 ~ /^[[:space:]]*- name:[[:space:]]*"?Install sysinternals/ { hit=1 }
-    hit && $0 ~ /^[[:space:]]*ignore_checksums:/ {
-      if ($0 ~ /ignore_checksums:[[:space:]]*true[[:space:]]*$/) { hit=0; print; next }
-      match($0, /^[[:space:]]*/)
-      pad = substr($0, 1, RLENGTH)
-      print pad "# SysinternalsSuite.zip is not versioned, so the package checksum is the previous zip."
-      print pad "ignore_checksums: true"
-      hit=0
-      next
-    }
-    { print }
-  ' "$out" > "$sysout"
-  cat "$sysout" > "$out"
-  rm -f "$sysout"
-  if cmp -s "$out" "$playbook"; then
-    printf 'status=ok\nchanged=no\n'
-    return 0
-  fi
-  cat "$out" > "$playbook"
-  printf 'status=ok\nchanged=yes\n'
+
+  python3 - "${existing[@]}" <<'LUX_CHOCO_PATCH_PY'
+import pathlib
+import re
+import sys
+
+BEGIN_RE = re.compile(r'^[ \t]*# BEGIN LUX-CHOCOLATEY-(OPENSSH|CACHE|THROTTLE)[ \t]*$')
+END_RE = re.compile(r'^[ \t]*# END LUX-CHOCOLATEY-(OPENSSH|CACHE|THROTTLE)[ \t]*$')
+BOOTSTRAP_RE = re.compile(r'^([ \t]*)- name:[ \t]*"?Bootstrap chocolatey by hand"?[ \t]*$')
+TASK_NAME_RE = re.compile(r'^([ \t]*)- name:[ \t]*"?(.+?)"?[ \t]*$')
+SYSINTERNALS_RE = re.compile(r'^[ \t]*- name:[ \t]*"?Install sysinternals')
+
+# (task prefix, register name, cache-less throttle, loop pause seconds)
+# CCR rate limits (docs.chocolatey.org): ~5/min for chocolatey.nupkg, ~20/min
+# for all other packages per IP (1-hour temporary ban on HTTP 429 / Error 1015).
+TARGET_TASKS = (
+    ("Install Additional Tools", "lux_choco_additional_tools", 2, 5),
+    ("Install Google Chrome", "lux_choco_google_chrome", 3, 0),
+    ("Install sysinternals", "lux_choco_sysinternals", 3, 0),
+    ("Install custom chocolatey packages", "lux_choco_custom_packages", 2, 5),
+)
+
+
+def strip_lux_blocks(lines):
+    out = []
+    skip_kind = None
+    for line in lines:
+        if skip_kind is None:
+            m = BEGIN_RE.match(line)
+            if m:
+                skip_kind = m.group(1)
+                continue
+            out.append(line)
+        else:
+            m = END_RE.match(line)
+            if m and m.group(1) == skip_kind:
+                skip_kind = None
+    return out
+
+
+def bootstrap_block_lines(indent):
+    def ps_body(paced):
+        lines = [
+            "$ErrorActionPreference = 'Stop'",
+            "$root = 'C:\\ProgramData\\chocolatey'",
+            "$bin = Join-Path $root 'bin'",
+            "$choco = Join-Path $bin 'choco.exe'",
+            "$onPath = $null -ne (Get-Command choco.exe -ErrorAction SilentlyContinue)",
+        ]
+        if paced:
+            lines.append("$downloadStart = $null")
+        lines.extend([
+            "if (-not (Test-Path -LiteralPath $choco)) {",
+            "  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12",
+            "  Set-ExecutionPolicy Bypass -Scope Process -Force",
+            "  $delays = @(30, 60, 120, 240)",
+            "  $installed = $false",
+            "  for ($attempt = 0; $attempt -le $delays.Length; $attempt++) {",
+            "    try {",
+        ])
+        if paced:
+            lines.append("      $downloadStart = Get-Date")
+        lines.extend([
+            "      Invoke-Expression ((New-Object Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))",
+            "      $installed = $true",
+            "      break",
+            "    } catch {",
+            "      $msg = ($_ | Out-String)",
+            "      $isRateLimited = ($msg -match '(?i)\\b429\\b|too many requests')",
+            "      if (-not $isRateLimited -or $attempt -ge $delays.Length) {",
+            "        throw",
+            "      }",
+            "      Start-Sleep -Seconds $delays[$attempt]",
+            "    }",
+            "  }",
+            "  if (-not $installed) {",
+            "    Write-Error 'choco.exe was not installed'",
+            "    exit 1",
+            "  }",
+            "}",
+            "if (-not (Test-Path -LiteralPath $choco)) {",
+            "  Write-Error 'choco.exe was not installed'",
+            "  exit 1",
+            "}",
+            "$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')",
+            "if ($machinePath -notlike ('*' + $bin + '*')) {",
+            "  if ([string]::IsNullOrEmpty($machinePath)) {",
+            "    $machinePath = $bin",
+            "  } else {",
+            "    $machinePath = $machinePath + ';' + $bin",
+            "  }",
+            "  [Environment]::SetEnvironmentVariable('Path', $machinePath, 'Machine')",
+            "}",
+            "[Environment]::SetEnvironmentVariable('ChocolateyInstall', $root, 'Machine')",
+        ])
+        if paced:
+            lines.extend([
+                "if ($null -ne $downloadStart) {",
+                "  $rem = [int][Math]::Ceiling(15 - ((Get-Date) - $downloadStart).TotalSeconds)",
+                "  if ($rem -gt 0) { Start-Sleep -Seconds $rem }",
+                "}",
+            ])
+        lines.extend([
+            "if ($onPath) { exit 0 }",
+            "exit 10",
+        ])
+        return lines
+
+    block = ["# BEGIN LUX-CHOCOLATEY-OPENSSH"]
+    block.append("- name: LUX install Chocolatey from cache before the module bootstrap")
+    block.append("  win_shell: |")
+    for pl in ps_body(paced=False):
+        block.append("    " + pl)
+    block.append("  when: not (choco_test.failed | default(true) | bool)")
+    block.append("  register: lux_choco_bootstrap_cached")
+    block.append("  changed_when: lux_choco_bootstrap_cached.rc | default(0) | int == 10")
+    block.append("  failed_when: lux_choco_bootstrap_cached.rc | default(0) | int not in [0, 10]")
+    block.append("- name: LUX install Chocolatey before the module bootstrap")
+    block.append("  win_shell: |")
+    for pl in ps_body(paced=True):
+        block.append("    " + pl)
+    block.append("  when: choco_test.failed | default(true) | bool")
+    block.append("  throttle: 1")
+    block.append("  register: lux_choco_bootstrap")
+    block.append("  changed_when: lux_choco_bootstrap.rc | default(0) | int == 10")
+    block.append("  failed_when: lux_choco_bootstrap.rc | default(0) | int not in [0, 10]")
+    block.append("- name: LUX reboot so OpenSSH sessions see Chocolatey on PATH")
+    block.append("  win_reboot:")
+    block.append("    reboot_timeout: 900")
+    block.append("  when: (lux_choco_bootstrap_cached.rc | default(0) | int == 10) or (lux_choco_bootstrap.rc | default(0) | int == 10)")
+    block.append("# END LUX-CHOCOLATEY-OPENSSH")
+    return [indent + ln for ln in block]
+
+
+def patch_sysinternals_checksum(lines):
+    out = []
+    hit = False
+    for line in lines:
+        if SYSINTERNALS_RE.match(line):
+            hit = True
+        if hit and re.match(r'^[ \t]*ignore_checksums:', line):
+            if re.match(r'^[ \t]*ignore_checksums:[ \t]*true[ \t]*$', line):
+                hit = False
+                out.append(line)
+                continue
+            pad = re.match(r'^([ \t]*)', line).group(1)
+            out.append(pad + "# SysinternalsSuite.zip is not versioned, so the package checksum is the previous zip.")
+            out.append(pad + "ignore_checksums: true")
+            hit = False
+            continue
+        out.append(line)
+    return out
+
+
+def line_indent(line):
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def match_target_task(name):
+    for prefix, reg, throttle, pause_secs in TARGET_TASKS:
+        if name == prefix or (prefix == "Install sysinternals" and name.startswith(prefix)):
+            return reg, throttle, pause_secs
+    return None, 0, 0
+
+
+def patch_package_tasks(lines):
+    out = []
+    n = len(lines)
+    i = 0
+    while i < n:
+        m = TASK_NAME_RE.match(lines[i])
+        if not m:
+            out.append(lines[i])
+            i += 1
+            continue
+        indent = m.group(1)
+        ind = len(indent)
+        task_name = m.group(2).strip()
+        reg, throttle, pause_secs = match_target_task(task_name)
+        allow_pause = pause_secs > 0
+        if reg is None:
+            out.append(lines[i])
+            i += 1
+            continue
+
+        # Find end of this task (next list item at indentation <= ind).
+        j = i + 1
+        while j < n:
+            s = lines[j].lstrip(" \t")
+            if s.startswith("- ") and line_indent(lines[j]) <= ind:
+                break
+            j += 1
+
+        # Separate trailing blank/comment lines belonging before the next task.
+        body_end = j
+        while body_end > i + 1:
+            s = lines[body_end - 1].strip()
+            if s == "" or s.startswith("#"):
+                body_end -= 1
+            else:
+                break
+
+        task_lines = lines[i:body_end]
+        trailing = lines[body_end:j]
+        key_pad = indent + "  "
+
+        has_when = any(
+            re.match(r'^' + re.escape(key_pad) + r'when:', ln)
+            for ln in task_lines[1:]
+        )
+
+        # Emit cached fast-path task.
+        out.extend(task_lines)
+        if not has_when:
+            out.append(key_pad + "# BEGIN LUX-CHOCOLATEY-THROTTLE")
+            out.append(key_pad + "when: not (choco_test.failed | default(true) | bool)")
+            out.append(key_pad + "# END LUX-CHOCOLATEY-THROTTLE")
+
+        # Build throttled / paced / 429-retried twin task for cache-less hosts.
+        twin = [indent + "# BEGIN LUX-CHOCOLATEY-THROTTLE"]
+        twin.append(f'{indent}- name: {task_name} (throttled without cache)')
+
+        extracted_items = []
+        has_loop = False
+        has_loop_control = False
+        k = 1
+        while k < len(task_lines):
+            ln = task_lines[k]
+            if re.match(r'^' + re.escape(key_pad) + r'when:', ln):
+                k += 1
+                continue
+            wm = re.match(r'^(' + re.escape(key_pad) + r')with_items:(.*)$', ln)
+            if wm:
+                twin.append(wm.group(1) + "loop:" + wm.group(2))
+                has_loop = True
+                k += 1
+                continue
+            if re.match(r'^' + re.escape(key_pad) + r'loop:', ln):
+                has_loop = True
+                twin.append(ln)
+                k += 1
+                continue
+            if re.match(r'^' + re.escape(key_pad) + r'loop_control:', ln):
+                has_loop_control = True
+                twin.append(ln)
+                k += 1
+                continue
+
+            # Detect multi-item `name:` list inside win_chocolatey so we can loop with pacing.
+            nm = re.match(r'^([ \t]+)name:[ \t]*(#.*)?$', ln)
+            if nm and allow_pause and not extracted_items:
+                name_pad = nm.group(1)
+                name_ind = len(name_pad)
+                scan = k + 1
+                items = []
+                while scan < len(task_lines):
+                    cur = task_lines[scan]
+                    stripped = cur.strip()
+                    if stripped == "" or stripped.startswith("#"):
+                        scan += 1
+                        continue
+                    cur_ind = line_indent(cur)
+                    if cur_ind > name_ind or (cur_ind == name_ind and stripped.startswith("- ")):
+                        im = re.match(r'^[ \t]*-[ \t]+(.+?)[ \t]*$', cur)
+                        if im:
+                            items.append(im.group(1))
+                        scan += 1
+                        continue
+                    break
+                if len(items) >= 2:
+                    extracted_items = items
+                    twin.append(name_pad + 'name: "{{ item }}"')
+                    k = scan
+                    continue
+
+            twin.append(ln)
+            k += 1
+
+        if extracted_items:
+            twin.append(key_pad + "loop:")
+            for item in extracted_items:
+                twin.append(key_pad + "  - " + item)
+            has_loop = True
+
+        if has_loop and allow_pause and not has_loop_control:
+            twin.append(key_pad + "loop_control:")
+            twin.append(key_pad + f"  pause: {pause_secs}")
+
+        expr = (
+            f"((({reg}.stdout | default('')) ~ ' ' ~ "
+            f"({reg}.stderr | default('')) ~ ' ' ~ "
+            f"({reg}.msg | default(''))) | lower)"
+        )
+        twin.extend([
+            key_pad + f"throttle: {throttle}",
+            key_pad + "when: choco_test.failed | default(true) | bool",
+            key_pad + f"register: {reg}",
+            key_pad + "retries: 6",
+            key_pad + "delay: 90",
+            key_pad + "until: >-",
+            key_pad + f"  not ({reg}.failed | default(false) | bool)",
+            key_pad + "  or (",
+            key_pad + f"    '429' not in {expr}",
+            key_pad + f"    and 'too many requests' not in {expr}",
+            key_pad + "  )",
+            indent + "# END LUX-CHOCOLATEY-THROTTLE",
+        ])
+
+        out.extend(twin)
+        out.extend(trailing)
+        i = j
+    return out
+
+
+def patch_file(path):
+    orig = path.read_text()
+    has_trailing_nl = orig.endswith("\n")
+    lines = orig.splitlines()
+    stripped = strip_lux_blocks(lines)
+
+    boot_idx = None
+    boot_indent = ""
+    for idx, line in enumerate(stripped):
+        m = BOOTSTRAP_RE.match(line)
+        if m:
+            boot_idx = idx
+            boot_indent = m.group(1)
+            break
+    if boot_idx is None:
+        return "skipped", False
+
+    inserted = stripped[:boot_idx] + bootstrap_block_lines(boot_indent) + stripped[boot_idx:]
+    with_sys = patch_sysinternals_checksum(inserted)
+    final_lines = patch_package_tasks(with_sys)
+    new_text = "\n".join(final_lines) + ("\n" if has_trailing_nl or final_lines else "")
+    if new_text == orig:
+        return "ok", False
+    path.write_text(new_text)
+    return "ok", True
+
+
+any_ok = False
+any_changed = False
+for arg in sys.argv[1:]:
+    status, changed = patch_file(pathlib.Path(arg))
+    if status == "ok":
+        any_ok = True
+        if changed:
+            any_changed = True
+
+if not any_ok:
+    print("status=skipped")
+    print("reason=task")
+else:
+    print("status=ok")
+    print("changed=" + ("yes" if any_changed else "no"))
+LUX_CHOCO_PATCH_PY
 }
 
 ludus_service_unit() {
@@ -1546,7 +1958,7 @@ list_origin_release_refs() {
 
 # ── Hot Clone (pve-hotclone) ─────────────────────────────────────────────────
 # Keep LUX_HOST_VERSION equal to what `version` prints.
-LUX_HOST_VERSION=10
+LUX_HOST_VERSION=14
 HC_BIN=/usr/local/bin/hotclone
 HC_PREFIX=/usr/local/lib/hotclone
 HC_SHARE=/usr/local/share/lux-hotclone
@@ -1559,31 +1971,184 @@ HC_NODES_PM=/usr/share/perl5/PVE/API2/Nodes.pm
 HC_VMID_MIN=800000
 HC_VMID_MAX=899999
 HC_DEFAULT_REPO=https://github.com/ryokubaka/pve-hotclone
-# tag=commit pins for the default repo. A new plugin release adds a line here.
-HC_PINS="v0.1.0=d95a99500741e2bdf47cffe7cfcecfccfe1472b3"
+# Inclusive floor and exclusive ceiling. The helper resolves vX.Y.Z itself.
+# A 0.3 or 1.x tag needs a newer LUX build before it can be installed.
+HC_TAG_MIN=v0.2.0
+HC_TAG_MAX=v0.3.0
 
 is_hc_tag() { [[ "$1" =~ ^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]]; }
 is_hc_commit() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
 is_hc_repo() { [[ "$1" =~ ^https://[A-Za-z0-9.-]{1,253}/[A-Za-z0-9._/-]{1,200}$ && "$1" != *..* ]]; }
+
+# 10# so 08 is eight, not an octal error. Components stay inside is_hc_tag's four digits.
+hc_ver_num() {
+  local v="${1#v}" a b c
+  IFS=. read -r a b c <<< "$v"
+  printf '%d\n' $((10#$a * 100000000 + 10#$b * 10000 + 10#$c))
+}
+
+hc_tag_allowed() {
+  local n min max
+  is_hc_tag "$1" || return 1
+  n=$(hc_ver_num "$1")
+  min=$(hc_ver_num "$HC_TAG_MIN")
+  max=$(hc_ver_num "$HC_TAG_MAX")
+  (( n >= min && n < max ))
+}
 is_vmid_csv() { [[ "$1" =~ ^[1-9][0-9]{0,8}(,[1-9][0-9]{0,8}){0,63}$ ]]; }
 is_hc_band() { is_vmid "$1" && [[ "$1" -ge $HC_VMID_MIN && "$1" -le $HC_VMID_MAX ]]; }
+is_hc_source_range_id() { [[ "$1" =~ ^HC[0-9A-Z]{6}$ ]]; }
+is_non_band_vmid() { is_vmid "$1" && [[ "$1" -ge 100 && "$1" -lt $HC_VMID_MIN ]]; }
 is_octet() { [[ "$1" =~ ^([1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])$ ]]; }
 is_range_number() { [[ "$1" =~ ^[1-9][0-9]{0,3}$ ]]; }
 is_goad_instance() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]]; }
 is_goad_root() { is_abs_path "$1" && [[ "$1" == /opt/* && "$1" != /opt/ludus && "$1" != /opt/ludus/* ]]; }
+
+goad_add_safe_dir() {
+  local dir="$1" n i k v
+  [[ -n "$dir" && "$dir" == /* && "$dir" != "/" && "$dir" != "*" ]] || return 0
+  n=${GIT_CONFIG_COUNT:-0}
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  for ((i = 0; i < n; i++)); do
+    k="GIT_CONFIG_KEY_${i}"
+    v="GIT_CONFIG_VALUE_${i}"
+    if [[ "${!k:-}" == "safe.directory" && "${!v:-}" == "$dir" ]]; then
+      return 0
+    fi
+  done
+  printf -v "GIT_CONFIG_KEY_${n}" '%s' safe.directory
+  printf -v "GIT_CONFIG_VALUE_${n}" '%s' "$dir"
+  export "GIT_CONFIG_KEY_${n}" "GIT_CONFIG_VALUE_${n}"
+  GIT_CONFIG_COUNT=$((n + 1))
+  export GIT_CONFIG_COUNT
+}
+
+# Export per-process safe.directory entries for a GOAD repo root and every
+# submodule (recursively) plus its .git/modules gitdir, without using '*'.
+goad_export_safe_dirs() {
+  local root="$1" safe_root="$2"
+  goad_add_safe_dir "$safe_root"
+  if [[ "$root" != "$safe_root" ]]; then
+    goad_add_safe_dir "$root"
+  fi
+  local queue=("$safe_root") qidx=0 dir gm entry rel sub sub_real gd gd_real
+  while (( qidx < ${#queue[@]} && qidx < 64 )); do
+    dir="${queue[qidx]}"
+    qidx=$((qidx + 1))
+    gm="$dir/.gitmodules"
+    [[ -f "$gm" ]] || continue
+    while IFS= read -r -d '' entry; do
+      [[ "$entry" == *$'\n'* ]] || continue
+      rel="${entry#*$'\n'}"
+      [[ -n "$rel" && "$rel" != /* && "/$rel/" != */../* ]] || continue
+      sub="$dir/$rel"
+      sub_real="$(cd "$sub" 2>/dev/null && pwd -P || printf '%s' "$sub")"
+      if [[ "$sub_real" == "$safe_root"/* ]]; then
+        goad_add_safe_dir "$sub_real"
+        queue+=("$sub_real")
+      fi
+      if [[ "$sub" != "$sub_real" && "$sub" == "$safe_root"/* ]]; then
+        goad_add_safe_dir "$sub"
+      fi
+      if [[ -f "$sub/.git" ]]; then
+        gd="$(sed -n 's/^gitdir:[[:space:]]*//p' "$sub/.git" 2>/dev/null | head -n 1)"
+        if [[ -n "$gd" ]]; then
+          gd_real="$(cd "$sub" 2>/dev/null && cd "$gd" 2>/dev/null && pwd -P || true)"
+          if [[ "$gd_real" == "$safe_root/.git/modules"/* ]]; then
+            goad_add_safe_dir "$gd_real"
+          fi
+        fi
+      fi
+    done < <(git config --file "$gm" --null --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)
+  done
+}
 hc_busy() { systemctl list-units --type=service --state=active,activating --no-legend 'lux-hotclone-*' 2>/dev/null | grep -q .; }
 # Install and repair restart pvedaemon and pveproxy. A Ludus deploy in flight would fail.
 hc_heavy_busy() { pgrep -x ansible-playbook >/dev/null 2>&1 || pgrep -x packer >/dev/null 2>&1; }
 
-hc_pin_commit() {
-  local pair
-  for pair in $HC_PINS; do
-    if [[ "${pair%%=*}" == "$1" ]]; then
-      printf '%s' "${pair#*=}"
+# True when tag $1 is newer than tag $2. Both are already vX.Y.Z.
+hc_tag_newer() {
+  local a b
+  a=$(hc_ver_num "$1")
+  b=$(hc_ver_num "$2")
+  (( a > b ))
+}
+
+# stdin: `git ls-remote --tags` lines. stdout: one `commit<TAB>tag` line.
+# `want` is a tag, or `-` for the newest tag inside the floor and ceiling.
+# An annotated tag's peeled commit (`^{}`) wins over the tag object.
+hc_pick_tag() {
+  local want="$1" sha ref name best="" bestsha=""
+  local -A tagsha=() have_peeled=() names=()
+  while IFS=$'\t' read -r sha ref; do
+    case "$ref" in
+      refs/tags/*^{})
+        name=${ref#refs/tags/}
+        name=${name%'^{}'}
+        hc_tag_allowed "$name" || continue
+        names["$name"]=1
+        have_peeled["$name"]=$sha
+        ;;
+      refs/tags/*)
+        name=${ref#refs/tags/}
+        hc_tag_allowed "$name" || continue
+        names["$name"]=1
+        [[ -n ${tagsha[$name]+x} ]] || tagsha["$name"]=$sha
+        ;;
+    esac
+  done
+  for name in "${!names[@]}"; do
+    if [[ "$want" != "-" && "$name" != "$want" ]]; then continue; fi
+    if [[ -n ${have_peeled[$name]+x} ]]; then sha=${have_peeled[$name]}; else sha=${tagsha[$name]}; fi
+    is_hc_commit "$sha" || continue
+    if [[ "$want" != "-" ]]; then
+      printf '%s\t%s\n' "$sha" "$name"
       return 0
     fi
+    if [[ -z "$best" ]] || hc_tag_newer "$name" "$best"; then
+      best=$name
+      bestsha=$sha
+    fi
   done
-  return 1
+  if [[ -n "$best" ]]; then
+    printf '%s\t%s\n' "$bestsha" "$best"
+  fi
+}
+
+# Print `commit<TAB>tag`, or return 1 when git cannot be read. Args are already checked.
+hc_read_tags() {
+  local repo="$1" want="$2" raw
+  command -v git >/dev/null 2>&1 || return 1
+  local -a cmd
+  cmd=(git -c protocol.file.allow=never -c core.hooksPath=/dev/null ls-remote --tags -- "$repo")
+  if command -v timeout >/dev/null 2>&1; then
+    raw=$(GIT_TERMINAL_PROMPT=0 timeout 15 "${cmd[@]}" 2>/dev/null) || return 1
+  else
+    raw=$(GIT_TERMINAL_PROMPT=0 "${cmd[@]}" 2>/dev/null) || return 1
+  fi
+  printf '%s\n' "$raw" | hc_pick_tag "$want"
+}
+
+# ok=yes and the tag, or ok=no when the host cannot reach the repository.
+hc_tags_report() {
+  local repo="$1" want="$2" line rc commit tag
+  line=$(hc_read_tags "$repo" "$want")
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    printf 'ok=no\nreason=offline\nrepo=%s\n' "$repo"
+    return 0
+  fi
+  if [[ -z "$line" ]]; then
+    printf 'ok=no\nreason=no_tag\nrepo=%s\n' "$repo"
+    return 0
+  fi
+  commit=${line%%$'\t'*}
+  tag=${line#*$'\t'}
+  if ! is_hc_commit "$commit" || ! is_hc_tag "$tag"; then
+    printf 'ok=no\nreason=no_tag\nrepo=%s\n' "$repo"
+    return 0
+  fi
+  printf 'ok=yes\nrepo=%s\ntag=%s\ncommit=%s\n' "$repo" "$tag" "$commit"
 }
 
 hc_version() {
@@ -1645,16 +2210,20 @@ hc_fail() {
 hc_py() {
   local src
   IFS= read -r -d '' src <<'LUX_HC_PY' || true
-import glob, json, os, re, subprocess, sys, time
+import fcntl, glob, json, os, re, subprocess, sys, time
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SOURCE_RANGE_RE = re.compile(r"^HC[0-9A-Z]{6}$")
+ROUTER_RE = re.compile(r"-router-", re.IGNORECASE)
 BRIDGE_RE = re.compile(r"^(vmbr[0-9]{4,5}|r[1-9][0-9]{0,3})$")
 MAC_RE = re.compile(r"^BC:24:11(:[0-9A-F]{2}){3}$")
 MODELS = ("virtio", "e1000", "e1000e", "rtl8139", "vmxnet3")
+FILE_STORAGE_TYPES = ("dir", "cifs", "nfs")
+BLOCK_STORAGE_TYPES = ("lvm", "lvmthin", "zfspool", "rbd", "iscsi", "iscsidirect")
 NIC_EXTRA = ("firewall", "mtu", "queues", "link_down", "rate", "trunks")
 DISK_KEY = re.compile(r"^((ide|sata|scsi|virtio)[0-9]+|efidisk0|tpmstate0)$")
 UNUSED_KEY = re.compile(r"^unused[0-9]+$")
-SNAP_TYPES = ("dir", "lvmthin", "zfspool", "rbd", "btrfs")
+SNAP_TYPES = ("dir", "cifs", "nfs", "lvmthin", "zfspool", "rbd", "btrfs")
 
 
 def fail(msg, code=2):
@@ -1730,12 +2299,75 @@ def storage_rows():
     return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
 
 
-def dir_storages():
+def content_has_images(row):
+    # Match pve-hotclone: split on commas and do not trim. A spaced token misses.
+    return "images" in str(row.get("content") or "").split(",")
+
+
+def storage_supported(row):
+    """True when pve-hotclone 0.2.0 can live-clone disks on this storage."""
+    typ = str(row.get("type") or "")
+    if not content_has_images(row):
+        return False
+    if typ == "dir":
+        return bool(row.get("path"))
+    if typ in ("cifs", "nfs"):
+        return True
+    if typ == "lvm":
+        return bool(row.get("vgname"))
+    if typ == "lvmthin":
+        return bool(row.get("vgname")) and bool(row.get("thinpool"))
+    return False
+
+
+def file_storage_root(row):
+    """Directory that holds images/<vmid> for a file storage, or None."""
+    typ = str(row.get("type") or "")
+    name = str(row.get("storage") or "")
+    if not name:
+        return None
+    if typ == "dir":
+        path = row.get("path")
+        return (str(path).rstrip("/") or "/") if path else None
+    if typ in ("cifs", "nfs"):
+        path = row.get("path") or ("/mnt/pve/" + name)
+        return str(path).rstrip("/") or "/"
+    return None
+
+
+def images_subdir(row):
+    """Proxmox content-dirs override for 'images', defaulting to 'images'."""
+    raw = row.get("content-dirs")
+    val = None
+    if isinstance(raw, dict):
+        val = raw.get("images")
+    elif isinstance(raw, str):
+        for item in raw.split(","):
+            k, sep, v = item.partition("=")
+            if sep and k.strip() == "images":
+                val = v.strip()
+                break
+    if not val:
+        return "images"
+    clean = str(val).strip().strip("/")
+    if not clean or "\\" in clean or any(p in ("", ".", "..") for p in clean.split("/")):
+        return "images"
+    return clean
+
+
+def file_storages():
+    """name → image directory (<root>/<content-dirs.images or images>) for dir, cifs, and nfs."""
     out = {}
     for row in storage_rows():
-        if row.get("type") == "dir" and row.get("path"):
-            out[str(row.get("storage"))] = str(row["path"]).rstrip("/") or "/"
+        root = file_storage_root(row)
+        name = str(row.get("storage") or "")
+        if name and root:
+            out[name] = os.path.join(root, images_subdir(row))
     return out
+
+
+def dir_storages():
+    return file_storages()
 
 
 def conf_files(kind="qemu-server"):
@@ -1782,11 +2414,11 @@ LINKED_CLONE_VOL = re.compile(
 )
 
 
-def qcow_chain_path(store_root, rel):
+def qcow_chain_path(store_root, rel, subdir="images"):
     """Path to pass to qemu-img for a directory-storage qcow2 volume.
 
     A linked-clone volume is read at its real image file when that file exists.
-    Otherwise the literal `images/<volname>` path is returned so a missing or
+    Otherwise the literal `<subdir>/<volname>` path is returned so a missing or
     unreadable chain still fails closed.
     """
     if not rel or rel.startswith("/") or "\\" in rel:
@@ -1794,12 +2426,13 @@ def qcow_chain_path(store_root, rel):
     parts = rel.split("/")
     if any(part in ("", ".", "..") for part in parts):
         return None
+    base = os.path.join(store_root, subdir) if subdir else store_root
     match = LINKED_CLONE_VOL.match(rel)
     if match:
-        linked = os.path.join(store_root, "images", match.group("owner"), os.path.basename(rel))
+        linked = os.path.join(base, match.group("owner"), os.path.basename(rel))
         if os.path.isfile(linked) and not os.path.islink(linked):
             return linked
-    return os.path.join(store_root, "images", rel)
+    return os.path.join(base, rel)
 
 
 def backing_chain(path):
@@ -1847,7 +2480,7 @@ def parse_nic(index, value):
     return nic
 
 
-def parse_disk(key, value, dirs):
+def parse_disk(key, value, dirs, storage_types=None):
     parts = value.split(",")
     volume = parts[0].strip()
     opts = {}
@@ -1868,9 +2501,17 @@ def parse_disk(key, value, dirs):
         for ext, name in ((".qcow2", "qcow2"), (".raw", "raw"), (".iso", "iso")):
             if volume.endswith(ext):
                 fmt = name
+    if (
+        not fmt
+        and not cdrom
+        and storage_types
+        and disk["storage"]
+        and storage_types.get(disk["storage"]) in BLOCK_STORAGE_TYPES
+    ):
+        fmt = "raw"
     disk["format"] = fmt if fmt in ("qcow2", "raw", "iso") else "unknown"
     if disk["format"] == "qcow2" and rel and disk["storage"] in dirs:
-        image = qcow_chain_path(dirs[disk["storage"]], rel)
+        image = qcow_chain_path(dirs[disk["storage"]], rel, "")
         chain = backing_chain(image) if image else None
         if chain:
             disk["backingDepth"] = len(chain) - 1
@@ -1900,7 +2541,7 @@ def memory_mb(value):
     return int(m.group(1)) if m else 512
 
 
-def vm_facts(node, vmid, dirs):
+def vm_facts(node, vmid, dirs, storage_types=None):
     base = "/nodes/%s/qemu/%d" % (node, vmid)
     cfg = pvesh_json(base + "/config")
     if not isinstance(cfg, dict):
@@ -1922,7 +2563,7 @@ def vm_facts(node, vmid, dirs):
         if m:
             nics.append(parse_nic(int(m.group(1)), str(cfg[key])))
     nics.sort(key=lambda n: n["index"])
-    disks = [parse_disk(key, str(cfg[key]), dirs) for key in sorted(cfg) if DISK_KEY.match(key)]
+    disks = [parse_disk(key, str(cfg[key]), dirs, storage_types) for key in sorted(cfg) if DISK_KEY.match(key)]
     names = []
     for snap in snaps if isinstance(snaps, list) else []:
         name = str(snap.get("name") or "") if isinstance(snap, dict) else ""
@@ -1960,16 +2601,16 @@ def cmd_facts(range_id):
         if not name:
             continue
         typ = str(row.get("type") or "")
-        content = str(row.get("content") or "").split(",")
         st = status_by.get(name, {})
         active = str(st.get("active", "")) in ("1", "True", "true") or st.get("status") == "active"
         storage.append({
             "name": name, "type": typ, "path": (str(row.get("path")) if row.get("path") else None),
             "active": active, "snapshotCapable": typ in SNAP_TYPES,
-            "supported": typ == "dir" and "images" in content,
+            "supported": storage_supported(row),
         })
+    storage_types = {s["name"]: s["type"] for s in storage}
     dirs = dir_storages()
-    vms = [vm_facts(node, vmid, dirs) for vmid in vmids]
+    vms = [vm_facts(node, vmid, dirs, storage_types) for vmid in vmids]
     print(json.dumps({
         "node": node, "rangeId": range_id, "pool": range_id, "vms": vms, "storage": storage,
         "memAvailableMb": mem_available_mb(), "collectedAt": int(time.time() * 1000),
@@ -2010,8 +2651,7 @@ def load_draft(path):
         fail("plan is not valid JSON")
 
 
-def cmd_validate_draft(path, src, tgt, node):
-    data = load_draft(path)
+def validate_draft_shape(data, tgt, node):
     if not isinstance(data, dict) or set(data) != {"version", "node", "storage", "targets"}:
         fail("plan keys must be version, node, storage, targets")
     if type(data["version"]) is not int or data["version"] != 1:
@@ -2067,13 +2707,19 @@ def cmd_validate_draft(path, src, tgt, node):
             if mac in macs:
                 fail("%s duplicate mac" % at)
             macs.add(mac)
+    return storage, sources, bridges
+
+
+def cmd_validate_draft(path, src, tgt, node):
+    data = load_draft(path)
+    storage, sources, bridges = validate_draft_shape(data, tgt, node)
     # Host checks only after the draft itself is well formed.
     for bridge in sorted(bridges):
         if not os.path.isdir("/sys/class/net/" + bridge):
             fail("bridge %s does not exist" % bridge)
     row = next((r for r in storage_rows() if str(r.get("storage")) == storage), None)
-    if not row or row.get("type") != "dir" or "images" not in str(row.get("content") or "").split(","):
-        fail("storage %s is not directory storage with images" % storage)
+    if not row or not storage_supported(row):
+        fail("storage %s cannot be used for a live clone" % storage)
     members = pool_vmids(src)
     if members is None:
         fail("source pool %s not found" % src)
@@ -2091,9 +2737,64 @@ def cmd_validate_draft(path, src, tgt, node):
             fail("VM %d is not running" % vmid)
 
 
-def cmd_allocate(path, tgt, job_dir, vmin, vmax):
+def cmd_validate_source_draft(path, src, tgt, node):
+    if not SOURCE_RANGE_RE.match(tgt):
+        fail("target range %s must be an HC source range" % tgt)
     data = load_draft(path)
-    vmin, vmax = int(vmin), int(vmax)
+    storage, sources, bridges = validate_draft_shape(data, tgt, node)
+    for bridge in sorted(bridges):
+        if not os.path.isdir("/sys/class/net/" + bridge):
+            fail("bridge %s does not exist" % bridge)
+    row = next((r for r in storage_rows() if str(r.get("storage")) == storage), None)
+    if not row or not storage_supported(row):
+        fail("storage %s cannot be used for a Hot Clone source" % storage)
+    storage_type = str(row.get("type") or "")
+    members = pool_vmids(src)
+    if members is None:
+        fail("source pool %s not found" % src)
+    tgt_members = pool_vmids(tgt)
+    if tgt_members is None:
+        fail("target pool %s not found" % tgt)
+    res = vm_resources() or {}
+    for tv in tgt_members:
+        tname = str((res.get(tv) or {}).get("name") or "")
+        if not ROUTER_RE.search(tname):
+            fail("target pool %s already has non-router VM %d" % (tgt, tv))
+    dirs = dir_storages()
+    for vmid in sources:
+        if vmid not in members:
+            fail("VM %d is not in pool %s" % (vmid, src))
+        base = "/nodes/%s/qemu/%d" % (node, vmid)
+        cfg = pvesh_json(base + "/config")
+        if not isinstance(cfg, dict) or str(cfg.get("template") or "0") == "1":
+            fail("VM %d is a template or has no config" % vmid)
+        st = pvesh_json(base + "/status/current")
+        st = st if isinstance(st, dict) else {}
+        if cfg.get("lock") or st.get("lock"):
+            fail("VM %d is locked" % vmid)
+        qmp = str(st.get("qmpstatus") or "")
+        raw = str(st.get("status") or "")
+        if qmp in ("paused", "suspended") or raw not in ("running", "stopped"):
+            fail("VM %d must be running or stopped" % vmid)
+        if not agent_enabled(cfg.get("agent")):
+            fail("VM %d has QEMU guest agent disabled" % vmid)
+        snaps = pvesh_json(base + "/snapshot")
+        for snap in snaps if isinstance(snaps, list) else []:
+            sname = str(snap.get("name") or "") if isinstance(snap, dict) else ""
+            if sname and sname != "current":
+                fail("VM %d has snapshots" % vmid)
+        for key in cfg:
+            if re.match(r"^tpmstate\d*$", key):
+                fail("VM %d has TPM state" % vmid)
+            if DISK_KEY.match(key):
+                disk = parse_disk(key, str(cfg[key]), dirs)
+                if disk["cdrom"] and disk["volume"]:
+                    fail("VM %d has a mounted ISO" % vmid)
+                if key.startswith("efidisk") and storage_type not in FILE_STORAGE_TYPES:
+                    fail("storage %s cannot hold qcow2 EFI disks for VM %d" % (storage, vmid))
+
+
+def used_vmids(job_dir):
     used = set(conf_files("qemu-server")) | set(conf_files("lxc"))
     res = vm_resources()
     if res:
@@ -2109,11 +2810,18 @@ def cmd_allocate(path, tgt, job_dir, vmin, vmax):
                 used.add(int(target.get("target_vmid")))
         except (OSError, ValueError, TypeError, AttributeError):
             continue
+    return used
+
+
+def cmd_allocate(path, tgt, job_dir, vmin, vmax):
+    data = load_draft(path)
+    vmin, vmax = int(vmin), int(vmax)
+    used = used_vmids(job_dir)
     dirs = list(dir_storages().values())
     count = len(data["targets"])
     picked = []
     for vmid in range(vmin, vmax + 1):
-        if vmid in used or any(os.path.lexists(os.path.join(d, "images", str(vmid))) for d in dirs):
+        if vmid in used or any(os.path.lexists(os.path.join(d, str(vmid))) for d in dirs):
             continue
         picked.append(vmid)
         if len(picked) == count:
@@ -2133,6 +2841,126 @@ def cmd_allocate(path, tgt, job_dir, vmin, vmax):
     with os.fdopen(fd, "w") as fh:
         fh.write(json.dumps(plan, indent=2) + "\n")
     print(",".join(str(v) for v in picked))
+
+
+def cmd_allocate_source(path, src, tgt, job_dir, vmax_excl):
+    if not SOURCE_RANGE_RE.match(tgt):
+        fail("target range %s must be an HC source range" % tgt)
+    data = load_draft(path)
+    vmax_excl = int(vmax_excl)
+    if vmax_excl <= 100:
+        fail("invalid non-band upper bound", 3)
+    used = used_vmids(job_dir)
+    dirs = list(dir_storages().values())
+    row = next((r for r in storage_rows() if str(r.get("storage")) == data["storage"]), None)
+    if not row or not storage_supported(row):
+        fail("storage %s cannot be used for a Hot Clone source" % data["storage"], 3)
+    storage_type = str(row.get("type") or "")
+    nxt = as_int(pvesh_json("/cluster/nextid"))
+    start = nxt if (nxt is not None and 100 <= nxt < vmax_excl) else 100
+    count = len(data["targets"])
+    picked = []
+    def try_range(lo, hi):
+        for vmid in range(lo, hi):
+            if vmid in used or any(os.path.lexists(os.path.join(d, str(vmid))) for d in dirs):
+                continue
+            picked.append(vmid)
+            if len(picked) == count:
+                return True
+        return False
+    if not try_range(start, vmax_excl):
+        try_range(100, start)
+    if len(picked) < count:
+        fail("no free VMID in 100-%d" % (vmax_excl - 1), 3)
+    targets = []
+    for target, vmid in zip(data["targets"], picked):
+        targets.append({
+            "source_vmid": target["source_vmid"], "target_vmid": vmid, "name": target["name"],
+            "description": target["description"], "pool": tgt, "storage": data["storage"],
+            "net": target["net"],
+        })
+    plan = {
+        "version": 1, "kind": "source_convert", "node": data["node"], "storage": data["storage"],
+        "storage_type": storage_type, "source_range": src, "target_range": tgt,
+        "mode": "full", "targets": targets,
+    }
+    fd = os.open(os.path.join(job_dir, "plan.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(json.dumps(plan, indent=2) + "\n")
+    print(",".join(str(v) for v in picked))
+
+
+def cmd_verify_source_job(job_dir, tgt, vmids_csv, vmax_excl):
+    if not SOURCE_RANGE_RE.match(tgt):
+        fail("target range %s must be an HC source range" % tgt)
+    vmax_excl = int(vmax_excl)
+    if not os.path.isdir(job_dir) or os.path.islink(job_dir):
+        fail("source conversion job not found")
+    if os.path.lexists(os.path.join(job_dir, "finalized")):
+        fail("source conversion job is finalized")
+    plan_path = os.path.join(job_dir, "plan.json")
+    if not os.path.isfile(plan_path) or os.path.islink(plan_path):
+        fail("source conversion plan missing")
+    try:
+        plan = json.load(open(plan_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        fail("source conversion plan unreadable")
+    if not isinstance(plan, dict) or plan.get("kind") != "source_convert" or plan.get("target_range") != tgt:
+        fail("source conversion job does not match target range %s" % tgt)
+    allowed = set()
+    for target in plan.get("targets") or []:
+        if isinstance(target, dict) and type(target.get("target_vmid")) is int:
+            allowed.add(target["target_vmid"])
+    for tok in vmids_csv.split(","):
+        if not tok.isdigit():
+            fail("invalid vmid %s" % tok)
+        v = int(tok)
+        if not (100 <= v < vmax_excl):
+            fail("vmid %d is outside non-band range" % v)
+        if v not in allowed:
+            fail("vmid %d does not belong to source conversion job" % v)
+
+
+def cmd_finalize_source_job(job_dir, tgt):
+    if not SOURCE_RANGE_RE.match(tgt):
+        fail("target range %s must be an HC source range" % tgt)
+    if not os.path.isdir(job_dir) or os.path.islink(job_dir):
+        print("finalized=yes")
+        return
+    plan_path = os.path.join(job_dir, "plan.json")
+    if not os.path.isfile(plan_path) or os.path.islink(plan_path):
+        print("finalized=yes")
+        return
+    try:
+        plan = json.load(open(plan_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        fail("source conversion plan unreadable")
+    if not isinstance(plan, dict) or plan.get("kind") != "source_convert" or plan.get("target_range") != tgt:
+        fail("source conversion job does not match target range %s" % tgt)
+    fin = os.path.join(job_dir, "finalized")
+    if os.path.islink(fin):
+        fail("finalized marker is a symlink")
+    if not os.path.exists(fin):
+        fd = os.open(fin, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+    print("finalized=yes")
+
+
+def cmd_source_cleanup(vmids_csv):
+    out = []
+    confs = conf_files("qemu-server")
+    for tok in vmids_csv.split(","):
+        vmid = int(tok)
+        if vmid not in confs:
+            out.append({"vmid": vmid, "status": "missing"})
+            continue
+        run(["qm", "stop", str(vmid), "--timeout", "30"], 60)
+        rc, _, err = run(["qm", "destroy", str(vmid), "--purge", "--destroy-unreferenced-disks", "1"], 180)
+        if rc == 0:
+            out.append({"vmid": vmid, "status": "destroyed"})
+        else:
+            out.append({"vmid": vmid, "status": "error", "error": (err.strip() or ("exit %d" % rc))[:300]})
+    print(json.dumps(out))
 
 
 def read_agent_json():
@@ -2201,20 +3029,91 @@ def strip_check_json():
         print(json.dumps(data, separators=(",", ":")))
 
 
+def resolve_qcow_path(images_dir, vol, rel):
+    image = qcow_chain_path(images_dir, rel, "")
+    if image is None:
+        return None
+    if os.path.exists(image):
+        return image
+    rc, out, _ = run(["pvesm", "path", vol], 30)
+    if rc == 0:
+        resolved = out.strip()
+        if resolved and os.path.isfile(resolved) and not os.path.islink(resolved):
+            return resolved
+    return image
+
+
 def scan_dependents(sources):
     """Map source vmid → dependents. Fails closed when a chain cannot be read."""
     dirs = dir_storages()
     prefixes = {}
     for vmid in sources:
-        prefixes[vmid] = [os.path.realpath(os.path.join(p, "images", str(vmid))) + os.sep for p in dirs.values()]
+        prefixes[vmid] = [os.path.realpath(os.path.join(p, str(vmid))) + os.sep for p in dirs.values()]
     res = vm_resources() or {}
     hits = {vmid: [] for vmid in sources}
-    for vmid, path in sorted(conf_files().items()):
-        if vmid in sources:
+    has_source_file_dir = any(os.path.isdir(p.rstrip(os.sep)) for pre in prefixes.values() for p in pre)
+    if has_source_file_dir:
+        for vmid, path in sorted(conf_files().items()):
+            if vmid in sources:
+                continue
+            sections = conf_sections(path)
+            if str(sections[0].get("template") or "0") == "1":
+                continue
+            vols = set()
+            for section in sections:
+                for key, value in section.items():
+                    if not (DISK_KEY.match(key) or UNUSED_KEY.match(key)):
+                        continue
+                    vol = value.split(",")[0].strip()
+                    if ":" not in vol:
+                        continue
+                    store, rel = vol.split(":", 1)
+                    if store in dirs and rel.endswith(".qcow2"):
+                        image = resolve_qcow_path(dirs[store], vol, rel)
+                        if image is None:
+                            fail("cannot read the disk chain of VM %d (%s)" % (vmid, vol), 3)
+                        vols.add(image)
+            matched = set()
+            for vol in sorted(vols):
+                chain = backing_chain(vol)
+                if chain is None:
+                    fail("cannot read the disk chain of VM %d (%s)" % (vmid, vol), 3)
+                for layer in chain:
+                    real = os.path.realpath(str(layer.get("filename") or ""))
+                    for src, pre in prefixes.items():
+                        if any(real.startswith(p) for p in pre):
+                            matched.add(src)
+            if matched:
+                row = res.get(vmid, {})
+                dep = {"vmid": vmid, "name": str(sections[0].get("name") or row.get("name") or ""),
+                       "pool": (str(row.get("pool")) if row.get("pool") else None),
+                       "status": str(row.get("status") or "unknown")}
+                for src in matched:
+                    hits[src].append(dep)
+
+    def add_dep(src, dep_vmid):
+        if dep_vmid in sources or any(item["vmid"] == dep_vmid for item in hits.get(src, ())):
+            return
+        path = conf_files().get(dep_vmid)
+        sections = conf_sections(path) if path else [{}]
+        row = res.get(dep_vmid, {})
+        hits.setdefault(src, []).append({
+            "vmid": dep_vmid,
+            "name": str(sections[0].get("name") or row.get("name") or ""),
+            "pool": (str(row.get("pool")) if row.get("pool") else None),
+            "status": str(row.get("status") or "unknown"),
+        })
+
+    # LVM-thin clones are thin snapshots of the source LV. They stay valid if
+    # the origin is removed, but a source delete must still see them.
+    rows = {str(item.get("storage")): item for item in storage_rows()}
+    owners = {}
+    confs = conf_files()
+    for src in sources:
+        path = confs.get(src)
+        if not path:
             continue
-        sections = conf_sections(path)
-        vols = set()
-        for section in sections:
+        for section in conf_sections(path):
             for key, value in section.items():
                 if not (DISK_KEY.match(key) or UNUSED_KEY.match(key)):
                     continue
@@ -2222,28 +3121,44 @@ def scan_dependents(sources):
                 if ":" not in vol:
                     continue
                 store, rel = vol.split(":", 1)
-                if store in dirs and rel.endswith(".qcow2"):
-                    image = qcow_chain_path(dirs[store], rel)
-                    if image is None:
-                        fail("cannot read the disk chain of VM %d (%s)" % (vmid, vol), 3)
-                    vols.add(image)
-        matched = set()
-        for vol in sorted(vols):
-            chain = backing_chain(vol)
-            if chain is None:
-                fail("cannot read the disk chain of VM %d (%s)" % (vmid, vol), 3)
-            for layer in chain:
-                real = os.path.realpath(str(layer.get("filename") or ""))
-                for src, pre in prefixes.items():
-                    if any(real.startswith(p) for p in pre):
-                        matched.add(src)
-        if matched:
-            row = res.get(vmid, {})
-            dep = {"vmid": vmid, "name": str(sections[0].get("name") or row.get("name") or ""),
-                   "pool": (str(row.get("pool")) if row.get("pool") else None),
-                   "status": str(row.get("status") or "unknown")}
-            for src in matched:
-                hits[src].append(dep)
+                cfg = rows.get(store) or {}
+                if str(cfg.get("type") or "") != "lvmthin":
+                    continue
+                vg = str(cfg.get("vgname") or "")
+                lv = rel.rsplit("/", 1)[-1]
+                if vg and lv and not lv.endswith((".qcow2", ".raw", ".iso")):
+                    owners[(vg, lv)] = src
+    if owners:
+        rc, out, _err = run(["lvs", "--noheadings", "--separator", "|", "-o", "vg_name,lv_name,origin"], timeout=30)
+        if rc != 0:
+            fail("cannot list LVM thin snapshots", 3)
+        for line in out.splitlines():
+            parts = [part.strip() for part in line.split("|")]
+            if len(parts) < 3 or not parts[2]:
+                continue
+            src = owners.get((parts[0], parts[2]))
+            match = re.match(r"^vm-([0-9]+)-disk-[0-9]+$", parts[1])
+            if src is None or not match:
+                continue
+            add_dep(src, int(match.group(1)))
+
+    # A clone still on scratch overlays has a state file until normalize finishes.
+    norm = "/var/lib/hotclone/normalize"
+    if os.path.isdir(norm):
+        for name in sorted(os.listdir(norm)):
+            if not name.endswith(".json") or name.startswith("."):
+                continue
+            path = os.path.join(norm, name)
+            try:
+                data = json.load(open(path, encoding="utf-8"))
+            except (OSError, ValueError):
+                fail("cannot read normalization state %s" % name, 3)
+            if not isinstance(data, dict):
+                fail("cannot read normalization state %s" % name, 3)
+            src = data.get("source_vmid")
+            tgt = data.get("target_vmid")
+            if src in hits and isinstance(tgt, int):
+                add_dep(src, tgt)
     return hits, dirs
 
 
@@ -2259,7 +3174,7 @@ def cmd_dependents(csv):
     total = 0
     for vmid in sources:
         for root in dirs.values():
-            d = os.path.join(root, "images", str(vmid))
+            d = os.path.join(root, str(vmid))
             if os.path.isdir(d) and not os.path.islink(d):
                 for entry in os.scandir(d):
                     if entry.is_file(follow_symlinks=False):
@@ -2282,7 +3197,7 @@ def cmd_gc(csv):
         own = re.compile(r"^vm-%d-disk-[0-9]+(\.hotclone-[0-9]+-[0-9a-f]{8})?\.qcow2$" % vmid)
         found, reason = [], None
         for root in dirs.values():
-            d = os.path.join(root, "images", str(vmid))
+            d = os.path.join(root, str(vmid))
             if not os.path.lexists(d):
                 continue
             if os.path.islink(d) or not os.path.isdir(d):
@@ -2321,6 +3236,274 @@ def cmd_gc(csv):
     print("freed_bytes=%d" % freed)
     print("removed=%d" % removed)
     print("skipped=%s" % ",".join(skipped))
+
+
+def rewrite_conf_disk_volume(conf_path, disk_key, new_volume):
+    """Atomically replace only the volume prefix of ``disk_key:`` in a Proxmox VM config."""
+    text = open(conf_path, encoding="utf-8", errors="replace").read()
+    lines = text.splitlines(keepends=True)
+    in_pending = False
+    changed = False
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_pending = stripped == "[PENDING]"
+            continue
+        if in_pending or stripped.startswith("#") or ":" not in stripped:
+            continue
+        k, sep, val = stripped.partition(":")
+        if not sep or k.strip() != disk_key:
+            continue
+        parts = val.strip().split(",")
+        parts[0] = new_volume
+        ending = "\n" if line.endswith("\n") else ""
+        lines[idx] = "%s: %s%s" % (disk_key, ",".join(parts), ending)
+        changed = True
+        break
+    if not changed:
+        fail("VM config %s has no %s entry" % (conf_path, disk_key), 3)
+    st = os.stat(conf_path)
+    tmp = os.path.join(os.path.dirname(conf_path), ".%s.lux-efi.tmp" % os.path.basename(conf_path))
+    try:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchown(fh.fileno(), st.st_uid, st.st_gid)
+            os.fchmod(fh.fileno(), st.st_mode & 0o777)
+            fh.write("".join(lines))
+        os.replace(tmp, conf_path)
+    except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        fail("cannot rewrite VM config %s: %s" % (conf_path, exc), 3)
+
+
+def disk_index_from_volume(volume):
+    m = re.search(r"-disk-([0-9]+)(?:\.[A-Za-z0-9]+)?$", str(volume or "").strip())
+    return int(m.group(1)) if m else None
+
+
+def avoid_efi_disk_index_collision(vmid, disk_key, storage, new_volume, other_indices, dirs):
+    """Avoid a VM-wide -disk-N collision between LVM disks and a moved qcow2 EFI disk.
+
+    pve-hotclone 0.2.0 derives overlay filenames and QMP node names from the
+    source disk's -disk-N suffix. Moving efidisk0 from LVM onto an empty
+    file-storage directory makes Proxmox allocate vm-<vmid>-disk-0.qcow2, which
+    would collide with virtio0's vm-<vmid>-disk-0 on the scratch file storage.
+    """
+    if not other_indices or storage not in dirs:
+        return disk_index_from_volume(new_volume)
+    rel = new_volume.split(":", 1)[1] if ":" in new_volume else ""
+    base = os.path.basename(rel)
+    m = re.match(r"^vm-%d-disk-([0-9]+)\.qcow2$" % vmid, base)
+    if not m:
+        return disk_index_from_volume(new_volume)
+    cur_idx = int(m.group(1))
+    if cur_idx not in other_indices:
+        return cur_idx
+    vm_dir = os.path.join(dirs[storage], str(vmid))
+    old_path = os.path.join(vm_dir, base)
+    conf_path = conf_files("qemu-server").get(vmid)
+    if not conf_path or not os.path.isfile(old_path) or os.path.islink(old_path):
+        return cur_idx
+    dir_indices = set()
+    try:
+        for entry in os.listdir(vm_dir):
+            dm = re.match(r"^vm-%d-disk-([0-9]+)(?:\.[A-Za-z0-9]+)?$" % vmid, entry)
+            if dm:
+                dir_indices.add(int(dm.group(1)))
+    except OSError:
+        pass
+    safe_idx = max(other_indices | dir_indices | {cur_idx}) + 1
+    new_name = "vm-%d-disk-%d.qcow2" % (vmid, safe_idx)
+    new_path = os.path.join(vm_dir, new_name)
+    if os.path.lexists(new_path):
+        return cur_idx
+    rel_dir = os.path.dirname(rel)
+    new_rel = ("%s/%s" % (rel_dir, new_name)) if rel_dir else new_name
+    new_vol = "%s:%s" % (storage, new_rel)
+
+    lock_fh = None
+    lock_dir = "/var/lock/qemu-server"
+    if os.path.isdir(lock_dir):
+        try:
+            lock_fh = open(os.path.join(lock_dir, "lock-%d.conf" % vmid), "a+")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            lock_fh = None
+    try:
+        os.rename(old_path, new_path)
+        try:
+            rewrite_conf_disk_volume(conf_path, disk_key, new_vol)
+        except SystemExit:
+            try:
+                os.rename(new_path, old_path)
+            except OSError:
+                pass
+            raise
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                lock_fh.close()
+            except OSError:
+                pass
+    return safe_idx
+
+
+def cmd_convert_efi(range_id, vmid_str, storage):
+    if not SOURCE_RANGE_RE.match(range_id):
+        fail("source range %s must be an HC source range" % range_id)
+    if not vmid_str.isdigit():
+        fail("invalid vmid %s" % vmid_str)
+    vmid = int(vmid_str)
+    if not (100 <= vmid < 800000):
+        fail("vmid %d is outside 100-799999" % vmid)
+    if not NAME_RE.match(storage):
+        fail("invalid storage %s" % storage)
+
+    node = node_name()
+    rows = storage_rows()
+    row = next((r for r in rows if str(r.get("storage")) == storage), None)
+    if not row or not storage_supported(row) or str(row.get("type") or "") not in FILE_STORAGE_TYPES:
+        fail("storage %s cannot hold qcow2 EFI disks" % storage)
+    status_rows = pvesh_json("/nodes/%s/storage" % node)
+    if isinstance(status_rows, list) and status_rows:
+        st_row = next((r for r in status_rows if isinstance(r, dict) and str(r.get("storage")) == storage), None)
+        if st_row is not None:
+            active = str(st_row.get("active", "")) in ("1", "True", "true") or st_row.get("status") == "active"
+            if not active:
+                fail("storage %s is not active" % storage)
+
+    members = pool_vmids(range_id)
+    if members is None:
+        fail("pool %s not found" % range_id)
+    if vmid not in members:
+        fail("VM %d is not in pool %s" % (vmid, range_id))
+
+    base = "/nodes/%s/qemu/%d" % (node, vmid)
+    cfg = pvesh_json(base + "/config")
+    if not isinstance(cfg, dict) or str(cfg.get("template") or "0") == "1":
+        fail("VM %d is a template or has no config" % vmid)
+    st = pvesh_json(base + "/status/current")
+    st = st if isinstance(st, dict) else {}
+    if cfg.get("lock") or st.get("lock"):
+        fail("VM %d is locked" % vmid)
+    qmp = str(st.get("qmpstatus") or "")
+    raw_status = str(st.get("status") or "")
+    if qmp in ("paused", "suspended") or raw_status not in ("running", "stopped"):
+        fail("VM %d must be running or stopped" % vmid)
+    snaps = pvesh_json(base + "/snapshot")
+    for snap in snaps if isinstance(snaps, list) else []:
+        sname = str(snap.get("name") or "") if isinstance(snap, dict) else ""
+        if sname and sname != "current":
+            fail("VM %d has snapshots" % vmid)
+
+    hits, dirs = scan_dependents([vmid])
+    if hits.get(vmid):
+        fail("VM %d has active Hot Clone dependents" % vmid, 3)
+
+    storage_types = {str(r.get("storage")): str(r.get("type") or "") for r in rows if r.get("storage")}
+    efi_keys = []
+    other_indices = set()
+    for key in sorted(cfg):
+        if not DISK_KEY.match(key):
+            continue
+        disk = parse_disk(key, str(cfg[key]), dirs, storage_types)
+        if disk["cdrom"] or not disk["volume"]:
+            continue
+        if re.match(r"^efidisk[0-9]+$", key):
+            if disk["format"] != "qcow2":
+                efi_keys.append(key)
+        else:
+            idx = disk_index_from_volume(disk["volume"])
+            if idx is not None:
+                other_indices.add(idx)
+
+    if not efi_keys:
+        print("converted=0")
+        print("vmid=%d" % vmid)
+        print("restarted=no")
+        print("agent_ready=no")
+        return
+
+    was_running = raw_status == "running"
+    if was_running:
+        run(["qm", "shutdown", str(vmid), "--timeout", "120"], 150)
+        cur = pvesh_json(base + "/status/current")
+        cur_status = str((cur if isinstance(cur, dict) else {}).get("status") or "")
+        if cur_status != "stopped":
+            run(["qm", "stop", str(vmid), "--timeout", "30"], 60)
+            cur = pvesh_json(base + "/status/current")
+            cur_status = str((cur if isinstance(cur, dict) else {}).get("status") or "")
+        if cur_status != "stopped":
+            fail("could not stop VM %d to convert EFI disk" % vmid, 3)
+
+    converted = 0
+    try:
+        for key in efi_keys:
+            rc, _, err = run(
+                ["qm", "move-disk", str(vmid), key, storage, "--format", "qcow2", "--delete", "1"],
+                300,
+            )
+            if rc != 0:
+                fail(
+                    "qm move-disk %d %s -> %s failed: %s"
+                    % (vmid, key, storage, (err.strip() or ("exit %d" % rc))[:300]),
+                    3,
+                )
+            new_cfg = pvesh_json(base + "/config")
+            new_disk = (
+                parse_disk(key, str(new_cfg[key]), dirs, storage_types)
+                if isinstance(new_cfg, dict) and key in new_cfg
+                else None
+            )
+            if not new_disk or new_disk["format"] != "qcow2" or new_disk["storage"] != storage:
+                fail("VM %d %s is still not qcow2 on %s after move-disk" % (vmid, key, storage), 3)
+            final_idx = avoid_efi_disk_index_collision(
+                vmid, key, storage, new_disk["volume"], other_indices, dirs
+            )
+            if final_idx is not None:
+                other_indices.add(final_idx)
+            converted += 1
+    except SystemExit:
+        if was_running:
+            run(["qm", "start", str(vmid)], 180)
+        raise
+
+    restarted = False
+    agent_ready = False
+    if was_running:
+        rc, _, err = run(["qm", "start", str(vmid)], 180)
+        if rc != 0:
+            fail(
+                "converted EFI disk on VM %d, but qm start failed: %s"
+                % (vmid, (err.strip() or ("exit %d" % rc))[:300]),
+                3,
+            )
+        restarted = True
+        if agent_enabled(cfg.get("agent")):
+            wait_s = as_int(os.environ.get("LUX_EFI_AGENT_WAIT_S"), 180)
+            wait_s = max(0, min(wait_s if wait_s is not None else 180, 300))
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() <= deadline:
+                rc, _, _ = run(["qm", "guest", "cmd", str(vmid), "ping"], 10)
+                if rc == 0:
+                    agent_ready = True
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(3)
+
+    print("converted=%d" % converted)
+    print("vmid=%d" % vmid)
+    print("restarted=%s" % ("yes" if restarted else "no"))
+    print("agent_ready=%s" % ("yes" if agent_ready else "no"))
 
 
 def cmd_unpatch_nodes(path):
@@ -2399,9 +3582,13 @@ def cmd_workspace_rewrite(dst, src_range, dst_range, src_inst, dst_inst, src_oct
 
 COMMANDS = {
     "facts": cmd_facts, "pool-vmids": cmd_pool_vmids, "pool-names": cmd_pool_names,
-    "vm-pools": cmd_vm_pools, "validate-draft": cmd_validate_draft, "allocate": cmd_allocate,
+    "vm-pools": cmd_vm_pools, "validate-draft": cmd_validate_draft,
+    "validate-source-draft": cmd_validate_source_draft,
+    "allocate": cmd_allocate, "allocate-source": cmd_allocate_source,
+    "verify-source-job": cmd_verify_source_job, "finalize-source-job": cmd_finalize_source_job,
+    "source-cleanup": cmd_source_cleanup,
     "macs": cmd_macs, "ipv4": cmd_ipv4, "exec-json": cmd_exec_json, "strip-check": strip_check_json,
-    "dependents": cmd_dependents, "gc": cmd_gc, "unpatch-nodes": cmd_unpatch_nodes,
+    "dependents": cmd_dependents, "gc": cmd_gc, "convert-efi": cmd_convert_efi, "unpatch-nodes": cmd_unpatch_nodes,
     "workspace-rewrite": cmd_workspace_rewrite,
 }
 
@@ -2418,9 +3605,26 @@ hc_in_pool() {
   grep -qx -- "$2" <<< "$members"
 }
 
-# Shared by both install forms (spec §1.3).
+# Resolve the tag again and refuse when it is not the commit the caller was shown.
+hc_install_resolved() {
+  local repo="$1" tag="$2" expect="$3" line got
+  is_hc_repo "$repo" || die "repo"
+  is_hc_tag "$tag" || die "tag"
+  hc_tag_allowed "$tag" || die "tag"
+  is_hc_commit "$expect" || die "commit"
+  line=$(hc_read_tags "$repo" "$tag") || die "could not read tags"
+  [[ -n "$line" ]] || die "no compatible tag"
+  got=${line%%$'\t'*}
+  [[ "$got" == "$expect" ]] || die "tag moved"
+  hc_install "$repo" "$got" "$tag"
+}
+
+# Shared by both install forms. `commit` is the commit `hc_read_tags` just returned.
+# The clone checks out the tag, then refuses to run install.sh unless HEAD is that commit.
 hc_install() {
   local repo="$1" commit="$2" tag="$3" tmp f rc head
+  is_hc_tag "$tag" || die "tag"
+  is_hc_commit "$commit" || die "commit"
   hc_busy && die "busy"
   hc_heavy_busy && die "busy"
   command -v git >/dev/null 2>&1 || die "git is required"
@@ -2462,7 +3666,7 @@ shift || true
 
 case "$op" in
   version)
-    echo 10
+    echo 14
     ;;
   revision)
     [[ $# -eq 0 ]] || die "revision"
@@ -3282,29 +4486,46 @@ PY
     is_login "$2" || die "user"
     [[ "$2" != "root" ]] || die "user"
     id -u "$2" >/dev/null 2>&1 || die "user"
-    root="$1"
+    root="${1%/}"
     [[ -d "$root/.git" && -f "$root/.gitmodules" ]] || exit 0
+    safe_root="$(cd "$root" && pwd -P)" || die "goad path"
+    [[ "$safe_root" != "/" && "$safe_root" != "/opt/ludus" && "$safe_root" != /opt/ludus/* ]] || die "goad path"
+    # Trust this GOAD checkout and its submodules even when owned by a non-root
+    # user or previously chowned to a different GOAD Linux user.
+    goad_export_safe_dirs "$root" "$safe_root"
     # The extension roles are a submodule pin. Fast-forward a clean main
     # checkout, or a detached checkout of an older main commit, so a new pin
     # is used without a manual git pull.
-    branch="$(git -C "$root" rev-parse --abbrev-ref HEAD)"
-    if git -C "$root" diff --quiet && git -C "$root" diff --cached --quiet; then
+    branch="$(git -C "$safe_root" rev-parse --abbrev-ref HEAD)"
+    if git -C "$safe_root" diff --quiet && git -C "$safe_root" diff --cached --quiet; then
       # Provide moves a clean checkout to origin/main so published role updates are used. A dirty checkout is not moved.
-      GIT_TERMINAL_PROMPT=0 git -C "$root" fetch origin main || true
-      if git -C "$root" merge-base --is-ancestor HEAD origin/main; then
+      GIT_TERMINAL_PROMPT=0 git -C "$safe_root" fetch origin main || true
+      if git -C "$safe_root" merge-base --is-ancestor HEAD origin/main 2>/dev/null; then
         if [[ "$branch" == "main" ]]; then
-          GIT_TERMINAL_PROMPT=0 git -C "$root" merge --ff-only origin/main || true
+          GIT_TERMINAL_PROMPT=0 git -C "$safe_root" merge --ff-only origin/main || true
         elif [[ "$branch" == "HEAD" ]]; then
-          git -C "$root" checkout --detach origin/main || true
+          git -C "$safe_root" checkout --detach origin/main || true
         fi
       fi
     fi
-    git -C "$root" submodule update --init --recursive
-    if [[ -d "$root/.git/modules" ]]; then
-      chown -R "$2:$2" -- "$root/.git/modules"
+    # Re-scan .gitmodules in case fast-forward added or moved a submodule.
+    goad_export_safe_dirs "$root" "$safe_root"
+    git -C "$safe_root" submodule update --init --recursive || exit $?
+    if [[ -d "$safe_root/.git/modules" && ! -L "$safe_root/.git/modules" ]]; then
+      chown -R "$2:$2" -- "$safe_root/.git/modules"
     fi
-    vendor="$root/extensions/securityonion/vendor/ludus-source-meow"
-    if [[ -d "$vendor" ]]; then
+    while IFS= read -r -d '' entry; do
+      [[ "$entry" == *$'\n'* ]] || continue
+      rel="${entry#*$'\n'}"
+      [[ -n "$rel" && "$rel" != /* && "/$rel/" != */../* ]] || continue
+      sub="$safe_root/$rel"
+      if [[ -d "$sub" && ! -L "$sub" ]]; then
+        realpath_under "$sub" "$safe_root" >/dev/null
+        chown -R "$2:$2" -- "$sub"
+      fi
+    done < <(git config --file "$safe_root/.gitmodules" --null --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)
+    vendor="$safe_root/extensions/securityonion/vendor/ludus-source-meow"
+    if [[ -d "$vendor" && ! -L "$vendor" ]]; then
       chown -R "$2:$2" -- "$vendor"
     fi
     ;;
@@ -3462,6 +4683,10 @@ LUX_TOKEN_PY
   patch-windows-sysprep-netnative)
     [[ $# -eq 0 ]] || die "patch-windows-sysprep-netnative"
     patch_windows_sysprep_netnative
+    ;;
+  patch-windows-sysprep-verify)
+    [[ $# -eq 0 ]] || die "patch-windows-sysprep-verify"
+    patch_windows_sysprep_verify
     ;;
   patch-router-single-clone)
     [[ $# -eq 0 ]] || die "patch-router-single-clone"
@@ -3686,19 +4911,52 @@ LUX_UPGRADE_EOF
       "$source_repo" "$source_tag" "$source_commit" "$busy" "$LUX_HOST_VERSION" "$node"
     printf 'check_json=%s\n' "${check_json//$'\n'/}"
     ;;
-  hotclone-install)
-    # pinned <tag>: the tag must be in HC_PINS and is fetched from HC_DEFAULT_REPO.
-    # signed <tag>: stdin is an HMAC line made with /etc/lux-host.update-key, then
-    # exactly "repo=<url>\ncommit=<sha>\ntag=<tag>\n". Either way the checkout
-    # must be the expected commit before any of its scripts runs.
-    [[ $# -eq 2 ]] || die "hotclone-install"
-    [[ "$1" == pinned || "$1" == signed ]] || die "install form"
-    is_hc_tag "$2" || die "tag"
-    tag="$2"
-    if [[ "$1" == pinned ]]; then
-      commit=$(hc_pin_commit "$tag") || die "tag $tag is not pinned"
-      repo="$HC_DEFAULT_REPO"
+  hotclone-tags)
+    # Read-only. A failed lookup prints ok=no so Host Tools can still show the install.
+    # Install below fails closed on the same failure.
+    if [[ $# -eq 0 ]]; then
+      hc_tags_report "$HC_DEFAULT_REPO" "-"
+    elif [[ $# -eq 2 && "$1" == tag ]]; then
+      is_hc_tag "$2" || die "tag"
+      hc_tag_allowed "$2" || die "tag"
+      hc_tags_report "$HC_DEFAULT_REPO" "$2"
+    elif [[ $# -eq 1 && "$1" == signed ]]; then
+      hc_tmpfile raw
+      hc_tmpfile body
+      head -c 1025 > "$raw"
+      [[ -s "$raw" ]] || die "empty"
+      [[ "$(wc -c < "$raw")" -le 1024 ]] || die "too large"
+      verify_update_hmac "$raw" "$body"
+      [[ "$(wc -l < "$body")" -eq 2 ]] || die "body"
+      repo=$(sed -n '1s/^repo=//p' "$body")
+      tag=$(sed -n '2s/^tag=//p' "$body")
+      is_hc_repo "$repo" || die "repo"
+      is_hc_tag "$tag" || die "tag"
+      hc_tag_allowed "$tag" || die "tag"
+      printf 'repo=%s\ntag=%s\n' "$repo" "$tag" | cmp -s - "$body" || die "body"
+      hc_tags_report "$repo" "$tag"
     else
+      die "hotclone-tags"
+    fi
+    ;;
+  hotclone-install)
+    # pinned <tag> <commit>: default repo. signed <tag>: HMAC, then
+    # exactly "repo=<url>\ncommit=<sha>\ntag=<tag>\n".
+    # The commit is an equality check against a fresh `git ls-remote` of that
+    # tag. It is not a ref the caller can check out. A mismatch is "tag moved"
+    # and nothing is cloned. Git failure fails closed.
+    [[ "$1" == pinned || "$1" == signed ]] || die "install form"
+    if [[ "$1" == pinned ]]; then
+      [[ $# -eq 3 ]] || die "hotclone-install"
+      is_hc_tag "$2" || die "tag"
+      hc_tag_allowed "$2" || die "tag"
+      is_hc_commit "$3" || die "commit"
+      hc_install_resolved "$HC_DEFAULT_REPO" "$2" "$3"
+    else
+      [[ $# -eq 2 ]] || die "hotclone-install"
+      is_hc_tag "$2" || die "tag"
+      hc_tag_allowed "$2" || die "tag"
+      tag="$2"
       hc_tmpfile raw
       hc_tmpfile body
       head -c 1025 > "$raw"
@@ -3711,10 +4969,12 @@ LUX_UPGRADE_EOF
       body_tag=$(sed -n '3s/^tag=//p' "$body")
       is_hc_repo "$repo" || die "repo"
       is_hc_commit "$commit" || die "commit"
+      is_hc_tag "$body_tag" || die "tag"
+      hc_tag_allowed "$body_tag" || die "tag"
       [[ "$body_tag" == "$tag" ]] || die "tag"
       printf 'repo=%s\ncommit=%s\ntag=%s\n' "$repo" "$commit" "$tag" | cmp -s - "$body" || die "body"
+      hc_install_resolved "$repo" "$tag" "$commit"
     fi
-    hc_install "$repo" "$commit" "$tag"
     ;;
   hotclone-repair)
     [[ $# -eq 0 ]] || die "hotclone-repair"
@@ -3879,6 +5139,389 @@ LUX_UPGRADE_EOF
       tail -c +"$((off + 1))" -- "$out" | head -c 65536
     fi
     ;;
+  hotclone-source-clone-start)
+    # Full-clones eligible VMs from an existing range into non-band VMIDs (100..799999)
+    # in a fresh HC* source pool. Never uses instant mode so the new source has no
+    # backing chain back to the original range.
+    [[ $# -eq 3 ]] || die "hotclone-source-clone-start"
+    is_uuid "$1" || die "uuid"
+    is_range_id "$2" || die "source range"
+    is_hc_source_range_id "$3" || die "target source range"
+    [[ "$2" != "$3" ]] || die "source and target must differ"
+    job="$1"
+    hc_tmpfile draft
+    head -c 262145 > "$draft"
+    [[ -s "$draft" ]] || die "empty plan"
+    [[ "$(wc -c < "$draft")" -le 262144 ]] || die "plan too large"
+    node=$(hostname -s)
+    hc_py validate-source-draft "$draft" "$2" "$3" "$node" || exit 2
+    hc_state_init
+    dir="$HC_STATE/jobs/$job"
+    mkdir -m 700 -- "$dir" 2>/dev/null || die "job exists"
+    exec 8>"$HC_LOCK.alloc" || hc_fail "lock"
+    flock -w 60 8 || hc_fail "allocation lock"
+    vmids=$(hc_py allocate-source "$draft" "$2" "$3" "$dir" "$HC_VMID_MIN") || { rm -rf -- "$dir"; exit 3; }
+    cat >"$dir/source-clone.py" <<'LUX_SC_PY'
+import json, re, subprocess, sys, time
+
+FILE_STORAGE_TYPES = ("dir", "cifs", "nfs")
+SOURCE_RANGE_RE = re.compile(r"^HC[0-9A-Z]{6}$")
+
+def run(argv, timeout):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "command timed out"
+
+def destroy_all(vmids):
+    for vmid in reversed(vmids):
+        run(["qm", "stop", str(vmid), "--timeout", "30"], 60)
+        run(["qm", "destroy", str(vmid), "--purge", "--destroy-unreferenced-disks", "1"], 180)
+
+def format_nic(nic):
+    parts = ["%s=%s" % (nic["model"], nic["mac"]), "bridge=%s" % nic["bridge"]]
+    if "tag" in nic:
+        parts.append("tag=%d" % int(nic["tag"]))
+    return ",".join(parts)
+
+def main():
+    plan = json.load(open(sys.argv[1], encoding="utf-8"))
+    if plan.get("kind") != "source_convert" or not SOURCE_RANGE_RE.match(str(plan.get("target_range") or "")):
+        print("invalid source conversion plan", flush=True)
+        sys.exit(2)
+    storage_type = str(plan.get("storage_type") or "")
+    targets = plan.get("targets") or []
+    created, results = [], []
+    failed = False
+    for target in targets:
+        src = int(target["source_vmid"])
+        tgt = int(target["target_vmid"])
+        if not (100 <= tgt < 800000):
+            print("target VMID %d outside non-band range" % tgt, flush=True)
+            failed = True
+            break
+        name = str(target["name"])
+        pool = str(target["pool"])
+        storage = str(target["storage"])
+        desc = str(target.get("description") or "")
+        nets = target.get("net") or []
+        t0 = time.monotonic()
+        print("Full-cloning VM %d -> %d (%s) onto %s..." % (src, tgt, name, storage), flush=True)
+        clone_argv = [
+            "qm", "clone", str(src), str(tgt),
+            "--full", "1", "--name", name, "--pool", pool, "--storage", storage,
+        ]
+        if storage_type in FILE_STORAGE_TYPES:
+            clone_argv.extend(["--format", "qcow2"])
+        rc, _, err = run(clone_argv, 3600)
+        if rc != 0:
+            msg = (err.strip() or ("qm clone exited %d" % rc))[:300]
+            print("Failed to clone VM %d -> %d: %s" % (src, tgt, msg), flush=True)
+            results.append({"source_vmid": src, "target_vmid": tgt, "name": name, "ok": False,
+                            "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": msg})
+            failed = True
+            break
+        created.append(tgt)
+        set_argv = ["qm", "set", str(tgt), "--onboot", "1"]
+        if desc:
+            set_argv.append("--description=" + desc)
+        for idx, nic in enumerate(nets):
+            set_argv.extend(["--net%d" % idx, format_nic(nic)])
+        # Remove any extra NICs present on the source that are not in the plan.
+        rc_cfg, cfg_out, _ = run(["qm", "config", str(tgt)], 30)
+        if rc_cfg == 0:
+            extra = []
+            for line in cfg_out.splitlines():
+                m = re.match(r"^net([0-9]+):", line)
+                if m and int(m.group(1)) >= len(nets):
+                    extra.append("net" + m.group(1))
+            if extra:
+                set_argv.extend(["--delete", ",".join(sorted(extra))])
+        rc, _, err = run(set_argv, 120)
+        if rc != 0:
+            msg = (err.strip() or ("qm set exited %d" % rc))[:300]
+            print("Failed to configure VM %d: %s" % (tgt, msg), flush=True)
+            results.append({"source_vmid": src, "target_vmid": tgt, "name": name, "ok": False,
+                            "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": msg})
+            failed = True
+            break
+        rc, _, err = run(["qm", "start", str(tgt)], 180)
+        if rc != 0:
+            msg = (err.strip() or ("qm start exited %d" % rc))[:300]
+            print("Failed to start VM %d: %s" % (tgt, msg), flush=True)
+            results.append({"source_vmid": src, "target_vmid": tgt, "name": name, "ok": False,
+                            "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": msg})
+            failed = True
+            break
+        elapsed = int((time.monotonic() - t0) * 1000)
+        print("Cloned and started VM %d (%s) in %dms." % (tgt, name, elapsed), flush=True)
+        results.append({"source_vmid": src, "target_vmid": tgt, "name": name, "ok": True,
+                        "elapsed_ms": elapsed, "error": None})
+
+    if not failed and created:
+        print("Waiting for QEMU guest agent on %d cloned VM(s)..." % len(created), flush=True)
+        pending = {r["target_vmid"]: r for r in results if r["ok"]}
+        deadline = time.monotonic() + 360
+        while pending and time.monotonic() < deadline:
+            for tgt in list(pending):
+                rc, _, _ = run(["qm", "guest", "cmd", str(tgt), "ping"], 10)
+                if rc == 0:
+                    print("Guest agent ready on VM %d (%s)." % (tgt, pending[tgt]["name"]), flush=True)
+                    del pending[tgt]
+            if pending:
+                time.sleep(3)
+        if pending:
+            failed = True
+            for tgt, row in pending.items():
+                row["ok"] = False
+                row["error"] = "QEMU guest agent did not respond within 360s"
+                print("Timed out waiting for guest agent on VM %d (%s)." % (tgt, row["name"]), flush=True)
+
+    if failed:
+        if created:
+            print("Rolling back %d cloned VM(s)..." % len(created), flush=True)
+            destroy_all(created)
+        print(json.dumps(results, indent=2), flush=True)
+        sys.exit(1)
+
+    print(json.dumps(results, indent=2), flush=True)
+
+if __name__ == "__main__":
+    main()
+LUX_SC_PY
+    chmod 600 "$dir/source-clone.py"
+    printf '%s\n' \
+      '#!/bin/bash' \
+      "dir=$dir" \
+      'exec >>"$dir/clone.out" 2>&1' \
+      "exec 9>$HC_LOCK" \
+      'if ! flock -n 9; then echo "waiting for the host clone lock"; flock 9; fi' \
+      'python3 "$dir/source-clone.py" "$dir/plan.json"' \
+      'rc=$?' \
+      'printf "%s\n" "$rc" > "$dir/exit.tmp" && mv -f "$dir/exit.tmp" "$dir/exit"' \
+      > "$dir/run.sh" || { rm -rf -- "$dir"; hc_fail "write run.sh"; }
+    chmod 700 "$dir/run.sh"
+    if ! systemd-run --quiet --unit="lux-hotclone-$job" --collect /bin/bash "$dir/run.sh"; then
+      rm -rf -- "$dir"
+      hc_fail "systemd-run"
+    fi
+    flock -u 8
+    echo "started"
+    echo "vmids=$vmids"
+    ;;
+  hotclone-source-cleanup)
+    [[ $# -eq 3 ]] || die "hotclone-source-cleanup"
+    is_uuid "$1" || die "uuid"
+    is_hc_source_range_id "$2" || die "target source range"
+    is_vmid_csv "$3" || die "vmids"
+    IFS=, read -r -a vmids <<< "$3"
+    for v in "${vmids[@]}"; do
+      is_non_band_vmid "$v" || die "VMID $v must be in 100-$((HC_VMID_MIN - 1))"
+    done
+    hc_busy && die "busy"
+    hc_py verify-source-job "$HC_STATE/jobs/$1" "$2" "$3" "$HC_VMID_MIN" || exit 2
+    pools=$(hc_py vm-pools) || hc_fail "cannot read VM pools"
+    for v in "${vmids[@]}"; do
+      conf=$(hc_conf_path "$v") || continue
+      name=$(sed -n '/^\[/q; s/^name: *//p' "$conf" | head -n 1)
+      [[ "$name" == "$2-"* ]] || die "VM $v is not named $2-*"
+      vm_pool=$(awk -v id="$v" '$1 == id { print $2 }' <<< "$pools")
+      [[ -z "$vm_pool" || "$vm_pool" == "-" || "$vm_pool" == "$2" ]] || die "VM $v is in pool $vm_pool"
+    done
+    hc_py source-cleanup "$3"
+    ;;
+  hotclone-source-guest-exec)
+    # stdin: the script. Runs through the QEMU guest agent only for an active,
+    # unfinalized source conversion job targeting an HC* range's non-band VMs.
+    [[ $# -eq 5 ]] || die "hotclone-source-guest-exec"
+    is_uuid "$1" || die "uuid"
+    is_hc_source_range_id "$2" || die "target source range"
+    is_non_band_vmid "$3" || die "vmid must be in 100-$((HC_VMID_MIN - 1))"
+    [[ "$4" == sh || "$4" == powershell ]] || die "shell"
+    [[ "$5" =~ ^[0-9]{1,3}$ ]] || die "timeout"
+    t=$((10#$5))
+    [[ "$t" -ge 10 && "$t" -le 600 ]] || die "timeout must be 10-600"
+    hc_tmpfile script
+    hc_tmpfile result
+    hc_tmpfile errors
+    head -c 16385 > "$script"
+    [[ -s "$script" ]] || die "empty script"
+    size=$(wc -c < "$script")
+    [[ "$size" -le 16384 ]] || die "script too large"
+    [[ "$(tr -d '\000' < "$script" | wc -c)" -eq "$size" ]] || die "script contains NUL"
+    hc_py verify-source-job "$HC_STATE/jobs/$1" "$2" "$3" "$HC_VMID_MIN" || exit 2
+    hc_in_pool "$2" "$3" || die "VM $3 is not in pool $2"
+    conf=$(hc_conf_path "$3") || die "VM $3 config not found"
+    name=$(sed -n '/^\[/q; s/^name: *//p' "$conf" | head -n 1)
+    [[ "$name" == "$2-"* ]] || die "VM $3 is not named $2-*"
+    qm status "$3" 2>/dev/null | grep -qx 'status: running' || die "VM $3 is not running"
+    if [[ "$4" == sh ]]; then
+      guest=(sh -s)
+    else
+      guest=(powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command
+        '& ([scriptblock]::Create([Console]::In.ReadToEnd())); exit $LASTEXITCODE')
+    fi
+    timeout "$((t + 30))" qm guest exec "$3" --timeout "$t" --pass-stdin 1 -- "${guest[@]}" \
+      < "$script" > "$result" 2> "$errors"
+    rc=$?
+    if [[ $rc -ne 0 && ! -s "$result" ]]; then
+      head -c 2000 "$errors" >&2
+      hc_fail "qm guest exec $3 exited $rc"
+    fi
+    hc_py exec-json "$result"
+    ;;
+  hotclone-source-guest-addrs)
+    [[ $# -eq 3 ]] || die "hotclone-source-guest-addrs"
+    is_uuid "$1" || die "uuid"
+    is_hc_source_range_id "$2" || die "target source range"
+    is_vmid_csv "$3" || die "vmids"
+    IFS=, read -r -a vmids <<< "$3"
+    for v in "${vmids[@]}"; do
+      is_non_band_vmid "$v" || die "VMID $v must be in 100-$((HC_VMID_MIN - 1))"
+    done
+    hc_py verify-source-job "$HC_STATE/jobs/$1" "$2" "$3" "$HC_VMID_MIN" || exit 2
+    members=$(hc_py pool-vmids "$2") || die "pool $2 not found"
+    for v in "${vmids[@]}"; do
+      grep -qx -- "$v" <<< "$members" || die "VM $v is not in pool $2"
+    done
+    for v in "${vmids[@]}"; do
+      if json=$(timeout 15 qm guest cmd "$v" network-get-interfaces 2>/dev/null) \
+        && ips=$(printf '%s' "$json" | hc_py ipv4 2>/dev/null); then
+        printf 'vmid=%s agent=ok ips=%s\n' "$v" "$ips"
+      else
+        printf 'vmid=%s agent=timeout ips=\n' "$v"
+      fi
+    done
+    ;;
+  hotclone-source-finalize)
+    [[ $# -eq 2 ]] || die "hotclone-source-finalize"
+    is_uuid "$1" || die "uuid"
+    is_hc_source_range_id "$2" || die "target source range"
+    hc_py finalize-source-job "$HC_STATE/jobs/$1" "$2" || exit 2
+    ;;
+  hotclone-ensure-storage-acl)
+    # Checks and grants PVEDatastoreUser (Datastore.AllocateSpace + Datastore.Audit)
+    # to hotclone@pam (and any privsep=1 API tokens) on Ludus/Proxmox VM storage pools
+    # so Ludus deploys owned by `hotclone` never fail with 403 Datastore.AllocateSpace.
+    [[ $# -eq 1 || $# -eq 2 ]] || die "hotclone-ensure-storage-acl"
+    [[ "$1" == "hotclone" ]] || die "only hotclone is permitted"
+    extra_storage="${2:-}"
+    if [[ -n "$extra_storage" ]]; then
+      [[ "$extra_storage" =~ ^[A-Za-z][A-Za-z0-9._-]{0,63}$ ]] || die "invalid storage id"
+    fi
+    python3 - "$extra_storage" <<'LUX_ACL_PY'
+import json, os, re, subprocess, sys
+
+STORAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
+USERID = "hotclone@pam"
+
+def run(argv):
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    return r.returncode, r.stdout, r.stderr
+
+def run_json(argv):
+    rc, out, _ = run(argv)
+    if rc != 0 or not out.strip():
+        return None
+    try:
+        return json.loads(out)
+    except Exception:
+        return None
+
+def has_allocate_space(principal, pool):
+    path = f"/storage/{pool}"
+    data = run_json(["pveum", "user", "permissions", principal, "--path", path, "--output-format", "json"])
+    if not isinstance(data, dict):
+        return False
+    perms = data.get(path)
+    return isinstance(perms, dict) and bool(perms.get("Datastore.AllocateSpace"))
+
+def collect_storages(extra):
+    pools = []
+    seen = set()
+    def add(name):
+        s = (name or "").strip().strip("'\"")
+        if s and STORAGE_RE.match(s) and s not in seen:
+            seen.add(s)
+            pools.append(s)
+
+    if extra:
+        add(extra)
+
+    cfg = "/opt/ludus/config.yml"
+    if os.path.isfile(cfg) and not os.path.islink(cfg):
+        try:
+            with open(cfg, encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    m = re.match(r"^\s*proxmox_(?:vm|iso)_storage_pool\s*:\s*([^\s#]+)", line)
+                    if m:
+                        add(m.group(1))
+        except Exception:
+            pass
+
+    rc, out, _ = run(["pvesm", "status", "--content", "images"])
+    if rc == 0:
+        for line in out.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 3 and parts[2].lower() == "active":
+                add(parts[0])
+
+    return pools
+
+def main():
+    extra = sys.argv[1] if len(sys.argv) > 1 else ""
+    users = run_json(["pveum", "user", "list", "--output-format", "json"])
+    if not isinstance(users, list):
+        print("pveum user list failed", file=sys.stderr)
+        sys.exit(1)
+    user_row = next((u for u in users if isinstance(u, dict) and u.get("userid") == USERID), None)
+    if not user_row:
+        print("status=missing_user\nchecked=\ngranted=")
+        return
+
+    groups = run_json(["pveum", "group", "list", "--output-format", "json"])
+    if isinstance(groups, list) and any(isinstance(g, dict) and g.get("groupid") == "ludus_users" for g in groups):
+        existing_groups = str(user_row.get("groups") or "").split(",")
+        if "ludus_users" not in existing_groups:
+            run(["pveum", "user", "modify", USERID, "--groups", "ludus_users", "--append"])
+
+    privsep_tokens = []
+    tokens = run_json(["pveum", "user", "token", "list", USERID, "--output-format", "json"])
+    if isinstance(tokens, list):
+        for tok in tokens:
+            if isinstance(tok, dict) and tok.get("privsep") and tok.get("tokenid"):
+                tid = str(tok["tokenid"]).strip()
+                if re.match(r"^[A-Za-z0-9._-]{1,64}$", tid):
+                    privsep_tokens.append(f"{USERID}!{tid}")
+
+    pools = collect_storages(extra)
+    granted = []
+    for pool in pools:
+        path = f"/storage/{pool}"
+        pool_granted = False
+        if not has_allocate_space(USERID, pool):
+            rc, _, err = run(["pveum", "acl", "modify", path, "--users", USERID, "--roles", "PVEDatastoreUser"])
+            if rc != 0:
+                print(f"pveum acl modify {path} for {USERID} failed: {err.strip()}", file=sys.stderr)
+                sys.exit(1)
+            pool_granted = True
+        for tok in privsep_tokens:
+            if not has_allocate_space(tok, pool):
+                rc, _, err = run(["pveum", "acl", "modify", path, "--tokens", tok, "--roles", "PVEDatastoreUser"])
+                if rc != 0:
+                    print(f"pveum acl modify {path} for {tok} failed: {err.strip()}", file=sys.stderr)
+                    sys.exit(1)
+                pool_granted = True
+        if pool_granted:
+            granted.append(pool)
+
+    print(f"status=ok\nchecked={','.join(pools)}\ngranted={','.join(granted)}")
+
+if __name__ == "__main__":
+    main()
+LUX_ACL_PY
+    ;;
   hotclone-cleanup)
     [[ $# -eq 2 ]] || die "hotclone-cleanup"
     is_range_id "$1" || die "range"
@@ -4023,6 +5666,16 @@ LUX_UPGRADE_EOF
     [[ $# -eq 1 ]] || die "hotclone-source-gc"
     is_vmid_csv "$1" || die "vmids"
     hc_py gc "$1"
+    ;;
+  hotclone-convert-efi)
+    # Converts raw efidisk0 on an HC* source VM to qcow2 on an active file
+    # storage (stopping and restarting the VM around qm move-disk).
+    [[ $# -eq 3 ]] || die "hotclone-convert-efi"
+    is_hc_source_range_id "$1" || die "source range"
+    is_non_band_vmid "$2" || die "vmid outside 100-799999"
+    [[ "$3" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "storage"
+    hc_busy && die "busy"
+    hc_py convert-efi "$1" "$2" "$3"
     ;;
   goad-clone-workspace)
     [[ $# -eq 9 ]] || die "goad-clone-workspace"

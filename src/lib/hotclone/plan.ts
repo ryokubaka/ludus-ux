@@ -129,8 +129,10 @@ function targetStorage(vms: HotcloneVmFacts[]): string | null {
 export function buildPlanDraft(input: {
   facts: HotcloneHostFacts; members: HotcloneCloneMember[]
   sourceRangeId: string; targetRangeId: string; srcN: number; tgtN: number
+  /** Override target storage (used by source conversion when migrating onto compatible storage). */
+  storageOverride?: string
 }): { draft: HotclonePlanDraft; macsBySourceVmid: Record<number, string[]> } {
-  const { facts, members, sourceRangeId, targetRangeId, srcN, tgtN } = input
+  const { facts, members, sourceRangeId, targetRangeId, srcN, tgtN, storageOverride } = input
   if (members.length === 0) throw new Error("The clone set is empty.")
   if (members.length > HOTCLONE_MAX_CLONE_VMS) {
     throw new Error(`The clone set has ${members.length} VMs. Hot Clone clones at most ${HOTCLONE_MAX_CLONE_VMS}.`)
@@ -152,7 +154,7 @@ export function buildPlanDraft(input: {
     memberVms.push(vm)
   }
 
-  const storage = targetStorage(memberVms)
+  const storage = storageOverride?.trim() || targetStorage(memberVms)
   if (!storage) throw new Error("No member has a disk on a storage, so there is no target storage.")
 
   const targets: HotclonePlanDraftTarget[] = []

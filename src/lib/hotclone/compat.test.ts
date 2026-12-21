@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest"
-import { evaluateSourceCompatibility, sourceStatusFromReport } from "@/lib/hotclone/compat"
+import {
+  chooseConversionTargetStorage,
+  chooseEfiFileStorage,
+  evaluateConversionCompatibility,
+  evaluateSourceCompatibility,
+  findRawEfiDiskVms,
+  hasActiveFileStorage,
+  sourceStatusFromReport,
+} from "@/lib/hotclone/compat"
 import type {
   HotcloneCompatReport,
   HotcloneDisk,
@@ -158,7 +166,7 @@ const cases: Case[] = [
   },
   {
     code: "disk_not_qcow2", level: "blocker", vm: `${SRC}-DC01`,
-    positive: () => withVm(101, { disks: [disk({ format: "raw" })] }),
+    positive: () => withVm(101, { disks: [disk({ format: "unknown" })] }),
     negative: () => withVm(101, { disks: [disk({ format: "qcow2" }), disk({ key: "ide2", volume: "local:iso/x.iso", format: "iso", cdrom: true })] }),
   },
   {
@@ -272,6 +280,42 @@ describe("compatibility details", () => {
     ])
   })
 
+  it("allows a raw VM disk", () => {
+    const report = evaluateSourceCompatibility(withVm(102, { disks: [disk({ format: "raw" })] }))
+    expect(report.ok).toBe(true)
+    expect(report.blockers).toEqual([])
+  })
+
+  it("treats unknown-format VM disks on block storage (lvmthin) as raw, while still blocking EFI disks", () => {
+    const storage = [
+      { name: "local", type: "dir", path: "/var/lib/vz", active: true, snapshotCapable: true, supported: true },
+      { name: "local-lvm", type: "lvmthin", path: null, active: true, snapshotCapable: true, supported: true },
+    ]
+    const vms = baseVms().map((v) =>
+      v.vmid === 102
+        ? { ...v, disks: [disk({ storage: "local-lvm", volume: "local-lvm:vm-102-disk-0", format: "unknown" })] }
+        : v,
+    )
+    const okReport = evaluateSourceCompatibility(input({ facts: { ...facts(vms), storage } }))
+    expect(okReport.ok).toBe(true)
+    expect(okReport.blockers).toEqual([])
+
+    const efiVms = baseVms().map((v) =>
+      v.vmid === 102
+        ? {
+            ...v,
+            disks: [
+              disk({ storage: "local-lvm", volume: "local-lvm:vm-102-disk-0", format: "unknown" }),
+              disk({ key: "efidisk0", storage: "local-lvm", volume: "local-lvm:vm-102-disk-1", format: "unknown" }),
+            ],
+          }
+        : v,
+    )
+    const efiReport = evaluateSourceCompatibility(input({ facts: { ...facts(efiVms), storage } }))
+    expect(efiReport.blockers.map((b) => b.code)).toEqual(["disk_not_qcow2"])
+    expect(efiReport.blockers[0]!.message).toContain("efidisk0 (raw)")
+  })
+
   it("keeps a qcow2 efidisk0 a warning and blocks a raw one with disk_not_qcow2", () => {
     const qcow = evaluateSourceCompatibility(withVm(102, { disks: [disk(), disk({ key: "efidisk0" })] }))
     expect(qcow.ok).toBe(true)
@@ -358,5 +402,130 @@ describe("sourceStatusFromReport", () => {
 
   it("is not stopped for a range with no members", () => {
     expect(sourceStatusFromReport(blocked, facts([]))).toBe("degraded")
+  })
+})
+
+describe("evaluateConversionCompatibility & chooseConversionTargetStorage", () => {
+  it("allows stopped VMs (emitting a warning) and migrates disks from unsupported storage onto active file storage", () => {
+    const f = facts(
+      baseVms().map((v) =>
+        v.vmid === 102
+          ? {
+              ...v,
+              status: "stopped" as const,
+              disks: [
+                disk({ storage: "zfs-pool", format: "raw" }),
+                disk({ key: "efidisk0", storage: "zfs-pool", format: "raw" }),
+              ],
+            }
+          : v,
+      ),
+    )
+    f.storage = [
+      { name: "zfs-pool", type: "zfspool", path: null, active: true, snapshotCapable: true, supported: false },
+      { name: "local", type: "dir", path: "/var/lib/vz", active: true, snapshotCapable: true, supported: true },
+    ]
+    const res = evaluateConversionCompatibility(input({ facts: f }))
+    expect(res.ok).toBe(true)
+    expect(res.targetStorage).toBe("local")
+    expect(res.migratesStorage).toBe(true)
+    expect(res.stoppedVmCount).toBe(1)
+    expect(res.warnings.map((w) => w.code)).toContain("storage_migration")
+    expect(res.warnings.map((w) => w.code)).toContain("vms_stopped")
+    expect(res.warnings.map((w) => w.code)).toContain("efi_disk_converted")
+  })
+
+  it("blocks conversion when EFI disks exist and only block storage (lvmthin) is active", () => {
+    const f = facts(
+      baseVms().map((v) =>
+        v.vmid === 102
+          ? { ...v, disks: [disk({ storage: "local-lvm", format: "raw" }), disk({ key: "efidisk0", storage: "local-lvm", format: "raw" })] }
+          : v,
+      ),
+    )
+    f.storage = [
+      { name: "local-lvm", type: "lvmthin", path: null, active: true, snapshotCapable: true, supported: true },
+    ]
+    const choice = chooseConversionTargetStorage(f, f.vms.filter((v) => v.vmid !== 100))
+    expect(choice.targetStorage).toBeNull()
+    const res = evaluateConversionCompatibility(input({ facts: f }))
+    expect(res.ok).toBe(false)
+    expect(res.blockers.map((b) => b.code)).toContain("no_compatible_storage")
+  })
+
+  it("enforces hostname_has_range_id, agent_disabled, tpm_state, snapshots_present, cdrom_media, and os_unsupported blockers", () => {
+    const bad = evaluateConversionCompatibility(
+      input({
+        configYaml: CONFIG.replace("hostname: WS01", `hostname: ${SRC}-WS01`),
+        facts: facts(
+          baseVms().map((v) =>
+            v.vmid === 101
+              ? {
+                  ...v,
+                  agentEnabled: false,
+                  ostype: "other",
+                  snapshots: ["snap1"],
+                  disks: [
+                    disk(),
+                    disk({ key: "tpmstate0" }),
+                    disk({ key: "ide2", cdrom: true, volume: "local:iso/win.iso", format: "iso" }),
+                  ],
+                }
+              : v,
+          ),
+        ),
+      }),
+    )
+    expect(bad.ok).toBe(false)
+    const codes = new Set(bad.blockers.map((b) => b.code))
+    expect(codes.has("hostname_has_range_id")).toBe(true)
+    expect(codes.has("agent_disabled")).toBe(true)
+    expect(codes.has("os_unsupported")).toBe(true)
+    expect(codes.has("snapshots_present")).toBe(true)
+    expect(codes.has("tpm_state")).toBe(true)
+    expect(codes.has("cdrom_media")).toBe(true)
+  })
+})
+
+describe("EFI disk file storage helpers", () => {
+  it("detects active file storage and prefers existing file storage or local", () => {
+    const stores = [
+      { name: "local-lvm", type: "lvmthin", path: null, active: true, snapshotCapable: true, supported: true },
+      { name: "nas", type: "nfs", path: "/mnt/pve/nas", active: true, snapshotCapable: true, supported: true },
+      { name: "local", type: "dir", path: "/var/lib/vz", active: true, snapshotCapable: true, supported: true },
+    ]
+    expect(hasActiveFileStorage(stores)).toBe(true)
+    expect(hasActiveFileStorage([stores[0]!])).toBe(false)
+    expect(chooseEfiFileStorage(stores, "nas")).toBe("nas")
+    expect(chooseEfiFileStorage(stores, "local-lvm")).toBe("local")
+    expect(chooseEfiFileStorage([stores[0]!], "local-lvm")).toBeNull()
+  })
+
+  it("finds eligible member VMs with raw efidisk0 and skips qcow2, non-members, templates, and locked VMs", () => {
+    const vms = [
+      vm(113, "router-debian13-x64", { ostype: "l26" }),
+      vm(114, "DC01", { disks: [disk({ format: "raw", storage: "local-lvm" })] }),
+      vm(118, "W11-25H2", {
+        ostype: "win11",
+        disks: [
+          disk({ key: "efidisk0", volume: "local-lvm:vm-118-disk-1", storage: "local-lvm", format: "raw" }),
+          disk({ key: "virtio0", volume: "local-lvm:vm-118-disk-0", storage: "local-lvm", format: "raw" }),
+        ],
+      }),
+      vm(119, "W11-OK", {
+        ostype: "win11",
+        disks: [
+          disk({ key: "efidisk0", volume: "local:119/vm-119-disk-1.qcow2", storage: "local", format: "qcow2" }),
+          disk({ key: "virtio0", volume: "local-lvm:vm-119-disk-0", storage: "local-lvm", format: "raw" }),
+        ],
+      }),
+      vm(120, "W11-LOCKED", {
+        ostype: "win11",
+        lock: "backup",
+        disks: [disk({ key: "efidisk0", volume: "local-lvm:vm-120-disk-1", storage: "local-lvm", format: "raw" })],
+      }),
+    ]
+    const hits = findRawEfiDiskVms(facts(vms), new Set([114, 118, 119, 120]))
+    expect(hits).toEqual([{ vmid: 118, name: `${SRC}-W11-25H2`, preferredStorage: "local-lvm" }])
   })
 })

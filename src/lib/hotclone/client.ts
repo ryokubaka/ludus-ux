@@ -9,6 +9,9 @@ import type { HotcloneErrorCode } from "@/lib/hotclone/errors"
 import type {
   HotcloneAvailability,
   HotcloneAvailabilityQuery,
+  HotcloneConversionCandidateFilter,
+  HotcloneConversionCandidatesResponse,
+  HotcloneConversionPreflightResponse,
   HotcloneDeployRequest,
   HotcloneDeployResponse,
   HotcloneDeploysResponse,
@@ -24,8 +27,10 @@ import type {
   HotcloneSourceCreateRequest,
   HotcloneSourceCreateResponse,
   HotcloneSourceDetailResponse,
+  HotcloneSourceKind,
   HotcloneSourcePatchRequest,
   HotcloneSourcesResponse,
+  HotcloneTargetRangesResponse,
 } from "@/lib/hotclone/types"
 
 const BASE = "/api/hotclone"
@@ -93,6 +98,16 @@ export function listSources(refresh = false): Promise<HotcloneSourcesResponse> {
   return request("GET", refresh ? "/sources?refresh=1" : "/sources")
 }
 
+export async function getSourceByRange(
+  rangeId: string,
+  opts?: { reconcile?: boolean },
+): Promise<HotcloneSource | null> {
+  const params = new URLSearchParams({ rangeId: rangeId.trim() })
+  if (opts?.reconcile) params.set("reconcile", "1")
+  const res = await request<HotcloneSourcesResponse>("GET", `/sources?${params.toString()}`)
+  return res.sources[0] ?? null
+}
+
 export function createSource(req: HotcloneSourceCreateRequest): Promise<HotcloneSourceCreateResponse> {
   return request("POST", "/sources", req)
 }
@@ -111,6 +126,27 @@ export function deleteSource(id: string): Promise<{ jobId: string }> {
 
 export function runSourceAction(id: string, action: HotcloneSourceAction): Promise<HotcloneSourceActionResponse> {
   return request("POST", `/sources/${seg(id)}/actions`, { action })
+}
+
+export function listConversionCandidates(opts: {
+  kind?: HotcloneConversionCandidateFilter
+  lab?: string
+} = {}): Promise<HotcloneConversionCandidatesResponse> {
+  const params = new URLSearchParams({ kind: opts.kind ?? "all" })
+  if (opts.lab?.trim()) params.set("lab", opts.lab.trim())
+  return request("GET", `/sources/candidates?${params.toString()}`)
+}
+
+export function preflightSourceConversion(opts: {
+  kind: HotcloneSourceKind
+  rangeId: string
+  blueprintId?: string
+  lab?: string
+}): Promise<HotcloneConversionPreflightResponse> {
+  const params = new URLSearchParams({ kind: opts.kind, rangeId: opts.rangeId })
+  if (opts.blueprintId?.trim()) params.set("blueprintId", opts.blueprintId.trim())
+  if (opts.lab?.trim()) params.set("lab", opts.lab.trim())
+  return request("GET", `/sources/preflight?${params.toString()}`)
 }
 
 // ── Availability ─────────────────────────────────────────────────────────────
@@ -137,6 +173,10 @@ export function getAvailability(query: HotcloneAvailabilityQuery): Promise<Hotcl
 
 export function listReadyCatalog(): Promise<HotcloneReadyCatalog> {
   return request("GET", "/ready")
+}
+
+export function listTargetRanges(): Promise<HotcloneTargetRangesResponse> {
+  return request("GET", "/targets")
 }
 
 // ── Deploys and jobs ─────────────────────────────────────────────────────────

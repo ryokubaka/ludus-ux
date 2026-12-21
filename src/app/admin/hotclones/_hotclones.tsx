@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { useRouter } from "next/navigation"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Loader2, Plus, RefreshCw } from "lucide-react"
@@ -69,6 +69,11 @@ export function HotClonesPageClient() {
   const [detailId, setDetailId] = useState<string | null>(null)
   const [deployJobId, setDeployJobId] = useState<string | null>(null)
   const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(() => new Set())
+
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("source")?.trim() ?? ""
+    if (/^hcs_[A-Za-z0-9]{8,40}$/.test(id)) setDetailId(id)
+  }, [])
 
   const sourcesKey = queryKeys.hotcloneSources(scopeTag)
 
@@ -306,7 +311,11 @@ export function HotClonesPageClient() {
         </CardContent>
       </Card>
 
-      <SourceCreateDialog open={createOpen} onOpenChange={setCreateOpen} />
+      <SourceCreateDialog
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        onCreated={(res) => setDetailId(res.source.id)}
+      />
 
       <SourceDetailDialog
         sourceId={detailId}

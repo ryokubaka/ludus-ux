@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import yaml from "js-yaml"
 import { Loader2 } from "lucide-react"
 import { BlueprintDependenciesPanel } from "@/components/blueprints/blueprint-dependencies-panel"
+import { ExistingRangePicker } from "@/components/hotclone/existing-range-picker"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
@@ -20,14 +21,20 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { normalizeBlueprintList } from "@/lib/blueprints/blueprint-list-normalize"
-import { ExistingRangePicker } from "@/components/hotclone/existing-range-picker"
 import { createSource } from "@/lib/hotclone/client"
 import { sourceRangeTypeLabel } from "@/lib/hotclone/source-range-id"
-import type { HotcloneSourceCreateResponse, HotcloneSourceKind } from "@/lib/hotclone/types"
+import type {
+  HotcloneConversionCandidate,
+  HotcloneSourceCreateResponse,
+  HotcloneSourceKind,
+} from "@/lib/hotclone/types"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
 import { ludusApi } from "@/lib/ui/api"
 import { STALE } from "@/lib/ui/query-client"
 import { queryKeys } from "@/lib/ui/query-keys"
+
+export type SourceCreateType = "ludus" | "goad" | "existing"
+export type LudusSourceMethod = "blueprint" | "wizard"
 
 /** Sum of `ram_gb` over the `ludus:` VMs of a range config. Null when the YAML cannot be read. */
 export function blueprintRamGb(configYaml: string): number | null {
@@ -50,16 +57,20 @@ interface SourceCreateDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   initialKind?: HotcloneSourceKind
+  initialSourceType?: SourceCreateType
   initialBlueprintId?: string
   onCreated?: (res: HotcloneSourceCreateResponse) => void
 }
 
-/** New Hot Clone source (spec §6.4). A GOAD source continues in the GOAD wizard. */
+/**
+ * New Hot Clone source dialog. Separates brand-new sources ("Ludus Range", "GOAD") from
+ * importing an already-deployed range ("From Existing Range").
+ */
 export function SourceCreateDialog(props: SourceCreateDialogProps) {
   const { open, onOpenChange } = props
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl">
+      <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
         {/* Remount the form each time the dialog opens so it starts clean. */}
         {open ? <SourceCreateForm {...props} /> : null}
       </DialogContent>
@@ -67,18 +78,37 @@ export function SourceCreateDialog(props: SourceCreateDialogProps) {
   )
 }
 
-function SourceCreateForm({ onOpenChange, initialKind, initialBlueprintId, onCreated }: SourceCreateDialogProps) {
+function initialTypeFor(initialSourceType?: SourceCreateType, initialKind?: HotcloneSourceKind): SourceCreateType {
+  if (initialSourceType) return initialSourceType
+  return initialKind === "goad" ? "goad" : "ludus"
+}
+
+function SourceCreateForm({
+  onOpenChange,
+  initialKind,
+  initialSourceType,
+  initialBlueprintId,
+  onCreated,
+}: SourceCreateDialogProps) {
   const router = useRouter()
   const scopeTag = useEffectiveScopeTag()
   const queryClient = useQueryClient()
 
-  const [kind, setKind] = useState<HotcloneSourceKind>(initialKind ?? "blueprint")
-  const [origin, setOrigin] = useState<"new" | "existing">("new")
+  const [sourceType, setSourceType] = useState<SourceCreateType>(() =>
+    initialTypeFor(initialSourceType, initialKind),
+  )
+  const [ludusMethod, setLudusMethod] = useState<LudusSourceMethod>("blueprint")
   const [existingRangeId, setExistingRangeId] = useState("")
+  const [selectedCandidate, setSelectedCandidate] = useState<HotcloneConversionCandidate | null>(null)
+  const [conversionEligible, setConversionEligible] = useState(false)
   const [blueprintId, setBlueprintId] = useState(initialBlueprintId ?? "")
   const [label, setLabel] = useState("")
   const [publish, setPublish] = useState(true)
   const [depsReady, setDepsReady] = useState(false)
+
+  const existingKind: HotcloneSourceKind | null =
+    sourceType === "existing" ? (selectedCandidate?.detectedKind ?? null) : null
+  const isNewBlueprint = sourceType === "ludus" && ludusMethod === "blueprint"
 
   const blueprintsQuery = useQuery({
     queryKey: queryKeys.blueprints(scopeTag),
@@ -87,7 +117,7 @@ function SourceCreateForm({ onOpenChange, initialKind, initialBlueprintId, onCre
       return normalizeBlueprintList(result.data)
     },
     staleTime: STALE.long,
-    enabled: kind === "blueprint",
+    enabled: isNewBlueprint,
   })
   const blueprints = blueprintsQuery.data ?? []
 
@@ -99,20 +129,38 @@ function SourceCreateForm({ onOpenChange, initialKind, initialBlueprintId, onCre
       const raw = res.data as unknown
       return typeof raw === "string" ? raw : ((raw as { result?: string }).result ?? "")
     },
-    enabled: kind === "blueprint" && !!blueprintId,
+    enabled: isNewBlueprint && !!blueprintId,
     staleTime: STALE.long,
   })
   const ramGb = configQuery.data ? blueprintRamGb(configQuery.data) : null
 
   const create = useMutation({
-    mutationFn: () =>
-      createSource({
+    mutationFn: () => {
+      if (sourceType === "existing") {
+        if (selectedCandidate?.detectedKind === "goad") {
+          return createSource({
+            kind: "goad",
+            lab: selectedCandidate.goadLab ?? "",
+            extensions: selectedCandidate.goadExtensions ?? [],
+            existingRangeId,
+            ...(label.trim() ? { label: label.trim() } : {}),
+            publish,
+          })
+        }
+        return createSource({
+          kind: "blueprint",
+          existingRangeId,
+          ...(label.trim() ? { label: label.trim() } : {}),
+          publish,
+        })
+      }
+      return createSource({
         kind: "blueprint",
         blueprintId,
         ...(label.trim() ? { label: label.trim() } : {}),
         publish,
-        ...(origin === "existing" ? { existingRangeId } : {}),
-      }),
+      })
+    },
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.hotcloneSources(scopeTag), exact: false })
       void queryClient.invalidateQueries({ queryKey: queryKeys.hotcloneReady(scopeTag) })
@@ -122,85 +170,142 @@ function SourceCreateForm({ onOpenChange, initialKind, initialBlueprintId, onCre
     },
   })
 
+  const isRedirectFlow = sourceType === "goad" || (sourceType === "ludus" && ludusMethod === "wizard")
+
   const canCreate =
-    kind === "blueprint" &&
-    !!blueprintId &&
-    depsReady &&
     !create.isPending &&
-    (origin === "new" || !!existingRangeId)
+    (isNewBlueprint
+      ? !!blueprintId && depsReady
+      : sourceType === "existing"
+        ? !!existingRangeId &&
+          conversionEligible &&
+          (existingKind === "goad" ? !!selectedCandidate?.goadLab : true)
+        : false)
+
+  const handleSourceTypeChange = (next: SourceCreateType) => {
+    setSourceType(next)
+    setExistingRangeId("")
+    setSelectedCandidate(null)
+    setConversionEligible(false)
+  }
+
+  const handleExistingRangeChange = (nextRangeId: string) => {
+    if (nextRangeId !== existingRangeId) {
+      setExistingRangeId(nextRangeId)
+      setConversionEligible(false)
+    }
+  }
+
+  const defaultLabelPlaceholder =
+    sourceType === "existing"
+      ? "Optional display name"
+      : blueprintId || "Optional display name"
+
+  const publishDescription =
+    sourceType === "existing"
+      ? existingKind === "goad"
+        ? "Deploy screens offer a published source for this GOAD lab."
+        : "Hot Clone Ready deploy screens offer this published source."
+      : "Deploy screens offer a published source for this blueprint."
+
+  const convertTargetTypeLabel =
+    existingKind === "goad"
+      ? sourceRangeTypeLabel("goad", selectedCandidate?.goadLab)
+      : existingKind === "blueprint"
+        ? "Ludus Range"
+        : "Hot Clone"
 
   return (
     <>
       <DialogHeader>
         <DialogTitle>New Hot Clone source</DialogTitle>
         <DialogDescription>
-          A source is a running range that new ranges are cloned from.
+          A source is a running <span className="font-mono">HC*</span> range owned by{" "}
+          <span className="font-mono">hotclone</span> that new ranges are cloned from.
         </DialogDescription>
       </DialogHeader>
 
       <div className="space-y-4">
         <div className="space-y-1.5">
           <Label htmlFor="hotclone-source-type">Source type</Label>
-          <Select value={kind} onValueChange={(v) => setKind(v as HotcloneSourceKind)}>
+          <Select value={sourceType} onValueChange={(v) => handleSourceTypeChange(v as SourceCreateType)}>
             <SelectTrigger id="hotclone-source-type">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="blueprint">Blueprint</SelectItem>
-              <SelectItem value="goad">GOAD lab</SelectItem>
+              <SelectItem value="ludus">Ludus Range</SelectItem>
+              <SelectItem value="goad">GOAD</SelectItem>
+              <SelectItem value="existing">From Existing Range</SelectItem>
             </SelectContent>
           </Select>
         </div>
 
-        {kind === "goad" ? (
-          <p className="text-sm">
-            A GOAD source is deployed by the GOAD wizard, so the full GOAD install runs as usual. Pick the lab and
+        {sourceType === "ludus" ? (
+          <div className="space-y-1.5">
+            <Label htmlFor="hotclone-ludus-method">Range</Label>
+            <Select value={ludusMethod} onValueChange={(v) => setLudusMethod(v as LudusSourceMethod)}>
+              <SelectTrigger id="hotclone-ludus-method">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="blueprint">From a Blueprint</SelectItem>
+                <SelectItem value="wizard">Deploy a new range</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        ) : null}
+
+        {sourceType === "goad" ? (
+          <p className="text-sm text-muted-foreground">
+            A new GOAD source is deployed by the GOAD wizard so the full GOAD install runs as usual. Pick the lab and
             extensions there.
+          </p>
+        ) : sourceType === "ludus" && ludusMethod === "wizard" ? (
+          <p className="text-sm text-muted-foreground">
+            Build and deploy a new Ludus range in the LUX range wizard. Once it finishes deploying, return here and
+            choose <span className="font-medium text-foreground">From Existing Range</span> to convert it into a Hot
+            Clone source.
           </p>
         ) : (
           <>
-            <div className="space-y-1.5">
-              <Label htmlFor="hotclone-source-origin">Range</Label>
-              <Select value={origin} onValueChange={(v) => setOrigin(v as "new" | "existing")}>
-                <SelectTrigger id="hotclone-source-origin">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="new">Deploy a new range</SelectItem>
-                  <SelectItem value="existing">Use an existing range</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            {origin === "existing" ? (
-              <ExistingRangePicker id="hotclone-source-range" value={existingRangeId} onChange={setExistingRangeId} />
+            {isNewBlueprint ? (
+              <div className="space-y-1.5">
+                <Label htmlFor="hotclone-source-blueprint">Blueprint</Label>
+                <Select
+                  value={blueprintId}
+                  onValueChange={(v) => {
+                    setBlueprintId(v)
+                    setDepsReady(false)
+                  }}
+                  disabled={blueprintsQuery.isLoading}
+                >
+                  <SelectTrigger id="hotclone-source-blueprint">
+                    <SelectValue placeholder={blueprintsQuery.isLoading ? "Loading blueprints…" : "Choose a blueprint"} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {blueprints.map((bp) => (
+                      <SelectItem key={bp.id} value={bp.id}>
+                        {bp.name && bp.name !== bp.id ? `${bp.name} (${bp.id})` : bp.id}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {!blueprintsQuery.isLoading && blueprints.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">Your Ludus account has no blueprints.</p>
+                ) : null}
+              </div>
             ) : null}
 
-            <div className="space-y-1.5">
-              <Label htmlFor="hotclone-source-blueprint">Blueprint</Label>
-              <Select
-                value={blueprintId}
-                onValueChange={(v) => {
-                  setBlueprintId(v)
-                  setDepsReady(false)
-                }}
-                disabled={blueprintsQuery.isLoading}
-              >
-                <SelectTrigger id="hotclone-source-blueprint">
-                  <SelectValue placeholder={blueprintsQuery.isLoading ? "Loading blueprints…" : "Choose a blueprint"} />
-                </SelectTrigger>
-                <SelectContent>
-                  {blueprints.map((bp) => (
-                    <SelectItem key={bp.id} value={bp.id}>
-                      {bp.name && bp.name !== bp.id ? `${bp.name} (${bp.id})` : bp.id}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              {!blueprintsQuery.isLoading && blueprints.length === 0 ? (
-                <p className="text-sm text-muted-foreground">Your Ludus account has no blueprints.</p>
-              ) : null}
-            </div>
+            {sourceType === "existing" ? (
+              <ExistingRangePicker
+                id="hotclone-source-range"
+                kind="all"
+                value={existingRangeId}
+                onChange={handleExistingRangeChange}
+                onEligibleChange={setConversionEligible}
+                onCandidateSelect={setSelectedCandidate}
+              />
+            ) : null}
 
             <div className="space-y-1.5">
               <Label htmlFor="hotclone-source-label">Label</Label>
@@ -208,12 +313,12 @@ function SourceCreateForm({ onOpenChange, initialKind, initialBlueprintId, onCre
                 id="hotclone-source-label"
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
-                placeholder={blueprintId || "Defaults to the blueprint ID"}
+                placeholder={defaultLabelPlaceholder}
                 maxLength={80}
               />
             </div>
 
-            {blueprintId ? (
+            {isNewBlueprint && blueprintId ? (
               <BlueprintDependenciesPanel key={blueprintId} blueprintId={blueprintId} onReadyChange={setDepsReady} compact />
             ) : null}
 
@@ -221,22 +326,20 @@ function SourceCreateForm({ onOpenChange, initialKind, initialBlueprintId, onCre
               <Checkbox checked={publish} onCheckedChange={(v) => setPublish(v === true)} className="mt-0.5" />
               <span>
                 <span className="text-sm">Publish when ready</span>
-                <span className="block text-xs text-muted-foreground">
-                  Deploy screens offer a published source for this blueprint.
-                </span>
+                <span className="block text-xs text-muted-foreground">{publishDescription}</span>
               </span>
             </label>
           </>
         )}
       </div>
 
-      {kind === "blueprint" ? (
+      {!isRedirectFlow ? (
         <div className="space-y-3">
           <p className="text-xs text-muted-foreground">
-            {origin === "existing"
-              ? "The existing range is registered as the source. Nothing is deployed or deleted."
+            {sourceType === "existing"
+              ? `This full-clones the selected range into a fresh ${convertTargetTypeLabel} source owned by hotclone and re-addresses its VMs. The original range is left untouched.`
               : `This creates a ${sourceRangeTypeLabel("blueprint")} source range (an ID like HCBP plus four characters), deploys the blueprint, and keeps it running.`}
-            {origin === "new" && ramGb !== null && ramGb > 0 ? ` It holds ${ramGb} GB of memory.` : ""}
+            {isNewBlueprint && ramGb !== null && ramGb > 0 ? ` It holds ${ramGb} GB of memory.` : ""}
           </p>
           {create.error ? <p className="text-sm text-destructive">{create.error.message}</p> : null}
         </div>
@@ -246,7 +349,7 @@ function SourceCreateForm({ onOpenChange, initialKind, initialBlueprintId, onCre
         <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
           Cancel
         </Button>
-        {kind === "goad" ? (
+        {sourceType === "goad" ? (
           <Button
             type="button"
             onClick={() => {
@@ -256,10 +359,20 @@ function SourceCreateForm({ onOpenChange, initialKind, initialBlueprintId, onCre
           >
             Continue in GOAD
           </Button>
+        ) : sourceType === "ludus" && ludusMethod === "wizard" ? (
+          <Button
+            type="button"
+            onClick={() => {
+              onOpenChange(false)
+              router.push("/range/new")
+            }}
+          >
+            Deploy a new range
+          </Button>
         ) : (
           <Button type="button" onClick={() => create.mutate()} disabled={!canCreate}>
             {create.isPending ? <Loader2 className="animate-spin" aria-hidden /> : null}
-            Create source
+            {sourceType === "existing" ? "Convert to source" : "Create source"}
           </Button>
         )}
       </DialogFooter>

@@ -88,7 +88,9 @@ export async function requireSourceAdmin(
 export async function assertSourceUsableBy(caller: HotcloneCaller, source: HotcloneSourceInternal): Promise<void> {
   const ok =
     source.kind === "blueprint"
-      ? Boolean(source.blueprintId) && (await callerCanUseBlueprint(caller, source.blueprintId!, { fresh: true }))
+      ? source.blueprintId
+        ? await callerCanUseBlueprint(caller, source.blueprintId, { fresh: true })
+        : true
       : callerCanUseGoad(caller)
   if (!ok) throw new HotcloneError("source_not_found", "That Hot Clone source does not exist.")
 }

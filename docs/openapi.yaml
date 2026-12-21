@@ -19,7 +19,7 @@ info:
     - `X-Ludus-Admin: true` — route to admin API port (8081)
     - `X-Ludus-User` — override Ludus user context
   # Keep in sync with package.json / APP_VERSION (src/lib/core/changelog.ts).
-  version: 1.7.3
+  version: 1.7.4
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -1275,6 +1275,128 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
 
+  /api/settings/lux-host:
+    get:
+      tags: [Settings]
+      summary: Probe lux-host status on the Ludus host
+      description: |
+        Probes `/usr/local/sbin/lux-host`, version/revision against this LUX build,
+        sudoers availability, and `/etc/lux-host.update-key` presence using the
+        saved host SSH settings. Works for both `root` and non-root SSH accounts.
+        Admin required.
+      operationId: getLuxHostStatus
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Live lux-host status snapshot.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sshConfigured: { type: boolean }
+                  sshOk: { type: boolean }
+                  sshHost: { type: string }
+                  sshPort: { type: integer }
+                  sshUser: { type: string }
+                  isRoot: { type: boolean }
+                  binaryPresent: { type: boolean }
+                  sudoAll: { type: boolean }
+                  sudoHelper: { type: boolean }
+                  installed: { type: boolean }
+                  hostVersion: { type: [integer, 'null'] }
+                  bundledVersion: { type: [integer, 'null'] }
+                  hostRevision: { type: [string, 'null'] }
+                  bundledRevision: { type: string }
+                  current: { type: boolean }
+                  updateKeyOnHost: { type: boolean }
+                  updateKeyStored: { type: boolean }
+                  updateKeyReady: { type: boolean }
+                  canSync: { type: boolean }
+                  problem: { type: [string, 'null'] }
+                  checkedAt: { type: integer }
+                required:
+                  - sshConfigured
+                  - sshOk
+                  - sshHost
+                  - sshPort
+                  - sshUser
+                  - isRoot
+                  - installed
+                  - current
+                  - updateKeyOnHost
+                  - updateKeyStored
+                  - updateKeyReady
+                  - canSync
+                  - checkedAt
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Settings]
+      summary: Check, sync, or reinstall lux-host using saved Settings
+      description: |
+        Performs a saved-settings `lux-host` action from **Settings → Host Tools**:
+        `check` re-probes the host; `sync` updates the helper (and writes
+        `/etc/lux-host.update-key` for `root` or passwordless `sudo` accounts, or runs
+        `self-update` for non-root accounts); `install` installs or reinstalls the
+        helper and update key (plus `/etc/sudoers.d/lux-host` for non-root accounts).
+        Admin required.
+      operationId: manageLuxHost
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                action:
+                  type: string
+                  enum: [check, sync, install]
+                rootPassword:
+                  type: string
+                  format: password
+                  description: Used once to SSH as root for non-root install/reinstall. Not stored.
+              required: [action]
+      responses:
+        '200':
+          description: Action completed and updated status returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  message: { type: string }
+                  status: { type: object }
+                required: [ok, status]
+        '400':
+          description: Invalid action, missing root password, or sync prerequisites not met.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: Install failed on the Ludus host.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: Host SSH or sync failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /api/settings/install-lux-host:
     post:
       tags: [Settings]
@@ -1802,7 +1924,10 @@ paths:
 
         The stream polls every 2 seconds and terminates when the deploy
         completes or errors, or after a 5-minute warmup window with no
-        `DEPLOYING` state detected (max 30 minutes total).
+        `DEPLOYING` state detected. Long-running streams rotate cleanly every
+        30 minutes (`LOG_STREAM_MAX_MS`), emitting an `id: <ludus>:<goad>` line
+        cursor and a `: rotate` SSE comment so clients reconnect without
+        replaying earlier lines.
 
         Each SSE `data:` line is prefixed with a tag:
 
@@ -1829,6 +1954,39 @@ paths:
           schema:
             type: string
           description: Filter logs to a specific range.
+        - name: snapshotStart
+          in: query
+          required: false
+          schema:
+            type: boolean
+          description: Skip pre-existing log lines on the initial poll and emit only new lines. Ignored when `ludusOffset` or `goadOffset` is provided.
+        - name: ludusOffset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+          description: Resume Ludus log streaming from this non-blank line count (from a prior SSE `id:` cursor).
+        - name: goadOffset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+          description: Resume GOAD log streaming from this line count (from a prior SSE `id:` cursor).
+        - name: wasDeploying
+          in: query
+          required: false
+          schema:
+            type: boolean
+          description: Indicates the client is resuming a deploy that had already entered `DEPLOYING` / `WAITING` before rotation or disconnect.
+        - name: adminScope
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ['1']
+          description: Admin-only. Uses the admin's own session API key and ignores any active impersonation cookie (used by Admin Shared Services live deploy logs).
         - $ref: '#/components/parameters/impersonateApikey'
       responses:
         '200':
@@ -1996,6 +2154,218 @@ paths:
                   message:
                     type: string
                 required: [apiKey]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/admin/deploy-shared-service:
+    post:
+      tags: [Admin]
+      summary: Deploy Nexus Cache or Ludus File Share
+      description: |
+        Starts a Ludus shared-service deployment (`nexus` or `share`) using the
+        admin's own session API key (never impersonated). Resolves an idle
+        admin-only execution range (auto-creating `admin-shared` when the admin
+        has none), verifies the required Packer template (`debian-13-x64-server-template`
+        for Nexus on Ludus 2.3.2+, `debian-11-x64-server-template` on older Ludus,
+        `debian-12-x64-server-template` for File Share) and Ansible dependency,
+        then calls `POST /range/deploy?rangeID=<id>` with `tags: nexus|share`.
+        Admin required.
+      operationId: adminDeploySharedService
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                service:
+                  type: string
+                  enum: [nexus, share]
+                rangeId:
+                  type: string
+                  description: Optional explicit admin-only Ludus rangeID override.
+              required: [service]
+      responses:
+        '200':
+          description: Shared-service deployment started.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  service:
+                    type: string
+                    enum: [nexus, share]
+                  rangeId:
+                    type: string
+                  createdRange:
+                    type: boolean
+                  template:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Required template is not built, target range is busy/testing/shared with non-admins, or a shared-service deploy is already in progress.
+    delete:
+      tags: [Admin]
+      summary: Abort a running shared-service deployment
+      description: |
+        Calls Ludus `POST /range/abort?rangeID=<rangeId>` using the admin's own
+        session API key. Admin required.
+      operationId: adminAbortSharedService
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: rangeId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Abort requested.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  rangeId:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/admin/shared-vms:
+    get:
+      tags: [Admin]
+      summary: List VMs in the Proxmox ADMIN pool
+      description: |
+        Discovers shared-service VMs (`ADMIN-nexus-3-oss`, `ADMIN-share`, etc.)
+        in the Proxmox `ADMIN` pool via host SSH (`pvesh`). Returns an empty
+        list when the `ADMIN` pool does not exist yet. Admin required.
+      operationId: adminListSharedVms
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: refresh
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ['1']
+          description: Bypass the short server discovery cache.
+      responses:
+        '200':
+          description: Discovered ADMIN pool VMs.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vms:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        vmid:
+                          type: integer
+                        name:
+                          type: string
+                        node:
+                          type: string
+                        status:
+                          type: string
+                          enum: [running, stopped, unknown]
+                        ip:
+                          type: string
+                        serviceType:
+                          type: string
+                          enum: [nexus, share, other]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/admin/vm:
+    put:
+      tags: [Admin]
+      summary: Start or stop a Proxmox VM directly
+      description: |
+        Starts or stops a Proxmox VM via `pvesh`. Accepts an optional `node`
+        query parameter validated against `/nodes` for multi-node clusters.
+        Admin required.
+      operationId: adminVmPower
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: proxmoxId
+          in: query
+          required: true
+          schema:
+            type: integer
+        - name: action
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [start, stop]
+        - name: node
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Optional Proxmox node name hosting the VM.
+      responses:
+        '200':
+          description: Power action submitted.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    delete:
+      tags: [Admin]
+      summary: Stop and destroy a Proxmox VM directly
+      description: |
+        Stops and destroys a specific Proxmox VM via `pvesh`. Accepts an
+        optional `node` query parameter validated against `/nodes` for
+        multi-node clusters. Admin required.
+      operationId: adminVmDelete
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: proxmoxId
+          in: query
+          required: true
+          schema:
+            type: integer
+        - name: node
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Optional Proxmox node name hosting the VM.
+      responses:
+        '200':
+          description: VM deleted.
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -4106,7 +4476,7 @@ paths:
           description: Admin privileges required.
     post:
       tags: [Hot Clones]
-      summary: Install, repair, or uninstall pve-hotclone on the Ludus host
+      summary: Install, update, repair, or uninstall pve-hotclone on the Ludus host
       operationId: manageHotclonePlugin
       security:
         - sessionCookie: []
@@ -4119,9 +4489,29 @@ paths:
               properties:
                 action:
                   type: string
-                  enum: [install, repair, uninstall]
-                tag:
-                  type: string
+                  enum: [install, update, repair, uninstall, check, resolve]
+                  description: >
+                    resolve looks up one tag and does not install it. install and update
+                    send the tag and commit Host Tools showed. lux-host resolves the tag
+                    again and refuses the install when that commit no longer matches.
+                source:
+                  type: object
+                  description: Custom repository install, or the tag to resolve. commit is the commit Host Tools showed.
+                  properties:
+                    repo:
+                      type: string
+                    tag:
+                      type: string
+                    commit:
+                      type: string
+                expect:
+                  type: object
+                  description: Default-repository install or update. The tag and commit Host Tools showed.
+                  properties:
+                    tag:
+                      type: string
+                    commit:
+                      type: string
               required: [action]
       responses:
         '200':
@@ -4145,6 +4535,19 @@ paths:
           schema:
             type: string
             enum: ['1']
+        - name: rangeId
+          in: query
+          required: false
+          description: Filter response to the source with this Ludus range ID (`HC*`).
+          schema:
+            type: string
+        - name: reconcile
+          in: query
+          required: false
+          description: When paired with `rangeId` for a GOAD source, reconciles its task state and runs readiness verification before returning.
+          schema:
+            type: string
+            enum: ['1']
       responses:
         '200':
           description: List of Hot Clone sources and `pluginReady` flag (admin only).
@@ -4154,7 +4557,7 @@ paths:
           description: Admin privileges required.
     post:
       tags: [Hot Clones]
-      summary: Create or adopt a Blueprint or GOAD Hot Clone source
+      summary: Create a Blueprint or GOAD Hot Clone source (fresh or converted from an existing range)
       operationId: createHotcloneSource
       security:
         - sessionCookie: []
@@ -4189,11 +4592,81 @@ paths:
               required: [kind]
       responses:
         '201':
-          description: Created or adopted source record and optional background job ID.
+          description: Created or converting source record and background job ID (`source_create` or `source_convert`).
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           description: Admin privileges required (blocked while impersonating).
+
+  /api/hotclone/sources/candidates:
+    get:
+      tags: [Hot Clones]
+      summary: List all users' deployed ranges with eligibility reasons for Hot Clone source conversion
+      operationId: listHotcloneConversionCandidates
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          description: Filter candidate ranges by kind (`all` lists both Ludus/Blueprint and GOAD ranges with `detectedKind`). Defaults to `all`.
+          schema:
+            type: string
+            enum: [all, blueprint, goad]
+            default: all
+        - name: lab
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Candidate ranges across all users with fast eligibility flags and reasons (admin only).
+        '400':
+          description: Missing or invalid `kind` parameter.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required.
+
+  /api/hotclone/sources/preflight:
+    get:
+      tags: [Hot Clones]
+      summary: Run full host, config, and Blueprint/GOAD preflight before converting an existing range
+      operationId: preflightHotcloneConversion
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: kind
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [blueprint, goad]
+        - name: rangeId
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: blueprintId
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: lab
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Full eligibility report including blockers, warnings, target storage, and VM counts (admin only).
+        '400':
+          description: Missing or invalid parameters.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required.
 
   /api/hotclone/sources/{sourceId}:
     get:
@@ -4346,6 +4819,19 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /api/hotclone/targets:
+    get:
+      tags: [Hot Clones]
+      summary: List existing ranges owned by the effective user that can be overwritten by a Hot Clone deploy
+      operationId: listHotcloneTargetRanges
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Existing ranges owned by the effective user (even for admins; honors impersonation), excluding protected Hot Clone sources and group-shared ranges.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   /api/hotclone/deploys:
     get:
       tags: [Hot Clones]
@@ -4374,7 +4860,7 @@ paths:
           $ref: '#/components/responses/Unauthorized'
     post:
       tags: [Hot Clones]
-      summary: Start a Hot Clone deploy into a new or empty existing range
+      summary: Start a Hot Clone deploy into a new range or overwrite an existing range owned by the effective user
       operationId: startHotcloneDeploy
       security:
         - sessionCookie: []
@@ -4407,9 +4893,9 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: Source not found or inaccessible.
+          description: Source not found, or existing target range does not exist or is not owned by the effective user.
         '409':
-          description: Target range already exists, is busy, or is not empty.
+          description: Target range already exists, is busy or in testing mode, or could not be cleared.
 
   /api/hotclone/jobs/{jobId}:
     get:

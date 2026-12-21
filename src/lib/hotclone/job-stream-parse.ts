@@ -15,6 +15,7 @@ import type { HotcloneErrorCode } from "@/lib/hotclone/errors"
 import {
   HOTCLONE_ACTIVE_JOB_STATUSES,
   HOTCLONE_DEPLOY_STEPS,
+  HOTCLONE_SOURCE_CONVERT_STEPS,
   HOTCLONE_SOURCE_CREATE_STEPS,
   HOTCLONE_SOURCE_DELETE_STEPS,
   HOTCLONE_TERMINAL_JOB_STATUSES,
@@ -131,6 +132,8 @@ export function stepsForJobKind(kind: HotcloneJobKind | string | null | undefine
       return HOTCLONE_DEPLOY_STEPS
     case "source_create":
       return HOTCLONE_SOURCE_CREATE_STEPS
+    case "source_convert":
+      return HOTCLONE_SOURCE_CONVERT_STEPS
     case "source_delete":
       return HOTCLONE_SOURCE_DELETE_STEPS
     default:

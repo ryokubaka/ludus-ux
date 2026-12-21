@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { useRouter } from "next/navigation"
 import {
@@ -31,12 +31,17 @@ import { NetworkRulesEditor } from "@/components/range/network-rules-editor"
 import { HotcloneReadyBadge, useHotcloneReadyCatalog } from "@/components/hotclone/hotclone-ready-catalog"
 import { HotcloneDeployProgress, describeDeployTarget } from "@/components/hotclone/hotclone-deploy-dialog"
 import { useToast } from "@/hooks/use-toast"
-import type { GoadCatalog, GoadExtensionDef, RangeObject } from "@/lib/core/types"
+import type { GoadCatalog, GoadExtensionDef } from "@/lib/core/types"
 import { cn } from "@/lib/core/utils"
+import { listTargetRanges } from "@/lib/hotclone/client"
 import { HOTCLONE_SOURCE_RANGE_ID, HOTCLONE_TARGET_RANGE_ID } from "@/lib/hotclone/constants"
 import { deployRequestForHotcloneReady } from "@/lib/hotclone/deploy-request"
-import type { HotcloneDeployRequest, HotcloneJob, HotcloneReadyItem } from "@/lib/hotclone/types"
-import { isLudusRangeRouterVmName } from "@/lib/ludus/ludus-range-router-vm"
+import type {
+  HotcloneDeployRequest,
+  HotcloneJob,
+  HotcloneReadyItem,
+  HotcloneTargetRangesResponse,
+} from "@/lib/hotclone/types"
 import { useRange } from "@/lib/range/range-context"
 import { extractNetworkSection, injectNetworkRules, type NetworkRule } from "@/lib/range/network-rules"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
@@ -63,10 +68,8 @@ function defaultRangeIdFor(item: HotcloneReadyItem): string {
 }
 
 export function HotcloneReadyWizard({
-  accessibleRanges,
   onBackToMethods,
 }: {
-  accessibleRanges: RangeObject[]
   onBackToMethods: () => void
 }) {
   const router = useRouter()
@@ -74,6 +77,16 @@ export function HotcloneReadyWizard({
   const scopeTag = useEffectiveScopeTag()
   const { refreshRanges, selectRange } = useRange()
   const readyQuery = useHotcloneReadyCatalog(true)
+
+  const targetRangesQuery = useQuery<HotcloneTargetRangesResponse>({
+    queryKey: queryKeys.hotcloneTargets(scopeTag),
+    queryFn: () => listTargetRanges(),
+    staleTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: true,
+    retry: 1,
+  })
+  const ownedRanges = useMemo(() => targetRangesQuery.data?.ranges ?? [], [targetRangesQuery.data])
 
   const items = useMemo(() => readyQuery.data?.items ?? [], [readyQuery.data])
   const pluginReady = readyQuery.data?.pluginReady ?? false
@@ -94,6 +107,13 @@ export function HotcloneReadyWizard({
   const [rangeId, setRangeId] = useState("")
   const [rangeDesc, setRangeDesc] = useState("")
   const [selectedExistingRange, setSelectedExistingRange] = useState("")
+  const [overwriteConfirmed, setOverwriteConfirmed] = useState(false)
+
+  // Clear existing-range selection when switching effective user / impersonation scope.
+  useEffect(() => {
+    setSelectedExistingRange("")
+    setOverwriteConfirmed(false)
+  }, [scopeTag])
 
   // Extensions state (GOAD sources only)
   const [extraExtensions, setExtraExtensions] = useState<Set<string>>(() => new Set())
@@ -153,20 +173,18 @@ export function HotcloneReadyWizard({
     [extraExtensions, includedExtSet],
   )
 
-  const existingRangeNonRouterCount = useCallback((r: RangeObject): number => {
-    const vms = Array.isArray(r.VMs) ? r.VMs : []
-    const others = vms.filter((vm) => !isLudusRangeRouterVmName(vm.name || vm.vmName))
-    const counted = typeof r.numberOfVMs === "number" ? r.numberOfVMs : vms.length
-    if (counted > vms.length) return counted - (vms.length - others.length)
-    return others.length
-  }, [])
+  const selectedExistingRangeObj = useMemo(() => {
+    if (rangeMode !== "existing" || !selectedExistingRange) return null
+    return ownedRanges.find((r) => r.rangeId === selectedExistingRange) ?? null
+  }, [ownedRanges, rangeMode, selectedExistingRange])
 
-  const existingRangeHasVms = useMemo(() => {
-    if (rangeMode !== "existing" || !selectedExistingRange) return false
-    const found = accessibleRanges.find((r) => r.rangeID === selectedExistingRange)
-    if (!found) return false
-    return existingRangeNonRouterCount(found) > 0
-  }, [accessibleRanges, existingRangeNonRouterCount, rangeMode, selectedExistingRange])
+  const selectedExistingBusy =
+    selectedExistingRangeObj != null &&
+    (selectedExistingRangeObj.rangeState === "DEPLOYING" ||
+      selectedExistingRangeObj.rangeState === "WAITING" ||
+      selectedExistingRangeObj.rangeState === "DESTROYING")
+  const selectedExistingTesting = selectedExistingRangeObj?.testingEnabled === true
+  const existingRangeHasVms = (selectedExistingRangeObj?.vmCount ?? 0) > 0
 
   const steps = useMemo(
     () =>
@@ -276,7 +294,7 @@ export function HotcloneReadyWizard({
         effectiveRangeName.length <= 64 &&
         !rangeNameError &&
         !rangeDescError
-      : selectedExistingRange.trim().length > 0 && !existingRangeHasVms
+      : selectedExistingRangeObj != null && !selectedExistingBusy && !selectedExistingTesting
 
   return (
     <div className="space-y-4">
@@ -327,7 +345,7 @@ export function HotcloneReadyWizard({
                     className="h-7 px-2.5 text-xs"
                     onClick={() => setKindFilter(k)}
                   >
-                    {k === "all" ? `All (${items.length})` : k === "goad" ? "GOAD" : "Blueprints"}
+                    {k === "all" ? `All (${items.length})` : k === "goad" ? "GOAD" : "Ludus Ranges"}
                   </Button>
                 ))}
               </div>
@@ -345,7 +363,7 @@ export function HotcloneReadyWizard({
               </div>
             ) : filteredItems.length === 0 ? (
               <div className="rounded-md border border-border p-6 text-center text-sm text-muted-foreground">
-                No Hot Clone Ready {kindFilter === "all" ? "sources" : kindFilter === "goad" ? "GOAD labs" : "blueprints"} are available right now.
+                No Hot Clone Ready {kindFilter === "all" ? "sources" : kindFilter === "goad" ? "GOAD labs" : "Ludus ranges"} are available right now.
               </div>
             ) : (
               <div className="grid gap-3 md:grid-cols-2">
@@ -374,7 +392,11 @@ export function HotcloneReadyWizard({
                             <span className="font-semibold text-sm truncate">{item.label}</span>
                           </div>
                           <p className="text-xs text-muted-foreground mt-0.5">
-                            {item.kind === "goad" ? `GOAD lab: ${item.goadLab}` : `Blueprint: ${item.blueprintId}`}
+                            {item.kind === "goad"
+                              ? `GOAD lab: ${item.goadLab}`
+                              : item.blueprintId
+                                ? `Blueprint: ${item.blueprintId}`
+                                : "Ludus Range"}
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-1 shrink-0">
@@ -463,14 +485,17 @@ export function HotcloneReadyWizard({
           <CardHeader className="pb-3">
             <CardTitle className="text-base font-semibold">Choose target range</CardTitle>
             <CardDescription>
-              Pick a new range (recommended) or an existing empty range to receive the cloned VMs.
+              Pick a new range (recommended) or an existing range you own to receive the cloned VMs.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-2 gap-3">
               <button
                 type="button"
-                onClick={() => setRangeMode("new")}
+                onClick={() => {
+                  setRangeMode("new")
+                  setOverwriteConfirmed(false)
+                }}
                 className={cn(
                   "rounded-lg border p-3 text-left transition-colors",
                   rangeMode === "new" ? "border-primary bg-primary/5" : "border-border hover:bg-muted/30",
@@ -481,14 +506,17 @@ export function HotcloneReadyWizard({
               </button>
               <button
                 type="button"
-                onClick={() => setRangeMode("existing")}
+                onClick={() => {
+                  setRangeMode("existing")
+                  setOverwriteConfirmed(false)
+                }}
                 className={cn(
                   "rounded-lg border p-3 text-left transition-colors",
                   rangeMode === "existing" ? "border-primary bg-primary/5" : "border-border hover:bg-muted/30",
                 )}
               >
-                <p className="font-medium text-sm">Use existing empty range</p>
-                <p className="text-xs text-muted-foreground">Clone into a range you already own with no VMs deployed.</p>
+                <p className="font-medium text-sm">Use existing range</p>
+                <p className="text-xs text-muted-foreground">Overwrite one of your existing ranges. Existing VMs in it will be destroyed.</p>
               </button>
             </div>
 
@@ -535,30 +563,77 @@ export function HotcloneReadyWizard({
                 </div>
               </div>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <Label htmlFor="hc-ready-existing">Existing range</Label>
-                <select
-                  id="hc-ready-existing"
-                  value={selectedExistingRange}
-                  onChange={(e) => setSelectedExistingRange(e.target.value)}
-                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <option value="">Select a range…</option>
-                  {accessibleRanges.map((r) => {
-                    const vms = existingRangeNonRouterCount(r)
-                    const total = r.numberOfVMs ?? r.VMs?.length ?? 0
-                    const vmText = vms === 0 && total > 0 ? "0 VMs (router only)" : `${vms} VMs`
-                    return (
-                      <option key={r.rangeID} value={r.rangeID}>
-                        {r.rangeID} {r.name && r.name !== r.rangeID ? `(${r.name})` : ""} — {vmText}
-                      </option>
-                    )
-                  })}
-                </select>
-                {existingRangeHasVms ? (
-                  <p className="text-sm text-destructive">
-                    That range still has deployed VMs. Choose an empty range or create a new one.
+                {targetRangesQuery.isLoading ? (
+                  <div className="flex items-center gap-2 py-3 text-sm text-muted-foreground">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Loading your ranges…
+                  </div>
+                ) : targetRangesQuery.isError ? (
+                  <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-muted/30 p-3 text-sm">
+                    <span className="text-muted-foreground">
+                      {targetRangesQuery.error instanceof Error
+                        ? targetRangesQuery.error.message
+                        : "Could not load your ranges."}
+                    </span>
+                    <Button type="button" variant="outline" size="sm" onClick={() => void targetRangesQuery.refetch()}>
+                      Retry
+                    </Button>
+                  </div>
+                ) : ownedRanges.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    You have no existing ranges available to overwrite. Create a new range instead.
                   </p>
+                ) : (
+                  <select
+                    id="hc-ready-existing"
+                    value={selectedExistingRangeObj ? selectedExistingRangeObj.rangeId : ""}
+                    onChange={(e) => {
+                      setSelectedExistingRange(e.target.value)
+                      setOverwriteConfirmed(false)
+                    }}
+                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <option value="">Select a range…</option>
+                    {ownedRanges.map((r) => {
+                      const vmText = r.routerOnly
+                        ? "0 VMs (router only)"
+                        : `${r.vmCount} ${r.vmCount === 1 ? "VM" : "VMs"}`
+                      const stateNote = r.testingEnabled
+                        ? " · testing mode"
+                        : r.rangeState === "DEPLOYING" || r.rangeState === "WAITING" || r.rangeState === "DESTROYING"
+                          ? ` · ${r.rangeState}`
+                          : ""
+                      return (
+                        <option key={r.rangeId} value={r.rangeId}>
+                          {r.rangeId} {r.name && r.name !== r.rangeId ? `(${r.name})` : ""} — {vmText}{stateNote}
+                        </option>
+                      )
+                    })}
+                  </select>
+                )}
+                {selectedExistingBusy && selectedExistingRangeObj ? (
+                  <p className="text-sm text-destructive">
+                    Range {selectedExistingRangeObj.rangeId} is busy ({selectedExistingRangeObj.rangeState}). Wait for it to finish or choose another range.
+                  </p>
+                ) : selectedExistingTesting && selectedExistingRangeObj ? (
+                  <p className="text-sm text-destructive">
+                    Range {selectedExistingRangeObj.rangeId} is in testing mode. Stop testing mode before overwriting it.
+                  </p>
+                ) : existingRangeHasVms && selectedExistingRangeObj ? (
+                  <div className={cn("flex items-start gap-2.5 rounded-md border p-3 text-sm", statusSurface("warning"), "text-foreground")}>
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5 text-xs">
+                      <p className="font-medium">
+                        All existing VMs in {selectedExistingRangeObj.rangeId} will be destroyed
+                      </p>
+                      <p className="text-muted-foreground">
+                        This range currently has {selectedExistingRangeObj.vmCount} deployed{" "}
+                        {selectedExistingRangeObj.vmCount === 1 ? "VM" : "VMs"}. Deploying from this Hot Clone will destroy its existing VMs and overwrite its configuration before cloning. This cannot be undone.
+                      </p>
+                    </div>
+                  </div>
                 ) : null}
               </div>
             )}
@@ -745,7 +820,13 @@ export function HotcloneReadyWizard({
                   <Separator />
                   <dl className="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-1.5 text-xs">
                     <dt className="text-muted-foreground">Type</dt>
-                    <dd>{isGoad ? `GOAD (${selectedItem.goadLab})` : `Blueprint (${selectedItem.blueprintId})`}</dd>
+                    <dd>
+                      {isGoad
+                        ? `GOAD (${selectedItem.goadLab})`
+                        : selectedItem.blueprintId
+                          ? `Blueprint (${selectedItem.blueprintId})`
+                          : "Ludus Range"}
+                    </dd>
                     <dt className="text-muted-foreground">Target range</dt>
                     <dd className="font-mono">
                       {rangeMode === "existing" ? selectedExistingRange : `${rangeId} (${rangeName || rangeId})`}
@@ -787,12 +868,49 @@ export function HotcloneReadyWizard({
                   </div>
                 )}
 
+                {rangeMode === "existing" && existingRangeHasVms && selectedExistingRangeObj ? (
+                  <div className={cn("space-y-2.5 rounded-md border p-3 text-sm", statusSurface("warning"), "text-foreground")}>
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5 text-xs">
+                        <p className="font-medium">
+                          Overwrite warning: {selectedExistingRangeObj.vmCount} existing{" "}
+                          {selectedExistingRangeObj.vmCount === 1 ? "VM" : "VMs"} in {selectedExistingRangeObj.rangeId} will be destroyed
+                        </p>
+                        <p className="text-muted-foreground">
+                          LUX will destroy all existing VMs in {selectedExistingRangeObj.rangeId} and replace its range configuration before cloning from this Hot Clone source. This cannot be undone.
+                        </p>
+                      </div>
+                    </div>
+                    <label className="flex items-start gap-2 text-xs cursor-pointer pl-6">
+                      <Checkbox
+                        checked={overwriteConfirmed}
+                        onCheckedChange={(v) => setOverwriteConfirmed(v === true)}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        I understand that existing VMs in <span className="font-mono">{selectedExistingRangeObj.rangeId}</span> will be destroyed and its configuration overwritten.
+                      </span>
+                    </label>
+                  </div>
+                ) : null}
+
                 <div className="flex justify-between pt-2">
                   <Button variant="outline" onClick={() => setStep(step - 1)} className="gap-1.5">
                     <ChevronLeft className="h-4 w-4" />
                     Back
                   </Button>
-                  <Button onClick={handleStartDeploy} className="gap-1.5">
+                  <Button
+                    onClick={handleStartDeploy}
+                    disabled={
+                      rangeMode === "existing" &&
+                      (!selectedExistingRangeObj ||
+                        selectedExistingBusy ||
+                        selectedExistingTesting ||
+                        (existingRangeHasVms && !overwriteConfirmed))
+                    }
+                    className="gap-1.5"
+                  >
                     <Play className="h-4 w-4" />
                     Deploy from Hot Clone
                   </Button>

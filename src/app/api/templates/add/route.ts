@@ -150,7 +150,7 @@ async function addTemplate(
       throw new Error(
         "Host SSH authentication failed. To add templates, configure host SSH: " +
         "set PROXMOX_SSH_PASSWORD (or mount a private key for PROXMOX_SSH_USER: ./ssh → /app/ssh, PROXMOX_SSH_KEY_PATH) " +
-        "in your .env or Settings → SSH. The account can be root, or another user that can run sudo -n /usr/local/sbin/lux-host."
+        "in your .env or Settings → Auth. The account can be root, or another user that can run sudo -n /usr/local/sbin/lux-host."
       )
     }
     throw err

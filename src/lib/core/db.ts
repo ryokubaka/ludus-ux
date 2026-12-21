@@ -718,6 +718,50 @@ function runMigrations(db: BetterSqlite3.Database): void {
           ON hotclone_clones(source_id, released_at);
       `)
     },
+
+    // v22 — Hot Clone: allow `source_convert` jobs in `hotclone_jobs`.
+    (db) => {
+      db.exec(`
+        CREATE TABLE hotclone_jobs_v22 (
+          id               TEXT    PRIMARY KEY,
+          kind             TEXT    NOT NULL CHECK (kind IN ('source_create','source_convert','source_delete','deploy')),
+          source_id        TEXT    NOT NULL,
+          status           TEXT    NOT NULL DEFAULT 'queued'
+                           CHECK (status IN ('queued','running','succeeded','failed',
+                                             'rolling_back','rolled_back','rollback_failed','cancelled')),
+          step             TEXT,
+          step_index       INTEGER NOT NULL DEFAULT 0,
+          step_total       INTEGER NOT NULL DEFAULT 0,
+          error            TEXT,
+          error_code       TEXT,
+          username         TEXT    NOT NULL,
+          actor_username   TEXT    NOT NULL,
+          target_range_id  TEXT,
+          payload_json     TEXT    NOT NULL,
+          state_json       TEXT    NOT NULL DEFAULT '{}',
+          api_key_enc      TEXT,
+          cancel_requested INTEGER NOT NULL DEFAULT 0,
+          line_count       INTEGER NOT NULL DEFAULT 0,
+          created_at       INTEGER NOT NULL,
+          started_at       INTEGER,
+          ended_at         INTEGER,
+          updated_at       INTEGER NOT NULL
+        );
+        INSERT INTO hotclone_jobs_v22 SELECT * FROM hotclone_jobs;
+        DROP TABLE hotclone_jobs;
+        ALTER TABLE hotclone_jobs_v22 RENAME TO hotclone_jobs;
+        CREATE INDEX IF NOT EXISTS idx_hotclone_jobs_source
+          ON hotclone_jobs(source_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_hotclone_jobs_user
+          ON hotclone_jobs(username, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_hotclone_jobs_status
+          ON hotclone_jobs(status);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_hotclone_jobs_active_target
+          ON hotclone_jobs(target_range_id)
+          WHERE target_range_id IS NOT NULL
+            AND status IN ('queued','running','rolling_back');
+      `)
+    },
   ]
 
   for (let v = current; v < migrations.length; v++) {

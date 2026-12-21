@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import path from "node:path"
+import yaml from "js-yaml"
 import { describe, expect, it } from "vitest"
 import {
   debian11PatchBlocksDeploy,
@@ -486,9 +487,53 @@ EOF
     expect(file).toContain("Microsoft.NET.Native.Framework.2.2")
     expect(file).not.toContain("Microsoft.NET.Native.Framework*")
     expect(file).toContain("ignore_errors: true")
-    expect(file).toContain("when: lux_sysprep_netnative.present | default(false) | bool")
+    expect(file).toContain("when: (lux_sysprep_netnative.result.present | default(false) | bool) or (lux_sysprep_netnative.changed | default(false) | bool)")
+    expect(file).not.toContain("when: lux_sysprep_netnative.present | default(false) | bool")
     expect(file.match(/BEGIN LUX-SYSPREP-NETNATIVE/g)).toHaveLength(1)
     expect(file.slice(retry)).not.toContain("LUX-SYSPREP-NETNATIVE")
+  })
+
+  it("replaces an already patched reboot condition that reads .present", () => {
+    const result = bash(
+      `
+      set -euo pipefail
+      dir=$(mktemp -d)
+      play="$dir/sysprep.yml"
+      cat > "$play" <<'EOF'
+---
+- name: Generalize the Windows VM
+  block:
+    - name: Start Sysprep
+      ansible.windows.win_command:
+        argv: "{{ ludus_sysprep_argv }}"
+    # BEGIN LUX-SYSPREP-NETNATIVE
+    - name: Remove Microsoft.NET.Native.Framework.2.2 before Sysprep
+      ansible.windows.win_powershell:
+        script: |
+          $Ansible.Result = @{ present = $true }
+      register: lux_sysprep_netnative
+      ignore_errors: true
+    - name: Reboot after removing Microsoft.NET.Native.Framework.2.2
+      ansible.windows.win_reboot:
+      when: lux_sysprep_netnative.present | default(false) | bool
+    # END LUX-SYSPREP-NETNATIVE
+EOF
+      export LUX_WINDOWS_SYSPREP_PLAYBOOK="$play"
+      bash "$LUX_HOST_HELPER" patch-windows-sysprep-netnative
+      echo "---FILE---"
+      cat "$play"
+      `,
+    )
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain("status=ok\nchanged=yes")
+    const file = result.stdout.split("---FILE---")[1] ?? ""
+    expect(file).toContain("when: (lux_sysprep_netnative.result.present | default(false) | bool) or (lux_sysprep_netnative.changed | default(false) | bool)")
+    expect(file).not.toContain("when: lux_sysprep_netnative.present | default(false) | bool")
+    expect(file.match(/BEGIN LUX-SYSPREP-NETNATIVE/g)).toHaveLength(1)
+    const remove = file.indexOf("- name: Remove Microsoft.NET.Native.Framework.2.2 before Sysprep")
+    const start = file.indexOf("- name: Start Sysprep")
+    expect(remove).toBeGreaterThan(-1)
+    expect(start).toBeGreaterThan(remove)
   })
 
   it("skips when Start Sysprep is not in the play", () => {
@@ -523,6 +568,76 @@ EOF
     )
     expect(result.status, result.stderr).toBe(0)
     expect(result.stdout).toContain("status=skipped\nreason=missing")
+  })
+})
+
+describe("patch-windows-sysprep-verify", () => {
+  const sysprepPlaybook = `---
+- name: Wait for Windows to reboot and WinRM to become usable
+  ansible.builtin.wait_for_connection:
+    delay: 60
+    sleep: 10
+- name: Verify Sysprep succeeded
+  ansible.windows.win_stat:
+    path: C:\\Windows\\System32\\Sysprep\\Sysprep_succeeded.tag
+  register: sysprep_succeeded
+- name: If sysprep did not succeed print error log
+  when: not sysprep_succeeded.stat.exists | default(false)
+  ansible.builtin.debug:
+    msg: failed
+`
+
+  it("retries an unreachable Verify Sysprep and fails if it never returns", () => {
+    const result = bash(
+      `
+      set -euo pipefail
+      dir=$(mktemp -d)
+      play="$dir/sysprep.yml"
+      cat > "$play" <<'EOF'
+${sysprepPlaybook}
+EOF
+      export LUX_WINDOWS_SYSPREP_PLAYBOOK="$play"
+      bash "$LUX_HOST_HELPER" patch-windows-sysprep-verify
+      echo "---FILE---"
+      cat "$play"
+      echo "---AGAIN---"
+      bash "$LUX_HOST_HELPER" patch-windows-sysprep-verify
+      `,
+    )
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain("status=ok\nchanged=yes")
+    expect(result.stdout).toContain("status=ok\nchanged=no")
+    const file = result.stdout.split("---FILE---")[1]?.split("---AGAIN---")[0] ?? ""
+    const reset = file.indexOf("- name: Reset WinRM before verifying Sysprep")
+    const verify = file.indexOf("- name: Verify Sysprep succeeded")
+    const fail = file.indexOf("- name: Fail when Sysprep verification stayed unreachable")
+    const report = file.indexOf("- name: If sysprep did not succeed print error log")
+    expect(reset).toBeGreaterThan(-1)
+    expect(verify).toBeGreaterThan(reset)
+    expect(fail).toBeGreaterThan(verify)
+    expect(report).toBeGreaterThan(fail)
+    expect(file).toContain("register: sysprep_succeeded")
+    expect(file).toContain("ignore_unreachable: true")
+    expect(file).toContain("retries: 8")
+    expect(file).toContain("delay: 15")
+    expect(file).toContain("until: not (sysprep_succeeded.unreachable | default(false) | bool)")
+    expect(file).toContain("when: sysprep_succeeded.unreachable | default(false) | bool")
+    expect(file.match(/BEGIN LUX-SYSPREP-VERIFY/g)).toHaveLength(2)
+  })
+
+  it("skips when Verify Sysprep succeeded is not in the play", () => {
+    const result = bash(
+      `
+      set -euo pipefail
+      dir=$(mktemp -d)
+      play="$dir/sysprep.yml"
+      printf '%s\\n' '- name: Something else' '  ansible.builtin.debug:' '    msg: hi' > "$play"
+      export LUX_WINDOWS_SYSPREP_PLAYBOOK="$play"
+      bash "$LUX_HOST_HELPER" patch-windows-sysprep-verify
+      `,
+    )
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain("status=skipped\nreason=task")
   })
 })
 
@@ -689,9 +804,345 @@ EOF
     expect(tools).toBeGreaterThan(-1)
     expect(sys).toBeGreaterThan(tools)
     expect(file.slice(tools, sys)).toContain("ignore_chocolatey_checksums")
+    expect(file.slice(tools, sys)).not.toContain("ignore_checksums: true")
     expect(file.slice(sys)).toContain("ignore_checksums: true")
     expect(file.slice(sys)).not.toContain("ignore_chocolatey_checksums")
-    expect(file.match(/ignore_checksums: true/g)).toHaveLength(1)
+    expect(file.slice(sys).match(/ignore_checksums: true/g)).toHaveLength(2)
+  })
+
+  it("hardens add-additional-windows-tools.yml and install-extra-choco-packages.yml for cache-less 429 rate limits", () => {
+    const result = bash(
+      `
+      set -euo pipefail
+      dir=$(mktemp -d)
+      cat > "$dir/add-additional-windows-tools.yml" <<'EOF'
+---
+- name: Test for a chocolatey cache
+  delegate_to: localhost
+  ansible.builtin.wait_for:
+    host: 192.0.2.2
+    port: 8081
+    timeout: 2
+  register: choco_test
+  ignore_errors: true
+
+- name: Set chocolatey source
+  ansible.builtin.set_fact:
+    chocolatey_source: http://192.0.2.2:8081/repository/chocolatey/
+  when: not choco_test.failed
+
+- name: Update dotnet framework if needed for Chocolatey 2.0+
+  ansible.builtin.include_tasks: tasks/windows/update-dotnet-framework.yml
+
+- name: Bootstrap chocolatey by hand
+  chocolatey.chocolatey.win_chocolatey:
+    name:
+      - chocolatey
+    source: http://192.0.2.2:8081/repository/raw/install.ps1
+  when: not choco_test.failed
+
+- name: Install Additional Tools
+  chocolatey.chocolatey.win_chocolatey:
+    name:
+      - networkmonitor
+      - wireshark
+      - firefox
+      - vscode
+      - processhacker
+      - 7zip
+      - burp-suite-free-edition
+      - explorersuite
+      - ilspy
+      - croc
+    ignore_checksums: "{{ true if ignore_chocolatey_checksums is defined and ignore_chocolatey_checksums else false }}"
+    state: present
+    source: "{{ chocolatey_source | default('') }}"
+
+- name: Install Google Chrome
+  chocolatey.chocolatey.win_chocolatey:
+    name:
+      - googlechrome
+    ignore_checksums: true
+    state: present
+    source: "{{ chocolatey_source | default('') }}"
+
+- name: Install sysinternals to C:\\Tools
+  chocolatey.chocolatey.win_chocolatey:
+    name: sysinternals
+    package_params: /InstallDir:C:\\Tools
+    ignore_checksums: "{{ true if ignore_chocolatey_checksums is defined and ignore_chocolatey_checksums else false }}"
+    source: "{{ chocolatey_source | default('') }}"
+EOF
+      cat > "$dir/install-extra-choco-packages.yml" <<'EOF'
+---
+- name: Test for a chocolatey cache
+  delegate_to: localhost
+  ansible.builtin.wait_for:
+    host: 192.0.2.2
+    port: 8081
+    timeout: 2
+  register: choco_test
+  ignore_errors: true
+
+- name: Set chocolatey source
+  ansible.builtin.set_fact:
+    chocolatey_source: http://192.0.2.2:8081/repository/chocolatey/
+  when: not choco_test.failed
+
+- name: Bootstrap chocolatey by hand
+  chocolatey.chocolatey.win_chocolatey:
+    name:
+      - chocolatey
+    source: http://192.0.2.2:8081/repository/raw/install.ps1
+  when: not choco_test.failed
+
+- name: Install custom chocolatey packages
+  chocolatey.chocolatey.win_chocolatey:
+    name: "{{ item }}"
+    state: present
+    source: "{{ chocolatey_source | default('') }}"
+    ignore_checksums: "{{ true if ignore_chocolatey_checksums is defined and ignore_chocolatey_checksums else false }}"
+  with_items: "{{ chocolatey_packages }}"
+EOF
+      export LUX_CHOCOLATEY_PLAYBOOK="$dir/add-additional-windows-tools.yml"
+      bash "$LUX_HOST_HELPER" patch-chocolatey-openssh
+      echo "---TOOLS---"
+      cat "$dir/add-additional-windows-tools.yml"
+      echo "---EXTRA---"
+      cat "$dir/install-extra-choco-packages.yml"
+      echo "---AGAIN---"
+      bash "$LUX_HOST_HELPER" patch-chocolatey-openssh
+      `,
+    )
+    expect(result.status, result.stderr + result.stdout).toBe(0)
+    expect(result.stdout).toContain("status=ok\nchanged=yes")
+    expect(result.stdout.split("---AGAIN---")[1]).toContain("status=ok\nchanged=no")
+
+    const toolsYaml = result.stdout.split("---TOOLS---")[1]?.split("---EXTRA---")[0] ?? ""
+    const extraYaml = result.stdout.split("---EXTRA---")[1]?.split("---AGAIN---")[0] ?? ""
+
+    const toolsTasks = yaml.load(toolsYaml) as Array<Record<string, unknown>>
+    const extraTasks = yaml.load(extraYaml) as Array<Record<string, unknown>>
+    expect(Array.isArray(toolsTasks)).toBe(true)
+    expect(Array.isArray(extraTasks)).toBe(true)
+
+    const cachedBoot = toolsTasks.find((t) => t.name === "LUX install Chocolatey from cache before the module bootstrap")
+    const directBoot = toolsTasks.find((t) => t.name === "LUX install Chocolatey before the module bootstrap")
+    const reboot = toolsTasks.find((t) => t.name === "LUX reboot so OpenSSH sessions see Chocolatey on PATH")
+    expect(cachedBoot?.throttle).toBeUndefined()
+    expect(cachedBoot?.when).toBe("not (choco_test.failed | default(true) | bool)")
+    expect(String(cachedBoot?.win_shell)).not.toContain("$downloadStart")
+    expect(directBoot?.throttle).toBe(1)
+    expect(directBoot?.when).toBe("choco_test.failed | default(true) | bool")
+    expect(String(directBoot?.win_shell)).toContain("too many requests")
+    expect(String(directBoot?.win_shell)).toContain("$downloadStart = Get-Date")
+    expect(String(directBoot?.win_shell)).toContain("15 - ((Get-Date) - $downloadStart).TotalSeconds")
+    expect(String(reboot?.when)).toContain("lux_choco_bootstrap_cached.rc")
+    expect(String(reboot?.when)).toContain("lux_choco_bootstrap.rc")
+
+    const cachedTools = toolsTasks.find((t) => t.name === "Install Additional Tools")
+    const throttledTools = toolsTasks.find((t) => t.name === "Install Additional Tools (throttled without cache)")
+    expect(cachedTools?.throttle).toBeUndefined()
+    expect(cachedTools?.when).toBe("not (choco_test.failed | default(true) | bool)")
+    expect(throttledTools?.throttle).toBe(2)
+    expect(throttledTools?.when).toBe("choco_test.failed | default(true) | bool")
+    expect(throttledTools?.retries).toBe(6)
+    expect(throttledTools?.delay).toBe(90)
+    expect(throttledTools?.loop).toEqual([
+      "networkmonitor",
+      "wireshark",
+      "firefox",
+      "vscode",
+      "processhacker",
+      "7zip",
+      "burp-suite-free-edition",
+      "explorersuite",
+      "ilspy",
+      "croc",
+    ])
+    expect(throttledTools?.loop_control).toEqual({ pause: 5 })
+    expect(String(throttledTools?.until)).toContain("429")
+    expect(String(throttledTools?.until)).toContain("too many requests")
+
+    const throttledChrome = toolsTasks.find((t) => t.name === "Install Google Chrome (throttled without cache)")
+    expect(throttledChrome?.throttle).toBe(3)
+    expect(throttledChrome?.retries).toBe(6)
+
+    const throttledSys = toolsTasks.find((t) => t.name === "Install sysinternals to C:\\Tools (throttled without cache)")
+    expect(throttledSys?.throttle).toBe(3)
+    expect(throttledSys?.retries).toBe(6)
+    expect((throttledSys?.["chocolatey.chocolatey.win_chocolatey"] as Record<string, unknown>)?.ignore_checksums).toBe(true)
+
+    const cachedExtra = extraTasks.find((t) => t.name === "Install custom chocolatey packages")
+    const throttledExtra = extraTasks.find((t) => t.name === "Install custom chocolatey packages (throttled without cache)")
+    expect(cachedExtra?.throttle).toBeUndefined()
+    expect(cachedExtra?.when).toBe("not (choco_test.failed | default(true) | bool)")
+    expect(throttledExtra?.throttle).toBe(2)
+    expect(throttledExtra?.when).toBe("choco_test.failed | default(true) | bool")
+    expect(throttledExtra?.loop).toBe("{{ chocolatey_packages }}")
+    expect(throttledExtra?.loop_control).toEqual({ pause: 5 })
+    expect(throttledExtra?.retries).toBe(6)
+    expect(throttledExtra?.delay).toBe(90)
+    expect(String(throttledExtra?.until)).toContain("429")
+  })
+
+  it("upgrades a host playbook that already has the previous LUX Chocolatey patch cleanly", () => {
+    const result = bash(
+      `
+      set -euo pipefail
+      dir=$(mktemp -d)
+      play="$dir/add-additional-windows-tools.yml"
+      cat > "$play" <<'EOF'
+---
+# BEGIN LUX-CHOCOLATEY-OPENSSH
+- name: LUX install Chocolatey before the module bootstrap
+  win_shell: |
+    echo legacy
+  register: lux_choco_bootstrap
+  changed_when: lux_choco_bootstrap.rc == 10
+  failed_when: lux_choco_bootstrap.rc not in [0, 10]
+- name: LUX reboot so OpenSSH sessions see Chocolatey on PATH
+  win_reboot:
+    reboot_timeout: 900
+  when: lux_choco_bootstrap.rc | default(0) | int == 10
+# END LUX-CHOCOLATEY-OPENSSH
+- name: Bootstrap chocolatey by hand
+  chocolatey.chocolatey.win_chocolatey:
+    name:
+      - chocolatey
+  when: not choco_test.failed
+- name: Install Additional Tools
+  chocolatey.chocolatey.win_chocolatey:
+    name:
+      - 7zip
+      - firefox
+    ignore_checksums: "{{ true if ignore_chocolatey_checksums is defined and ignore_chocolatey_checksums else false }}"
+    state: present
+- name: Install sysinternals to C:\\Tools
+  chocolatey.chocolatey.win_chocolatey:
+    name: sysinternals
+    # SysinternalsSuite.zip is not versioned, so the package checksum is the previous zip.
+    ignore_checksums: true
+EOF
+      export LUX_CHOCOLATEY_PLAYBOOK="$play"
+      bash "$LUX_HOST_HELPER" patch-chocolatey-openssh
+      echo "---FILE---"
+      cat "$play"
+      echo "---AGAIN---"
+      bash "$LUX_HOST_HELPER" patch-chocolatey-openssh
+      `,
+    )
+    expect(result.status, result.stderr + result.stdout).toBe(0)
+    expect(result.stdout).toContain("status=ok\nchanged=yes")
+    expect(result.stdout.split("---AGAIN---")[1]).toContain("status=ok\nchanged=no")
+    const file = result.stdout.split("---FILE---")[1]?.split("---AGAIN---")[0] ?? ""
+    expect(file).not.toContain("echo legacy")
+    expect(file.match(/BEGIN LUX-CHOCOLATEY-OPENSSH/g)).toHaveLength(1)
+    const tasks = yaml.load(file) as Array<Record<string, unknown>>
+    expect(tasks.some((t) => t.name === "Install Additional Tools (throttled without cache)")).toBe(true)
+    expect(tasks.some((t) => t.name === "Install sysinternals to C:\\Tools (throttled without cache)")).toBe(true)
+    const throttledTools = tasks.find((t) => t.name === "Install Additional Tools (throttled without cache)")
+    const throttledSys = tasks.find((t) => t.name === "Install sysinternals to C:\\Tools (throttled without cache)")
+    expect(throttledTools?.throttle).toBe(2)
+    expect(throttledTools?.loop_control).toEqual({ pause: 5 })
+    expect(throttledSys?.throttle).toBe(3)
+  })
+
+  it("upgrades an existing LUX-CHOCOLATEY-THROTTLE v1 (throttle: 1 / pause: 10) playbook in place", () => {
+    const result = bash(
+      `
+      set -euo pipefail
+      dir=$(mktemp -d)
+      play="$dir/add-additional-windows-tools.yml"
+      cat > "$play" <<'EOF'
+---
+# BEGIN LUX-CHOCOLATEY-OPENSSH
+- name: LUX install Chocolatey before the module bootstrap
+  win_shell: |
+    if ($downloaded) { Start-Sleep -Seconds 15 }
+  when: choco_test.failed | default(true) | bool
+  throttle: 1
+# END LUX-CHOCOLATEY-OPENSSH
+- name: Bootstrap chocolatey by hand
+  chocolatey.chocolatey.win_chocolatey:
+    name:
+      - chocolatey
+  when: not choco_test.failed
+- name: Install Additional Tools
+  chocolatey.chocolatey.win_chocolatey:
+    name:
+      - 7zip
+      - firefox
+    state: present
+  # BEGIN LUX-CHOCOLATEY-THROTTLE
+  when: not (choco_test.failed | default(true) | bool)
+  # END LUX-CHOCOLATEY-THROTTLE
+# BEGIN LUX-CHOCOLATEY-THROTTLE
+- name: Install Additional Tools (throttled without cache)
+  chocolatey.chocolatey.win_chocolatey:
+    name: "{{ item }}"
+    state: present
+  loop:
+    - 7zip
+    - firefox
+  loop_control:
+    pause: 10
+  throttle: 1
+  when: choco_test.failed | default(true) | bool
+# END LUX-CHOCOLATEY-THROTTLE
+EOF
+      export LUX_CHOCOLATEY_PLAYBOOK="$play"
+      bash "$LUX_HOST_HELPER" patch-chocolatey-openssh
+      echo "---FILE---"
+      cat "$play"
+      echo "---AGAIN---"
+      bash "$LUX_HOST_HELPER" patch-chocolatey-openssh
+      `,
+    )
+    expect(result.status, result.stderr + result.stdout).toBe(0)
+    expect(result.stdout).toContain("status=ok\nchanged=yes")
+    expect(result.stdout.split("---AGAIN---")[1]).toContain("status=ok\nchanged=no")
+    const file = result.stdout.split("---FILE---")[1]?.split("---AGAIN---")[0] ?? ""
+    const tasks = yaml.load(file) as Array<Record<string, unknown>>
+    const twins = tasks.filter((t) => t.name === "Install Additional Tools (throttled without cache)")
+    expect(twins).toHaveLength(1)
+    expect(twins[0]?.throttle).toBe(2)
+    expect(twins[0]?.loop_control).toEqual({ pause: 5 })
+  })
+
+  it("can patch install-extra-choco-packages.yml directly via LUX_CHOCOLATEY_EXTRA_PLAYBOOK", () => {
+    const result = bash(
+      `
+      set -euo pipefail
+      dir=$(mktemp -d)
+      extra="$dir/install-extra-choco-packages.yml"
+      cat > "$extra" <<'EOF'
+---
+- name: Bootstrap chocolatey by hand
+  chocolatey.chocolatey.win_chocolatey:
+    name:
+      - chocolatey
+  when: not choco_test.failed
+- name: Install custom chocolatey packages
+  chocolatey.chocolatey.win_chocolatey:
+    name: "{{ item }}"
+    state: present
+  with_items: "{{ chocolatey_packages }}"
+EOF
+      export LUX_CHOCOLATEY_EXTRA_PLAYBOOK="$extra"
+      bash "$LUX_HOST_HELPER" patch-chocolatey-openssh
+      echo "---AGAIN---"
+      bash "$LUX_HOST_HELPER" patch-chocolatey-openssh
+      echo "---FILE---"
+      cat "$extra"
+      `,
+    )
+    expect(result.status, result.stderr + result.stdout).toBe(0)
+    expect(result.stdout).toContain("status=ok\nchanged=yes")
+    expect(result.stdout.split("---AGAIN---")[1]).toContain("status=ok\nchanged=no")
+    const file = result.stdout.split("---FILE---")[1] ?? ""
+    const tasks = yaml.load(file) as Array<Record<string, unknown>>
+    expect(tasks.some((t) => t.name === "Install custom chocolatey packages (throttled without cache)")).toBe(true)
   })
 
 })

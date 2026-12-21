@@ -128,14 +128,21 @@ export const queryKeys = {
 
   // ── Hot Clone ─────────────────────────────────────────────────────────────
   hotclonePlugin: (scopeTag: string) => sc(scopeTag, ["hotclone", "plugin"]),
+  /** Live `lux-host` status on the Ludus host (Settings → Host Tools). */
+  luxHostStatus: (scopeTag: string) => sc(scopeTag, ["settings", "lux-host"]),
   /** With `invalidateQueries(..., { exact: false })`, also invalidates every `hotcloneSource` key under this scope. */
   hotcloneSources: (scopeTag: string) => sc(scopeTag, ["hotclone", "sources"]),
   hotcloneSource: (scopeTag: string, id: string) => sc(scopeTag, ["hotclone", "sources", id]),
+  hotcloneConversionCandidates: (scopeTag: string, kind: string, lab = "") =>
+    sc(scopeTag, ["hotclone", "sources", "candidates", kind, lab]),
+  hotcloneConversionPreflight: (scopeTag: string, kind: string, rangeId: string, ref = "") =>
+    sc(scopeTag, ["hotclone", "sources", "preflight", kind, rangeId, ref]),
   /** Prefix for invalidateQueries — matches every `hotcloneAvailable(scopeTag, *, *)` key. */
   hotcloneAvailableRoot: (scopeTag: string) => sc(scopeTag, ["hotclone", "available"]),
   /** `ref` is the blueprint ID, or `<lab>|<sorted extensions csv>` (`availabilityRef` in hotclone/client.ts). */
   hotcloneAvailable: (scopeTag: string, kind: string, ref: string) => sc(scopeTag, ["hotclone", "available", kind, ref]),
   hotcloneReady: (scopeTag: string) => sc(scopeTag, ["hotclone", "ready"]),
+  hotcloneTargets: (scopeTag: string) => sc(scopeTag, ["hotclone", "targets"]),
   hotcloneDeploys: (scopeTag: string, targetRangeId?: string | null) =>
     targetRangeId ? sc(scopeTag, ["hotclone", "deploys", targetRangeId]) : sc(scopeTag, ["hotclone", "deploys"]),
   hotcloneJob: (scopeTag: string, id: string) => sc(scopeTag, ["hotclone", "jobs", id]),
@@ -163,6 +170,7 @@ export function isVolatileQueryKey(queryKey: readonly unknown[]): boolean {
   if (head === "admin" && (sub === "range-vms" || sub === "shared-vms")) return true
   // Sources, jobs, and plugin state are live host state. A reload must not show a stale copy.
   if (head === "hotclone") return true
+  if (head === "settings" && sub === "lux-host") return true
   if (queryKey[0] === "goad" && queryKey[1] === "tasks") return true
   return false
 }

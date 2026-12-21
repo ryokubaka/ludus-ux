@@ -47,28 +47,33 @@ import {
 import {
   createRangeForOwner,
   deleteRangeAndWait,
+  deleteRangeVmsAndWait,
   deployRange,
   getRange,
   getRangeConfigYaml,
   isLudusNotFound,
   putRangeConfigYaml,
   rangeExists,
+  readRangeLogsTail,
   waitRangeSettled,
 } from "@/lib/hotclone/ludus-range"
 import { buildPlanDraft, rangeBridgeKind } from "@/lib/hotclone/plan"
 import { getPluginStatus } from "@/lib/hotclone/plugin-service"
 import { buildTargetRangeConfig, cloneMembersFromConfig, isRouterVmName } from "@/lib/hotclone/range-config"
 import {
+  getCloneByTargetRange,
   getJobInternal,
   getSourceByRangeId,
   getSourceInternal,
   insertClone,
   insertJob,
+  markCloneReleased,
   recordSourceCloned,
   saveJobState,
   updateJob,
   updateSource,
 } from "@/lib/hotclone/store"
+import { verifyOwnedTargetRange } from "@/lib/hotclone/target-ranges"
 import {
   HOTCLONE_DEPLOY_STEPS,
   type HotcloneCloneMember,
@@ -84,7 +89,6 @@ import {
 } from "@/lib/hotclone/types"
 import { writeAppLog } from "@/lib/logs/app-log"
 import { revalidateLudusResource } from "@/lib/ludus/ludus-cache-revalidate"
-import { isLudusRangeRouterVmName } from "@/lib/ludus/ludus-range-router-vm"
 import { routerTemplateBlockMessage } from "@/lib/ludus/ludus-router-template"
 import { assertRouterTemplateReady } from "@/lib/ludus/ludus-router-template-assert"
 import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patches"
@@ -298,21 +302,13 @@ export async function startHotcloneDeploy(caller: HotcloneCaller, req: HotcloneD
       throw new HotcloneError("target_exists", `Range ${rangeId} already exists. Pick another range ID.`)
     }
   } else {
-    let range
-    try {
-      range = await getRange(caller.apiKey, rangeId)
-    } catch {
-      throw new HotcloneError("target_invalid", `Range ${rangeId} does not exist or is not yours.`, 404)
-    }
+    const range = await verifyOwnedTargetRange(caller, rangeId)
     const state = String(range.rangeState ?? "").trim().toUpperCase()
     if (IN_FLIGHT.has(state) || state === "DESTROYING") {
       throw new HotcloneError("target_busy", `Range ${rangeId} is busy (${state}). Wait for it to finish.`)
     }
-    // A range that holds only its router is empty for this purpose: a rolled-back deploy leaves the router.
-    const others = range.VMs.filter((vm) => !isLudusRangeRouterVmName(vm.name || vm.vmName))
-    const counted = typeof range.numberOfVMs === "number" ? range.numberOfVMs : range.VMs.length
-    if (others.length > 0 || counted > range.VMs.length) {
-      throw new HotcloneError("target_not_empty", `Range ${rangeId} already has VMs. Deploy from a Hot Clone needs an empty range.`)
+    if (range.testingEnabled === true) {
+      throw new HotcloneError("target_busy", `Range ${rangeId} is in testing mode. Stop testing mode before overwriting it.`)
     }
   }
 
@@ -788,9 +784,46 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
 
     let probe = await hostOps.targetProbe(tgt, o.tgtN)
     if (!probe.poolExists) throw new HotcloneError("target_invalid", `The Proxmox pool for ${tgt} does not exist.`)
-    const extra = probe.poolVms.filter((vm) => !isRouterVmName(vm.name, null))
+    let extra = probe.poolVms.filter((vm) => !isRouterVmName(vm.name, null))
     if (extra.length > 0) {
-      throw new HotcloneError("target_not_empty", `Range ${tgt} already has VMs (${extra.map((vm) => vm.name).join(", ")}).`)
+      if (request.target.mode !== "existing") {
+        throw new HotcloneError("target_not_empty", `Range ${tgt} already has VMs (${extra.map((vm) => vm.name).join(", ")}).`)
+      }
+      ctx.log(
+        `Existing range ${tgt} has ${extra.length} VM(s) (${extra.map((vm) => vm.name).join(", ")}). Destroying existing VMs before cloning.`,
+      )
+      const prevClone = getCloneByTargetRange(tgt)
+      if (prevClone && prevClone.releasedAt == null) markCloneReleased(prevClone.id)
+      let lastTeardownLog = Date.now()
+      await deleteRangeVmsAndWait(ctx.apiKey(), tgt, {
+        onPoll: (remaining, rangeState) => {
+          if (Date.now() - lastTeardownLog >= 30_000) {
+            lastTeardownLog = Date.now()
+            ctx.log(`Waiting for ${remaining} existing VM(s) in ${tgt} to be destroyed (state: ${rangeState || "unknown"}).`)
+          }
+        },
+      })
+      probe = await hostOps.targetProbe(tgt, o.tgtN)
+      if (!probe.poolExists) throw new HotcloneError("target_invalid", `The Proxmox pool for ${tgt} does not exist.`)
+      extra = probe.poolVms.filter((vm) => !isRouterVmName(vm.name, null))
+      const leftoverBand = extra.filter((vm) => inBand(vm.vmid)).map((vm) => vm.vmid)
+      if (leftoverBand.length > 0) {
+        ctx.log(`Cleaning up remaining Hot Clone VM(s) in ${tgt} (${leftoverBand.join(", ")}).`)
+        await retryWhileBusy(
+          () => hostOps.cleanup(tgt, leftoverBand),
+          () => ctx.log("The host is busy. Retrying cleanup of previous Hot Clone VMs."),
+        )
+        probe = await hostOps.targetProbe(tgt, o.tgtN)
+        if (!probe.poolExists) throw new HotcloneError("target_invalid", `The Proxmox pool for ${tgt} does not exist.`)
+        extra = probe.poolVms.filter((vm) => !isRouterVmName(vm.name, null))
+      }
+      if (extra.length > 0) {
+        throw new HotcloneError(
+          "target_not_empty",
+          `Could not remove existing VMs in range ${tgt} (${extra.map((vm) => vm.name).join(", ")}).`,
+        )
+      }
+      ctx.log(`Existing VMs in ${tgt} destroyed.`)
     }
     if (!hasBridge(probe)) {
       // No clone exists yet, so a Ludus run on the target is safe here.
@@ -802,7 +835,17 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
       await ensureRangeDeployHostPatches({ tags: "network" }, { configText })
       const { requestedAt } = await deployRange(apiKey, tgt, "network", ctx.job.username)
       const result = await waitRangeSettled(apiKey, tgt, { requestedAt })
-      if (result !== "SUCCESS") throw new HotcloneError("ludus_deploy_failed", `Ludus could not build the range network (${result}).`)
+      if (result !== "SUCCESS") {
+        const { lines, summary } = await readRangeLogsTail(apiKey, tgt)
+        if (lines.length > 0) {
+          ctx.log(`Last ${lines.length} line(s) of Ludus deploy log for ${tgt}:`)
+          for (const line of lines) ctx.log(`Ludus: ${line}`)
+        }
+        throw new HotcloneError(
+          "ludus_deploy_failed",
+          `Ludus could not build the range network (${result}).${summary ? ` ${summary}` : ""}`,
+        )
+      }
       probe = await hostOps.targetProbe(tgt, o.tgtN)
       if (!hasBridge(probe)) throw new HotcloneError("target_invalid", `The network bridge for ${tgt} is still missing on the host.`)
     }
@@ -918,7 +961,15 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
     })
     ctx.log(`Ludus network deploy ended: ${result}`)
     if (result !== "SUCCESS") {
-      throw new HotcloneError("ludus_deploy_failed", `The Ludus network deploy for ${tgt} ended ${result}.`)
+      const { lines, summary } = await readRangeLogsTail(apiKey, tgt)
+      if (lines.length > 0) {
+        ctx.log(`Last ${lines.length} line(s) of Ludus deploy log for ${tgt}:`)
+        for (const line of lines) ctx.log(`Ludus: ${line}`)
+      }
+      throw new HotcloneError(
+        "ludus_deploy_failed",
+        `The Ludus network deploy for ${tgt} ended ${result}.${summary ? ` ${summary}` : ""}`,
+      )
     }
     try {
       await reconcilePbAfterFollowOnLudusDeploy(tgt, apiKey)

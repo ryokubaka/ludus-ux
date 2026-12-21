@@ -11,6 +11,7 @@ import {
 import {
   HOTCLONE_ACTIVE_JOB_STATUSES,
   HOTCLONE_DEPLOY_STEPS,
+  HOTCLONE_SOURCE_CONVERT_STEPS,
   HOTCLONE_SOURCE_CREATE_STEPS,
   HOTCLONE_SOURCE_DELETE_STEPS,
   HOTCLONE_TERMINAL_JOB_STATUSES,
@@ -95,7 +96,12 @@ describe("isBusySourceStatus", () => {
 
 describe("stepLabel", () => {
   it("has a label for every step of every job kind", () => {
-    const steps = [...HOTCLONE_DEPLOY_STEPS, ...HOTCLONE_SOURCE_CREATE_STEPS, ...HOTCLONE_SOURCE_DELETE_STEPS]
+    const steps = [
+      ...HOTCLONE_DEPLOY_STEPS,
+      ...HOTCLONE_SOURCE_CREATE_STEPS,
+      ...HOTCLONE_SOURCE_CONVERT_STEPS,
+      ...HOTCLONE_SOURCE_DELETE_STEPS,
+    ]
     for (const step of steps) {
       const label = stepLabel(step)
       expect(label).not.toContain("_")
@@ -115,6 +121,7 @@ describe("jobKindLabel", () => {
   it("names each job kind", () => {
     expect(jobKindLabel("deploy")).toBe("Deploy")
     expect(jobKindLabel("source_create")).toBe("Create source")
+    expect(jobKindLabel("source_convert")).toBe("Convert existing range")
     expect(jobKindLabel("source_delete")).toBe("Delete source")
   })
 })

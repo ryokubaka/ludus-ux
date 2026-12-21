@@ -1,15 +1,16 @@
 /**
  * Hot Clone constants. Browser-safe.
  *
- * `HOTCLONE_PINS`, `HOTCLONE_DEFAULT_REPO`, and the VMID band are repeated in
- * `scripts/lux-host/lux-host`. `constants.test.ts` fails when they differ.
+ * `HOTCLONE_DEFAULT_REPO`, the tag floor and ceiling, and the VMID band are
+ * repeated in `scripts/lux-host/lux-host`. `constants.test.ts` fails when they differ.
+ * The commit those tags point at is resolved on the host, not stored here.
  */
 export const HOTCLONE_DEFAULT_REPO = "https://github.com/ryokubaka/pve-hotclone"
-export const HOTCLONE_DEFAULT_TAG = "v0.1.0"
-export const HOTCLONE_PINS: Readonly<Record<string, string>> = {
-  "v0.1.0": "d95a99500741e2bdf47cffe7cfcecfccfe1472b3",
-}
-export const HOTCLONE_MIN_LUX_HOST_VERSION = 10
+/** Oldest pve-hotclone tag this LUX build will install. Inclusive. */
+export const HOTCLONE_MIN_TAG = "v0.2.0"
+/** First pve-hotclone tag this LUX build will not install. Exclusive. Stays inside 0.2.x. */
+export const HOTCLONE_MAX_TAG = "v0.3.0"
+export const HOTCLONE_MIN_LUX_HOST_VERSION = 14
 export const HOTCLONE_VMID_MIN = 800000
 export const HOTCLONE_VMID_MAX = 899999
 export const HOTCLONE_SOURCE_RANGE_ID = /^HC[0-9A-Z]{6}$/

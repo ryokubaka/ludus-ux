@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server"
 import { resolveSession } from "@/lib/session/session"
+import { liveSessionIsAdmin } from "@/lib/session/session-admin-check"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { ludusGet } from "@/lib/ludus/ludus-client"
 import { getSettings } from "@/lib/settings/settings-store"
@@ -8,6 +9,11 @@ import { isRootProxmoxSshConfigured } from "@/lib/ssh/root-ssh-auth"
 import { refreshLudusWallClockFromSsh } from "@/lib/ludus/ludus-wall-clock"
 import { getCachedLudusWallHmsOrUtc } from "@/lib/ludus/ludus-wall-clock-bridge"
 import { createDeployLogDedupe } from "@/lib/logs/deploy-log-sse-dedupe"
+import {
+  DEPLOY_LOG_ROTATE_COMMENT,
+  formatDeployLogStreamCursor,
+  parseStreamOffsetParam,
+} from "@/lib/logs/deploy-log-stream-cursor"
 import { readGoadLogTail } from "@/lib/logs/goad-log-tail-cache"
 import { readLudusAnsibleLogMtimeMs } from "@/lib/goad/goad-ludus-reconcile"
 import {
@@ -35,7 +41,8 @@ async function readGoadLog(
     return omitBlankLogLines(splitLogText(content))
   })
   if (!tail.ok) return { lines: [], newCount: lastCount }
-  return { lines: tail.lines.slice(lastCount), newCount: tail.lines.length }
+  const effectiveLast = tail.lines.length < lastCount ? 0 : lastCount
+  return { lines: tail.lines.slice(effectiveLast), newCount: tail.lines.length }
 }
 
 /** Abortable poll delay so a cancelled stream stops without waiting the interval. */
@@ -69,17 +76,35 @@ export async function GET(request: NextRequest) {
   const userId = searchParams.get("user") || undefined
   // Explicit rangeId allows per-range log streaming in multi-range environments
   const rangeIdParam = searchParams.get("rangeId") || undefined
-  // When true, skip all log lines that already exist at stream-open time so
-  // only NEW lines (written after the client connected) are emitted.
+  // Explicit line offsets allow seamless resume across the 30-minute stream
+  // rotation (or transient reconnect) without replaying earlier output.
+  const hasExplicitOffset = searchParams.has("ludusOffset") || searchParams.has("goadOffset")
+  const initialLudusOffset = parseStreamOffsetParam(searchParams.get("ludusOffset"))
+  const initialGoadOffset = parseStreamOffsetParam(searchParams.get("goadOffset"))
+  const initialWasDeploying = searchParams.get("wasDeploying") === "true"
+  // When true (and not resuming from explicit offsets), skip all log lines that
+  // already exist at stream-open time so only NEW lines are emitted.
   // Used by allow/deny operations to avoid flooding the panel with stale
   // deployment logs from a previous range deploy.
-  const snapshotStart = searchParams.get("snapshotStart") === "true"
+  const snapshotStart = !hasExplicitOffset && searchParams.get("snapshotStart") === "true"
   const settings = getSettings()
 
-  // Use the impersonated user's API key when an admin is impersonating; falls
-  // back to the session's own key. Both apiKey and userId from cookie.
-  const { apiKey: impersonateApiKey } = await resolveAdminImpersonationFromRequest(session, request)
-  const effectiveApiKey = impersonateApiKey || session.apiKey
+  // When adminScope=1, verify the caller is an admin and use their own session
+  // API key (ignoring any active impersonation cookie). Used by Admin Shared
+  // Services log streaming so impersonating another user does not break logs.
+  const adminScope = searchParams.get("adminScope") === "1"
+  let effectiveApiKey: string
+  if (adminScope) {
+    if (!(await liveSessionIsAdmin(session))) {
+      return new Response("data: [ERROR] Admin access required\n\n", { status: 403 })
+    }
+    effectiveApiKey = session.apiKey
+  } else {
+    // Use the impersonated user's API key when an admin is impersonating; falls
+    // back to the session's own key. Both apiKey and userId from cookie.
+    const { apiKey: impersonateApiKey } = await resolveAdminImpersonationFromRequest(session, request)
+    effectiveApiKey = impersonateApiKey || session.apiKey
+  }
 
   // A client cancel (new stream, navigation) flips this controller so the poll
   // loop stops without waiting for the next interval or an in-flight read.
@@ -137,14 +162,29 @@ export async function GET(request: NextRequest) {
       }, 2000)
 
       try {
-        let lastLudusCount = 0
-        let lastGoadCount = 0
+        let lastLudusCount = initialLudusOffset
+        let lastGoadCount = initialGoadOffset
+        let emittedCursor = ""
         let firstPoll = true
         let rangeId = rangeIdParam || ""
         const streamMaxMs = Number(process.env.LOG_STREAM_MAX_MS ?? String(30 * 60 * 1000))
         const streamDeadline = Date.now() + (Number.isFinite(streamMaxMs) && streamMaxMs > 0 ? streamMaxMs : 30 * 60 * 1000)
         let pollIdx = 0
         let streamDone = false
+
+        const sendCursor = () => {
+          const id = formatDeployLogStreamCursor({
+            ludusOffset: lastLudusCount,
+            goadOffset: lastGoadCount,
+          })
+          if (id === emittedCursor) return
+          emittedCursor = id
+          try {
+            controller.enqueue(encoder.encode(`id: ${id}\n\n`))
+          } catch {
+            /* controller closed */
+          }
+        }
 
         // Warmup: don't terminate just because the range isn't DEPLOYING yet on
         // the first few checks.  GOAD's install flow creates the workspace first
@@ -154,7 +194,7 @@ export async function GET(request: NextRequest) {
         // giving up if DEPLOYING never appears.
         const WARMUP_POLLS = 150  // 5 min warmup window
         let warmupRemaining  = WARMUP_POLLS
-        let wasDeploying     = false
+        let wasDeploying     = initialWasDeploying
         /** Require consecutive polls not deploying before [DONE] (avoids one-poll flicker mid-GOAD). */
         let nonDeployingAfterWasDeploying = 0
         let lastEmittedState = ""
@@ -194,8 +234,12 @@ export async function GET(request: NextRequest) {
             break
           }
 
-          const logPath = `/range/logs${rangeId ? `?rangeID=${rangeId}` : userId ? `?userID=${userId}` : ""}`
-          const rangeQuery = rangeId ? `?rangeID=${rangeId}` : userId ? `?userID=${userId}` : ""
+          const rangeQuery = rangeId
+            ? `?rangeID=${encodeURIComponent(rangeId)}`
+            : userId
+              ? `?userID=${encodeURIComponent(userId)}`
+              : ""
+          const logPath = `/range/logs${rangeQuery}`
 
           // The SSH clock sample must not hold the first log bytes. Stamp with
           // the last known Ludus time (or UTC) and refresh the clock in the background.
@@ -225,6 +269,15 @@ export async function GET(request: NextRequest) {
                 lastLogBytes = logText.length
               }
               const allLines = omitBlankLogLines(splitLogText(logText))
+              if (allLines.length < lastLudusCount) {
+                lastLudusCount = 0
+              }
+              if (firstPoll && hasExplicitOffset && lastLudusCount > 0) {
+                const seedStart = Math.max(0, lastLudusCount - 200)
+                for (let i = seedStart; i < lastLudusCount; i++) {
+                  deployDedupe.remember(allLines[i] ?? "")
+                }
+              }
               const newLines = allLines.slice(lastLudusCount)
               lastLudusCount = allLines.length
 
@@ -246,10 +299,12 @@ export async function GET(request: NextRequest) {
               }
             } else if (result.error) {
               send("ERROR", safeClientError(result.error, "Failed to fetch range logs"), pollStamp)
+              streamDone = true
               break
             }
           } else {
             send("ERROR", safeClientError(logRead.reason, "Failed to fetch range logs"), pollStamp)
+            streamDone = true
             break
           }
 
@@ -279,6 +334,8 @@ export async function GET(request: NextRequest) {
             }
             if (!skipGoadBackfill && goadResult.lines.length > 0) lastActivityAt = Date.now()
           }
+
+          sendCursor()
 
           // ── Termination logic ──────────────────────────────────────────────
           if (state === "DEPLOYING" || state === "WAITING") {
@@ -342,9 +399,22 @@ export async function GET(request: NextRequest) {
           }
 
           const idleMs = Date.now() - lastActivityAt
-          await pollDelay(pollIntervalMs(idleMs), stopController.signal)
+          const remainingMs = streamDeadline - Date.now()
+          if (remainingMs <= 0) break
+          await pollDelay(Math.min(pollIntervalMs(idleMs), remainingMs), stopController.signal)
         }
         await tryEmitTerminalDone("after-loop")
+        if (!streamDone && !stopController.signal.aborted) {
+          try {
+            const id = formatDeployLogStreamCursor({
+              ludusOffset: lastLudusCount,
+              goadOffset: lastGoadCount,
+            })
+            controller.enqueue(encoder.encode(`id: ${id}\n${DEPLOY_LOG_ROTATE_COMMENT}\n\n`))
+          } catch {
+            /* controller closed */
+          }
+        }
       } catch (err) {
         send("ERROR", safeClientError(err, "Stream error"), getCachedLudusWallHmsOrUtc())
       } finally {

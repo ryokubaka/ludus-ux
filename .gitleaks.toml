@@ -33,13 +33,13 @@ regexes = [
 ]
 
 [[allowlists]]
-description = "Synthetic dummy test keys from earlier v1.7.3 unit-test commits"
+description = "Synthetic dummy test keys from unit-test commits"
 condition = "AND"
 paths = [
   '''\.test\.ts$''',
 ]
 regexes = [
-  '''\b(bob|alice)-key-123456\b''',
+  '''\b(bob|alice|hc)-key-123456\b''',
   '''\balice\.SECRETKEY123\b''',
   '''\bSECRETKEY-0123456789\b''',
   '''\bludus-api-key-ABCDEFGH12345\b''',

@@ -65,10 +65,10 @@ function insertJob(over: Record<string, unknown> = {}): void {
     .run(row)
 }
 
-describe("migration v21 (Hot Clone)", () => {
-  it("brings a fresh database to schema version 21", () => {
+describe("migration v21–v22 (Hot Clone)", () => {
+  it("brings a fresh database to schema version 22", () => {
     const row = getDb().prepare("SELECT version FROM schema_version WHERE id = 1").get() as { version: number }
-    expect(row.version).toBe(21)
+    expect(row.version).toBe(22)
   })
 
   it("creates the three tables and their indexes", () => {
@@ -199,11 +199,17 @@ describe("migration v21 (Hot Clone)", () => {
     insertClone("hcc_cccccccccccc", "LAB8")
   })
 
+  it("accepts source_convert jobs alongside source_create, source_delete, and deploy", () => {
+    insertJob({ id: "hcj_convert_1", kind: "source_convert", target_range_id: "HCBP1234" })
+    const row = getDb().prepare("SELECT kind FROM hotclone_jobs WHERE id = ?").get("hcj_convert_1") as { kind: string }
+    expect(row.kind).toBe("source_convert")
+  })
+
   it("is not applied twice when the database is reopened", () => {
     insertSource()
     resetDbForTests()
     const db = getDb()
-    expect((db.prepare("SELECT version FROM schema_version WHERE id = 1").get() as { version: number }).version).toBe(21)
+    expect((db.prepare("SELECT version FROM schema_version WHERE id = 1").get() as { version: number }).version).toBe(22)
     expect((db.prepare("SELECT COUNT(*) AS n FROM hotclone_sources").get() as { n: number }).n).toBe(1)
   })
 })

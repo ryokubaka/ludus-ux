@@ -10,7 +10,7 @@ import type { HotcloneErrorCode } from "@/lib/hotclone/errors"
 export type HotcloneSourceKind = "blueprint" | "goad"
 export type HotcloneSourceStatus =
   | "deploying" | "verifying" | "ready" | "stopped" | "degraded" | "error" | "deleting"
-export type HotcloneJobKind = "source_create" | "source_delete" | "deploy"
+export type HotcloneJobKind = "source_create" | "source_convert" | "source_delete" | "deploy"
 export type HotcloneJobStatus =
   | "queued" | "running" | "succeeded" | "failed"
   | "rolling_back" | "rolled_back" | "rollback_failed" | "cancelled"
@@ -34,6 +34,12 @@ export const HOTCLONE_SOURCE_CREATE_STEPS = [
 ] as const
 export type HotcloneSourceCreateStep = (typeof HOTCLONE_SOURCE_CREATE_STEPS)[number]
 
+export const HOTCLONE_SOURCE_CONVERT_STEPS = [
+  "create_range", "set_config", "probe_target", "clone", "readdress_guests",
+  "ludus_network", "windows_cleanup", "goad_workspace", "readiness",
+] as const
+export type HotcloneSourceConvertStep = (typeof HOTCLONE_SOURCE_CONVERT_STEPS)[number]
+
 export const HOTCLONE_SOURCE_DELETE_STEPS = [
   "check_dependents", "remove_goad_workspace", "delete_range", "collect_layers", "forget",
 ] as const
@@ -45,6 +51,13 @@ export type HotcloneEntryPoint = "blueprints" | "range-new" | "goad-new" | "rang
 export interface HotcloneStorageInfo {
   name: string; type: string; path: string | null; active: boolean
   snapshotCapable: boolean; supported: boolean
+  /**
+   * Content types (`images`, `iso`, `rootdir`, …) when the host check reported
+   * them. Absent when that check omitted the field.
+   */
+  content?: string[]
+  /** Why pve-hotclone 0.2.0 rejected this storage. Null when it accepted it. */
+  reason?: string | null
 }
 export interface HotclonePluginStatus {
   installed: boolean
@@ -63,14 +76,37 @@ export interface HotclonePluginStatus {
   problem: string | null
   luxHostVersion: number | null
   checkedAt: number
+  /**
+   * Newest compatible tag the host just resolved on the default repository.
+   * Null when that lookup failed. Absent on a status that did not look tags up.
+   */
+  release?: HotcloneRelease | null
+  /** Set when tag lookup failed. The rest of the status is still valid. */
+  releaseError?: string | null
 }
-export type HotclonePluginAction = "install" | "repair" | "uninstall" | "check"
+/** A vX.Y.Z tag and the commit `git ls-remote` says it points at. */
+export interface HotcloneRelease {
+  repo: string
+  tag: string
+  commit: string
+}
+export type HotclonePluginAction = "install" | "update" | "repair" | "uninstall" | "check" | "resolve"
 export interface HotclonePluginActionRequest {
   action: HotclonePluginAction
-  /** install only. Omitted → default repo and tag from the pin table. */
+  /**
+   * install of a custom repository, or resolve of one tag.
+   * `commit` is the commit Host Tools showed. The helper checks it against a fresh lookup.
+   */
   source?: { repo: string; tag: string; commit: string }
+  /** install or update of the default repository. The tag and commit Host Tools showed. */
+  expect?: { tag: string; commit: string }
 }
-export interface HotclonePluginActionResponse { ok: boolean; status: HotclonePluginStatus; log: string }
+export interface HotclonePluginActionResponse {
+  ok: boolean
+  status: HotclonePluginStatus
+  log: string
+  release?: HotcloneRelease | null
+}
 
 // ── Host facts ───────────────────────────────────────────────────────────────
 export interface HotcloneNic {
@@ -232,6 +268,20 @@ export interface HotcloneReadyCatalog {
   pluginReady: boolean
   items: HotcloneReadyItem[]
 }
+export interface HotcloneTargetRange {
+  rangeId: string
+  name: string
+  rangeNumber: number | null
+  rangeState: string
+  testingEnabled: boolean
+  /** Count of non-router VMs currently deployed in this range. */
+  vmCount: number
+  /** True when the range has a router VM but no other VMs. */
+  routerOnly: boolean
+}
+export interface HotcloneTargetRangesResponse {
+  ranges: HotcloneTargetRange[]
+}
 export interface HotcloneJob {
   id: string; kind: HotcloneJobKind; sourceId: string
   status: HotcloneJobStatus
@@ -255,11 +305,12 @@ export interface HotcloneClone {
 export type HotcloneSourceCreateRequest =
   | {
       kind: "blueprint"
-      blueprintId: string
+      /** Required when deploying a new Blueprint source; optional when converting an existing range. */
+      blueprintId?: string
       label?: string
       publish?: boolean
       replacesSourceId?: string
-      /** Adopt this deployed range. Omit it to deploy a fresh source range. */
+      /** Convert this deployed range via full clone. Omit it to deploy a fresh Blueprint source range. */
       existingRangeId?: string
     }
   | {
@@ -316,11 +367,73 @@ export interface HotcloneDeployState {
 export interface HotcloneSourceCreateState {
   createdRange?: boolean; deployRequestedAt?: number; completedSteps?: HotcloneSourceCreateStep[]
 }
+export interface HotcloneSourceConvertState {
+  createRangeStartedAt?: number
+  createdRange?: boolean
+  targetRangeNumber?: number
+  targetUserId?: string
+  bridgeKind?: "vmbr" | "sdn"
+  hostJobUuid?: string
+  hostLogOffset?: number
+  targetVmids?: number[]
+  members?: Array<{ sourceVmid: number; targetVmid: number; name: string; os: "linux" | "windows" | "other"; macs: string[]; isDc: boolean }>
+  cloneDone?: boolean
+  ludusDeployRequestedAt?: number
+  goadInstanceId?: string
+  completedSteps?: HotcloneSourceConvertStep[]
+}
+
+// ── Conversion discovery & preflight ─────────────────────────────────────────
+export type HotcloneConversionCandidateFilter = HotcloneSourceKind | "all"
+
+export interface HotcloneConversionCandidate {
+  rangeId: string
+  rangeName: string
+  rangeNumber: number | null
+  rangeState: string
+  testingEnabled: boolean
+  ownerUsername: string
+  ownerUserId: string
+  isDefaultRange: boolean
+  isPriorHotclone: boolean
+  detectedKind: HotcloneSourceKind
+  vmCount: number
+  runningVmCount: number
+  goadInstanceId: string | null
+  goadLab: string | null
+  goadExtensions: string[]
+  eligible: boolean
+  reasons: string[]
+}
+export interface HotcloneConversionCandidatesResponse {
+  candidates: HotcloneConversionCandidate[]
+}
+export interface HotcloneConversionPreflightResponse {
+  rangeId: string
+  kind: HotcloneSourceKind
+  eligible: boolean
+  blockers: HotcloneCompatIssue[]
+  warnings: HotcloneCompatIssue[]
+  targetStorage: string | null
+  migratesStorage: boolean
+  vmCount: number
+  runningVmCount: number
+  stoppedVmCount: number
+  goadInstanceId: string | null
+  goadLab: string | null
+  goadExtensions: string[]
+}
 
 // ── Host op interface (implemented in host-ops.ts) ───────────────────────────
 export interface HotcloneHostOps {
   status(): Promise<HotclonePluginStatus>
-  installPinned(tag: string): Promise<string>
+  /** Latest compatible tag on the default repository. Null when the host cannot read tags. */
+  resolveDefaultRelease(): Promise<HotcloneRelease | null>
+  /** One allowed tag on the default repository. Null when it is missing or the host is offline. */
+  resolveDefaultTag(tag: string): Promise<HotcloneRelease | null>
+  /** One allowed tag on a custom https repository. Requires the lux-host update key. */
+  resolveSignedTag(repo: string, tag: string): Promise<HotcloneRelease | null>
+  installPinned(tag: string, commit: string): Promise<string>
   installSigned(source: { repo: string; tag: string; commit: string }): Promise<string>
   repair(): Promise<string>
   uninstall(): Promise<string>
@@ -350,6 +463,31 @@ export interface HotcloneHostOps {
   ): Promise<HotcloneGuestExecResult>
   /** Addresses the guest agents report. Read-only. The gate before `ludus_network`. */
   guestAddresses(tgtRangeId: string, vmids: number[]): Promise<HotcloneGuestAddresses[]>
+  /** Source conversion ops: full-clone into non-band VMIDs (100..799999) in an `HC*` source pool. */
+  sourceCloneStart(jobUuid: string, srcRangeId: string, tgtRangeId: string, draft: HotclonePlanDraft): Promise<{ vmids: number[] }>
+  sourceCleanup(jobUuid: string, tgtRangeId: string, vmids: number[]): Promise<void>
+  sourceGuestExec(
+    jobUuid: string, tgtRangeId: string, vmid: number, shell: HotcloneGuestShell, script: string, timeoutSeconds?: number,
+  ): Promise<HotcloneGuestExecResult>
+  sourceGuestAddresses(jobUuid: string, tgtRangeId: string, vmids: number[]): Promise<HotcloneGuestAddresses[]>
+  sourceFinalize(jobUuid: string, tgtRangeId: string): Promise<void>
+  /** Converts raw `efidisk*` disks on an `HC*` source VM to `qcow2` on an active file storage. */
+  convertEfiDisk(rangeId: string, vmid: number, storage: string): Promise<HotcloneConvertEfiResult>
+  /** Ensures `hotclone@pam` has `Datastore.AllocateSpace` (`PVEDatastoreUser`) on Proxmox VM storage. */
+  ensureStorageAcl(linuxUser: string, storageId?: string): Promise<HotcloneStorageAclResult>
+}
+
+export interface HotcloneConvertEfiResult {
+  converted: number
+  vmid: number
+  restarted: boolean
+  agentReady: boolean
+}
+
+export interface HotcloneStorageAclResult {
+  status: "ok" | "missing_user"
+  checked: string[]
+  granted: string[]
 }
 
 // ── Route responses (§4.1) ───────────────────────────────────────────────────
@@ -447,9 +585,33 @@ export interface HotcloneSourceCreatePayload {
   publish: boolean
   replacesSourceId: string | null
 }
+export interface HotcloneSourceConvertPayload {
+  kind: HotcloneSourceKind
+  sourceRangeId: string
+  sourceRangeNumber: number
+  targetRangeId: string
+  sourceConfigYaml: string
+  dnsPlan: HotcloneDnsPlan
+  targetStorage: string
+  operatorLinuxUser: string
+  blueprintId: string | null
+  goadLab: string | null
+  goadExtensions: string[]
+  sourceGoadInstanceId: string | null
+  publish: boolean
+  replacesSourceId: string | null
+}
 export type HotcloneSourceDeletePayload = Record<string, never>
-export type HotcloneJobPayload = HotcloneDeployPayload | HotcloneSourceCreatePayload | HotcloneSourceDeletePayload
-export type HotcloneJobState = HotcloneDeployState | HotcloneSourceCreateState | Record<string, unknown>
+export type HotcloneJobPayload =
+  | HotcloneDeployPayload
+  | HotcloneSourceCreatePayload
+  | HotcloneSourceConvertPayload
+  | HotcloneSourceDeletePayload
+export type HotcloneJobState =
+  | HotcloneDeployState
+  | HotcloneSourceCreateState
+  | HotcloneSourceConvertState
+  | Record<string, unknown>
 
 /** A job with its payload, durable state, and decrypted API key. */
 export interface HotcloneJobInternal<P = HotcloneJobPayload, S = HotcloneJobState> extends HotcloneJob {

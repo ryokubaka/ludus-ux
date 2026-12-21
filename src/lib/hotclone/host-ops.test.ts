@@ -93,10 +93,18 @@ describe("hostOps", () => {
     await hostOps.repair()
     reply("installed=no\n")
     await hostOps.uninstall()
-    reply("installed=yes\nversion=0.1.0\n")
-    await hostOps.installPinned("v0.1.0")
+    reply("installed=yes\nversion=0.2.0\n")
+    await hostOps.installPinned("v0.2.0", "bc1e397c9780dad88c3e432032227602e8df4e18")
+    reply("converted=1\nvmid=118\nrestarted=yes\nagent_ready=yes\n")
+    const efiRes = await hostOps.convertEfiDisk("HC1A2B3C", 118, "local")
+    expect(efiRes).toEqual({
+      converted: 1,
+      vmid: 118,
+      restarted: true,
+      agentReady: true,
+    })
 
-    expect(ssh).toHaveBeenCalledTimes(17)
+    expect(ssh).toHaveBeenCalledTimes(18)
     for (const call of ssh.mock.calls) {
       expect(Array.isArray(call[0])).toBe(true)
       expect(call[1]).toBeUndefined()
@@ -107,7 +115,7 @@ describe("hostOps", () => {
       "hotclone-status", "hotclone-facts", "hotclone-target-probe", "hotclone-clone-start", "hotclone-clone-status",
       "hotclone-cleanup", "hotclone-guest-reboot", "hotclone-dependents", "hotclone-source-heal", "hotclone-source-gc",
       "goad-clone-workspace", "goad-remove-workspace", "hotclone-guest-exec", "hotclone-guest-addrs", "hotclone-repair",
-      "hotclone-uninstall", "hotclone-install",
+      "hotclone-uninstall", "hotclone-install", "hotclone-convert-efi",
     ])
     expect(ssh.mock.calls[3][0]).toEqual(["hotclone-clone-start", JOB, "HC1A2B3C", "LAB7"])
     expect(JSON.parse(ssh.mock.calls[3][2]?.stdin ?? "")).toEqual(DRAFT)
@@ -117,7 +125,9 @@ describe("hostOps", () => {
     ])
     expect(ssh.mock.calls[12][0]).toEqual(["hotclone-guest-exec", "LAB7", "800000", "sh", "120"])
     expect(ssh.mock.calls[12][2]).toEqual({ stdin: "echo ok\n" })
-    expect(ssh.mock.calls[16][0]).toEqual(["hotclone-install", "pinned", "v0.1.0"])
+    expect(ssh.mock.calls[16][0]).toEqual([
+      "hotclone-install", "pinned", "v0.2.0", "bc1e397c9780dad88c3e432032227602e8df4e18",
+    ])
     expect(ssh.mock.calls[16][2]).toBeUndefined()
     expect(sync).toHaveBeenCalledTimes(1)
   })
@@ -142,7 +152,7 @@ describe("hostOps", () => {
     const err = await hostOps.status().catch((e: unknown) => e)
     expect(err).toBeInstanceOf(HotcloneError)
     expect((err as HotcloneError).code).toBe("helper_outdated")
-    expect((err as HotcloneError).message).toMatch(/Settings → Auth/)
+    expect((err as HotcloneError).message).toMatch(/Settings → Host Tools/)
   })
 
   it("maps busy, not installed, and other failures, with secrets redacted", async () => {
@@ -204,7 +214,10 @@ describe("hostOps", () => {
   })
 
   it("validates arguments locally before calling the host", async () => {
-    expect(await codeOf(hostOps.installPinned("v9.9.9"))).toBe("bad_request")
+    expect(await codeOf(hostOps.installPinned("v9.9.9", "a".repeat(40)))).toBe("bad_request")
+    expect(await codeOf(hostOps.installPinned("v0.1.0", "a".repeat(40)))).toBe("bad_request")
+    expect(await codeOf(hostOps.installPinned("v0.3.0", "a".repeat(40)))).toBe("bad_request")
+    expect(await codeOf(hostOps.installPinned("v0.2.0", "abc"))).toBe("bad_request")
     expect(await codeOf(hostOps.installSigned({ repo: "http://example.com/x", tag: "v0.2.0", commit: "a".repeat(40) }))).toBe("bad_request")
     expect(await codeOf(hostOps.cleanup("LAB7", [150]))).toBe("bad_request")
     expect(await codeOf(hostOps.guestExec("LAB7", 150, "sh", "echo"))).toBe("bad_request")
@@ -217,7 +230,26 @@ describe("hostOps", () => {
     await hostOps.cleanup("LAB7", [])
     expect(await hostOps.guestAddresses("LAB7", [])).toEqual([])
     expect(await hostOps.dependents([])).toEqual({ dependents: [], layerBytes: 0 })
+
+    // Source conversion ops: reject non-HC* target range, band VMIDs, and same source/target.
+    const uuid = "11111111-1111-4111-8111-111111111111"
+    expect(await codeOf(hostOps.sourceCloneStart(uuid, "LAB7", "LAB8", DRAFT))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceCloneStart(uuid, "HCBP1234", "HCBP1234", DRAFT))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceCleanup(uuid, "LAB7", [150]))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceCleanup(uuid, "HCBP1234", [800000]))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceGuestExec(uuid, "LAB7", 150, "sh", "echo ok"))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceGuestExec(uuid, "HCBP1234", 800000, "sh", "echo ok"))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceGuestAddresses(uuid, "HCBP1234", [800000]))).toBe("bad_request")
+    expect(await codeOf(hostOps.sourceFinalize(uuid, "LAB7"))).toBe("bad_request")
     expect(ssh).not.toHaveBeenCalled()
+
+    reply("started\nvmids=150,151\n")
+    expect(await hostOps.sourceCloneStart(uuid, "LAB7", "HCBP1234", DRAFT)).toEqual({ vmids: [150, 151] })
+    expect(ssh.mock.calls.at(-1)?.[0]).toEqual(["hotclone-source-clone-start", uuid, "LAB7", "HCBP1234"])
+
+    reply("finalized=yes\n")
+    await hostOps.sourceFinalize(uuid, "HCBP1234")
+    expect(ssh.mock.calls.at(-1)?.[0]).toEqual(["hotclone-source-finalize", uuid, "HCBP1234"])
   })
 
   it("fails a cleanup that left a VM and a clone start with the wrong VMID count", async () => {

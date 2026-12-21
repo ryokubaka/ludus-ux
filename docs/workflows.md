@@ -169,7 +169,7 @@ LUX builds the binary and installs `bagelByt3s.ludushound` from the local collec
 
 1. Ensure `pve-hotclone` is installed and **Ready** under **Settings → Host Tools** (the **Administration → Hot Clones** page checks for the plugin and links there if it needs installation or repair).
 2. Open **Administration → Hot Clones** (or click **Create Hot Clone** from **Blueprints** or **GOAD Management**).
-3. Choose a Blueprint or GOAD lab (and optional GOAD extensions). You can either deploy a fresh `HC*` source range (run under the dedicated `hotclone` Ludus user) or adopt an already-deployed compatible range.
+3. Choose a **Source type**: **Ludus Range** (deploy directly from a Blueprint or choose **Deploy a new range** to open the LUX range wizard), **GOAD** (continue in the GOAD wizard), or **From Existing Range** (pick any user's eligible deployed Ludus or GOAD range and full-clone + re-address it into an independent `hotclone`-owned `HC*` source while leaving the original range untouched).
 4. Once readiness checks pass, toggle **Published** so operators with access to that blueprint or GOAD can deploy from it.
 5. Source ranges are protected from normal delete, VM destroy, redeploy, and testing mode. Use **Rebuild** to roll a new generation without breaking existing clones, and **Delete** (once no dependent clones remain) to remove the range and garbage-collect frozen backing layers.
 
@@ -177,7 +177,7 @@ LUX builds the binary and installs `bagelByt3s.ludushound` from the local collec
 
 1. Open **Deploy New Range → Hot Clone Ready** (or choose any **Hot Clone Ready** item in **Blueprints**, **GOAD → Deploy New Instance**, or **Range Builder**).
 2. Review the included VMs, RAM, VLANs, and (for GOAD) pre-installed extensions.
-3. Choose a new range or an existing empty (or router-only) range, optionally add firewall rules, and for GOAD optionally select additional extensions to install automatically via GOAD after the base clone finishes.
+3. Choose a new range or an existing range you own (any existing VMs in it are destroyed before cloning), optionally add firewall rules, and for GOAD optionally select additional extensions to install automatically via GOAD after the base clone finishes.
 4. Click **Deploy from Hot Clone**. Once cloning starts (Step 5), LUX redirects to the new range's Dashboard with a live elapsed timer and persistent progress panel that survives refreshes until the deploy completes, rolling back automatically if any step fails.
 2. Install collection (+ build binary if needed) from the readiness card — LUX installs Go on the Ludus host under `/usr/local/go` when missing
 3. **Deploy New** — pick Full replica or Attack Path

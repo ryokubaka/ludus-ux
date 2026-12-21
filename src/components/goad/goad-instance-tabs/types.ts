@@ -4,8 +4,19 @@ import type { InstanceInventoryFile } from "@/lib/goad/goad-ssh"
 import type { CorrelatedHistoryEntry, GoadTaskForCorrelation } from "@/lib/goad/goad-deploy-history-correlation"
 import type { RangeLogMarkerEnrichment } from "@/lib/logs/range-log-marker-types"
 import type { GoadProvisionMode } from "@/lib/goad/goad-provision-target"
+import type { GoadHotcloneFollowupPhase } from "@/lib/hotclone/goad-source-followup"
 
 export type GoadPostProcessingStep = "idle" | "network-pending" | "network-deploying"
+
+export interface GoadHotcloneSourceBannerProps {
+  phase: GoadHotcloneFollowupPhase
+  label: string | null
+  rangeId: string
+  statusDetail: string | null
+  redirectCountdown: number | null
+  onOpenStatus: () => void
+  onStayOnLogs: () => void
+}
 
 export type ConfirmPendingAction = { label: string; fn: () => void; key?: string } | null
 
@@ -28,6 +39,8 @@ export interface GoadDeployTabProps {
   postProcessingStep: GoadPostProcessingStep
   /** Hide Ludus deploy logs and show the range-delete state. */
   deletingRange: boolean
+  /** Status banner for a GOAD instance that backs a Hot Clone source (`HC*`). */
+  hotcloneSourceBanner?: GoadHotcloneSourceBannerProps | null
 }
 
 export interface GoadTerminalTabProps {

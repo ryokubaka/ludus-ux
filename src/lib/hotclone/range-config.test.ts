@@ -2,6 +2,7 @@ import yaml from "js-yaml"
 import { describe, expect, it } from "vitest"
 import type { GoadDirectory } from "@/lib/goad/goad-domain-map"
 import {
+  blueprintMatchesExistingConfig,
   buildTargetRangeConfig,
   cloneMembersFromConfig,
   deriveDnsPlanFromGoadDirectory,
@@ -12,6 +13,7 @@ import {
   parseHotcloneConfig,
   resolveRangeIdTemplate,
   rewriteRangeIpPrefix,
+  stripRolesFromRangeConfig,
 } from "@/lib/hotclone/range-config"
 import type { HotcloneDnsPlan, HotcloneHostFacts, HotcloneVmFacts } from "@/lib/hotclone/types"
 
@@ -447,6 +449,55 @@ defaults:
     expect(text).toContain(`note: talks to 10.7.10.10 and 10.30.1.1 in LAB7`)
   })
 
+  it("preserves template, domain, roles, defaults, and network rule names when sourceRangeId is a common word like test", () => {
+    const testRangeYaml = `
+ludus:
+  - vm_name: "test-win2019-srv"
+    hostname: win2019-srv
+    template: win2019-test-x64-template
+    vlan: 10
+    ip_last_octet: 11
+    domain:
+      fqdn: test.local
+      role: member
+    roles:
+      - my-test-role
+    role_vars:
+      api_url: "http://10.2.10.10:8080"
+network:
+  inter_vlan_default: REJECT
+  rules:
+    - name: allow test vlan
+      vlan_src: 10
+      vlan_dst: 20
+      protocol: tcp
+      ports: 443
+      action: ACCEPT
+defaults:
+  ad_domain_admin: testadmin
+  ad_domain_functional_level: Win2016
+`
+    const doc = load(
+      buildTargetRangeConfig({
+        sourceConfigYaml: testRangeYaml,
+        sourceRangeId: "test",
+        targetRangeId: "HCBPDESD",
+        srcOctet: 2,
+        tgtOctet: 4,
+        dnsPlan: [],
+      }),
+    )
+    const vm = doc.ludus[0]!
+    expect(vm.vm_name).toBe("HCBPDESD-win2019-srv")
+    expect(vm.hostname).toBe("win2019-srv")
+    expect(vm.template).toBe("win2019-test-x64-template")
+    expect(vm.domain).toEqual({ fqdn: "test.local", role: "member" })
+    expect(vm.roles).toEqual(["my-test-role"])
+    expect((vm.role_vars as Record<string, string>).api_url).toBe("http://10.4.10.10:8080")
+    expect((doc.network as { rules: Array<{ name: string }> }).rules[0]!.name).toBe("allow test vlan")
+    expect(doc.defaults).toEqual({ ad_domain_admin: "testadmin", ad_domain_functional_level: "Win2016" })
+  })
+
   it("throws on a config that is not a mapping", () => {
     expect(() => buildTargetRangeConfig({ sourceConfigYaml: "- a", sourceRangeId: SRC, targetRangeId: TGT, srcOctet: 3, tgtOctet: 7, dnsPlan: [] })).toThrow()
   })
@@ -458,5 +509,81 @@ describe("hashConfig", () => {
     expect(a).toMatch(/^[0-9a-f]{64}$/)
     expect(hashConfig(`ludus:\n    - vm_name: a\n      vlan: 10\n`)).toBe(a)
     expect(hashConfig(`ludus:\n  - vm_name: a\n    vlan: 11\n`)).not.toBe(a)
+  })
+})
+
+describe("blueprintMatchesExistingConfig", () => {
+  const bp = `ludus:
+  - vm_name: "{{ range_id }}-dc01"
+    hostname: dc01
+    template: win2022-server-x64-template
+    vlan: 10
+    ip_last_octet: 10
+    ram_gb: 4
+  - vm_name: "{{ range_id }}-kali"
+    hostname: kali
+    template: kali-x64-desktop-template
+    vlan: 99
+    ip_last_octet: 1
+    ram_gb: 4
+`
+  it("accepts a deployed range from the same blueprint even with customized RAM or network rules", () => {
+    const deployed = `ludus:
+  - vm_name: "ALICE-dc01"
+    hostname: dc01
+    template: win2022-server-x64-template
+    vlan: 10
+    ip_last_octet: 10
+    ram_gb: 8
+  - vm_name: "ALICE-kali"
+    hostname: kali
+    template: kali-x64-desktop-template
+    vlan: 99
+    ip_last_octet: 1
+    ram_gb: 6
+network:
+  inter_vlan_default: REJECT
+`
+    expect(blueprintMatchesExistingConfig(bp, deployed, "ALICE")).toEqual({ ok: true, reason: null })
+  })
+
+  it("rejects a custom non-Blueprint range with extra or different VMs", () => {
+    const custom = `ludus:
+  - vm_name: "ALICE-custom-box"
+    hostname: custom
+    template: debian-12-x64-server-template
+    vlan: 10
+    ip_last_octet: 50
+`
+    const res = blueprintMatchesExistingConfig(bp, custom, "ALICE")
+    expect(res.ok).toBe(false)
+    expect(res.reason).toContain("Custom ranges")
+  })
+})
+
+describe("stripRolesFromRangeConfig", () => {
+  const cfg = `ludus:
+  - vm_name: HCBP0001-srv
+    hostname: srv
+    template: win2019-server-x64-template
+    vlan: 10
+    ip_last_octet: 10
+    roles:
+      - my-private-role
+      - public.role
+`
+
+  it("removes only named un-installable roles while keeping installed ones", () => {
+    const out = stripRolesFromRangeConfig(cfg, new Set(["my-private-role"]))
+    expect(out.removed).toEqual(["my-private-role"])
+    const doc = load(out.yaml)
+    expect(doc.ludus[0]!.roles).toEqual(["public.role"])
+  })
+
+  it("removes the roles key completely when all roles are stripped", () => {
+    const out = stripRolesFromRangeConfig(cfg)
+    expect(out.removed).toEqual(["my-private-role", "public.role"])
+    const doc = load(out.yaml)
+    expect(doc.ludus[0]).not.toHaveProperty("roles")
   })
 })

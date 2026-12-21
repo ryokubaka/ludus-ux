@@ -39,15 +39,25 @@ export async function discoverSharedAdminVms(
 ): Promise<SharedAdminVM[]> {
   const { sshHost, sshPort, sshUser, sshPass } = creds
 
-  let members: Array<{ vmid: number; node?: string; type?: string }> = []
+  let members: Array<{ vmid: number; node?: string; type?: string; template?: number }> = []
   try {
     const poolJson = await sshExec(
       sshHost, sshPort, sshUser, sshPass,
       ["pvesh", "get", "/pools/ADMIN", "--output-format", "json"],
     )
-    const pool = JSON.parse(poolJson) as { members?: Array<{ vmid: number; node?: string; type?: string }> }
-    members = (pool.members || []).filter((m) => m.type === "qemu" || !m.type)
+    const pool = JSON.parse(poolJson) as {
+      members?: Array<{ vmid: number; node?: string; type?: string; template?: number }>
+    }
+    members = (pool.members || []).filter(
+      (m) => (m.type === "qemu" || !m.type) && m.template !== 1 && Number.isFinite(m.vmid),
+    )
   } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    // On a fresh Proxmox/Ludus host before any shared service has been deployed,
+    // the ADMIN pool may not exist yet — treat that as an empty list.
+    if (/pool\s+['"]?ADMIN['"]?\s+does not exist/i.test(msg) || /404\s+not found/i.test(msg)) {
+      return []
+    }
     // An empty pool is a real result. A failed SSH read must throw so the
     // caller can keep the last good list instead of caching a blank one.
     throw err instanceof Error ? err : new Error("Could not list the ADMIN pool")

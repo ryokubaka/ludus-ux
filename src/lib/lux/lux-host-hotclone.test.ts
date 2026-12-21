@@ -117,15 +117,15 @@ afterAll(() => {
 })
 
 describe("lux-host Hot Clone operations", () => {
-  it("is version 10 and reports a host without the plugin", () => {
-    expect(run(["version"]).stdout.trim()).toBe("10")
+  it("is version 14 and reports a host without the plugin", () => {
+    expect(run(["version"]).stdout.trim()).toBe("14")
     const out = run(["hotclone-status"])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stdout).toMatch(/^installed=no$/m)
     expect(out.stdout).toMatch(/^cli=missing$/m)
     expect(out.stdout).toMatch(/^api=skipped$/m)
     expect(out.stdout).toMatch(/^needs_repair=no$/m)
-    expect(out.stdout).toMatch(/^lux_host_version=10$/m)
+    expect(out.stdout).toMatch(/^lux_host_version=14$/m)
     expect(out.stdout).toMatch(/^check_json=$/m)
   })
 
@@ -133,10 +133,16 @@ describe("lux-host Hot Clone operations", () => {
     denied(["hotclone-status", "extra"])
     denied(["hotclone-install"])
     denied(["hotclone-install", "pinned"])
-    denied(["hotclone-install", "latest", "v0.1.0"])
-    denied(["hotclone-install", "pinned", "0.1.0"])
-    denied(["hotclone-install", "pinned", "v0.1.0;id"])
-    denied(["hotclone-install", "signed", "v0.1.0", "extra"])
+    denied(["hotclone-install", "latest", "v0.2.0"])
+    denied(["hotclone-install", "pinned", "0.2.0"])
+    denied(["hotclone-install", "pinned", "v0.2.0;id"])
+    denied(["hotclone-install", "pinned", "v0.2.0"])
+    denied(["hotclone-install", "signed", "v0.2.0", "extra"])
+    denied(["hotclone-tags", "extra"])
+    denied(["hotclone-tags", "tag"])
+    denied(["hotclone-tags", "tag", "v0.1.0"], "", /tag/)
+    denied(["hotclone-tags", "tag", "v0.3.0"], "", /tag/)
+    denied(["hotclone-tags", "signed", "extra"])
     denied(["hotclone-repair", "extra"])
     denied(["hotclone-uninstall", "--force"])
     denied(["hotclone-facts"])
@@ -172,6 +178,30 @@ describe("lux-host Hot Clone operations", () => {
     denied(["hotclone-guest-exec", "TGT1", "800001", "sh", "60"], "a".repeat(16385), /too large/)
     denied(["hotclone-guest-exec", "TGT1", "800001", "sh", "60"], "echo a\0b\n", /NUL/)
     denied(["hotclone-guest-addrs", "TGT1", "150"])
+    // Source conversion ops: target must be HC[0-9A-Z]{6}, VMIDs must be non-band (100..799999), UUID required.
+    denied(["hotclone-source-clone-start", "not-a-uuid", "SRC1", "HCBP1234"], draft())
+    denied(["hotclone-source-clone-start", JOB, "SRC1", "TGT1"], draft(), /target source range/)
+    denied(["hotclone-source-clone-start", JOB, "HCBP1234", "HCBP1234"], draft(), /differ/)
+    denied(["hotclone-source-clone-start", JOB, "SRC;1", "HCBP1234"], draft())
+    denied(["hotclone-source-clone-start", JOB, "SRC1", "HCBP1234"], "", /empty plan/)
+    denied(["hotclone-source-clone-start", JOB, "SRC1", "HCBP1234"], "x".repeat(262145), /too large/)
+    denied(["hotclone-source-cleanup", "bad", "HCBP1234", "150"])
+    denied(["hotclone-source-cleanup", JOB, "LAB7", "150"], "", /target source range/)
+    denied(["hotclone-source-cleanup", JOB, "HCBP1234", "800000"], "", /100-799999/)
+    denied(["hotclone-source-cleanup", JOB, "HCBP1234", "99"], "", /100-799999/)
+    denied(["hotclone-source-guest-exec", "bad", "HCBP1234", "150", "sh", "60"], "echo hi\n")
+    denied(["hotclone-source-guest-exec", JOB, "LAB7", "150", "sh", "60"], "echo hi\n", /target source range/)
+    denied(["hotclone-source-guest-exec", JOB, "HCBP1234", "800001", "sh", "60"], "echo hi\n", /100-799999/)
+    denied(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "bash", "60"], "echo hi\n", /shell/)
+    denied(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "sh", "5"], "echo hi\n", /timeout/)
+    denied(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "sh", "60"], "", /empty/)
+    denied(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "sh", "60"], "a".repeat(16385), /too large/)
+    denied(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "sh", "60"], "echo a\0b\n", /NUL/)
+    denied(["hotclone-source-guest-addrs", "bad", "HCBP1234", "150"])
+    denied(["hotclone-source-guest-addrs", JOB, "LAB7", "150"], "", /target source range/)
+    denied(["hotclone-source-guest-addrs", JOB, "HCBP1234", "800001"], "", /100-799999/)
+    denied(["hotclone-source-finalize", "bad", "HCBP1234"])
+    denied(["hotclone-source-finalize", JOB, "LAB7"], "", /target source range/)
     denied(["hotclone-guest-addrs", "TGT1", "800001,150"])
     denied(["hotclone-dependents", "0"])
     denied(["hotclone-dependents", "212;id"])
@@ -196,31 +226,70 @@ describe("lux-host Hot Clone operations", () => {
     denied(["goad-remove-workspace", "/opt/lux-hc-no-such-root", "inst", JOB], "", /missing/)
   })
 
-  it("installs only a pinned tag from the default repo and checks the commit", () => {
-    denied(["hotclone-install", "pinned", "v9.9.9"], "", /not pinned/)
+  it("resolves a 0.2.x tag on the host and refuses a commit the caller names", () => {
+    const published = "bc1e397c9780dad88c3e432032227602e8df4e18"
+    const prerelease = "8ea01f44e1133e1fa50b674296500efd5243c199"
     const git = `#!/bin/sh
 echo "git $*" >> "$LUX_HOST_STUB_LOG"
 for a in "$@"; do last="$a"; done
 case " $* " in
+  *" ls-remote "*)
+    printf '%s\\trefs/tags/v0.1.0\\n' '${"d".repeat(40)}'
+    printf '%s\\trefs/tags/v0.2.0\\n' "$LUX_FAKE_REMOTE"
+    printf '%s\\trefs/tags/v0.2.1\\n' '${"e".repeat(40)}'
+    printf '%s\\trefs/tags/v0.2.1^{}\\n' '${"f".repeat(40)}'
+    printf '%s\\trefs/tags/v0.3.0\\n' '${"1".repeat(40)}'
+    exit 0 ;;
   *" clone "*) /bin/mkdir -p "$last"; exit 0 ;;
   *" rev-parse "*) echo "$LUX_FAKE_HEAD"; exit 0 ;;
 esac
 exit 0
 `
-    const out = run(
-      ["hotclone-install", "pinned", "v0.1.0"],
+    denied(["hotclone-install", "pinned", "v0.1.0", published], "", /tag/)
+    denied(["hotclone-install", "pinned", "v0.3.0", published], "", /tag/)
+    denied(["hotclone-install", "pinned", "v9.9.9", published], "", /tag/)
+    const moved = run(
+      ["hotclone-install", "pinned", "v0.2.0", prerelease],
       "",
       { git, pgrep: "#!/bin/sh\nexit 1\n" },
-      { LUX_FAKE_HEAD: "0".repeat(40) },
+      { LUX_FAKE_REMOTE: published, LUX_FAKE_HEAD: published },
     )
-    expect(out.status, out.stderr).toBe(2)
-    expect(out.stderr).toMatch(/commit/)
-    expect(out.log).toContain(
-      "clone --quiet --depth 1 --branch v0.1.0 -- https://github.com/ryokubaka/pve-hotclone",
+    expect(moved.status, moved.stderr).toBe(2)
+    expect(moved.stderr).toMatch(/tag moved/)
+    expect(moved.log).toContain("ls-remote --tags")
+    expect(moved.log).toContain("-c protocol.file.allow=never")
+    expect(moved.log).not.toContain(" clone ")
+    const offline = run(
+      ["hotclone-install", "pinned", "v0.2.0", published],
+      "",
+      { git: "#!/bin/sh\necho \"git $*\" >> \"$LUX_HOST_STUB_LOG\"\nexit 1\n", pgrep: "#!/bin/sh\nexit 1\n" },
     )
-    expect(out.log).toContain("-c protocol.file.allow=never")
-    expect(out.log).not.toContain("install -d")
-    expect(out.log).not.toContain("install.sh")
+    expect(offline.status, offline.stderr).toBe(2)
+    expect(offline.stderr).toMatch(/could not read tags/)
+    expect(offline.log).not.toContain(" clone ")
+    const listed = run(["hotclone-tags"], "", { git })
+    expect(listed.status, listed.stderr).toBe(0)
+    expect(listed.stdout).toMatch(/^ok=yes$/m)
+    expect(listed.stdout).toMatch(/^tag=v0\.2\.1$/m)
+    expect(listed.stdout).toMatch(new RegExp(`^commit=${"f".repeat(40)}$`, "m"))
+    expect(listed.stdout).not.toContain("v0.1.0")
+    expect(listed.stdout).not.toContain("v0.3.0")
+    const down = run(["hotclone-tags"], "", { git: "#!/bin/sh\nexit 1\n" })
+    expect(down.status, down.stderr).toBe(0)
+    expect(down.stdout).toMatch(/^ok=no$/m)
+    expect(down.stdout).toMatch(/^reason=offline$/m)
+    const mismatch = run(
+      ["hotclone-install", "pinned", "v0.2.0", published],
+      "",
+      { git, pgrep: "#!/bin/sh\nexit 1\n" },
+      { LUX_FAKE_REMOTE: published, LUX_FAKE_HEAD: "0".repeat(40) },
+    )
+    expect(mismatch.status, mismatch.stderr).toBe(2)
+    expect(mismatch.log).toContain(
+      "clone --quiet --depth 1 --branch v0.2.0 -- https://github.com/ryokubaka/pve-hotclone",
+    )
+    expect(mismatch.log).not.toContain("cursor/release-0.2.0-8a24")
+    expect(mismatch.log).not.toContain("install.sh")
   })
 
   it("refuses a signed install whose HMAC does not verify", () => {
@@ -254,7 +323,23 @@ exit 0
     expect(extra.log).not.toContain("git")
 
     const ok = runWithUpdateKey(["hotclone-install", "signed", "v0.2.0"], sign(body("v0.2.0"), key), key)
-    expect(ok.log).toContain(`clone --quiet --depth 1 --branch v0.2.0 -- ${repo}`)
+    expect(ok.log, ok.stderr).toContain(`clone --quiet --depth 1 --branch v0.2.0 -- ${repo}`)
+
+    const moved = runWithUpdateKey(
+      ["hotclone-install", "signed", "v0.2.0"],
+      sign(body("v0.2.0"), key),
+      key,
+      "b".repeat(40),
+    )
+    expect(moved.status, moved.stderr).toBe(2)
+    expect(moved.stderr).toMatch(/tag moved/)
+    expect(moved.log).toContain("ls-remote")
+    expect(moved.log).not.toContain(" clone ")
+
+    const low = runWithUpdateKey(["hotclone-install", "signed", "v0.1.0"], sign(body("v0.1.0"), key), key)
+    expect(low.status, low.stderr).toBe(2)
+    expect(low.stderr).toMatch(/tag/)
+    expect(low.log).not.toContain("git")
   })
 
   it("validates the clone plan draft before it touches the host", () => {
@@ -286,6 +371,38 @@ exit 0
     expect(good.status).toBe(2)
     expect(good.stderr).toMatch(/bridge vmbr1005 does not exist/)
     expect(good.log).not.toContain("systemd-run")
+  })
+
+  it("validates the source-conversion draft and refuses unverified source-conversion handles", () => {
+    const start = (stdin: string) => run(["hotclone-source-clone-start", JOB, "SRC1", "HCBP1234"], stdin, hostStubs())
+    const badDraft = draft({ target: { name: "TGT1-elk" } })
+    const badName = start(badDraft)
+    expect(badName.status).toBe(2)
+    expect(badName.stderr).toMatch(/targets\[0\] name must start with HCBP1234-/)
+    expect(badName.log).not.toContain("systemd-run")
+
+    const okDraft = draft({ target: { name: "HCBP1234-elk" } })
+    const reachesHost = start(okDraft)
+    expect(reachesHost.status).toBe(2)
+    expect(reachesHost.stderr).toMatch(/bridge vmbr1005 does not exist/)
+    expect(reachesHost.log).not.toContain("systemd-run")
+
+    // Without a matching conversion plan.json, non-band guest/cleanup/finalize ops are refused.
+    const unverifiedExec = run(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "sh", "60"], "echo hi\n", hostStubs())
+    expect(unverifiedExec.status).toBe(2)
+    expect(unverifiedExec.stderr).toMatch(/source conversion job not found/)
+
+    const unverifiedCleanup = run(["hotclone-source-cleanup", JOB, "HCBP1234", "150"], "", hostStubs())
+    expect(unverifiedCleanup.status).toBe(2)
+    expect(unverifiedCleanup.stderr).toMatch(/source conversion job not found/)
+
+    const unverifiedAddrs = run(["hotclone-source-guest-addrs", JOB, "HCBP1234", "150"], "", hostStubs())
+    expect(unverifiedAddrs.status).toBe(2)
+    expect(unverifiedAddrs.stderr).toMatch(/source conversion job not found/)
+
+    const unverifiedFinalize = run(["hotclone-source-finalize", JOB, "HCBP1234"], "", hostStubs())
+    expect(unverifiedFinalize.status).toBe(0)
+    expect(unverifiedFinalize.stdout.trim()).toBe("finalized=yes")
   })
 
   it("collects facts with decoded descriptions in the shape parseHostFacts reads", () => {
@@ -507,14 +624,330 @@ print(json.dumps([qcow_chain_path(${JSON.stringify(root)}, rel) for rel, _ in ca
     expect(again.status).toBe(2)
     expect(again.stderr).toMatch(/exists/)
   })
+
+  it("hotclone-ensure-storage-acl rejects non-hotclone users or bad storage ids and grants PVEDatastoreUser when Datastore.AllocateSpace is missing", () => {
+    denied(["hotclone-ensure-storage-acl"])
+    denied(["hotclone-ensure-storage-acl", "root"])
+    denied(["hotclone-ensure-storage-acl", "alice"])
+    denied(["hotclone-ensure-storage-acl", "hotclone", "../ludus"])
+    denied(["hotclone-ensure-storage-acl", "hotclone", "ludus;id"])
+    denied(["hotclone-ensure-storage-acl", "hotclone", "ludus", "extra"])
+
+    const pveumStub = `#!/bin/sh
+printf 'pveum %s\\n' "$*" >> "$LUX_HOST_STUB_LOG"
+case "$*" in
+  "user list --output-format json")
+    printf '[{"userid":"hotclone@pam","groups":"ludus_users"}]'
+    ;;
+  "group list --output-format json")
+    printf '[{"groupid":"ludus_users"}]'
+    ;;
+  "user token list hotclone@pam --output-format json")
+    printf '[{"tokenid":"ludus","privsep":1}]'
+    ;;
+  "user permissions hotclone@pam --path /storage/ludus --output-format json")
+    printf '{"/storage/ludus":{"Datastore.Audit":1}}'
+    ;;
+  "user permissions hotclone@pam!ludus --path /storage/ludus --output-format json")
+    printf '{"/storage/ludus":{}}'
+    ;;
+  "user permissions hotclone@pam --path /storage/local-lvm --output-format json")
+    printf '{"/storage/local-lvm":{"Datastore.AllocateSpace":1}}'
+    ;;
+  "user permissions hotclone@pam!ludus --path /storage/local-lvm --output-format json")
+    printf '{"/storage/local-lvm":{"Datastore.AllocateSpace":1}}'
+    ;;
+  "acl modify "*)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`
+    const pvesmStub = `#!/bin/sh
+printf 'Name Type Status Total Used Available %%\\n'
+printf 'local-lvm lvmthin active 100 10 90 10.00%%\\n'
+printf 'ludus dir active 100 10 90 10.00%%\\n'
+`
+    const out = run(
+      ["hotclone-ensure-storage-acl", "hotclone", "ludus"],
+      "",
+      { python3: REAL_PYTHON, pveum: pveumStub, pvesm: pvesmStub },
+    )
+    expect(out.status, out.stderr).toBe(0)
+    expect(out.stdout).toMatch(/^status=ok$/m)
+    expect(out.stdout).toMatch(/^checked=ludus,local-lvm$/m)
+    expect(out.stdout).toMatch(/^granted=ludus$/m)
+    expect(out.log).toContain("pveum acl modify /storage/ludus --users hotclone@pam --roles PVEDatastoreUser")
+    expect(out.log).toContain("pveum acl modify /storage/ludus --tokens hotclone@pam!ludus --roles PVEDatastoreUser")
+    expect(out.log).not.toContain("/storage/local-lvm --users")
+  })
+
+  it("hotclone-facts infers raw format for block-storage disks without format= or extension", () => {
+    const pveshStub = `#!/bin/sh
+case "$2" in
+  /nodes)
+    printf '[{"node":"pve"}]'
+    ;;
+  /pools/HCBP10V4)
+    printf '{"members":[{"type":"qemu","vmid":110}]}'
+    ;;
+  /storage)
+    printf '[{"storage":"local-lvm","type":"lvmthin","vgname":"pve","thinpool":"data","content":"images,rootdir"}]'
+    ;;
+  /nodes/*/storage)
+    printf '[{"storage":"local-lvm","active":1,"status":"active"}]'
+    ;;
+  /nodes/*/qemu/110/config)
+    printf '{"name":"HCBP10V4-win2019-srv","ostype":"win10","memory":8192,"agent":"1","virtio0":"local-lvm:vm-110-disk-0,iothread=1,size=64G","ide2":"none,media=cdrom","net0":"virtio=BC:24:11:AA:BB:CC,bridge=vmbr1004,tag=10"}'
+    ;;
+  /nodes/*/qemu/110/status/current)
+    printf '{"status":"running","qmpstatus":"running"}'
+    ;;
+  /nodes/*/qemu/110/snapshot)
+    printf '[]'
+    ;;
+  *)
+    printf '[]'
+    ;;
+esac
+`
+    const out = run(["hotclone-facts", "HCBP10V4"], "", { python3: REAL_PYTHON, pvesh: pveshStub })
+    expect(out.status, out.stderr).toBe(0)
+    const parsed = JSON.parse(out.stdout) as {
+      vms: Array<{ name: string; disks: Array<{ key: string; format: string; storage: string | null }> }>
+    }
+    const vm = parsed.vms.find((v) => v.name === "HCBP10V4-win2019-srv")
+    expect(vm).toBeDefined()
+    expect(vm?.disks.find((d) => d.key === "virtio0")).toMatchObject({ storage: "local-lvm", format: "raw" })
+    expect(vm?.disks.find((d) => d.key === "ide2")).toMatchObject({ format: "unknown" })
+  })
+
+  it("scan_dependents skips Proxmox template VMs and unrelated file scans when source has no file-storage dir", () => {
+    const src = readFileSync(helper, "utf8")
+    const pyStart = src.indexOf("import fcntl, glob, json, os, re, subprocess, sys, time")
+    const pyEnd = src.indexOf("\nLUX_HC_PY\n", pyStart)
+    expect(pyStart).toBeGreaterThan(0)
+    expect(pyEnd).toBeGreaterThan(pyStart)
+    const root = mkdtempSync(path.join(tmpdir(), "lux-hc-deps-"))
+    try {
+      const confDir = path.join(root, "qemu-server")
+      const storeRoot = path.join(root, "ludus")
+      mkdirSync(confDir, { recursive: true })
+      mkdirSync(path.join(storeRoot, "images", "212"), { recursive: true })
+      // Template VM 101 points to a missing base-101-disk-0.qcow2 on the same file storage.
+      writeFileSync(
+        path.join(confDir, "101.conf"),
+        "name: win2019-template\ntemplate: 1\nvirtio0: ludus:101/base-101-disk-0.qcow2,size=64G\n",
+      )
+      const moduleCode = src.slice(pyStart, pyEnd).split("\nCOMMANDS = {")[0]
+      const probe = `${moduleCode}
+storage_rows = lambda: [{"storage": "ludus", "type": "cifs", "path": ${JSON.stringify(storeRoot)}, "content": "images,iso", "content-dirs": {"images": "vms", "iso": "iso"}}]
+assert images_subdir({"content-dirs": {"images": "vms"}}) == "vms"
+assert images_subdir({"content-dirs": "iso=iso,images=vms"}) == "vms"
+assert images_subdir({}) == "images"
+assert file_storages() == {"ludus": os.path.join(${JSON.stringify(storeRoot)}, "vms")}
+os.makedirs(os.path.join(${JSON.stringify(storeRoot)}, "vms", "212"), exist_ok=True)
+vm_resources = lambda: {}
+conf_files = lambda kind="qemu-server": {101: ${JSON.stringify(path.join(confDir, "101.conf"))}}
+hits_tpl, _ = scan_dependents([212])
+# Non-template VM with unreadable disk is also skipped when source 300 has no dir on any file storage.
+open(${JSON.stringify(path.join(confDir, "102.conf"))}, "w").write("name: other-vm\\nvirtio0: ludus:102/vm-102-disk-0.qcow2,size=16G\\n")
+conf_files = lambda kind="qemu-server": {102: ${JSON.stringify(path.join(confDir, "102.conf"))}}
+hits_lvm, _ = scan_dependents([300])
+print(json.dumps({"tpl": hits_tpl, "lvm": hits_lvm}))
+`
+      const out = spawnSync("python3", ["-c", probe], { encoding: "utf8" })
+      expect(out.status, out.stderr).toBe(0)
+      expect(JSON.parse(out.stdout)).toEqual({ tpl: { "212": [] }, lvm: { "300": [] } })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("hotclone-convert-efi validates arguments and rejects band VMIDs or non-source ranges", () => {
+    denied(["hotclone-convert-efi", "BADRANGE", "118", "local"])
+    denied(["hotclone-convert-efi", "HCGLFSTL", "800001", "local"])
+    denied(["hotclone-convert-efi", "HCGLFSTL", "99", "local"])
+    denied(["hotclone-convert-efi", "HCGLFSTL", "118", "../etc"])
+  })
+
+  it("cmd_convert_efi converts raw efidisk0 to qcow2, avoids disk-index collisions, and restarts a running VM", () => {
+    const src = readFileSync(helper, "utf8")
+    const pyStart = src.indexOf("import fcntl, glob, json, os, re, subprocess, sys, time")
+    const pyEnd = src.indexOf("\nLUX_HC_PY\n", pyStart)
+    const root = mkdtempSync(path.join(tmpdir(), "lux-hc-efi-"))
+    try {
+      const confDir = path.join(root, "qemu-server")
+      const storeRoot = path.join(root, "local")
+      const vmDir = path.join(storeRoot, "images", "118")
+      mkdirSync(confDir, { recursive: true })
+      mkdirSync(vmDir, { recursive: true })
+      const confPath = path.join(confDir, "118.conf")
+      writeFileSync(
+        confPath,
+        "name: HCGLFSTL-GOAD-W11-25H2\nefidisk0: local-lvm:vm-118-disk-1,efitype=4m,pre-enrolled-keys=1,size=4M\nvirtio0: local-lvm:vm-118-disk-0,size=64G\n",
+      )
+      const moduleCode = src.slice(pyStart, pyEnd).split("\nCOMMANDS = {")[0]
+      const probe = `${moduleCode}
+state = {"running": True, "calls": [], "moved": False, "conf": ${JSON.stringify(confPath)}, "vm_dir": ${JSON.stringify(vmDir)}}
+pvesh_json = lambda p: (
+    {"members": [{"type": "qemu", "vmid": 118}]} if p == "/pools/HCGLFSTL" else
+    [{"storage": "local", "active": 1, "status": "active"}] if p == "/nodes/ludus/storage" else
+    {"status": "running" if state["running"] else "stopped"} if p.endswith("/status/current") else
+    ([] if p.endswith("/snapshot") else
+     ({"agent": "1", "efidisk0": "local:118/vm-118-disk-0.qcow2,efitype=4m,pre-enrolled-keys=1,size=4M", "virtio0": "local-lvm:vm-118-disk-0,size=64G"}
+      if state["moved"] else
+      {"agent": "1", "efidisk0": "local-lvm:vm-118-disk-1,efitype=4m,pre-enrolled-keys=1,size=4M", "virtio0": "local-lvm:vm-118-disk-0,size=64G"}))
+)
+storage_rows = lambda: [
+    {"storage": "local", "type": "dir", "path": ${JSON.stringify(storeRoot)}, "content": "images,iso"},
+    {"storage": "local-lvm", "type": "lvmthin", "content": "images"},
+]
+scan_dependents = lambda vmids: ({v: [] for v in vmids}, {"local": os.path.join(${JSON.stringify(storeRoot)}, "images")})
+node_name = lambda: "ludus"
+conf_files = lambda kind="qemu-server": {118: state["conf"]}
+def fake_run(cmd, timeout=180):
+    state["calls"].append(cmd)
+    if cmd[:2] == ["qm", "shutdown"]:
+        state["running"] = False
+        return (0, "", "")
+    if cmd[:2] == ["qm", "move-disk"]:
+        # Simulate Proxmox allocating colliding vm-118-disk-0.qcow2 on empty file storage
+        open(os.path.join(state["vm_dir"], "vm-118-disk-0.qcow2"), "w").write("qcow2")
+        open(state["conf"], "w").write(
+            "name: HCGLFSTL-GOAD-W11-25H2\\nefidisk0: local:118/vm-118-disk-0.qcow2,efitype=4m,pre-enrolled-keys=1,size=4M\\nvirtio0: local-lvm:vm-118-disk-0,size=64G\\n"
+        )
+        state["moved"] = True
+        return (0, "", "")
+    if cmd[:2] == ["qm", "start"]:
+        state["running"] = True
+        return (0, "", "")
+    if cmd[:2] == ["qm", "guest"]:
+        return (0, "", "")
+    return (0, "", "")
+run = fake_run
+import io, contextlib
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    cmd_convert_efi("HCGLFSTL", "118", "local")
+kv = dict(line.split("=", 1) for line in buf.getvalue().strip().splitlines() if "=" in line)
+print(json.dumps({
+    "out": kv,
+    "conf": open(state["conf"]).read(),
+    "files": sorted(os.listdir(state["vm_dir"])),
+    "calls": state["calls"],
+}))
+`
+      const out = spawnSync("python3", ["-c", probe], { encoding: "utf8" })
+      expect(out.status, out.stderr).toBe(0)
+      const res = JSON.parse(out.stdout) as {
+        out: Record<string, string>
+        conf: string
+        files: string[]
+        calls: string[][]
+      }
+      expect(res.out).toEqual({ converted: "1", vmid: "118", restarted: "yes", agent_ready: "yes" })
+      // Renamed from colliding vm-118-disk-0.qcow2 to vm-118-disk-1.qcow2!
+      expect(res.files).toEqual(["vm-118-disk-1.qcow2"])
+      expect(res.conf).toContain("efidisk0: local:118/vm-118-disk-1.qcow2,efitype=4m,pre-enrolled-keys=1,size=4M")
+      expect(res.calls.some((c) => c[0] === "qm" && c[1] === "move-disk" && c.includes("--format") && c.includes("qcow2"))).toBe(true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("cmd_convert_efi is a no-op when efidisk0 is already qcow2 and restarts VM if move-disk fails", () => {
+    const src = readFileSync(helper, "utf8")
+    const pyStart = src.indexOf("import fcntl, glob, json, os, re, subprocess, sys, time")
+    const pyEnd = src.indexOf("\nLUX_HC_PY\n", pyStart)
+    const moduleCode = src.slice(pyStart, pyEnd).split("\nCOMMANDS = {")[0]
+    const probe = `${moduleCode}
+import io, contextlib
+storage_rows = lambda: [
+    {"storage": "local", "type": "dir", "path": "/var/lib/vz", "content": "images,iso"},
+    {"storage": "local-lvm", "type": "lvmthin", "content": "images"},
+]
+scan_dependents = lambda vmids: ({v: [] for v in vmids}, {"local": "/var/lib/vz/images"})
+node_name = lambda: "ludus"
+
+# Case 1: already qcow2 -> no-op
+calls1 = []
+run = lambda cmd, timeout=180: (calls1.append(cmd), (0, "", ""))[1]
+pvesh_json = lambda p: (
+    {"members": [{"type": "qemu", "vmid": 118}]} if p == "/pools/HCGLFSTL" else
+    [{"storage": "local", "active": 1, "status": "active"}] if p == "/nodes/ludus/storage" else
+    {"status": "running"} if p.endswith("/status/current") else
+    ([] if p.endswith("/snapshot") else {"efidisk0": "local:118/vm-118-disk-1.qcow2,efitype=4m"})
+)
+buf1 = io.StringIO()
+with contextlib.redirect_stdout(buf1):
+    cmd_convert_efi("HCGLFSTL", "118", "local")
+kv1 = dict(line.split("=", 1) for line in buf1.getvalue().strip().splitlines() if "=" in line)
+
+# Case 2: move-disk fails -> restarts VM and exits non-zero
+calls2 = []
+running2 = {"on": True}
+def run2(cmd, timeout=180):
+    calls2.append(cmd)
+    if cmd[:2] == ["qm", "shutdown"]:
+        running2["on"] = False
+        return (0, "", "")
+    if cmd[:2] == ["qm", "move-disk"]:
+        return (1, "", "no space left on device")
+    if cmd[:2] == ["qm", "start"]:
+        running2["on"] = True
+        return (0, "", "")
+    return (0, "", "")
+run = run2
+pvesh_json = lambda p: (
+    {"members": [{"type": "qemu", "vmid": 118}]} if p == "/pools/HCGLFSTL" else
+    [{"storage": "local", "active": 1, "status": "active"}] if p == "/nodes/ludus/storage" else
+    {"status": "running" if running2["on"] else "stopped"} if p.endswith("/status/current") else
+    ([] if p.endswith("/snapshot") else {"efidisk0": "local-lvm:vm-118-disk-1,efitype=4m"})
+)
+err2 = io.StringIO()
+rc2 = 0
+try:
+    with contextlib.redirect_stderr(err2):
+        cmd_convert_efi("HCGLFSTL", "118", "local")
+except SystemExit as e:
+    rc2 = int(e.code or 0)
+
+print(json.dumps({"out1": kv1, "calls1": calls1, "rc2": rc2, "calls2": calls2, "err2": err2.getvalue()}))
+`
+    const out = spawnSync("python3", ["-c", probe], { encoding: "utf8" })
+    expect(out.status, out.stderr).toBe(0)
+    const res = JSON.parse(out.stdout) as {
+      out1: Record<string, string>
+      calls1: string[][]
+      rc2: number
+      calls2: string[][]
+      err2: string
+    }
+    expect(res.out1).toEqual({ converted: "0", vmid: "118", restarted: "no", agent_ready: "no" })
+    expect(res.calls1.some((c) => c[0] === "qm")).toBe(false)
+    expect(res.rc2).toBe(3)
+    expect(res.calls2.some((c) => c[0] === "qm" && c[1] === "start" && c[2] === "118")).toBe(true)
+    expect(res.err2).toContain("no space left on device")
+  })
 })
 
 /** Run with a real /etc/lux-host.update-key inside a user namespace (tmpfs over /etc). */
-function runWithUpdateKey(args: string[], stdin: string, updateKey: string): RunResult {
+function runWithUpdateKey(args: string[], stdin: string, updateKey: string, remote = "a".repeat(40)): RunResult {
   const bin = fakeRootBin({
     python3: REAL_PYTHON,
     pgrep: "#!/bin/sh\nexit 1\n",
-    git: LOGGING("git").replace("exit 0", "exit 1"),
+    git: `#!/bin/sh
+echo "git $*" >> "$LUX_HOST_STUB_LOG"
+case " $* " in
+  *" ls-remote "*) printf '%s\\trefs/tags/v0.2.0\\n' "$LUX_FAKE_REMOTE"; exit 0 ;;
+  *" clone "*) exit 0 ;;
+  *" rev-parse "*) printf '%s\\n' "$LUX_FAKE_REMOTE"; exit 0 ;;
+esac
+exit 1
+`,
   })
   const log = path.join(bin, "stub.log")
   writeFileSync(log, "")
@@ -527,7 +960,13 @@ exec bash ${JSON.stringify(helper)} "$@"
   const result = spawnSync("unshare", ["--user", "--map-root-user", "--mount", "bash", "-c", script, "bash", ...args], {
     input: stdin,
     encoding: "utf8",
-    env: { ...process.env, PATH: bashPath(bin), LUX_HOST_STUB_LOG: posixPath(log), LUX_TEST_UPDATE_KEY: updateKey },
+    env: {
+      ...process.env,
+      PATH: bashPath(bin),
+      LUX_HOST_STUB_LOG: posixPath(log),
+      LUX_TEST_UPDATE_KEY: updateKey,
+      LUX_FAKE_REMOTE: remote,
+    },
   })
   return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", log: readFileSync(log, "utf8") }
 }

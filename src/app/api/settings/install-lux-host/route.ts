@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto"
 import { NextRequest, NextResponse } from "next/server"
+import { invalidatePluginStatus } from "@/lib/hotclone/plugin-service"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { getLuxHostUpdateKey, getSettings, setLuxHostUpdateKey, type RuntimeSettings } from "@/lib/settings/settings-store"
 import { sshExec } from "@/lib/ssh/proxmox-ssh"
@@ -13,6 +14,7 @@ import {
   luxHostSudoUsernameError,
   redactSecret,
 } from "@/lib/lux/lux-host-install"
+import { resetLuxHostSyncState } from "@/lib/lux/lux-host-sync"
 
 type Body = Partial<{
   sshHost: string
@@ -105,6 +107,8 @@ export async function POST(request: NextRequest) {
     }
 
     setLuxHostUpdateKey(updateKey)
+    resetLuxHostSyncState()
+    invalidatePluginStatus()
     logLuxRouteAction(request, admin.session, { detail: user })
     return finishAdminResponse(
       NextResponse.json({

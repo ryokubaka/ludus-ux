@@ -6,9 +6,12 @@ import path from "node:path"
 import { describe, expect, it } from "vitest"
 import { decryptSettingsValueAtRest } from "@/lib/settings/settings-value-at-rest"
 import {
+  buildLuxHostBinaryAndKeyInstallShell,
   buildLuxHostInstallShell,
+  bundledLuxHostVersion,
   explainLuxHostInstallFailure,
   loadLuxHostInstallPayload,
+  luxHostBinaryAndKeyInstallStdin,
   luxHostInstallStdin,
   luxHostSelfUpdateStdin,
   luxHostSudoUsernameError,
@@ -207,6 +210,24 @@ sys.exit(0 if hmac.compare_digest(got, mac) and body == want else 1)
     const cmd = buildLuxHostInstallShell("root")
     expect(cmd.startsWith("printf ")).toBe(true)
     expect(cmd).not.toContain("sudo")
+  })
+
+  it("reads the bundled lux-host version and builds a binary+key root installer without sudoers", () => {
+    expect(bundledLuxHostVersion()).toBeGreaterThanOrEqual(10)
+    const key = "ef".repeat(32)
+    const stdin = luxHostBinaryAndKeyInstallStdin("YWJj", key)
+    expect(stdin).toBe(`${key}\nYWJj\n`)
+    expect(() => luxHostBinaryAndKeyInstallStdin("YWJj", "bad")).toThrow(/invalid/)
+
+    const rootCmd = buildLuxHostBinaryAndKeyInstallShell("root")
+    expect(rootCmd).not.toContain(key)
+    const wrapper = Buffer.from(/printf '%s' '([^']+)'/.exec(rootCmd)?.[1] ?? "", "base64").toString("utf8")
+    expect(wrapper).toContain("bash /tmp/lux-host-install.sh")
+    expect(wrapper).not.toContain("sudo")
+    const script = Buffer.from(/printf '%s' '([^']+)'/.exec(wrapper)?.[1] ?? "", "base64").toString("utf8")
+    expect(script).toContain("/usr/local/sbin/lux-host")
+    expect(script).toContain("/etc/lux-host.update-key")
+    expect(script).not.toContain("sudoers")
   })
 })
 

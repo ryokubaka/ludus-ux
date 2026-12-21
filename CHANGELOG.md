@@ -19,6 +19,28 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 
 ## Unreleased
 
+## [1.7.4] - 2026-12-20
+
+**LUX**
+
+- [Security] **Vite** 8.4.4 — [GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7). Bumps the `vite` override from 8.2.4 to 8.4.4.
+- [Add] **Convert existing ranges to Hot Clone sources** — Admins can convert any eligible deployed Ludus or GOAD range (including custom ranges and prior Hot Clones, without needing a matching Blueprint) into an independent `HC*` source via full clone, automatic storage migration, and rollback on failure while leaving the original range untouched. The New Hot Clone Source dialog separates **Ludus Range**, **GOAD**, and **From Existing Range**.
+- [Add] **Host Tools lux-host panel** — **Settings → Host Tools** displays live `lux-host` status, installed vs. bundled version, and update-key state above `pve-hotclone`, with one-click install, sync, and reinstall actions. **Settings → Auth** keeps the draft-aware sudoers bootstrap and automatic credential re-test.
+- [Add] **pve-hotclone 0.2.0** — Installs and updates to the latest pinned [pve-hotclone](https://github.com/ryokubaka/pve-hotclone) 0.2.x release in place (including from 0.1.0 or pre-release installs). Adds live-clone support for directory, CIFS, NFS, LVM-thin, and thick LVM storage, raw and qcow2 disks, and automatic raw-to-qcow2 EFI disk conversion for OVMF/Windows 11 sources. In testing, a full GOAD-Light + `Win11-25H2` deployment took 2h 12m vs. 12m via Hot Clone.
+- [Fix] **Hot Clone source management and host checks** — Shows `lux-host` upgrade guidance on the `pve-hotclone` card, lets `root` SSH accounts provision the update key, allows deleting failed sources cleanly, ignores Proxmox templates during dependent scans, and names incompatible directory or LVM-thin stores in host checks.
+- [Fix] **Windows Sysprep reboot and verification** — Fixes the reboot condition after removing `.NET Native` and retries WinRM resets during post-Sysprep verification, while still failing if a VM stays unreachable.
+- [Fix] **Windows Chocolatey rate-limit handling** — When no local Nexus cache is reachable, paces Chocolatey bootstrap and package installs and retries HTTP 429 responses with backoff; ranges with a reachable Nexus cache stay on the full parallel path.
+- [Fix] **Deploy log stream rotation** — Reconnects deploy log streams from the last cursor at the 30-minute rotation window instead of replaying from line 0.
+- [Fix] **Admin shared-service deployments** — Deploying Nexus Cache or File Share from **Administration** automatically picks an idle admin execution range, verifies required templates and Ansible dependencies upfront, and streams live deploy logs with abort and redeploy controls. Also fixes multi-node VM power/delete and empty `ADMIN` pool discovery.
+- [Improve] **Hot Clone existing-range deploys** — **Deploy New Range → Hot Clone → Use existing** can now overwrite non-empty ranges owned by the active user (with confirmation and automatic VM teardown, while still protecting Hot Clone sources and ranges in testing mode) and scopes targets strictly to the effective user, including under impersonation.
+
+**GOAD**
+
+- [Security] **GOAD impersonation usernames** — Validates Linux usernames before running host GOAD commands under another user and rejects invalid or `root` operator usernames.
+- [Fix] **GOAD pending network** — A failed GOAD task no longer consumes the saved network snapshot or triggers a network deploy, and matching configs skip redundant network deploys.
+- [Fix] **GOAD extension submodule ownership** — Applies scoped git `safe.directory` entries and refreshes submodule ownership during GOAD runs, fixing `detected dubious ownership` errors for `hotclone` and non-root accounts without reinstalling GOAD.
+- [Fix] **Hot Clone GOAD source readiness tracking** — Tracks `HC*` GOAD source builds in the GOAD deploy view, verifies readiness automatically on completion with inline status or blockers, and returns from `hotclone` impersonation to **Administration → Hot Clones** when ready.
+
 ## [1.7.3] - 2026-12-04
 
 **LUX**

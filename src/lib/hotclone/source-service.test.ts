@@ -5,7 +5,11 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
 import type { HotcloneCompatReport, HotcloneHostFacts, HotcloneSourceStatus } from "@/lib/hotclone/types"
 
 const m = vi.hoisted(() => ({
-  plugin: { ready: true, version: "0.1.0" },
+  plugin: { ready: true, version: "0.2.0" } as {
+    ready: boolean
+    version: string
+    host?: null | { storage: Array<{ name: string; type: string; path: string | null; active: boolean; snapshotCapable: boolean; supported: boolean }> }
+  },
   blueprints: ["bp-1"] as string[],
   blueprintYaml: "blueprint yaml v1",
   report: { ok: true, blockers: [], warnings: [] } as HotcloneCompatReport,
@@ -18,6 +22,10 @@ const m = vi.hoisted(() => ({
   goadConfigured: true,
   goadTask: null as null | { status: string; exitCode?: number },
   vmStatus: "running" as "running" | "stopped",
+  rawEfiVms: [] as Array<{ vmid: number; name: string; preferredStorage: string | null }>,
+  efiStorage: "local" as string | null,
+  convertEfiErr: null as string | null,
+  hasFileStorage: true,
 }))
 
 function facts(over: Partial<HotcloneHostFacts> = {}): HotcloneHostFacts {
@@ -59,6 +67,13 @@ vi.mock("@/lib/hotclone/host-ops", () => ({
     }),
     sourceHeal: vi.fn(async () => []),
     setOnboot: vi.fn(async () => {}),
+    ensureStorageAcl: vi.fn(async () => ({ status: "ok" as const, checked: ["ludus"], granted: [] })),
+    convertEfiDisk: vi.fn(async (rangeId: string, vmid: number, storage: string) => {
+      m.calls.push(`convertEfi:${rangeId}:${vmid}:${storage}`)
+      if (m.convertEfiErr) throw new Error(m.convertEfiErr)
+      m.rawEfiVms = m.rawEfiVms.filter((v) => v.vmid !== vmid)
+      return { vmid, converted: 1, storage, disks: ["efidisk0"], restarted: true, agentReady: true }
+    }),
   },
 }))
 vi.mock("@/lib/hotclone/range-config", () => ({
@@ -66,6 +81,9 @@ vi.mock("@/lib/hotclone/range-config", () => ({
   hashConfig: vi.fn((yaml: string) => `hash:${yaml}`),
   deriveDnsPlanFromLudusConfig: vi.fn(() => []),
   deriveDnsPlanFromGoadDirectory: vi.fn(() => []),
+  blueprintMatchesExistingConfig: vi.fn(() => ({ ok: true, reason: null })),
+  buildTargetRangeConfig: vi.fn(() => "target config yaml"),
+  isRouterVmName: vi.fn((name: string) => name.includes("router")),
   cloneMembersFromConfig: vi.fn(() => ({
     members: [
       { sourceVmName: "src-dc", sourceVmid: 101, os: "windows", vlan: 10, ipLastOctet: 11, hostname: "DC", isDc: true },
@@ -76,7 +94,18 @@ vi.mock("@/lib/hotclone/range-config", () => ({
 }))
 vi.mock("@/lib/hotclone/compat", () => ({
   evaluateSourceCompatibility: vi.fn(() => m.report),
+  evaluateConversionCompatibility: vi.fn(() => ({
+    ...m.report,
+    targetStorage: "local",
+    migratesStorage: false,
+    vmCount: 2,
+    runningVmCount: 2,
+    stoppedVmCount: 0,
+  })),
   sourceStatusFromReport: vi.fn(() => m.status),
+  hasActiveFileStorage: vi.fn(() => m.hasFileStorage),
+  chooseEfiFileStorage: vi.fn(() => m.efiStorage),
+  findRawEfiDiskVms: vi.fn(() => m.rawEfiVms),
 }))
 vi.mock("@/lib/hotclone/ludus-range", () => ({
   createRangeForOwner: vi.fn(async (args: { rangeId: string }) => {
@@ -99,6 +128,7 @@ vi.mock("@/lib/hotclone/ludus-range", () => ({
     m.calls.push("wait")
     return m.settle
   }),
+  readRangeLogsTail: vi.fn(async () => ({ lines: [], summary: null })),
   powerRange: vi.fn(async (_k: string, _r: string, on: boolean) => {
     m.calls.push(`power:${on}`)
   }),
@@ -116,12 +146,15 @@ vi.mock("@/lib/ludus/ludus-client", () => ({
   }),
 }))
 vi.mock("@/lib/ludus/ludus-router-template-assert", () => ({ assertRouterTemplateReady: vi.fn(async () => ({ ok: true })) }))
+vi.mock("@/lib/ludus/ludus-platform-ansible-requirements", () => ({
+  ensureLudusPlatformAnsibleRequirements: vi.fn(async () => ({ ok: true })),
+}))
 vi.mock("@/lib/range/range-deploy-host-patches", () => ({ ensureRangeDeployHostPatches: vi.fn(async () => ({})) }))
 vi.mock("@/lib/goad/goad-ssh", () => ({
   isGoadConfigured: () => m.goadConfigured,
+  listGoadInstances: vi.fn(async () => []),
   readGoadDomainSources: vi.fn(async () => ({ hosts: [], domains: [], joins: [], vms: [], plays: [], inventory: [], groups: [] })),
   invalidateGoadInstanceCache: vi.fn(),
-  listGoadInstances: vi.fn(async () => []),
   sshExec: vi.fn(async () => ({ stdout: "", stderr: "", code: 0 })),
 }))
 vi.mock("@/lib/goad/goad-task-store", () => ({
@@ -169,7 +202,7 @@ beforeEach(() => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "lux-hotclone-src-"))
   dirs.push(dir)
   process.env.DATA_DIR = dir
-  m.plugin = { ready: true, version: "0.1.0" }
+  m.plugin = { ready: true, version: "0.2.0", host: null }
   m.blueprints = ["bp-1"]
   m.blueprintYaml = "blueprint yaml v1"
   m.report = { ok: true, blockers: [], warnings: [] }
@@ -182,6 +215,10 @@ beforeEach(() => {
   m.goadConfigured = true
   m.goadTask = null
   m.vmStatus = "running"
+  m.rawEfiVms = []
+  m.efiStorage = "local"
+  m.convertEfiErr = null
+  m.hasFileStorage = true
   sourceServiceTiming.factsPollMs = 1
   registerSourceJobHandlers()
 })
@@ -274,15 +311,16 @@ describe("source_create (GOAD)", () => {
     await expect(createSource(admin, { kind: "goad", lab: "GOAD-Mini", extensions: [], rangeId: "LAB7" })).rejects.toMatchObject({ code: "target_invalid" })
   })
 
-  it("adopts an existing range without deploying", async () => {
+  it("converts an existing eligible range into a fresh HC* source owned by hotclone", async () => {
     m.existingRanges = ["LAB7"]
     const blueprint = await createSource(admin, { kind: "blueprint", blueprintId: "bp-1", existingRangeId: "LAB7", publish: true })
-    expect(blueprint.jobId).toBeNull()
-    expect(blueprint.source).toMatchObject({ rangeId: "LAB7", status: "ready", published: true })
-    expect(m.calls).toEqual(["facts:LAB7"])
+    expect(blueprint.jobId).toMatch(/^hcj_/)
+    expect(blueprint.source.rangeId).toMatch(/^HCBP[0-9A-Z]{4}$/)
+    expect(blueprint.source).toMatchObject({ ownerUsername: "hotclone", status: "deploying", published: false })
+    expect(m.calls).toContain("facts:LAB7")
 
     m.existingRanges = ["HCQ402EC", "HCNOINST"]
-    // Adopting a GOAD range with no linked workspace is refused before creating a source.
+    // Converting a GOAD range with no linked workspace is refused before creating a source.
     await expect(
       createSource(admin, {
         kind: "goad",
@@ -292,6 +330,20 @@ describe("source_create (GOAD)", () => {
       }),
     ).rejects.toMatchObject({ code: "source_incompatible" })
 
+    const { listGoadInstances } = await import("@/lib/goad/goad-ssh")
+    vi.mocked(listGoadInstances).mockResolvedValueOnce([
+      {
+        instanceId: "q402ec-goad-mini",
+        lab: "GOAD-Mini",
+        provider: "ludus",
+        provisioner: "ansible",
+        ipRange: "10.5.10",
+        status: "running",
+        isDefault: false,
+        extensions: ["w11-25h2"],
+        ludusRangeId: "HCQ402EC",
+      } as never,
+    ])
     getDb()
       .prepare("INSERT INTO goad_instance_ranges (instance_id, range_id, updated_at) VALUES (?, ?, 1)")
       .run("q402ec-goad-mini", "HCQ402EC")
@@ -301,15 +353,18 @@ describe("source_create (GOAD)", () => {
       extensions: ["w11-25h2"],
       existingRangeId: "HCQ402EC",
     })
-    expect(goad.jobId).toBeNull()
+    expect(goad.jobId).toMatch(/^hcj_/)
+    expect(goad.source.rangeId).toMatch(/^HCGM[0-9A-Z]{4}$/)
     expect(goad.source).toMatchObject({
       kind: "goad",
-      rangeId: "HCQ402EC",
-      goadInstanceId: "q402ec-goad-mini",
-      status: "ready",
+      ownerUsername: "hotclone",
+      status: "deploying",
       published: false,
     })
-    await expect(createSource(admin, { kind: "blueprint", blueprintId: "bp-1", existingRangeId: "MISSING" })).rejects.toMatchObject({ code: "target_invalid" })
+
+    m.rangeMissing = true
+    await expect(createSource(admin, { kind: "blueprint", blueprintId: "bp-1", existingRangeId: "MISSING" })).rejects.toMatchObject({ code: "source_incompatible" })
+    m.rangeMissing = false
   })
 
   it("retires a published GOAD predecessor and transfers published when the successor reaches ready", async () => {
@@ -370,6 +425,53 @@ describe("runReadiness", () => {
     const old = readySource()
     expect((await runReadiness(old.id, "k")).status).toBe("degraded")
   })
+
+  it("auto-converts raw efidisk0 on an unready source and re-checks facts before marking ready", async () => {
+    const fresh = readySource({ status: "verifying" })
+    updateSource(fresh.id, { readyAt: null })
+    m.rawEfiVms = [{ vmid: 101, name: "src-dc", preferredStorage: "local-lvm" }]
+    m.efiStorage = "local"
+    const after = await runReadiness(fresh.id, "k")
+    expect(after.status).toBe("ready")
+    expect(m.calls).toContain(`convertEfi:${fresh.rangeId}:101:local`)
+    expect(m.calls.filter((c) => c === `facts:${fresh.rangeId}`)).toHaveLength(2)
+  })
+
+  it("records a clear error blocker when automatic EFI conversion fails", async () => {
+    const fresh = readySource({ status: "verifying" })
+    updateSource(fresh.id, { readyAt: null })
+    m.rawEfiVms = [{ vmid: 101, name: "src-dc", preferredStorage: "local-lvm" }]
+    m.efiStorage = "local"
+    m.convertEfiErr = "no space left on device"
+    const after = await runReadiness(fresh.id, "k")
+    expect(after.status).toBe("error")
+    expect(after.statusDetail).toContain("Automatic EFI disk conversion to qcow2 on local failed")
+    expect(after.statusDetail).toContain("no space left on device")
+  })
+
+  it("skips automatic EFI conversion on a source that already reached ready", async () => {
+    const existing = readySource({ status: "ready" })
+    m.rawEfiVms = [{ vmid: 101, name: "src-dc", preferredStorage: "local-lvm" }]
+    await runReadiness(existing.id, "k")
+    expect(m.calls.some((c) => c.startsWith("convertEfi:"))).toBe(false)
+  })
+
+  it("fails fast before fresh source creation when the host has no active file storage", async () => {
+    m.plugin = {
+      ready: true,
+      version: "0.2.0",
+      host: {
+        storage: [{ name: "local-lvm", type: "lvmthin", path: null, active: true, snapshotCapable: true, supported: true }],
+      },
+    }
+    m.hasFileStorage = false
+    await expect(createSource(admin, { kind: "blueprint", blueprintId: "bp-1" })).rejects.toMatchObject({
+      code: "source_incompatible",
+    })
+    await expect(
+      createSource(admin, { kind: "goad", lab: "GOAD-Light", extensions: ["w11-25h2"], rangeId: "HCGLFSTL" }),
+    ).rejects.toMatchObject({ code: "source_incompatible" })
+  })
 })
 
 describe("publish", () => {
@@ -423,6 +525,20 @@ describe("source_delete", () => {
     expect(m.calls).toEqual(expect.arrayContaining([`deleteRange:${s.rangeId}`, "sourceGc"]))
     expect(getSource(s.id)).toBeNull()
     expect(getDb().prepare("SELECT COUNT(*) AS n FROM hotclone_clones").get()).toEqual({ n: 0 })
+  })
+
+  it("deletes a failed source that was never ready without querying dependents or GCing reused VMIDs", async () => {
+    const failed = readySource({ status: "error" }, null as unknown as number)
+    updateSource(failed.id, { readyAt: null, statusDetail: "The Ludus range no longer exists." })
+    // Simulate another source having reused the same VMID and having a live clone.
+    m.dependents = [{ vmid: 800001, name: "LAB7-dc", pool: "LAB7", status: "running" }]
+    const { jobId } = await startSourceDelete(admin, failed.id)
+    await runJobs()
+    expect(getJob(jobId)!.status).toBe("succeeded")
+    expect(m.calls.some((c) => c.startsWith("dependents:"))).toBe(false)
+    expect(m.calls).not.toContain("sourceGc")
+    expect(m.calls).toContain(`deleteRange:${failed.rangeId}`)
+    expect(getSource(failed.id)).toBeNull()
   })
 })
 

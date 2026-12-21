@@ -147,4 +147,20 @@ describe("ensureHotcloneOperator", () => {
     expect(ludusGet).toHaveBeenCalledTimes(1)
     expect(m.writeKey).toHaveBeenCalledTimes(1)
   })
+
+  it("rejects an invalid or root Linux username returned by Ludus", async () => {
+    for (const proxmoxUsername of ["root", "#0", "-g root", "hotclone; id"]) {
+      delete cache.__luxHotcloneOperator
+      delete cache.__luxHotcloneOperatorInflight
+      vi.mocked(ludusRequest).mockResolvedValue({
+        data: { result: [{ userID: HOTCLONE_USERNAME, proxmoxUsername }] },
+        error: null,
+        status: 200,
+      } as never)
+
+      await expect(ensureHotcloneOperator("admin-key")).rejects.toThrow(/invalid Linux username/i)
+    }
+    expect(m.readKey).not.toHaveBeenCalled()
+    expect(m.writeKey).not.toHaveBeenCalled()
+  })
 })

@@ -1,7 +1,12 @@
+import { spawnSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import path from "node:path"
 import { describe, expect, it } from "vitest"
 import { assertBashScript } from "@/test-support/assert-bash"
 import {
   buildEnsureGoadVenvShell,
+  buildGoadGitSafeDirectoryShell,
   buildLudusAnsibleEnvShell,
   buildVerifyGoadCollectionsShell,
 } from "@/lib/goad/goad-ansible-env"
@@ -99,4 +104,123 @@ describe("buildEnsureGoadVenvShell", () => {
     expect(sh).toContain("Failed to create GOAD venv")
     expect(sh).toContain("exit 1")
   })
+})
+
+describe("buildGoadGitSafeDirectoryShell", () => {
+  it("returns empty string for empty, relative, root, or wildcard paths", () => {
+    expect(buildGoadGitSafeDirectoryShell("")).toBe("")
+    expect(buildGoadGitSafeDirectoryShell("   ")).toBe("")
+    expect(buildGoadGitSafeDirectoryShell("/")).toBe("")
+    expect(buildGoadGitSafeDirectoryShell("///")).toBe("")
+    expect(buildGoadGitSafeDirectoryShell("*")).toBe("")
+    expect(buildGoadGitSafeDirectoryShell("opt/goad-mod")).toBe("")
+  })
+
+  it("is valid syntax in both bash and POSIX /bin/sh and never uses wildcard safe.directory", () => {
+    const snippet = buildGoadGitSafeDirectoryShell("/opt/goad-mod/")
+    expect(snippet).toContain("safe.directory")
+    expect(snippet).toContain("_LUX_GOAD_GIT_DIR='/opt/goad-mod'")
+    expect(snippet).not.toMatch(/safe\.directory=\*/)
+    assertBashScript(snippet)
+    if (process.platform !== "win32") {
+      const shCheck = spawnSync("/bin/sh", ["-n"], { input: snippet, encoding: "utf8" })
+      expect(shCheck.status, shCheck.stderr).toBe(0)
+    }
+  })
+
+  it.skipIf(process.platform === "win32")(
+    "exports safe.directory for canonical root, symlink, nested submodules, and .git/modules while preserving existing GIT_CONFIG_*",
+    () => {
+      const base = mkdtempSync(path.join(tmpdir(), "lux-goad-safedir-"))
+      try {
+        const realRoot = path.join(base, "goad-mod")
+        const linkRoot = path.join(base, "goad-link")
+        const sub1Rel = "extensions/securityonion/vendor/ludus-source-meow"
+        const sub1Dir = path.join(realRoot, sub1Rel)
+        const sub1Gitdir = path.join(realRoot, ".git", "modules", "meow roles")
+        const sub2Rel = "vendor/nested role"
+        const sub2Dir = path.join(sub1Dir, sub2Rel)
+        const sub2Gitdir = path.join(sub1Gitdir, "modules", sub2Rel)
+
+        mkdirSync(sub2Dir, { recursive: true })
+        mkdirSync(sub2Gitdir, { recursive: true })
+        symlinkSync(realRoot, linkRoot)
+
+        writeFileSync(
+          path.join(realRoot, ".gitmodules"),
+          [
+            '[submodule "meow roles"]',
+            `\tpath = ${sub1Rel}`,
+            "\turl = https://example.invalid/meow.git",
+            '[submodule "escape"]',
+            "\tpath = ../outside",
+            '[submodule "abs"]',
+            "\tpath = /etc",
+          ].join("\n") + "\n",
+        )
+        writeFileSync(path.join(sub1Dir, ".git"), "gitdir: ../../../../.git/modules/meow roles\n")
+        writeFileSync(
+          path.join(sub1Dir, ".gitmodules"),
+          [
+            '[submodule "nested"]',
+            `\tpath = ${sub2Rel}`,
+            "\turl = https://example.invalid/nested.git",
+          ].join("\n") + "\n",
+        )
+        writeFileSync(
+          path.join(sub2Dir, ".git"),
+          `gitdir: ../../../../../../.git/modules/meow roles/modules/${sub2Rel}\n`,
+        )
+
+        const snippet = buildGoadGitSafeDirectoryShell(`${linkRoot}/`)
+        const canonicalRoot = realpathSync(realRoot)
+        const expected = [
+          canonicalRoot,
+          linkRoot,
+          path.join(canonicalRoot, sub1Rel),
+          path.join(canonicalRoot, ".git", "modules", "meow roles"),
+          path.join(canonicalRoot, sub1Rel, sub2Rel),
+          path.join(canonicalRoot, ".git", "modules", "meow roles", "modules", sub2Rel),
+        ]
+
+        for (const shell of ["/bin/sh", "bash"]) {
+          const res = spawnSync(
+            shell,
+            [
+              "-c",
+              `${snippet}; git config --get-all safe.directory; printf 'USER=%s\\n' "$(git config --get user.name)"`,
+            ],
+            {
+              encoding: "utf8",
+              env: {
+                NODE_ENV: process.env.NODE_ENV,
+                PATH: process.env.PATH ?? "/usr/bin:/bin",
+                HOME: base,
+                GIT_CONFIG_NOSYSTEM: "1",
+                GIT_CONFIG_GLOBAL: "/dev/null",
+                GIT_CONFIG_COUNT: "1",
+                GIT_CONFIG_KEY_0: "user.name",
+                GIT_CONFIG_VALUE_0: "preserved-user",
+              },
+            },
+          )
+          expect(res.status, `${shell} stderr=${res.stderr}`).toBe(0)
+          const lines = res.stdout.trim().split(/\r?\n/)
+          expect(lines).toContain("USER=preserved-user")
+          const safeDirs = lines.filter((l) => !l.startsWith("USER="))
+          for (const dir of expected) {
+            expect(safeDirs, `${shell} missing ${dir}`).toContain(dir)
+          }
+          expect(safeDirs).not.toContain("*")
+          expect(safeDirs).not.toContain("")
+          expect(safeDirs).not.toContain("/etc")
+          expect(safeDirs.some((d) => d.includes("outside"))).toBe(false)
+          // Deduplicated: each path appears once.
+          expect(new Set(safeDirs).size).toBe(safeDirs.length)
+        }
+      } finally {
+        rmSync(base, { recursive: true, force: true })
+      }
+    },
+  )
 })

@@ -342,10 +342,27 @@ function rewriteScalars(value: unknown, rewrite: (s: string) => string): unknown
   return out
 }
 
+const IP_ONLY_VM_KEYS = new Set([
+  "template",
+  "domain",
+  "roles",
+  "collections",
+  "os",
+  "package_manager",
+  "testing",
+  "windows",
+  "linux",
+  "dns_rewrites",
+])
+
+const IP_ONLY_TOP_LEVEL_KEYS = new Set(["defaults", "network"])
+
 /**
  * Source config → target config (§5.5 "Target range config"). Hostnames are copied, `vm_name` takes
- * the target range ID, `primary_dns_server` follows the DNS plan, and every other string scalar gets
- * the range ID and IPv4 prefix rewrites. `{{ range_id }}` and `{{ range_second_octet }}` stay for Ludus.
+ * the target range ID, `primary_dns_server` follows the DNS plan, and IPv4 prefixes move from
+ * `10.<srcOctet>.` to `10.<tgtOctet>.`. Metadata fields (`template`, `domain`, `roles`, `defaults`,
+ * `network`, etc.) only rewrite IP prefixes so a common range ID like `test` never corrupts them.
+ * `{{ range_id }}` and `{{ range_second_octet }}` stay for Ludus.
  */
 export function buildTargetRangeConfig(input: {
   sourceConfigYaml: string; sourceRangeId: string; targetRangeId: string
@@ -358,6 +375,7 @@ export function buildTargetRangeConfig(input: {
   const root = loadRoot(sourceConfigYaml)
   if (!root) throw new Error("The source range config is not a valid YAML mapping.")
 
+  const rewriteIp = (s: string) => rewriteRangeIpPrefix(s, srcOctet, tgtOctet)
   const rewrite = (s: string) => rewriteRangeIpPrefix(rewriteRangeToken(s, sourceRangeId, targetRangeId), srcOctet, tgtOctet)
 
   // Address of each config VM in the target range, by resolved source name.
@@ -380,6 +398,7 @@ export function buildTargetRangeConfig(input: {
     for (const [key, value] of Object.entries(entry)) {
       if (key === "hostname") out[key] = value
       else if (key === "vm_name" && typeof value === "string") out[key] = rewriteRangeToken(value, sourceRangeId, targetRangeId)
+      else if (IP_ONLY_VM_KEYS.has(key)) out[key] = rewriteScalars(value, rewriteIp)
       else out[key] = rewriteScalars(value, rewrite)
     }
     return out
@@ -405,6 +424,8 @@ export function buildTargetRangeConfig(input: {
       })
     } else if (key === "router" && asRecord(value)) {
       next[key] = rewriteVmEntry(value as YamlRecord)
+    } else if (IP_ONLY_TOP_LEVEL_KEYS.has(key)) {
+      next[key] = rewriteScalars(value, rewriteIp)
     } else {
       next[key] = rewriteScalars(value, rewrite)
     }
@@ -415,6 +436,48 @@ export function buildTargetRangeConfig(input: {
   return text
 }
 
+/**
+ * Removes user-defined `roles:` entries from `ludus:` VMs in a converted source's `range-config.yml`.
+ * When `roleNames` is given, only matching role names are removed; otherwise all `roles:` are removed.
+ * Converted VMs are full clones whose roles are already baked into disk, and Hot Clone only runs
+ * `network,assign-ip,dns-rewrites`.
+ */
+export function stripRolesFromRangeConfig(
+  configYaml: string,
+  roleNames?: ReadonlySet<string>,
+): { yaml: string; removed: string[] } {
+  const root = loadRoot(configYaml)
+  if (!root || !Array.isArray(root.ludus)) return { yaml: configYaml, removed: [] }
+  const removedSet = new Set<string>()
+  const nextLudus = root.ludus.map((raw) => {
+    const entry = asRecord(raw)
+    if (!entry || !Array.isArray(entry.roles)) return raw
+    const kept: unknown[] = []
+    for (const item of entry.roles) {
+      const name =
+        typeof item === "string"
+          ? item.trim()
+          : asRecord(item) && typeof asRecord(item)!.name === "string"
+            ? String(asRecord(item)!.name).trim()
+            : ""
+      if (!roleNames || (name && roleNames.has(name))) {
+        if (name) removedSet.add(name)
+      } else {
+        kept.push(item)
+      }
+    }
+    const copy: YamlRecord = { ...entry }
+    if (kept.length > 0) copy.roles = kept
+    else delete copy.roles
+    return copy
+  })
+  if (removedSet.size === 0) return { yaml: configYaml, removed: [] }
+  return {
+    yaml: yaml.dump({ ...root, ludus: nextLudus }, YAML_DUMP_OPTS),
+    removed: [...removedSet],
+  }
+}
+
 /** sha256 of `canonicalRangeYaml(yaml)`, lower-case hex. */
 export function hashConfig(yaml: string): string {
   return createHash("sha256").update(canonicalRangeYaml(yaml), "utf8").digest("hex")
@@ -423,4 +486,59 @@ export function hashConfig(yaml: string): string {
 /** True when a config `vm_name` holds the source range ID, literally or as `{{ range_id }}`. */
 export function vmNameHasRangeId(vmName: string, sourceRangeId: string): boolean {
   return containsRangeToken(resolveRangeIdTemplate(vmName, sourceRangeId), sourceRangeId)
+}
+
+function normalizedVmSuffix(resolvedName: string, rangeId: string): string {
+  const lower = resolvedName.trim().toLowerCase()
+  const prefix = `${rangeId.trim().toLowerCase()}-`
+  return prefix.length > 1 && lower.startsWith(prefix) ? lower.slice(prefix.length) : lower
+}
+
+/**
+ * Verifies that an existing deployed range's `range-config.yml` matches the VM topology
+ * of a selected Ludus blueprint, blocking custom non-Blueprint ranges and wrong-blueprint picks
+ * while tolerating minor edits like RAM, CPUs, or network rules.
+ */
+export function blueprintMatchesExistingConfig(
+  blueprintYaml: string,
+  existingConfigYaml: string,
+  existingRangeId: string,
+): { ok: boolean; reason: string | null } {
+  const bp = parseHotcloneConfig(blueprintYaml, existingRangeId)
+  const ex = parseHotcloneConfig(existingConfigYaml, existingRangeId)
+  if (bp.errors.length > 0 || bp.vms.length === 0) {
+    return { ok: false, reason: "The selected blueprint config could not be parsed." }
+  }
+  if (ex.errors.length > 0 || ex.vms.length === 0) {
+    return { ok: false, reason: "This range has no valid `ludus:` VM entries." }
+  }
+  if (bp.vms.length !== ex.vms.length) {
+    return {
+      ok: false,
+      reason: `Range ${existingRangeId} has ${ex.vms.length} VM${ex.vms.length === 1 ? "" : "s"}, but the selected blueprint defines ${bp.vms.length}. Custom ranges cannot be converted as a Blueprint source.`,
+    }
+  }
+  const remaining = ex.vms.map((vm, idx) => ({
+    idx,
+    suffix: normalizedVmSuffix(vm.resolvedName, existingRangeId),
+    template: vm.template.trim().toLowerCase(),
+    vlan: vm.vlan,
+    ipLastOctet: vm.ipLastOctet,
+  }))
+  const matched = new Set<number>()
+  for (const want of bp.vms) {
+    const wantSuffix = normalizedVmSuffix(want.resolvedName, existingRangeId)
+    const wantTemplate = want.template.trim().toLowerCase()
+    const hit =
+      remaining.find((r) => !matched.has(r.idx) && r.suffix === wantSuffix && (!wantTemplate || r.template === wantTemplate)) ??
+      remaining.find((r) => !matched.has(r.idx) && wantTemplate && r.template === wantTemplate && r.vlan === want.vlan && r.ipLastOctet === want.ipLastOctet)
+    if (!hit) {
+      return {
+        ok: false,
+        reason: `Range ${existingRangeId} does not match the selected blueprint (missing VM "${wantSuffix}"). Only deployed Blueprint or GOAD ranges can be converted.`,
+      }
+    }
+    matched.add(hit.idx)
+  }
+  return { ok: true, reason: null }
 }

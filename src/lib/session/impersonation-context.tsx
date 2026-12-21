@@ -43,7 +43,7 @@ interface ImpersonationContextValue {
   impersonation: ImpersonationData | null
   /** True while leaving impersonation (overlay until full dashboard load). */
   exitingImpersonation: boolean
-  exitImpersonation: () => void
+  exitImpersonation: (redirectTo?: string) => void
   /** Headers to attach to API fetch calls that should run under the impersonated user. */
   impersonationHeaders: () => Record<string, string>
 }
@@ -243,10 +243,15 @@ export function ImpersonationProvider({ children }: { children: React.ReactNode 
    * layout (global-error on `/`) and drops the overlay. Hard assign keeps the
    * overlay painted until the new document replaces this one.
    */
-  const exitImpersonation = useCallback(() => {
+  const exitImpersonation = useCallback((redirectTo?: string) => {
     if (exitingRef.current) return
     exitingRef.current = true
     setExitingImpersonation(true)
+
+    const target =
+      typeof redirectTo === "string" && redirectTo.startsWith("/") && !redirectTo.startsWith("//")
+        ? redirectTo
+        : "/"
 
     void (async () => {
       sessionStorage.removeItem(STORAGE_KEY)
@@ -256,11 +261,11 @@ export function ImpersonationProvider({ children }: { children: React.ReactNode 
       try {
         await fetch("/api/auth/impersonate", { method: "DELETE" })
       } catch {
-        /* still navigate home */
+        /* still navigate */
       }
       broadcastImpersonationChange(null)
 
-      window.location.assign(new URL("/", window.location.origin).href)
+      window.location.assign(new URL(target, window.location.origin).href)
     })()
   }, [])
 

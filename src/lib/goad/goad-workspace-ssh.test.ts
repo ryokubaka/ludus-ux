@@ -173,6 +173,10 @@ describe("wrapImpersonatedGoadCommand", () => {
     expect(wrapImpersonatedGoadCommand("echo ok", "root", "ludus")).toContain("exit 1")
     expect(wrapImpersonatedGoadCommand("echo ok", "root", "ludus")).not.toContain("run-as-user")
     expect(wrapImpersonatedGoadCommand("echo ok", "Bad User", "ludus")).not.toContain("sudo -H -u")
+    expect(wrapImpersonatedGoadCommand("echo ok", "#0", "root")).toContain("exit 1")
+    expect(wrapImpersonatedGoadCommand("echo ok", "#0", "root")).not.toContain("sudo -H -u")
+    expect(wrapImpersonatedGoadCommand("echo ok", "-g root", "root")).not.toContain("sudo -H -u")
+    expect(wrapImpersonatedGoadCommand("echo ok", "Bad User", "root")).not.toContain("sudo -H -u")
   })
 })
 

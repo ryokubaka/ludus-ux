@@ -88,6 +88,7 @@ export function stepLabel(step: string): string {
 
 const JOB_KIND_LABELS: Record<HotcloneJobKind, string> = {
   source_create: "Create source",
+  source_convert: "Convert existing range",
   source_delete: "Delete source",
   deploy: "Deploy",
 }

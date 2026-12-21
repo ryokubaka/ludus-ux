@@ -26,6 +26,7 @@ type HostPatchOp =
   | "patch-dns-server"
   | "patch-windows-static-ip"
   | "patch-windows-sysprep-netnative"
+  | "patch-windows-sysprep-verify"
   | "patch-router-single-clone"
 
 /** The installed helper predates this LUX build and rejected the operation name. */
@@ -302,6 +303,15 @@ export async function ensureWindowsSysprepNetNative(playbookStamp = "unstamped")
 }
 
 /**
+ * WinRM can accept one connection after Sysprep and then reset. Retry the
+ * success-tag check while the host is unreachable, and fail the play if it
+ * never comes back.
+ */
+export async function ensureWindowsSysprepVerify(playbookStamp = "unstamped"): Promise<HostPlaybookPatch> {
+  return applyHostPatch("patch-windows-sysprep-verify", "windows-sysprep-verify", playbookStamp)
+}
+
+/**
  * A network deploy runs the router clone task again. Proxmox allows a second
  * VM with the same name, and the VLAN lookup then prints every VMID. Skip the
  * clone when one already exists, and keep a single VMID in the lookups.
@@ -331,6 +341,7 @@ export async function ensureRangeDeployHostPatches(
     { id: "dnsServer", run: () => ensureDnsServerRole(playbookStamp) },
     { id: "windowsStaticIp", run: () => ensureWindowsStaticIp(playbookStamp) },
     { id: "windowsSysprep", run: () => ensureWindowsSysprepNetNative(playbookStamp) },
+    { id: "windowsSysprepVerify", run: () => ensureWindowsSysprepVerify(playbookStamp) },
     { id: "routerClone", run: () => ensureRouterSingleClone(playbookStamp) },
   ]
   if (settings.useLudusHostDns) tasks.push({ id: "dns", run: () => ensureAdguardHostDns(playbookStamp) })
@@ -348,6 +359,7 @@ export async function ensureRangeDeployHostPatches(
   const dnsServer = byId.get("dnsServer")!
   const windowsStaticIp = byId.get("windowsStaticIp")!
   const windowsSysprep = byId.get("windowsSysprep")!
+  const windowsSysprepVerify = byId.get("windowsSysprepVerify")!
   const routerClone = byId.get("routerClone")!
   const warnings: string[] = []
   if (!apt.ok && debian11PatchBlocksDeploy(apt, body, opts?.configText)) {
@@ -380,6 +392,9 @@ export async function ensureRangeDeployHostPatches(
   }
   if (!windowsSysprep.ok) {
     warnings.push(`Windows sysprep package edit skipped (${windowsSysprep.error}). Deploy is continuing.`)
+  }
+  if (!windowsSysprepVerify.ok) {
+    warnings.push(`Windows sysprep verification edit skipped (${windowsSysprepVerify.error}). Deploy is continuing.`)
   }
   if (!routerClone.ok) {
     warnings.push(`Router clone edit skipped (${routerClone.error}). Deploy is continuing.`)

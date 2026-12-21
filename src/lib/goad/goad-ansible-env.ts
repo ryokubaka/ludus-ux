@@ -62,6 +62,43 @@ export function buildLudusAnsibleEnvShell(
 }
 
 /**
+ * Export per-process `GIT_CONFIG_*` `safe.directory` entries for the GOAD repo
+ * root (canonical realpath plus symlink path when different) and any git
+ * submodules declared in `.gitmodules` (recursively) plus their `.git/modules`
+ * gitdirs.
+ *
+ * GOAD-mod runs `git submodule update --init --recursive` inside `goadPath`
+ * before every extension provision. When a different Linux user (such as
+ * `hotclone` or a non-root Ludus user) runs GOAD against a shared root-owned
+ * checkout like `/opt/goad-mod`, Git 2.35.2+ aborts with "detected dubious
+ * ownership". Exporting `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` /
+ * `GIT_CONFIG_VALUE_*` fixes fresh and already-installed hosts at runtime
+ * without touching `~/.gitconfig` or using a wildcard `*`.
+ *
+ * Must remain POSIX `sh`-compatible (`dash` and `bash`) because direct user
+ * SSH sessions run in the user's login shell.
+ */
+export function buildGoadGitSafeDirectoryShell(goadPath: string): string {
+  const trimmed = goadPath.trim().replace(/\/+$/, "")
+  if (!trimmed || !trimmed.startsWith("/") || trimmed === "/" || trimmed === "*") {
+    return ""
+  }
+  const quotedRoot = trimmed.replace(/'/g, "'\\''")
+  return [
+    `_LUX_GIT_NL="$(printf '\\nx')"; _LUX_GIT_NL="\${_LUX_GIT_NL%x}"`,
+    `_LUX_GIT_N=\${GIT_CONFIG_COUNT:-0}; case "$_LUX_GIT_N" in ''|*[!0-9]*) _LUX_GIT_N=0 ;; esac`,
+    `_LUX_GIT_SEEN=""`,
+    `_lux_add_safe_dir() { [ -n "$1" ] || return 0; case "$1" in /*) ;; *) return 0 ;; esac; [ "$1" != "/" ] && [ "$1" != "*" ] || return 0; case "\${_LUX_GIT_NL}\${_LUX_GIT_SEEN}\${_LUX_GIT_NL}" in *"\${_LUX_GIT_NL}$1\${_LUX_GIT_NL}"*) return 0 ;; esac; _LUX_GIT_SEEN="\${_LUX_GIT_SEEN}\${_LUX_GIT_SEEN:+\${_LUX_GIT_NL}}$1"; export "GIT_CONFIG_KEY_\${_LUX_GIT_N}=safe.directory"; export "GIT_CONFIG_VALUE_\${_LUX_GIT_N}=$1"; _LUX_GIT_N=$((_LUX_GIT_N + 1)); export "GIT_CONFIG_COUNT=\${_LUX_GIT_N}"; }`,
+    `_LUX_GOAD_GIT_DIR='${quotedRoot}'`,
+    `_LUX_GOAD_SAFE_ROOT="$(cd "$_LUX_GOAD_GIT_DIR" 2>/dev/null && pwd -P || printf '%s' "$_LUX_GOAD_GIT_DIR")"`,
+    `_lux_add_safe_dir "$_LUX_GOAD_SAFE_ROOT"`,
+    `if [ "$_LUX_GOAD_GIT_DIR" != "$_LUX_GOAD_SAFE_ROOT" ]; then _lux_add_safe_dir "$_LUX_GOAD_GIT_DIR"; fi`,
+    `_LUX_GIT_Q="$_LUX_GOAD_SAFE_ROOT"; _LUX_GIT_DEPTH=0`,
+    `while [ -n "$_LUX_GIT_Q" ] && [ "$_LUX_GIT_DEPTH" -lt 8 ]; do _LUX_GIT_NEXT=""; _LUX_GIT_QF=$(mktemp 2>/dev/null || true); [ -n "$_LUX_GIT_QF" ] || break; printf '%s\\n' "$_LUX_GIT_Q" > "$_LUX_GIT_QF"; while IFS= read -r _LUX_GIT_DIR; do [ -n "$_LUX_GIT_DIR" ] || continue; _LUX_GIT_GM="$_LUX_GIT_DIR/.gitmodules"; [ -f "$_LUX_GIT_GM" ] || continue; _LUX_GIT_SF=$(mktemp 2>/dev/null || true); [ -n "$_LUX_GIT_SF" ] || continue; git config --file "$_LUX_GIT_GM" --null --get-regexp '^submodule\\..*\\.path$' 2>/dev/null | tr '\\0' '\\n' > "$_LUX_GIT_SF" || true; while IFS= read -r _LUX_GIT_K && IFS= read -r _LUX_GIT_REL; do case "$_LUX_GIT_REL" in ''|/*) continue ;; esac; case "/$_LUX_GIT_REL/" in */../*) continue ;; esac; _LUX_GIT_SUB="$_LUX_GIT_DIR/$_LUX_GIT_REL"; _LUX_GIT_SUB_REAL="$(cd "$_LUX_GIT_SUB" 2>/dev/null && pwd -P || printf '%s' "$_LUX_GIT_SUB")"; case "$_LUX_GIT_SUB_REAL" in "$_LUX_GOAD_SAFE_ROOT"/*) _lux_add_safe_dir "$_LUX_GIT_SUB_REAL"; _LUX_GIT_NEXT="\${_LUX_GIT_NEXT}\${_LUX_GIT_NEXT:+\${_LUX_GIT_NL}}\${_LUX_GIT_SUB_REAL}" ;; esac; if [ "$_LUX_GIT_SUB" != "$_LUX_GIT_SUB_REAL" ]; then case "$_LUX_GIT_SUB" in "$_LUX_GOAD_SAFE_ROOT"/*) _lux_add_safe_dir "$_LUX_GIT_SUB" ;; esac; fi; if [ -f "$_LUX_GIT_SUB/.git" ]; then _LUX_GIT_GD=$(sed -n 's/^gitdir:[[:space:]]*//p' "$_LUX_GIT_SUB/.git" 2>/dev/null | head -n 1); if [ -n "$_LUX_GIT_GD" ]; then _LUX_GIT_GD_REAL="$(cd "$_LUX_GIT_SUB" 2>/dev/null && cd "$_LUX_GIT_GD" 2>/dev/null && pwd -P || true)"; case "$_LUX_GIT_GD_REAL" in "$_LUX_GOAD_SAFE_ROOT/.git/modules"/*) _lux_add_safe_dir "$_LUX_GIT_GD_REAL" ;; esac; fi; fi; done < "$_LUX_GIT_SF"; rm -f "$_LUX_GIT_SF" 2>/dev/null || true; done < "$_LUX_GIT_QF"; rm -f "$_LUX_GIT_QF" 2>/dev/null || true; _LUX_GIT_Q="$_LUX_GIT_NEXT"; _LUX_GIT_DEPTH=$((_LUX_GIT_DEPTH + 1)); done`,
+  ].join("; ")
+}
+
+/**
  * Ensure GOAD's ~/.goad/.venv exists and has activate + python + pip deps (incl. rich).
  * Recreates a broken/partial venv (dir present but no activate) — common goad.sh failure mode.
  */

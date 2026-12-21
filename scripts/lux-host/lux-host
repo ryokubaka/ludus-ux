@@ -1958,7 +1958,7 @@ list_origin_release_refs() {
 
 # ── Hot Clone (pve-hotclone) ─────────────────────────────────────────────────
 # Keep LUX_HOST_VERSION equal to what `version` prints.
-LUX_HOST_VERSION=16
+LUX_HOST_VERSION=17
 HC_BIN=/usr/local/bin/hotclone
 HC_PREFIX=/usr/local/lib/hotclone
 HC_SHARE=/usr/local/share/lux-hotclone
@@ -3743,7 +3743,7 @@ shift || true
 
 case "$op" in
   version)
-    echo 16
+    echo "$LUX_HOST_VERSION"
     ;;
   revision)
     [[ $# -eq 0 ]] || die "revision"
@@ -5244,12 +5244,29 @@ import json, re, subprocess, sys, time
 FILE_STORAGE_TYPES = ("dir", "cifs", "nfs")
 SOURCE_RANGE_RE = re.compile(r"^HC[0-9A-Z]{6}$")
 
-def run(argv, timeout):
+def run(argv, timeout, stdin=None):
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:
         return 124, "", "command timed out"
+
+def guest_port(vmid):
+    # "on" when the guest has opened the virtio-serial agent port, "off" when
+    # it has not, "" when the monitor output does not say. This does not send
+    # a guest-agent command.
+    rc, out, err = run(["qm", "monitor", str(vmid)], 20, stdin="info qtree\n")
+    if rc not in (0, 124):
+        return ""
+    lines = (out + "\n" + err).splitlines()
+    for i, line in enumerate(lines):
+        if "org.qemu.guest_agent.0" not in line:
+            continue
+        window = "\n".join(lines[i:i + 4])
+        match = re.search(r"guest (on|off)", window)
+        if match:
+            return match.group(1)
+    return ""
 
 def destroy_all(vmids):
     for vmid in reversed(vmids):
@@ -5337,16 +5354,19 @@ def main():
                         "elapsed_ms": elapsed, "error": None})
 
     if not failed and created:
-        # Windows 11 cold boot after a full clone can take well over 6 minutes.
-        # Keep pinging, with one immediate retry, until this ceiling. A guest
-        # that never answers still fails with that reason.
+        # A healthy Windows guest opens the virtio-serial agent port about a
+        # minute after boot. qemu-ga 106 does not recover on a boot where that
+        # port stays closed, so a longer wait never succeeds. Reset once, then
+        # keep waiting until this ceiling. A guest that never answers still fails.
         agent_wait_s = 900
         agent_poll_s = 3
+        reboot_after_s = 180
         print("Waiting for QEMU guest agent on %d cloned VM(s)..." % len(created), flush=True)
         pending = {r["target_vmid"]: r for r in results if r["ok"]}
         started_wait = time.monotonic()
         deadline = started_wait + agent_wait_s
         warned_slow = False
+        rebooted = set()
         while pending and time.monotonic() < deadline:
             for tgt in list(pending):
                 rc_st, st_out, _ = run(["qm", "status", str(tgt)], 15)
@@ -5358,12 +5378,30 @@ def main():
                     del pending[tgt]
                     failed = True
                     continue
+                port = guest_port(tgt)
+                if port == "off":
+                    if tgt not in rebooted and time.monotonic() - started_wait >= reboot_after_s:
+                        row = pending[tgt]
+                        print("Resetting VM %d (%s) once. The guest agent port stayed closed, and waiting longer does not open it on this Windows boot." % (tgt, row["name"]), flush=True)
+                        rc_r, _, err_r = run(["qm", "reset", str(tgt)], 60)
+                        rebooted.add(tgt)
+                        if rc_r != 0:
+                            print("Failed to reset VM %d: %s" % (tgt, (err_r.strip() or ("qm reset exited %d" % rc_r))[:200]), flush=True)
+                    continue
                 rc, _, _ = run(["qm", "guest", "cmd", str(tgt), "ping"], 10)
                 if rc != 0:
                     rc, _, _ = run(["qm", "guest", "cmd", str(tgt), "ping"], 10)
                 if rc == 0:
                     print("Guest agent ready on VM %d (%s)." % (tgt, pending[tgt]["name"]), flush=True)
                     del pending[tgt]
+                    continue
+                if tgt not in rebooted and time.monotonic() - started_wait >= reboot_after_s:
+                    row = pending[tgt]
+                    print("Resetting VM %d (%s) once. The guest agent did not answer, and waiting longer does not open it on this Windows boot." % (tgt, row["name"]), flush=True)
+                    rc_r, _, err_r = run(["qm", "reset", str(tgt)], 60)
+                    rebooted.add(tgt)
+                    if rc_r != 0:
+                        print("Failed to reset VM %d: %s" % (tgt, (err_r.strip() or ("qm reset exited %d" % rc_r))[:200]), flush=True)
             if pending:
                 if not warned_slow and time.monotonic() - started_wait >= 360:
                     print("Still waiting for QEMU guest agent; Windows guests can take longer than 360s to answer.", flush=True)

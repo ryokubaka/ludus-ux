@@ -23,7 +23,7 @@ const m = vi.hoisted(() => ({
     },
     ready: true,
     problem: null,
-    luxHostVersion: 16,
+    luxHostVersion: 17,
     checkedAt: 1,
   } as HotclonePluginStatus,
   adminData: { ranges: [] as Record<string, unknown>[], users: [] as Record<string, unknown>[], ownership: {} as Record<string, string>, ts: 1 },

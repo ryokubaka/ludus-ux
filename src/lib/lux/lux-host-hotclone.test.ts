@@ -117,15 +117,15 @@ afterAll(() => {
 })
 
 describe("lux-host Hot Clone operations", () => {
-  it("is version 16 and reports a host without the plugin", () => {
-    expect(run(["version"]).stdout.trim()).toBe("16")
+  it("is version 17 and reports a host without the plugin", () => {
+    expect(run(["version"]).stdout.trim()).toBe("17")
     const out = run(["hotclone-status"])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stdout).toMatch(/^installed=no$/m)
     expect(out.stdout).toMatch(/^cli=missing$/m)
     expect(out.stdout).toMatch(/^api=skipped$/m)
     expect(out.stdout).toMatch(/^needs_repair=no$/m)
-    expect(out.stdout).toMatch(/^lux_host_version=16$/m)
+    expect(out.stdout).toMatch(/^lux_host_version=17$/m)
     expect(out.stdout).toMatch(/^check_json=$/m)
   })
 
@@ -510,6 +510,55 @@ exit 0
 `)
     expect(stopped.status).toBe(1)
     expect(stopped.stdout).toMatch(/VM 124 \(HCGLCAIR-GOAD-W11-25H2\) stopped before the guest agent responded/)
+
+    const rebootScript = path.join(dir, "source-clone-reboot.py")
+    writeFileSync(rebootScript, shortened.replace("reboot_after_s = 180", "reboot_after_s = 1"))
+    const runReboot = (qmBody: string) => {
+      const bin = mkdtempSync(path.join(tmpdir(), "lux-sc-qm-"))
+      cleanup.push(bin)
+      writeFileSync(path.join(bin, "qm"), qmBody, { mode: 0o755 })
+      return spawnSync("python3", [rebootScript, plan], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
+      })
+    }
+    const portOff = 'printf "%s\\n" \'name = "org.qemu.guest_agent.0"\' "port 1, guest off, host off"\n'
+    const portOn = 'printf "%s\\n" \'name = "org.qemu.guest_agent.0"\' "port 1, guest on, host off"\n'
+    const recovered = runReboot(`#!/bin/sh
+case "$1" in
+  status) echo "status: running"; exit 0 ;;
+  monitor)
+    if [ -f "${posixPath(path.join(dir, "reset.done"))}" ]; then
+      ${portOn}    else
+      ${portOff}    fi
+    exit 0
+    ;;
+  reset) echo 1 > "${posixPath(path.join(dir, "reset.done"))}"; exit 0 ;;
+  guest) exit 0 ;;
+esac
+exit 0
+`)
+    expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0)
+    expect(recovered.stdout).toMatch(/Resetting VM 124 \(HCGLCAIR-GOAD-W11-25H2\) once/)
+    expect(recovered.stdout).toMatch(/Guest agent ready on VM 124/)
+    expect(recovered.stdout.match(/Resetting VM 124/g)).toHaveLength(1)
+
+    const closed = runReboot(`#!/bin/sh
+echo "$1" >> "${posixPath(path.join(dir, "closed.cmds"))}"
+case "$1" in
+  status) echo "status: running"; exit 0 ;;
+  monitor)
+    ${portOff}    exit 0
+    ;;
+  reset) exit 0 ;;
+  guest) exit 1 ;;
+esac
+exit 0
+`)
+    expect(closed.status).toBe(1)
+    expect(closed.stdout).toMatch(/Resetting VM 124 \(HCGLCAIR-GOAD-W11-25H2\) once/)
+    expect(closed.stdout).toMatch(/Timed out waiting for guest agent on VM 124/)
+    expect(closed.stdout.match(/Resetting VM 124/g)).toHaveLength(1)
   })
 
   it("collects facts with decoded descriptions in the shape parseHostFacts reads", () => {

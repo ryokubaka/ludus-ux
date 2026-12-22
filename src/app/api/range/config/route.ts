@@ -8,7 +8,7 @@ import { ludusFetch } from "@/lib/ludus/ludus-fetch"
 import { sanitizeNetworkRulesYaml } from "@/lib/range/network-rules"
 import { hotcloneRangeGuard } from "@/lib/hotclone/guard"
 import { listActiveJobs, listSources } from "@/lib/hotclone/store"
-import { denyCptRangeIfNeeded } from "@/lib/cpt/guard"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 
 export const maxDuration = 120
 
@@ -39,10 +39,10 @@ export async function GET(request: NextRequest) {
 
   const rangeId = request.nextUrl.searchParams.get("rangeID")
   if (rangeId) {
-    const denied = await denyCptRangeIfNeeded(session, request, rangeId, false)
+    const denied = await denyExerciseRangeIfNeeded(session, request, rangeId, false)
     if (denied) return denied
   } else {
-    const denied = await denyCptRangeIfNeeded(session, request, "", false)
+    const denied = await denyExerciseRangeIfNeeded(session, request, "", false)
     if (denied) return denied
   }
   const ludusPath = rangeId ? `/range/config?rangeID=${encodeURIComponent(rangeId)}` : "/range/config"
@@ -94,7 +94,7 @@ export async function PUT(request: NextRequest) {
     request.nextUrl.searchParams.get("rangeID")?.trim() ||
     undefined
   if (rangeId) {
-    const denied = await denyCptRangeIfNeeded(session, request, rangeId, true)
+    const denied = await denyExerciseRangeIfNeeded(session, request, rangeId, true)
     if (denied) return denied
   }
 

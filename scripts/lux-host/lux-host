@@ -1958,7 +1958,7 @@ list_origin_release_refs() {
 
 # ── Hot Clone (pve-hotclone) ─────────────────────────────────────────────────
 # Keep LUX_HOST_VERSION equal to what `version` prints.
-LUX_HOST_VERSION=17
+LUX_HOST_VERSION=18
 HC_BIN=/usr/local/bin/hotclone
 HC_PREFIX=/usr/local/lib/hotclone
 HC_SHARE=/usr/local/share/lux-hotclone
@@ -5239,7 +5239,7 @@ LUX_UPGRADE_EOF
     flock -w 60 8 || hc_fail "allocation lock"
     vmids=$(hc_py allocate-source "$draft" "$2" "$3" "$dir" "$HC_VMID_MIN") || { rm -rf -- "$dir"; exit 3; }
     cat >"$dir/source-clone.py" <<'LUX_SC_PY'
-import json, re, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 
 FILE_STORAGE_TYPES = ("dir", "cifs", "nfs")
 SOURCE_RANGE_RE = re.compile(r"^HC[0-9A-Z]{6}$")
@@ -5267,6 +5267,61 @@ def guest_port(vmid):
         if match:
             return match.group(1)
     return ""
+
+load_state = {}
+
+def guest_load(vmid, mem_bytes):
+    # ratio of guest RSS to configured RAM, seconds the disk has stayed quiet
+    # while that ratio is high, and current read bytes/sec. A missing pid
+    # reads as not booted. LUX_SC_STAT_DIR is a test seam.
+    stat_dir = os.environ.get("LUX_SC_STAT_DIR")
+    if stat_dir:
+        try:
+            raw = open(os.path.join(stat_dir, str(vmid)), encoding="utf-8").read().split()
+            return float(raw[0]), float(raw[1]), float(raw[2])
+        except Exception:
+            return 0.0, 0.0, 0.0
+    try:
+        pid = int(open("/run/qemu-server/%d.pid" % vmid, encoding="utf-8").read().strip())
+    except Exception:
+        return 0.0, 0.0, 0.0
+    rss = 0
+    read_b = 0
+    try:
+        for line in open("/proc/%d/status" % pid, encoding="utf-8", errors="replace"):
+            if line.startswith("VmRSS:"):
+                rss = int(line.split()[1]) * 1024
+                break
+        for line in open("/proc/%d/io" % pid, encoding="utf-8", errors="replace"):
+            if line.startswith("read_bytes:"):
+                read_b = int(line.split()[1])
+                break
+    except Exception:
+        return 0.0, 0.0, 0.0
+    now = time.monotonic()
+    prev = load_state.get(vmid)
+    idle = 0.0
+    bps = 0.0
+    ratio = (float(rss) / float(mem_bytes)) if mem_bytes else 0.0
+    if prev is not None:
+        dt = max(0.001, now - prev[0])
+        bps = max(0.0, float(read_b - prev[1])) / dt
+        if ratio >= 0.85 and bps < 1000000.0:
+            idle = prev[2] + dt
+    load_state[vmid] = (now, read_b, idle)
+    return ratio, idle, bps
+
+def vm_memory_bytes(vmid):
+    rc, out, _ = run(["qm", "config", str(vmid)], 15)
+    if rc != 0:
+        return 0
+    for line in out.splitlines():
+        if line.startswith("memory:"):
+            try:
+                return int(line.split(":", 1)[1].strip()) * 1024 * 1024
+            except ValueError:
+                return 0
+    return 0
 
 def destroy_all(vmids):
     for vmid in reversed(vmids):
@@ -5340,79 +5395,79 @@ def main():
                             "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": msg})
             failed = True
             break
-        rc, _, err = run(["qm", "start", str(tgt)], 180)
-        if rc != 0:
-            msg = (err.strip() or ("qm start exited %d" % rc))[:300]
-            print("Failed to start VM %d: %s" % (tgt, msg), flush=True)
-            results.append({"source_vmid": src, "target_vmid": tgt, "name": name, "ok": False,
-                            "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": msg})
-            failed = True
-            break
         elapsed = int((time.monotonic() - t0) * 1000)
-        print("Cloned and started VM %d (%s) in %dms." % (tgt, name, elapsed), flush=True)
+        print("Cloned VM %d (%s) in %dms." % (tgt, name, elapsed), flush=True)
         results.append({"source_vmid": src, "target_vmid": tgt, "name": name, "ok": True,
                         "elapsed_ms": elapsed, "error": None})
 
     if not failed and created:
-        # A healthy Windows guest opens the virtio-serial agent port about a
-        # minute after boot. qemu-ga 106 does not recover on a boot where that
-        # port stays closed, so a longer wait never succeeds. Reset once, then
-        # keep waiting until this ceiling. A guest that never answers still fails.
+        # Boot one VM at a time. Four Windows guests booting together on the
+        # clone storage keep Windows 11 busy past the moment qemu-ga 106 stops
+        # retrying the virtio-serial port, and the port then stays closed after
+        # the guest is idle. A reset during that first boot just repeats it.
+        print("Starting %d cloned VM(s) one at a time." % len(created), flush=True)
         agent_wait_s = 900
         agent_poll_s = 3
-        reboot_after_s = 180
-        print("Waiting for QEMU guest agent on %d cloned VM(s)..." % len(created), flush=True)
-        pending = {r["target_vmid"]: r for r in results if r["ok"]}
-        started_wait = time.monotonic()
-        deadline = started_wait + agent_wait_s
-        warned_slow = False
-        rebooted = set()
-        while pending and time.monotonic() < deadline:
-            for tgt in list(pending):
+        idle_need_s = 60
+        reset_grace_s = 240
+        for row in results:
+            if not row["ok"]:
+                continue
+            tgt = row["target_vmid"]
+            name = row["name"]
+            rc, _, err = run(["qm", "start", str(tgt)], 180)
+            if rc != 0:
+                msg = (err.strip() or ("qm start exited %d" % rc))[:300]
+                print("Failed to start VM %d: %s" % (tgt, msg), flush=True)
+                row["ok"] = False
+                row["error"] = msg
+                failed = True
+                break
+            print("Started VM %d (%s). Waiting for its QEMU guest agent." % (tgt, name), flush=True)
+            mem_bytes = vm_memory_bytes(tgt)
+            started_wait = time.monotonic()
+            deadline = started_wait + agent_wait_s
+            warned_slow = False
+            rebooted = False
+            ready = False
+            while time.monotonic() < deadline:
                 rc_st, st_out, _ = run(["qm", "status", str(tgt)], 15)
                 if rc_st == 0 and "status: stopped" in st_out:
-                    row = pending[tgt]
                     row["ok"] = False
                     row["error"] = "VM stopped before the QEMU guest agent responded"
-                    print("VM %d (%s) stopped before the guest agent responded." % (tgt, row["name"]), flush=True)
-                    del pending[tgt]
+                    print("VM %d (%s) stopped before the guest agent responded." % (tgt, name), flush=True)
                     failed = True
-                    continue
+                    break
                 port = guest_port(tgt)
-                if port == "off":
-                    if tgt not in rebooted and time.monotonic() - started_wait >= reboot_after_s:
-                        row = pending[tgt]
-                        print("Resetting VM %d (%s) once. The guest agent port stayed closed, and waiting longer does not open it on this Windows boot." % (tgt, row["name"]), flush=True)
-                        rc_r, _, err_r = run(["qm", "reset", str(tgt)], 60)
-                        rebooted.add(tgt)
-                        if rc_r != 0:
-                            print("Failed to reset VM %d: %s" % (tgt, (err_r.strip() or ("qm reset exited %d" % rc_r))[:200]), flush=True)
-                    continue
-                rc, _, _ = run(["qm", "guest", "cmd", str(tgt), "ping"], 10)
-                if rc != 0:
+                if port != "off":
                     rc, _, _ = run(["qm", "guest", "cmd", str(tgt), "ping"], 10)
-                if rc == 0:
-                    print("Guest agent ready on VM %d (%s)." % (tgt, pending[tgt]["name"]), flush=True)
-                    del pending[tgt]
-                    continue
-                if tgt not in rebooted and time.monotonic() - started_wait >= reboot_after_s:
-                    row = pending[tgt]
-                    print("Resetting VM %d (%s) once. The guest agent did not answer, and waiting longer does not open it on this Windows boot." % (tgt, row["name"]), flush=True)
+                    if rc != 0:
+                        rc, _, _ = run(["qm", "guest", "cmd", str(tgt), "ping"], 10)
+                    if rc == 0:
+                        print("Guest agent ready on VM %d (%s)." % (tgt, name), flush=True)
+                        ready = True
+                        break
+                ratio, idle_s, bps = guest_load(tgt, mem_bytes)
+                if (not rebooted) and port == "off" and ratio >= 0.85 and idle_s >= idle_need_s and bps < 1000000.0:
+                    print("Resetting VM %d (%s) once. Windows is up and the disk is quiet, but the guest agent port is still closed." % (tgt, name), flush=True)
                     rc_r, _, err_r = run(["qm", "reset", str(tgt)], 60)
-                    rebooted.add(tgt)
+                    rebooted = True
+                    load_state.pop(tgt, None)
+                    deadline = max(deadline, time.monotonic() + reset_grace_s)
                     if rc_r != 0:
                         print("Failed to reset VM %d: %s" % (tgt, (err_r.strip() or ("qm reset exited %d" % rc_r))[:200]), flush=True)
-            if pending:
                 if not warned_slow and time.monotonic() - started_wait >= 360:
                     print("Still waiting for QEMU guest agent; Windows guests can take longer than 360s to answer.", flush=True)
                     warned_slow = True
                 time.sleep(agent_poll_s)
-        if pending:
-            failed = True
-            for tgt, row in pending.items():
+            if failed:
+                break
+            if not ready:
                 row["ok"] = False
                 row["error"] = "QEMU guest agent did not respond within %ds" % agent_wait_s
-                print("Timed out waiting for guest agent on VM %d (%s)." % (tgt, row["name"]), flush=True)
+                print("Timed out waiting for guest agent on VM %d (%s)." % (tgt, name), flush=True)
+                failed = True
+                break
 
     if failed:
         if created:

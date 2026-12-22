@@ -27,7 +27,7 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 - [Fix] **Hot Clone snapshot eligibility** — Converting an existing range no longer fails when its VMs still have snapshots, including snapshots from the first time testing mode was turned on. Testing mode must still be off, and a ready Hot Clone source still cannot have snapshots.
 - [Fix] **Hot Clone testing mode** — If testing mode is turned on after a conversion is queued, the job stops and reports that testing mode is on.
 - [Fix] **Hot Clone convert picker** — **From Existing Range** keeps ranges that are already Hot Clone sources in the list and says they are already a Hot Clone source, instead of hiding them.
-- [Fix] **Hot Clone Windows guest agent** — Conversion waits for the guest agent after the clone and resets that VM once when the virtio port stays closed. It still fails if the agent never comes up. Requires lux-host v17.
+- [Fix] **Hot Clone Windows guest agent** — Conversion starts each cloned VM only after the copies finish, and waits for that guest agent before starting the next. It resets a Windows VM once only after the guest is up and the disk is quiet with the agent port still closed. Requires lux-host v18.
 - [Fix] **Hot Clone conversion status** — A GOAD source stays in progress while its conversion is still running. It is no longer marked Failed only because the workspace has not been copied yet.
 - [Perf] **Hot Clones source list** — **Administration → Hot Clones** shows the stored source list immediately. Create stays disabled until the host plugin check finishes.
 - [Perf] **Hot Clone convert preflight** — Checking an existing range before conversion is faster. Eligibility rules are unchanged.

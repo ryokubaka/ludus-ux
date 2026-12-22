@@ -12,7 +12,7 @@ import {
 import { CONSOLE_PAM_PASSWORD_REQUIRED, resolveSessionProxmoxUser } from "@/lib/session/session-proxmox-user"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { isNumericId } from "@/lib/core/validate-id"
-import { denyCptConsoleIfNeeded } from "@/lib/cpt/guard"
+import { denyExerciseConsoleIfNeeded } from "@/lib/exercise/guard"
 
 function formatSpiceVv(
   ticket: SpiceProxyInfo & { password: string; host: string },
@@ -87,7 +87,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "vmId must be a numeric VM identifier" }, { status: 400 })
   }
 
-  const spiceConsole = await denyCptConsoleIfNeeded(session, request, Number(vmId), "mutate")
+  const spiceConsole = await denyExerciseConsoleIfNeeded(session, request, Number(vmId), "mutate")
   if (spiceConsole.response) return spiceConsole.response
   if (spiceConsole.viewOnly) {
     return NextResponse.json({ error: "White cell consoles are view-only." }, { status: 403 })

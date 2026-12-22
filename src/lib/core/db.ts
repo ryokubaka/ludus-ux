@@ -768,26 +768,26 @@ function runMigrations(db: BetterSqlite3.Database): void {
       db.exec(`ALTER TABLE hotclone_jobs ADD COLUMN assign_api_key_enc TEXT`)
     },
 
-    // v24 — Cyber protection team exercise: cells, VM map, pending red effects, grading.
+    // v24 — Cyber training exercise: cells, VM map, pending red effects, grading.
     (db) => {
       db.exec(`
-        CREATE TABLE IF NOT EXISTS cpt_exercises (
+        CREATE TABLE IF NOT EXISTS exercises (
           id          TEXT    PRIMARY KEY,
           name        TEXT    NOT NULL,
           range_id    TEXT    NOT NULL UNIQUE,
           created_by  TEXT    NOT NULL,
           created_at  INTEGER NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS cpt_members (
+        CREATE TABLE IF NOT EXISTS exercise_members (
           exercise_id TEXT    NOT NULL,
           username    TEXT    NOT NULL,
           cell        TEXT    NOT NULL,
           PRIMARY KEY (exercise_id, username),
-          FOREIGN KEY (exercise_id) REFERENCES cpt_exercises(id) ON DELETE CASCADE
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE
         );
-        CREATE INDEX IF NOT EXISTS idx_cpt_members_user
-          ON cpt_members(username);
-        CREATE TABLE IF NOT EXISTS cpt_vms (
+        CREATE INDEX IF NOT EXISTS idx_exercise_members_user
+          ON exercise_members(username);
+        CREATE TABLE IF NOT EXISTS exercise_vms (
           exercise_id TEXT    NOT NULL,
           range_id    TEXT    NOT NULL,
           proxmox_id  INTEGER NOT NULL,
@@ -795,13 +795,13 @@ function runMigrations(db: BetterSqlite3.Database): void {
           name        TEXT    NOT NULL,
           cell        TEXT    NOT NULL,
           PRIMARY KEY (exercise_id, proxmox_id),
-          FOREIGN KEY (exercise_id) REFERENCES cpt_exercises(id) ON DELETE CASCADE
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE
         );
-        CREATE INDEX IF NOT EXISTS idx_cpt_vms_proxmox
-          ON cpt_vms(proxmox_id);
-        CREATE INDEX IF NOT EXISTS idx_cpt_vms_range_name
-          ON cpt_vms(range_id, name);
-        CREATE TABLE IF NOT EXISTS cpt_effects (
+        CREATE INDEX IF NOT EXISTS idx_exercise_vms_proxmox
+          ON exercise_vms(proxmox_id);
+        CREATE INDEX IF NOT EXISTS idx_exercise_vms_range_name
+          ON exercise_vms(range_id, name);
+        CREATE TABLE IF NOT EXISTS exercise_effects (
           id                 TEXT    PRIMARY KEY,
           exercise_id        TEXT    NOT NULL,
           catalog_id         TEXT    NOT NULL,
@@ -813,11 +813,11 @@ function runMigrations(db: BetterSqlite3.Database): void {
           decided_by         TEXT,
           decided_at         INTEGER,
           sent_at            INTEGER,
-          FOREIGN KEY (exercise_id) REFERENCES cpt_exercises(id) ON DELETE CASCADE
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE
         );
-        CREATE INDEX IF NOT EXISTS idx_cpt_effects_exercise
-          ON cpt_effects(exercise_id, chosen_at DESC);
-        CREATE TABLE IF NOT EXISTS cpt_grades (
+        CREATE INDEX IF NOT EXISTS idx_exercise_effects_exercise
+          ON exercise_effects(exercise_id, chosen_at DESC);
+        CREATE TABLE IF NOT EXISTS exercise_grades (
           id           TEXT    PRIMARY KEY,
           exercise_id  TEXT    NOT NULL,
           effect_id    TEXT    NOT NULL UNIQUE,
@@ -825,9 +825,40 @@ function runMigrations(db: BetterSqlite3.Database): void {
           recorded_by  TEXT    NOT NULL,
           recorded_at  INTEGER NOT NULL,
           note         TEXT,
-          FOREIGN KEY (exercise_id) REFERENCES cpt_exercises(id) ON DELETE CASCADE,
-          FOREIGN KEY (effect_id) REFERENCES cpt_effects(id) ON DELETE CASCADE
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+          FOREIGN KEY (effect_id) REFERENCES exercise_effects(id) ON DELETE CASCADE
         );
+      `)
+    },
+
+    // v25 — Rename first-slice exercise tables to generic names.
+    (db) => {
+      const tables = new Set(
+        (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(
+          (row) => row.name,
+        ),
+      )
+      const rename = (from: string, to: string) => {
+        if (tables.has(from) && !tables.has(to)) db.exec(`ALTER TABLE ${from} RENAME TO ${to}`)
+      }
+      rename("cpt_exercises", "exercises")
+      rename("cpt_members", "exercise_members")
+      rename("cpt_vms", "exercise_vms")
+      rename("cpt_effects", "exercise_effects")
+      rename("cpt_grades", "exercise_grades")
+      db.exec(`
+        DROP INDEX IF EXISTS idx_cpt_members_user;
+        DROP INDEX IF EXISTS idx_cpt_vms_proxmox;
+        DROP INDEX IF EXISTS idx_cpt_vms_range_name;
+        DROP INDEX IF EXISTS idx_cpt_effects_exercise;
+        CREATE INDEX IF NOT EXISTS idx_exercise_members_user
+          ON exercise_members(username);
+        CREATE INDEX IF NOT EXISTS idx_exercise_vms_proxmox
+          ON exercise_vms(proxmox_id);
+        CREATE INDEX IF NOT EXISTS idx_exercise_vms_range_name
+          ON exercise_vms(range_id, name);
+        CREATE INDEX IF NOT EXISTS idx_exercise_effects_exercise
+          ON exercise_effects(exercise_id, chosen_at DESC);
       `)
     },
   ]

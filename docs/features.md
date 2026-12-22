@@ -32,11 +32,11 @@
 - **Blueprints** — Save/share/deploy range configs; user & group ACLs, unshare, apply-to-range workflow. Cards show the owner. Install a blueprint from a shared source without registering that source yourself.
 - **Ansible Roles** — Galaxy roles and collections (add with version pin, list, remove). A role or collection from a registered source is In sync when its version matches that source. Ludus often leaves the version blank; that row shows the source version and stays In sync. Out of sync means both versions are known and they differ (`1.0` and `1.0.0` are the same). Re-sync installs from the source again and reloads that source catalog.
 
-### Cyber protection team exercise
+### Cyber training exercise
 
-- **Exercise** — `/cpt` lists the exercise range VMs for the signed-in cell. Blue sees blue-team VMs, red sees red-team VMs, and white sees blue-team VMs read-only. LUX admins create the exercise, assign users to a cell, and map each VM. Range-wide Configuration, logs, testing, and deploy stay with admins on that range. Console tickets, power, snapshots, and VM lists are checked on the server.
+- **Exercise** — `/exercise` lists the exercise range VMs for the signed-in cell. Blue sees blue-team VMs, red sees red-team VMs, and white sees blue-team VMs read-only. LUX admins create the exercise, assign users to a cell, and map each VM. Range-wide Configuration, logs, testing, and deploy stay with admins on that range. Console tickets, power, snapshots, and VM lists are checked on the server.
 - **Red effects** — Red chooses a named effect. It stays pending and is not sent until white cell or a LUX admin approves it. Reject leaves the range unchanged. This slice records the send; it does not install Caldera or run a guest command.
-- **Grading** — `/cpt/grading` records whether a sent red effect is still in effect or blocked. White cell and LUX admins can open it. Blue and red cannot see the score.
+- **Grading** — `/exercise/grading` records whether a sent red effect is still in effect or blocked. White cell and LUX admins can open it. Blue and red cannot see the score.
 
 ### VM access
 

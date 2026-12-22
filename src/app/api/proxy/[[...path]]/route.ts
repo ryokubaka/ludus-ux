@@ -26,12 +26,12 @@ import {
 } from "@/lib/ludus/ludus-router-template"
 import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patches"
 import { hotcloneGuardForLudusProxy } from "@/lib/hotclone/guard"
-import { resolveCptActor } from "@/lib/cpt/actor"
+import { resolveExerciseActor } from "@/lib/exercise/actor"
 import {
-  cptGuardForLudusProxy,
-  filterCptAccessibleRanges,
-  filterCptRangePayload,
-} from "@/lib/cpt/guard"
+  exerciseGuardForLudusProxy,
+  filterExerciseAccessibleRanges,
+  filterExerciseRangePayload,
+} from "@/lib/exercise/guard"
 import { serverTimingHeader } from "@/lib/lux/server-timing"
 import {
   ensureHubModeForPowerOn,
@@ -142,11 +142,11 @@ async function handler(
       mark("preflight", preflightStart)
       return finish(NextResponse.json({ error: hotclone.error, code: hotclone.code }, { status: hotclone.status }))
     }
-    const cptActor = await resolveCptActor(session, request)
-    const cpt = cptGuardForLudusProxy(cptActor, request.method, basePath, request.nextUrl.searchParams, body)
-    if (!cpt.allowed) {
+    const exerciseActor = await resolveExerciseActor(session, request)
+    const exerciseGate = exerciseGuardForLudusProxy(exerciseActor, request.method, basePath, request.nextUrl.searchParams, body)
+    if (!exerciseGate.allowed) {
       mark("preflight", preflightStart)
-      return finish(NextResponse.json({ error: cpt.error }, { status: cpt.status }))
+      return finish(NextResponse.json({ error: exerciseGate.error }, { status: exerciseGate.status }))
     }
     if (request.method === "POST" && basePath === "/range/deploy") {
       const router = await assertRouterTemplateReady(effectiveApiKey, {
@@ -270,10 +270,10 @@ async function handler(
       const rangeId =
         request.nextUrl.searchParams.get("rangeID")?.trim() ||
         (payload && typeof payload === "object" ? String((payload as { rangeID?: unknown }).rangeID || "") : "")
-      if (rangeId) payload = filterCptRangePayload(cptActor, rangeId, payload)
+      if (rangeId) payload = filterExerciseRangePayload(exerciseActor, rangeId, payload)
     }
     if (request.method === "GET" && basePath === "/ranges/accessible") {
-      payload = filterCptAccessibleRanges(cptActor, payload)
+      payload = filterExerciseAccessibleRanges(exerciseActor, payload)
     }
     return finish(NextResponse.json(payload, { status: result.status || 200 }))
   } catch (err) {

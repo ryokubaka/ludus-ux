@@ -199,7 +199,7 @@ function ConsolePageInner() {
     const name = encodeURIComponent(vm.name)
     setIframeSrc(`/novnc-console.html?vmId=${vmid}&vmName=${name}`)
     setPickerOpen(false)
-    void fetch(`/api/cpt/console?vmId=${encodeURIComponent(vmid)}`)
+    void fetch(`/api/exercise/console?vmId=${encodeURIComponent(vmid)}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { viewOnly?: boolean } | null) => setConsoleViewOnly(!!data?.viewOnly))
       .catch(() => setConsoleViewOnly(false))

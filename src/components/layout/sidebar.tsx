@@ -66,8 +66,8 @@ interface NavItem {
   ludushoundOnly?: boolean
   /** Ludus 2.2.0+ Sources API — hidden on older servers */
   ludusSources?: boolean
-  cptOnly?: boolean
-  cptGrading?: boolean
+  exerciseOnly?: boolean
+  exerciseGrading?: boolean
 }
 
 interface NavGroup {
@@ -80,8 +80,8 @@ const navGroups: NavGroup[] = [
     label: "Overview",
     items: [
       { href: "/", label: "Dashboard", icon: LayoutDashboard },
-      { href: "/cpt", label: "Exercise", icon: Flag, cptOnly: true },
-      { href: "/cpt/grading", label: "Grading", icon: ClipboardCheck, cptGrading: true },
+      { href: "/exercise", label: "Exercise", icon: Flag, exerciseOnly: true },
+      { href: "/exercise/grading", label: "Grading", icon: ClipboardCheck, exerciseGrading: true },
     ],
   },
   {
@@ -156,16 +156,16 @@ function navItemVisible(
     goadEnabled: boolean
     ludushoundEnabled: boolean
     sourcesSupported: boolean
-    cptVisible: boolean
-    cptGrading: boolean
+    exerciseVisible: boolean
+    exerciseGrading: boolean
   },
 ): boolean {
   if (item.adminOnly && !ctx.isAdmin) return false
   if (item.goadOnly && !ctx.goadEnabled) return false
   if (item.ludushoundOnly && !ctx.ludushoundEnabled) return false
   if (item.ludusSources && !ctx.sourcesSupported) return false
-  if (item.cptOnly && !ctx.cptVisible) return false
-  if (item.cptGrading && !ctx.cptGrading) return false
+  if (item.exerciseOnly && !ctx.exerciseVisible) return false
+  if (item.exerciseGrading && !ctx.exerciseGrading) return false
   return true
 }
 
@@ -198,8 +198,8 @@ export function Sidebar() {
   const [isAdmin, setIsAdmin] = useState(() => !!shell?.isAdmin)
   const [goadEnabled, setGoadEnabled] = useState(true)
   const [ludushoundEnabled, setLudushoundEnabled] = useState(true)
-  const [cptVisible, setCptVisible] = useState(false)
-  const [cptGrading, setCptGrading] = useState(false)
+  const [exerciseVisible, setExerciseVisible] = useState(false)
+  const [exerciseGrading, setExerciseGrading] = useState(false)
   const [logoKey, setLogoKey] = useState(0)
   const { ranges, selectedRangeId, selectRange, loading: rangesLoading, rangeSelectionLocked } = useRange()
   const [rangeDropdownOpen, setRangeDropdownOpen] = useState(false)
@@ -228,8 +228,8 @@ export function Sidebar() {
   const ludusVersion = versionData ? (versionData.result || versionData.version || "") : ""
   const sourcesSupported = ludusVersion !== "" && ludusSupportsSources(ludusVersion)
   const navCtx = useMemo(
-    () => ({ isAdmin, goadEnabled, ludushoundEnabled, sourcesSupported, cptVisible, cptGrading }),
-    [isAdmin, goadEnabled, ludushoundEnabled, sourcesSupported, cptVisible, cptGrading],
+    () => ({ isAdmin, goadEnabled, ludushoundEnabled, sourcesSupported, exerciseVisible, exerciseGrading }),
+    [isAdmin, goadEnabled, ludushoundEnabled, sourcesSupported, exerciseVisible, exerciseGrading],
   )
 
   useEffect(() => {
@@ -254,12 +254,12 @@ export function Sidebar() {
 
   useEffect(() => {
     let cancelled = false
-    fetch("/api/cpt/me")
+    fetch("/api/exercise/me")
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (cancelled || !data) return
-        setCptVisible(!!data.visible)
-        setCptGrading(!!data.canSeeGrading)
+        setExerciseVisible(!!data.visible)
+        setExerciseGrading(!!data.canSeeGrading)
       })
       .catch(() => {})
     return () => {

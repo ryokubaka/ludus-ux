@@ -1912,33 +1912,33 @@ paths:
                 error: No logo set
 
   # --------------------------------------------------------------------------
-  # Cyber protection team exercise
+  # Cyber training exercise
   # --------------------------------------------------------------------------
-  /api/cpt:
+  /api/exercise:
     get:
       tags: [Range]
       summary: List exercises visible to the signed-in cell or admin
-      operationId: listCptExercises
+      operationId: listExerciseRecords
       security:
         - sessionCookie: []
     post:
       tags: [Range]
       summary: Create an exercise (admin)
-      operationId: createCptExercise
+      operationId: createExerciseRecord
       security:
         - sessionCookie: []
-  /api/cpt/{id}:
+  /api/exercise/{id}:
     get:
       tags: [Range]
       summary: Exercise view filtered by cell
-      operationId: getCptExercise
+      operationId: getExerciseRecord
       security:
         - sessionCookie: []
-  /api/cpt/{id}/grades:
+  /api/exercise/{id}/grades:
     get:
       tags: [Range]
       summary: Grading records (white cell or admin)
-      operationId: listCptGrades
+      operationId: listExerciseGrades
       security:
         - sessionCookie: []
 

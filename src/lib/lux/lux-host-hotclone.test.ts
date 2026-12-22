@@ -117,15 +117,15 @@ afterAll(() => {
 })
 
 describe("lux-host Hot Clone operations", () => {
-  it("is version 18 and reports a host without the plugin", () => {
-    expect(run(["version"]).stdout.trim()).toBe("18")
+  it("is version 19 and reports a host without the plugin", () => {
+    expect(run(["version"]).stdout.trim()).toBe("19")
     const out = run(["hotclone-status"])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stdout).toMatch(/^installed=no$/m)
     expect(out.stdout).toMatch(/^cli=missing$/m)
     expect(out.stdout).toMatch(/^api=skipped$/m)
     expect(out.stdout).toMatch(/^needs_repair=no$/m)
-    expect(out.stdout).toMatch(/^lux_host_version=18$/m)
+    expect(out.stdout).toMatch(/^lux_host_version=19$/m)
     expect(out.stdout).toMatch(/^check_json=$/m)
   })
 
@@ -435,6 +435,7 @@ exit 0
       .slice(production.indexOf("\n") + 1)
       .replace("agent_wait_s = 900", "agent_wait_s = 3")
       .replace("agent_poll_s = 3", "agent_poll_s = 1")
+      .replace("min_boot_s = 240", "min_boot_s = 0")
       .replace("started_wait >= 360", "started_wait >= 2")
     const script = path.join(dir, "source-clone.py")
     writeFileSync(script, shortened)
@@ -543,6 +544,7 @@ exit 0
 `)
     expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0)
     expect(recovered.stdout).toMatch(/Resetting VM 124 \(HCGLCAIR-GOAD-W11-25H2\) once/)
+    expect(recovered.stdout).toMatch(/first boot finished/)
     expect(recovered.stdout).toMatch(/Guest agent ready on VM 124/)
     expect(recovered.stdout.match(/Resetting VM 124/g)).toHaveLength(1)
 

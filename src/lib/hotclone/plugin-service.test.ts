@@ -59,7 +59,7 @@ function ready(): HotclonePluginStatus {
     },
     ready: true,
     problem: null,
-    luxHostVersion: 18,
+    luxHostVersion: 19,
     checkedAt: 1,
   }
 }

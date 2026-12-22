@@ -1958,7 +1958,7 @@ list_origin_release_refs() {
 
 # ── Hot Clone (pve-hotclone) ─────────────────────────────────────────────────
 # Keep LUX_HOST_VERSION equal to what `version` prints.
-LUX_HOST_VERSION=18
+LUX_HOST_VERSION=19
 HC_BIN=/usr/local/bin/hotclone
 HC_PREFIX=/usr/local/lib/hotclone
 HC_SHARE=/usr/local/share/lux-hotclone
@@ -5409,6 +5409,10 @@ def main():
         agent_wait_s = 900
         agent_poll_s = 3
         idle_need_s = 60
+        # Disk-quiet can happen before qemu-ga opens the virtio port. A reset
+        # then leaves the port closed for the rest of that boot. Wait out a
+        # full first boot before resetting, and cold-start once if reset fails.
+        min_boot_s = 240
         reset_grace_s = 240
         for row in results:
             if not row["ok"]:
@@ -5429,6 +5433,8 @@ def main():
             deadline = started_wait + agent_wait_s
             warned_slow = False
             rebooted = False
+            cold_started = False
+            reset_at = 0.0
             ready = False
             while time.monotonic() < deadline:
                 rc_st, st_out, _ = run(["qm", "status", str(tgt)], 15)
@@ -5448,14 +5454,26 @@ def main():
                         ready = True
                         break
                 ratio, idle_s, bps = guest_load(tgt, mem_bytes)
-                if (not rebooted) and port == "off" and ratio >= 0.85 and idle_s >= idle_need_s and bps < 1000000.0:
-                    print("Resetting VM %d (%s) once. Windows is up and the disk is quiet, but the guest agent port is still closed." % (tgt, name), flush=True)
+                settled = ratio >= 0.85 and idle_s >= idle_need_s and bps < 1000000.0
+                elapsed = time.monotonic() - started_wait
+                if (not rebooted) and port == "off" and elapsed >= min_boot_s and settled:
+                    print("Resetting VM %d (%s) once. The first boot finished and the guest agent port is still closed." % (tgt, name), flush=True)
                     rc_r, _, err_r = run(["qm", "reset", str(tgt)], 60)
                     rebooted = True
+                    reset_at = time.monotonic()
                     load_state.pop(tgt, None)
                     deadline = max(deadline, time.monotonic() + reset_grace_s)
                     if rc_r != 0:
                         print("Failed to reset VM %d: %s" % (tgt, (err_r.strip() or ("qm reset exited %d" % rc_r))[:200]), flush=True)
+                elif rebooted and (not cold_started) and port == "off" and settled and (time.monotonic() - reset_at) >= min_boot_s:
+                    print("Cold-starting VM %d (%s) once. The guest agent port stayed closed after the reset." % (tgt, name), flush=True)
+                    run(["qm", "stop", str(tgt), "--timeout", "60"], 90)
+                    rc_s, _, err_s = run(["qm", "start", str(tgt)], 180)
+                    cold_started = True
+                    load_state.pop(tgt, None)
+                    deadline = max(deadline, time.monotonic() + reset_grace_s)
+                    if rc_s != 0:
+                        print("Failed to start VM %d: %s" % (tgt, (err_s.strip() or ("qm start exited %d" % rc_s))[:200]), flush=True)
                 if not warned_slow and time.monotonic() - started_wait >= 360:
                     print("Still waiting for QEMU guest agent; Windows guests can take longer than 360s to answer.", flush=True)
                     warned_slow = True

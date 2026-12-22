@@ -10,7 +10,7 @@ export const HOTCLONE_DEFAULT_REPO = "https://github.com/ryokubaka/pve-hotclone"
 export const HOTCLONE_MIN_TAG = "v0.2.0"
 /** First pve-hotclone tag this LUX build will not install. Exclusive. Stays inside 0.2.x. */
 export const HOTCLONE_MAX_TAG = "v0.3.0"
-export const HOTCLONE_MIN_LUX_HOST_VERSION = 18
+export const HOTCLONE_MIN_LUX_HOST_VERSION = 19
 export const HOTCLONE_VMID_MIN = 800000
 export const HOTCLONE_VMID_MAX = 899999
 export const HOTCLONE_SOURCE_RANGE_ID = /^HC[0-9A-Z]{6}$/

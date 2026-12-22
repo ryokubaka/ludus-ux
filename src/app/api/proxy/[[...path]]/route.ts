@@ -26,6 +26,12 @@ import {
 } from "@/lib/ludus/ludus-router-template"
 import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patches"
 import { hotcloneGuardForLudusProxy } from "@/lib/hotclone/guard"
+import { resolveCptActor } from "@/lib/cpt/actor"
+import {
+  cptGuardForLudusProxy,
+  filterCptAccessibleRanges,
+  filterCptRangePayload,
+} from "@/lib/cpt/guard"
 import { serverTimingHeader } from "@/lib/lux/server-timing"
 import {
   ensureHubModeForPowerOn,
@@ -135,6 +141,12 @@ async function handler(
     if (!hotclone.allowed) {
       mark("preflight", preflightStart)
       return finish(NextResponse.json({ error: hotclone.error, code: hotclone.code }, { status: hotclone.status }))
+    }
+    const cptActor = await resolveCptActor(session, request)
+    const cpt = cptGuardForLudusProxy(cptActor, request.method, basePath, request.nextUrl.searchParams, body)
+    if (!cpt.allowed) {
+      mark("preflight", preflightStart)
+      return finish(NextResponse.json({ error: cpt.error }, { status: cpt.status }))
     }
     if (request.method === "POST" && basePath === "/range/deploy") {
       const router = await assertRouterTemplateReady(effectiveApiKey, {
@@ -253,7 +265,17 @@ async function handler(
       }
     }
 
-    return finish(NextResponse.json(result.data, { status: result.status || 200 }))
+    let payload = result.data
+    if (request.method === "GET" && (basePath === "/range" || basePath.startsWith("/range?"))) {
+      const rangeId =
+        request.nextUrl.searchParams.get("rangeID")?.trim() ||
+        (payload && typeof payload === "object" ? String((payload as { rangeID?: unknown }).rangeID || "") : "")
+      if (rangeId) payload = filterCptRangePayload(cptActor, rangeId, payload)
+    }
+    if (request.method === "GET" && basePath === "/ranges/accessible") {
+      payload = filterCptAccessibleRanges(cptActor, payload)
+    }
+    return finish(NextResponse.json(payload, { status: result.status || 200 }))
   } catch (err) {
     // Log full details server-side only; don't leak exception messages to the client.
     console.error("[proxy] Unexpected error:", err instanceof Error ? err.message : String(err))

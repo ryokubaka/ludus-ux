@@ -22,6 +22,7 @@ import {
 } from "@/lib/logs/log-line-timestamp"
 import { safeClientError } from "@/lib/ui/safe-client-error"
 import { splitLogText } from "@/lib/logs/strip-ansi"
+import { denyCptRangeIfNeeded } from "@/lib/cpt/guard"
 
 
 /** Read the GOAD ansible log (SSH-based). Returns new lines since lastLineCount. */
@@ -69,6 +70,16 @@ export async function GET(request: NextRequest) {
   const session = await resolveSession(request)
   if (!session) {
     return new Response("data: [ERROR] Not authenticated\n\n", { status: 401 })
+  }
+
+  const earlyRangeId = request.nextUrl.searchParams.get("rangeId") || ""
+  const adminScopeEarly = request.nextUrl.searchParams.get("adminScope") === "1"
+  if (earlyRangeId && !adminScopeEarly) {
+    const denied = await denyCptRangeIfNeeded(session, request, earlyRangeId, false)
+    if (denied) {
+      const body = await denied.json().catch(() => ({ error: "Range logs are limited to LUX admins." })) as { error?: string }
+      return new Response(`data: [ERROR] ${body.error || "Range logs are limited to LUX admins."}\n\n`, { status: 403 })
+    }
   }
 
   const encoder = new TextEncoder()

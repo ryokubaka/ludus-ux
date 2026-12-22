@@ -767,6 +767,69 @@ function runMigrations(db: BetterSqlite3.Database): void {
     (db) => {
       db.exec(`ALTER TABLE hotclone_jobs ADD COLUMN assign_api_key_enc TEXT`)
     },
+
+    // v24 — Cyber protection team exercise: cells, VM map, pending red effects, grading.
+    (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS cpt_exercises (
+          id          TEXT    PRIMARY KEY,
+          name        TEXT    NOT NULL,
+          range_id    TEXT    NOT NULL UNIQUE,
+          created_by  TEXT    NOT NULL,
+          created_at  INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cpt_members (
+          exercise_id TEXT    NOT NULL,
+          username    TEXT    NOT NULL,
+          cell        TEXT    NOT NULL,
+          PRIMARY KEY (exercise_id, username),
+          FOREIGN KEY (exercise_id) REFERENCES cpt_exercises(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_cpt_members_user
+          ON cpt_members(username);
+        CREATE TABLE IF NOT EXISTS cpt_vms (
+          exercise_id TEXT    NOT NULL,
+          range_id    TEXT    NOT NULL,
+          proxmox_id  INTEGER NOT NULL,
+          ludus_id    INTEGER,
+          name        TEXT    NOT NULL,
+          cell        TEXT    NOT NULL,
+          PRIMARY KEY (exercise_id, proxmox_id),
+          FOREIGN KEY (exercise_id) REFERENCES cpt_exercises(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_cpt_vms_proxmox
+          ON cpt_vms(proxmox_id);
+        CREATE INDEX IF NOT EXISTS idx_cpt_vms_range_name
+          ON cpt_vms(range_id, name);
+        CREATE TABLE IF NOT EXISTS cpt_effects (
+          id                 TEXT    PRIMARY KEY,
+          exercise_id        TEXT    NOT NULL,
+          catalog_id         TEXT    NOT NULL,
+          label              TEXT    NOT NULL,
+          target_proxmox_id  INTEGER,
+          chosen_by          TEXT    NOT NULL,
+          chosen_at          INTEGER NOT NULL,
+          status             TEXT    NOT NULL,
+          decided_by         TEXT,
+          decided_at         INTEGER,
+          sent_at            INTEGER,
+          FOREIGN KEY (exercise_id) REFERENCES cpt_exercises(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_cpt_effects_exercise
+          ON cpt_effects(exercise_id, chosen_at DESC);
+        CREATE TABLE IF NOT EXISTS cpt_grades (
+          id           TEXT    PRIMARY KEY,
+          exercise_id  TEXT    NOT NULL,
+          effect_id    TEXT    NOT NULL UNIQUE,
+          status       TEXT    NOT NULL,
+          recorded_by  TEXT    NOT NULL,
+          recorded_at  INTEGER NOT NULL,
+          note         TEXT,
+          FOREIGN KEY (exercise_id) REFERENCES cpt_exercises(id) ON DELETE CASCADE,
+          FOREIGN KEY (effect_id) REFERENCES cpt_effects(id) ON DELETE CASCADE
+        );
+      `)
+    },
   ]
 
   for (let v = current; v < migrations.length; v++) {

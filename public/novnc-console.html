@@ -252,6 +252,7 @@
       activeRfb = rfb
       rfb.scaleViewport = true
       rfb.resizeSession = true
+      if (info.viewOnly) rfb.viewOnly = true
 
       rfb.addEventListener('connect', () => {
         if (rfb !== activeRfb) return  // stale instance

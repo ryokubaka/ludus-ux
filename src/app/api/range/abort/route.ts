@@ -34,6 +34,7 @@
 
 import { NextRequest, NextResponse } from "next/server"
 import { resolveSession } from "@/lib/session/session"
+import { denyCptRangeIfNeeded } from "@/lib/cpt/guard"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { getSettings } from "@/lib/settings/settings-store"
@@ -114,6 +115,8 @@ export async function POST(request: NextRequest) {
   if (!rangeId) {
     return NextResponse.json({ error: "rangeId required" }, { status: 400 })
   }
+  const cptDenied = await denyCptRangeIfNeeded(session, request, rangeId, true)
+  if (cptDenied) return cptDenied
 
   // Resolve effective API key — cookie-backed impersonation takes precedence
   // over the explicit bodyApiKey so admin impersonation is always respected.

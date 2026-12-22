@@ -831,7 +831,7 @@ function runMigrations(db: BetterSqlite3.Database): void {
       `)
     },
 
-    // v25 — Rename first-slice exercise tables to generic names.
+    // v25 — Rename leftover prefixed exercise tables to generic names.
     (db) => {
       const tables = new Set(
         (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(
@@ -841,16 +841,25 @@ function runMigrations(db: BetterSqlite3.Database): void {
       const rename = (from: string, to: string) => {
         if (tables.has(from) && !tables.has(to)) db.exec(`ALTER TABLE ${from} RENAME TO ${to}`)
       }
-      rename("cpt_exercises", "exercises")
-      rename("cpt_members", "exercise_members")
-      rename("cpt_vms", "exercise_vms")
-      rename("cpt_effects", "exercise_effects")
-      rename("cpt_grades", "exercise_grades")
+      if (!tables.has("exercises")) {
+        const legacy = [...tables].filter((name) => name.endsWith("_exercises"))
+        if (legacy.length === 1) {
+          const prefix = legacy[0]!.slice(0, -"_exercises".length)
+          if (!/^[A-Za-z0-9_]+$/.test(prefix)) return
+          rename(`${prefix}_exercises`, "exercises")
+          rename(`${prefix}_members`, "exercise_members")
+          rename(`${prefix}_vms`, "exercise_vms")
+          rename(`${prefix}_effects`, "exercise_effects")
+          rename(`${prefix}_grades`, "exercise_grades")
+          db.exec(`
+            DROP INDEX IF EXISTS idx_${prefix}_members_user;
+            DROP INDEX IF EXISTS idx_${prefix}_vms_proxmox;
+            DROP INDEX IF EXISTS idx_${prefix}_vms_range_name;
+            DROP INDEX IF EXISTS idx_${prefix}_effects_exercise;
+          `)
+        }
+      }
       db.exec(`
-        DROP INDEX IF EXISTS idx_cpt_members_user;
-        DROP INDEX IF EXISTS idx_cpt_vms_proxmox;
-        DROP INDEX IF EXISTS idx_cpt_vms_range_name;
-        DROP INDEX IF EXISTS idx_cpt_effects_exercise;
         CREATE INDEX IF NOT EXISTS idx_exercise_members_user
           ON exercise_members(username);
         CREATE INDEX IF NOT EXISTS idx_exercise_vms_proxmox

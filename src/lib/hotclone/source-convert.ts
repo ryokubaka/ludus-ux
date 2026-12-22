@@ -128,10 +128,12 @@ export const sourceConvertTiming = {
   hostJobPollMs: 5_000,
   busyRetryMs: 10_000,
   busyMaxMs: 10 * 60_000,
-  readdressAttempts: 3,
-  readdressRetryMs: 10_000,
-  gateAttempts: 3,
+  readdressAttempts: 6,
+  readdressRetryMs: 20_000,
+  gateAttempts: 6,
   gateRetryMs: 10_000,
+  guestAgentSettleMs: 5_000,
+  guestAgentSettleAttempts: 12,
   cleanupAttempts: 5,
   cleanupRetryMs: 30_000,
   hostWaitMaxMs: 60 * 60_000,
@@ -790,6 +792,33 @@ async function assertNoSourceAddresses(
   )
 }
 
+/** qemu-ga can answer one ping and then drop. Require two good reads before guest scripts. */
+async function waitForStableGuestAgents(
+  jobUuid: string,
+  tgt: string,
+  vmids: number[],
+): Promise<void> {
+  let stable = 0
+  for (let attempt = 1; attempt <= sourceConvertTiming.guestAgentSettleAttempts; attempt++) {
+    const rows = await hostOps.sourceGuestAddresses(jobUuid, tgt, vmids)
+    const byVmid = new Map(rows.map((r) => [r.vmid, r]))
+    const ready = vmids.every((vmid) => byVmid.get(vmid)?.agentOk === true)
+    if (ready) {
+      stable += 1
+      if (stable >= 2) return
+    } else {
+      stable = 0
+    }
+    if (attempt < sourceConvertTiming.guestAgentSettleAttempts) {
+      await sleep(sourceConvertTiming.guestAgentSettleMs)
+    }
+  }
+  throw new HotcloneError(
+    "guest_readdress_failed",
+    "The guest agent did not stay ready on every converted VM. Ludus was not started.",
+  )
+}
+
 async function runSourceGuestScripts(
   ctx: HotcloneJobContext,
   jobUuid: string,
@@ -1396,6 +1425,7 @@ export async function runSourceConvertJob(
       if (unsupported.length > 0) {
         throw new HotcloneError("guest_readdress_failed", `No re-address script exists for ${unsupported.map((m) => m.name).join(", ")}.`)
       }
+      await waitForStableGuestAgents(jobUuid, tgt, members.map((m) => m.targetVmid))
       await runSourceGuestScripts(ctx, jobUuid, tgt, members, {
         script: (m) =>
           m.os === "linux"
@@ -1412,6 +1442,7 @@ export async function runSourceConvertJob(
       } catch (err) {
         if (!(err instanceof HotcloneError) || err.code !== "guest_readdress_failed") throw err
         ctx.log("A converted VM still reported a source address. Running re-address again.")
+        await waitForStableGuestAgents(jobUuid, tgt, members.map((m) => m.targetVmid))
         await runSourceGuestScripts(ctx, jobUuid, tgt, members, {
           script: (m) =>
             m.os === "linux"

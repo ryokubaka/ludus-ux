@@ -327,6 +327,7 @@ beforeEach(() => {
   sourceConvertTiming.hostJobPollMs = 1
   sourceConvertTiming.readdressRetryMs = 1
   sourceConvertTiming.gateRetryMs = 1
+  sourceConvertTiming.guestAgentSettleMs = 1
   sourceConvertTiming.cleanupRetryMs = 1
   sourceConvertTiming.probeRetryMs = 1
   sourceConvertTiming.deployRetryDelayMs = 1

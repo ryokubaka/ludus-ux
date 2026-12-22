@@ -7,6 +7,7 @@ import { storeVncSession } from "@/lib/proxmox/vnc-token-store"
 import { logAndSafeError } from "@/lib/ui/safe-client-error"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { isNumericId } from "@/lib/core/validate-id"
+import { denyCptConsoleIfNeeded } from "@/lib/cpt/guard"
 
 export async function GET(request: NextRequest) {
   const session = await resolveSession(request)
@@ -15,6 +16,9 @@ export async function GET(request: NextRequest) {
   const vmId = request.nextUrl.searchParams.get("vmId")
   const vmName = request.nextUrl.searchParams.get("vmName") || `vm-${vmId}`
   if (!vmId || !isNumericId(vmId)) return NextResponse.json({ error: "vmId must be a numeric VM identifier" }, { status: 400 })
+
+  const cptConsole = await denyCptConsoleIfNeeded(session, request, Number(vmId), "console")
+  if (cptConsole.response) return cptConsole.response
 
   const settings = getSettings()
   const password = (session.sshPassword || "").trim()
@@ -51,7 +55,7 @@ export async function GET(request: NextRequest) {
     })
 
     logLuxRouteAction(request, session, { detail: `vmId=${vmId} vmName=${vmName}` })
-    return NextResponse.json({ token, ticket: vnc.ticket, vmName })
+    return NextResponse.json({ token, ticket: vnc.ticket, vmName, viewOnly: cptConsole.viewOnly })
   } catch (err) {
     logLuxRouteAction(request, session, { outcome: "failure", detail: "Console connection failed" })
     return NextResponse.json({ error: logAndSafeError("vnc-info", err, "Console connection failed") }, { status: 500 })

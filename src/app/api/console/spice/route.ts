@@ -12,6 +12,7 @@ import {
 import { CONSOLE_PAM_PASSWORD_REQUIRED, resolveSessionProxmoxUser } from "@/lib/session/session-proxmox-user"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { isNumericId } from "@/lib/core/validate-id"
+import { denyCptConsoleIfNeeded } from "@/lib/cpt/guard"
 
 /** Strip CR, LF, NUL, and ASCII control characters to prevent INI line/section injection in `.vv` files. */
 function sanitizeVvValue(value: string): string {
@@ -108,6 +109,12 @@ export async function GET(request: NextRequest) {
   }
 
   const vmName = sanitizeVvTitle(params.get("vmName") || "", `vm-${vmId}`)
+
+  const spiceConsole = await denyCptConsoleIfNeeded(session, request, Number(vmId), "mutate")
+  if (spiceConsole.response) return spiceConsole.response
+  if (spiceConsole.viewOnly) {
+    return NextResponse.json({ error: "White cell consoles are view-only." }, { status: 403 })
+  }
 
   const password = (session.sshPassword || "").trim()
   if (!password) {

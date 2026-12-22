@@ -34,6 +34,7 @@
 
 import { NextRequest, NextResponse } from "next/server"
 import { resolveSession } from "@/lib/session/session"
+import { denyCptRangeIfNeeded } from "@/lib/cpt/guard"
 import {
   effectiveImpersonatedOperatorUsername,
   resolveAdminImpersonationFromRequest,
@@ -126,6 +127,8 @@ export async function POST(request: NextRequest) {
   if (!rangeId) {
     return NextResponse.json({ error: "rangeId required" }, { status: 400 })
   }
+  const cptDenied = await denyCptRangeIfNeeded(session, request, rangeId, true)
+  if (cptDenied) return cptDenied
 
   const isAdmin = await liveSessionIsAdmin(session)
 

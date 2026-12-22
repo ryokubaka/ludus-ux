@@ -62,6 +62,7 @@ function ConsolePageInner() {
   // All VMs keyed by rangeID — fetched once per range on selection
   const [allVms, setAllVms] = useState<FlatVM[]>([])
   const [loading, setLoading] = useState(false)
+  const [consoleViewOnly, setConsoleViewOnly] = useState(false)
 
   // Range picker dropdown
   const [rangePickerOpen, setRangePickerOpen] = useState(false)
@@ -198,6 +199,10 @@ function ConsolePageInner() {
     const name = encodeURIComponent(vm.name)
     setIframeSrc(`/novnc-console.html?vmId=${vmid}&vmName=${name}`)
     setPickerOpen(false)
+    void fetch(`/api/cpt/console?vmId=${encodeURIComponent(vmid)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { viewOnly?: boolean } | null) => setConsoleViewOnly(!!data?.viewOnly))
+      .catch(() => setConsoleViewOnly(false))
   }
 
   async function downloadVv() {
@@ -499,7 +504,7 @@ function ConsolePageInner() {
         )}
 
         {/* Download .vv + virt-viewer hint */}
-        {activeVm && (
+        {activeVm && !consoleViewOnly && (
           <>
             <div className="h-4 w-px bg-zinc-700 mx-1" />
             <button
@@ -526,7 +531,7 @@ function ConsolePageInner() {
 
         <div className="flex-1" />
 
-        {activeVm && (
+        {activeVm && !consoleViewOnly && (
           <div className="flex items-center gap-1.5" role="group" aria-label="Power">
             <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Power</span>
             <button

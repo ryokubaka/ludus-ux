@@ -52,6 +52,18 @@ function fail(what: string, res: { error?: string; status: number }): never {
 }
 
 /**
+ * `/ranges/assign` is admin-only. A `ROOT.` key cannot call it, and neither can
+ * the `hotclone` owner key. Prefer the signed-in admin key when the job stored
+ * one; otherwise use `apiKey` only when that caller is a Ludus admin.
+ */
+function rangeAssignApiKey(adminApiKey: string | undefined, ownerApiKey: string, ownerIsAdmin: boolean): string {
+  const admin = (adminApiKey ?? "").trim()
+  if (admin) return admin
+  if (ownerIsAdmin) return ownerApiKey.trim()
+  return ""
+}
+
+/**
  * Creates `rangeId` and assigns it to the Ludus user behind `apiKey` (matched by
  * `ownerHint`). The user ID comes from `GET /user`, never from client input.
  */
@@ -91,25 +103,24 @@ export async function createRangeForOwner(args: {
     fail("Ludus could not create the range", created)
   }
 
-  const assignKey = args.adminApiKey?.trim() || getSettings().rootApiKey?.trim() || args.apiKey
-  let assigned = await ludusRequest(
-    `/ranges/assign/${encodeURIComponent(userId)}/${encodeURIComponent(args.rangeId)}`,
-    { method: "POST", apiKey: assignKey },
-  )
-  let alreadyOwned = typeof assigned.error === "string" && /already has access/i.test(assigned.error)
-  if (assigned.error && !alreadyOwned && assignKey !== args.apiKey) {
-    assigned = await ludusRequest(
-      `/ranges/assign/${encodeURIComponent(userId)}/${encodeURIComponent(args.rangeId)}`,
-      { method: "POST", apiKey: args.apiKey },
-    )
-    alreadyOwned = typeof assigned.error === "string" && /already has access/i.test(assigned.error)
-  }
-  if (assigned.error && !alreadyOwned) {
-    // `/ranges/create` already grants the `userID` list access. Keep the
-    // ownership row even when Ludus refuses the redundant assign call.
+  const assignKey = rangeAssignApiKey(args.adminApiKey, args.apiKey, caller.user.isAdmin === true)
+  if (!assignKey) {
     console.warn(
-      `[ludus-range] assign ${args.rangeId} to ${userId} failed: ${assigned.error.slice(0, 200)}`,
+      `[ludus-range] assign ${args.rangeId} to ${userId} skipped: /ranges/assign needs an admin API key`,
     )
+  } else {
+    const assigned = await ludusRequest(
+      `/ranges/assign/${encodeURIComponent(userId)}/${encodeURIComponent(args.rangeId)}`,
+      { method: "POST", apiKey: assignKey },
+    )
+    const alreadyOwned = typeof assigned.error === "string" && /already has access/i.test(assigned.error)
+    if (assigned.error && !alreadyOwned) {
+      // `/ranges/create` already grants the `userID` list access. Keep the
+      // ownership row even when Ludus refuses the redundant assign call.
+      console.warn(
+        `[ludus-range] assign ${args.rangeId} to ${userId} failed: ${assigned.error.slice(0, 200)}`,
+      )
+    }
   }
   setOwnership(args.rangeId, userId, args.assignedBy)
   revalidateLudusResource("ranges")

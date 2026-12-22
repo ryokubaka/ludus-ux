@@ -322,6 +322,7 @@ async function createBlueprintSource(
     actorUsername: caller.actorUsername,
     payload,
     apiKey: operator.apiKey,
+    assignApiKey: caller.apiKey,
     stepTotal: 5,
   })
   kickJobs()
@@ -973,6 +974,7 @@ async function sourceCreateJobHandler(ctx: HotcloneJobContext): Promise<void> {
       const source = requireSource(id)
       const created = await createRangeForOwner({
         apiKey: ctx.apiKey(),
+        adminApiKey: ctx.assignApiKey(),
         rangeId: source.rangeId,
         name: `Hot Clone source: ${source.label}`,
         description: SOURCE_RANGE_DESCRIPTION,

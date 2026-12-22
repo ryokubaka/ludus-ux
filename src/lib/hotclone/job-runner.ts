@@ -29,6 +29,8 @@ export interface HotcloneJobContext {
   cancelled(): boolean
   /** Throws `HotcloneError("api_key_unavailable")`. */
   apiKey(): string
+  /** Admin key for `/ranges/assign`. Empty when the job did not store one. */
+  assignApiKey(): string
 }
 
 export type HotcloneJobHandler = (ctx: HotcloneJobContext) => Promise<void>
@@ -90,7 +92,7 @@ export function finishJob(
 }
 
 function buildContext(job: HotcloneJobInternal): HotcloneJobContext {
-  const secrets = job.apiKey ? [job.apiKey] : []
+  const secrets = [job.apiKey, job.assignApiKey].filter((key): key is string => Boolean(key))
   const ctx: HotcloneJobContext = {
     job,
     log(line: string) {
@@ -107,6 +109,9 @@ function buildContext(job: HotcloneJobInternal): HotcloneJobContext {
         )
       }
       return job.apiKey
+    },
+    assignApiKey() {
+      return job.assignApiKey?.trim() || ""
     },
     async step<S extends string>(name: S, index: number, total: number, fn: () => Promise<void>): Promise<void> {
       const done = (ctx.job.state as { completedSteps?: string[] }).completedSteps ?? []

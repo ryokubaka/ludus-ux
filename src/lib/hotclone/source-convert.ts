@@ -694,6 +694,7 @@ export async function startSourceConversion(
     targetRangeId,
     payload,
     apiKey: operator.apiKey,
+    assignApiKey: caller.apiKey,
     stepTotal: HOTCLONE_SOURCE_CONVERT_STEPS.length,
   })
   kickJobs()
@@ -1265,6 +1266,7 @@ export async function runSourceConvertJob(
           patchState(ctx, { createRangeStartedAt: Date.now() })
           const created = await createRangeForOwner({
             apiKey,
+            adminApiKey: ctx.assignApiKey(),
             rangeId: tgt,
             name: getSource(sourceId)?.label ?? tgt,
             description: SOURCE_RANGE_DESCRIPTION,

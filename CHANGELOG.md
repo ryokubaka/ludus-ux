@@ -29,6 +29,7 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 - [Fix] **Hot Clone convert picker** — **From Existing Range** keeps ranges that are already Hot Clone sources in the list and says they are already a Hot Clone source, instead of hiding them.
 - [Fix] **Hot Clone Windows guest agent** — Clones finish first. Each VM starts after the previous guest agent is ready, and one reset happens only after that guest has settled and the virtio port is still closed. Requires lux-host v18.
 - [Fix] **Hot Clone conversion status** — A GOAD source stays in progress while its conversion is still running. It is no longer marked Failed only because the workspace has not been copied yet.
+- [Fix] **Hot Clone source assign** — Creating a Hot Clone source assigns the new `HC*` range to `hotclone` with the signed-in admin key.
 - [Perf] **Hot Clones source list** — **Administration → Hot Clones** shows the stored source list immediately. Create stays disabled until the host plugin check finishes.
 - [Perf] **Hot Clone convert preflight** — Checking an existing range before conversion is faster. Eligibility rules are unchanged.
 

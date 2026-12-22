@@ -152,8 +152,9 @@ vi.mock("@/lib/goad/goad-ssh", () => ({
   readGoadDomainSources: vi.fn(async () => ({ hosts: [], domains: [], joins: [], vms: [], plays: [], inventory: [], groups: [] })),
 }))
 vi.mock("@/lib/hotclone/ludus-range", () => ({
-  createRangeForOwner: vi.fn(async (args: { rangeId: string }) => {
+  createRangeForOwner: vi.fn(async (args: { rangeId: string; adminApiKey?: string }) => {
     m.calls.push(`createRange:${args.rangeId}`)
+    if (args.adminApiKey) m.calls.push(`assignKey:${args.adminApiKey}`)
     return { userId: "HCUSER", rangeNumber: m.targetRangeNumber }
   }),
   getRange: vi.fn(async (_k: string, rangeId: string) => ({
@@ -443,6 +444,7 @@ describe("preflightSourceConversion & startSourceConversion", () => {
     expect(created.source.blueprintId).toBeNull()
     expect(created.source.matchKey).toBe(`range:${created.source.rangeId}`)
     expect(created.source.ownerUsername).toBe("hotclone")
+    expect(getJobInternal(created.jobId!)!.assignApiKey).toBe(adminCaller.apiKey)
   })
 
   it("refuses conversion when the range is already a Hot Clone source", async () => {
@@ -502,6 +504,7 @@ describe("runSourceConvertJob & rollbackSourceConvert", () => {
         step: async <S extends string>(_name: S, _idx: number, _total: number, fn: () => Promise<void>) => { await fn() },
         cancelled: () => false,
         apiKey: () => internal.apiKey ?? "hc-key-123456",
+        assignApiKey: () => internal.assignApiKey ?? "admin-key-123456",
       },
     }
   }
@@ -550,6 +553,7 @@ describe("runSourceConvertJob & rollbackSourceConvert", () => {
     })
 
     expect(m.calls).toContain("createRange:HCGM1234")
+    expect(m.calls).toContain("assignKey:admin-key-123456")
     expect(m.calls).toContain("putConfig:HCGM1234")
     expect(m.calls).toContain("sourceCloneStart:ALICE->HCGM1234")
     expect(m.calls).toContain("sourceGuestExec:301:powershell")

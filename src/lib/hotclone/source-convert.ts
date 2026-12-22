@@ -772,14 +772,17 @@ async function assertNoSourceAddresses(
       const bad = prefix ? row.ips.filter((ip) => ip.startsWith(prefix)) : []
       if (bad.length > 0) holding.push(`VM ${vmid} (${bad.join(", ")})`)
     }
+    if (holding.length === 0 && silent.length === 0) return
+    if (attempt < sourceConvertTiming.gateAttempts) {
+      await sleep(sourceConvertTiming.gateRetryMs)
+      continue
+    }
     if (holding.length > 0) {
       throw new HotcloneError(
         "guest_readdress_failed",
         `These converted VMs still hold a source range address: ${holding.join("; ")}. Ludus was not started, so the original range is untouched.`,
       )
     }
-    if (silent.length === 0) return
-    if (attempt < sourceConvertTiming.gateAttempts) await sleep(sourceConvertTiming.gateRetryMs)
   }
   throw new HotcloneError(
     "guest_readdress_failed",
@@ -1404,7 +1407,24 @@ export async function runSourceConvertJob(
         failCode: "guest_readdress_failed",
         what: "re-address",
       })
-      await assertNoSourceAddresses(jobUuid, tgt, members.map((m) => m.targetVmid), payload.sourceRangeNumber, tgtOctet)
+      try {
+        await assertNoSourceAddresses(jobUuid, tgt, members.map((m) => m.targetVmid), payload.sourceRangeNumber, tgtOctet)
+      } catch (err) {
+        if (!(err instanceof HotcloneError) || err.code !== "guest_readdress_failed") throw err
+        ctx.log("A converted VM still reported a source address. Running re-address again.")
+        await runSourceGuestScripts(ctx, jobUuid, tgt, members, {
+          script: (m) =>
+            m.os === "linux"
+              ? { shell: "sh", text: linuxReaddressScript(payload.sourceRangeNumber, tgtOctet) }
+              : { shell: "powershell", text: windowsReaddressScript(payload.sourceRangeNumber, tgtOctet) },
+          marker: HOTCLONE_READDRESS_OK,
+          attempts: sourceConvertTiming.readdressAttempts,
+          retryMs: sourceConvertTiming.readdressRetryMs,
+          failCode: "guest_readdress_failed",
+          what: "re-address",
+        })
+        await assertNoSourceAddresses(jobUuid, tgt, members.map((m) => m.targetVmid), payload.sourceRangeNumber, tgtOctet)
+      }
       ctx.log(`Every converted VM holds a 10.${tgtOctet}. address.`)
     })
 

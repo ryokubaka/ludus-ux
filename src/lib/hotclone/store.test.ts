@@ -174,6 +174,7 @@ describe("jobs", () => {
     expect(raw().api_key_enc).not.toContain(KEY)
     expect(raw().payload_json).not.toContain(KEY)
     expect(getJobInternal(job.id)!.apiKey).toBe(KEY)
+    expect(getJobInternal(job.id)!.assignApiKey).toBeNull()
 
     updateJob(job.id, { status: "running", startedAt: 1 })
     expect(raw().api_key_enc).toBeTruthy()
@@ -185,6 +186,21 @@ describe("jobs", () => {
     expect(after.apiKey).toBeNull()
     expect(after.endedAt).not.toBeNull()
     expect(after.errorCode).toBe("clone_failed")
+  })
+
+  it("stores the assign key encrypted and nulls it with the terminal status", () => {
+    const job = deployJob({ apiKey: KEY, assignApiKey: "admin-assign-key" })
+    const raw = () =>
+      getDb().prepare("SELECT api_key_enc, assign_api_key_enc FROM hotclone_jobs WHERE id = ?").get(job.id) as {
+        api_key_enc: string | null
+        assign_api_key_enc: string | null
+      }
+    expect(raw().assign_api_key_enc).toBeTruthy()
+    expect(raw().assign_api_key_enc).not.toContain("admin-assign-key")
+    expect(getJobInternal(job.id)).toMatchObject({ apiKey: KEY, assignApiKey: "admin-assign-key" })
+    updateJob(job.id, { status: "succeeded" })
+    expect(raw().assign_api_key_enc).toBeNull()
+    expect(getJobInternal(job.id)!.assignApiKey).toBeNull()
   })
 
   it("saves state in a transaction and exposes goadInstanceId", () => {

@@ -19,6 +19,22 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 
 ## Unreleased
 
+## [1.7.5] - 2026-12-21
+
+**LUX**
+
+- [Security] **semver** 7.8.6 — [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6). Bumps the transitive `semver` 7.x override from 7.8.5 to 7.8.6.
+- [Fix] **Hot Clone snapshot eligibility** — Converting an existing range no longer fails when its VMs still have snapshots, including snapshots from the first time testing mode was turned on. Testing mode must still be off, and a ready Hot Clone source still cannot have snapshots.
+- [Fix] **Hot Clone testing mode** — If testing mode is turned on after a conversion is queued, the job stops and reports that testing mode is on.
+- [Fix] **Hot Clone convert picker** — **From Existing Range** keeps ranges that are already Hot Clone sources in the list and says they are already a Hot Clone source, instead of hiding them.
+- [Fix] **Hot Clone Windows guest agent** — Clones finish first. Each VM starts after the previous guest agent is ready. The first boot is left alone until it has had time to open the agent port. One reset, then one cold start, happens only after that. Requires lux-host v19.
+- [Fix] **Hot Clone conversion rollback** — A failed conversion deletes the new `HC*` range even when the job is running outside a browser request.
+- [Fix] **Hot Clone guest re-address** — Conversion waits until each guest agent stays ready, then moves the guests off the source addresses. If a VM still reports a source IP, it checks again and runs re-address once more.
+- [Fix] **Hot Clone conversion status** — A GOAD source stays in progress while its conversion is still running. It is no longer marked Failed only because the workspace has not been copied yet.
+- [Fix] **Hot Clone source assign** — Creating a Hot Clone source assigns the new `HC*` range to `hotclone` with the signed-in admin key.
+- [Perf] **Hot Clones source list** — **Administration → Hot Clones** shows the stored source list immediately. Create stays disabled until the host plugin check finishes.
+- [Perf] **Hot Clone convert preflight** — Checking an existing range before conversion is faster. Eligibility rules are unchanged.
+
 ## [1.7.4] - 2026-12-20
 
 **LUX**

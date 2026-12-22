@@ -41,7 +41,10 @@ vi.mock("@/lib/goad/goad-ssh", () => ({ isGoadConfigured: () => true }))
 vi.mock("@/lib/ludus/ludus-client", () => ({ ludusRequest: vi.fn() }))
 vi.mock("@/lib/settings/settings-store", () => ({ getSettings: () => ({ goadEnabled: true }) }))
 vi.mock("@/lib/lux/lux-api-audit", () => ({ logLuxRouteAction: vi.fn() }))
-vi.mock("@/lib/hotclone/plugin-service", () => ({ getPluginStatus: vi.fn(async () => ({ ready: true })) }))
+vi.mock("@/lib/hotclone/plugin-service", () => ({
+  getPluginStatus: vi.fn(async () => ({ ready: true })),
+  peekPluginStatus: vi.fn(() => ({ ready: true })),
+}))
 vi.mock("@/lib/hotclone/source-service", () => m.service)
 vi.mock("@/lib/hotclone/source-convert", () => ({
   listConversionCandidates: vi.fn(async () => ({ candidates: [] })),

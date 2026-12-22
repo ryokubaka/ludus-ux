@@ -6,6 +6,7 @@
 import "server-only"
 import { randomUUID } from "node:crypto"
 import { getAdminData } from "@/lib/admin/admin-data"
+import { fetchPbRangeStatus } from "@/lib/core/pocketbase-client"
 import { ludusBlueprintPath } from "@/lib/blueprints/blueprint-api-path"
 import { mapWithConcurrency } from "@/lib/core/concurrency"
 import { resolveGoadPath } from "@/lib/core/runtime-paths"
@@ -127,10 +128,12 @@ export const sourceConvertTiming = {
   hostJobPollMs: 5_000,
   busyRetryMs: 10_000,
   busyMaxMs: 10 * 60_000,
-  readdressAttempts: 3,
-  readdressRetryMs: 10_000,
-  gateAttempts: 3,
+  readdressAttempts: 6,
+  readdressRetryMs: 20_000,
+  gateAttempts: 6,
   gateRetryMs: 10_000,
+  guestAgentSettleMs: 5_000,
+  guestAgentSettleAttempts: 12,
   cleanupAttempts: 5,
   cleanupRetryMs: 30_000,
   hostWaitMaxMs: 60 * 60_000,
@@ -190,6 +193,22 @@ function checkCancel(ctx: HotcloneJobContext): void {
   if (ctx.cancelled()) throw new HotcloneError("cancelled", "Cancelled.")
 }
 
+const TESTING_MODE_CONVERT_REASON = "Testing mode is on for this range. Turn off testing mode before converting."
+
+/** Live testing-mode read. PocketBase is authoritative; Ludus is the fallback. */
+async function originalRangeTestingEnabled(rangeId: string, apiKey: string): Promise<boolean> {
+  const pb = await fetchPbRangeStatus(rangeId)
+  if (pb && typeof pb.testingEnabled === "boolean") return pb.testingEnabled
+  const range = await getRange(apiKey, rangeId)
+  return range.testingEnabled === true
+}
+
+async function assertOriginalRangeNotTesting(rangeId: string, apiKey: string): Promise<void> {
+  if (await originalRangeTestingEnabled(rangeId, apiKey)) {
+    throw new HotcloneError("source_incompatible", TESTING_MODE_CONVERT_REASON)
+  }
+}
+
 async function readBlueprintConfig(apiKey: string, blueprintId: string): Promise<string> {
   const res = await ludusRequest<unknown>(ludusBlueprintPath(blueprintId, "config"), { apiKey })
   if (res.error || res.status >= 400) {
@@ -225,20 +244,21 @@ async function listGoadInstancesSafe(): Promise<GoadInstance[]> {
 async function resolveGoadInstanceForRange(
   rangeId: string,
   rangeNumber: number | null | undefined,
+  instances?: GoadInstance[],
 ): Promise<GoadInstance | null> {
-  const instances = await listGoadInstancesSafe()
+  const list = instances ?? (await listGoadInstancesSafe())
   const localId = getInstanceIdForRange(rangeId)
   if (localId) {
-    const found = instances.find((i) => i.instanceId === localId)
+    const found = list.find((i) => i.instanceId === localId)
     if (found) return found
   }
-  const byRange = instances.find((i) => i.ludusRangeId === rangeId)
+  const byRange = list.find((i) => i.ludusRangeId === rangeId)
   if (byRange) {
     setInstanceRangeLocal(byRange.instanceId, rangeId)
     return byRange
   }
   if (rangeNumber != null) {
-    const byIp = instances.find((i) => i.ipRange && i.ipRange.split(".")[1] === String(rangeNumber))
+    const byIp = list.find((i) => i.ipRange && i.ipRange.split(".")[1] === String(rangeNumber))
     if (byIp) {
       setInstanceRangeLocal(byIp.instanceId, rangeId)
       return byIp
@@ -282,7 +302,7 @@ export async function listConversionCandidates(
   for (const range of adminData.ranges) {
     const rangeId = (range.rangeID || "").trim()
     if (!rangeId) continue
-    if (existingSourceRangeIds.has(rangeId)) continue
+    const alreadySource = existingSourceRangeIds.has(rangeId)
 
     const ownerUserId = (
       adminData.ownership[rangeId] ||
@@ -308,6 +328,9 @@ export async function listConversionCandidates(
       null
 
     const reasons: string[] = []
+    if (alreadySource) {
+      reasons.push("This range is already a Hot Clone source.")
+    }
     if (rangeState !== "SUCCESS") {
       reasons.push(`Range state is ${rangeState || "unknown"} (must be SUCCESS).`)
     }
@@ -380,33 +403,50 @@ async function runConversionPreflight(
   const warnings: HotcloneCompatIssue[] = []
   const block = (code: string, vm: string | null, message: string) => blockers.push({ code, vm, message })
 
-  const plugin = await getPluginStatus()
+  if (getSourceByRangeId(rangeId)) {
+    block("already_source", null, `Range ${rangeId} is already a Hot Clone source.`)
+  }
+
+  // Independent host and Ludus reads. Eligibility still requires every result.
+  const [plugin, rangeRead, configRead, factsRead, goadInstances] = await Promise.all([
+    getPluginStatus(),
+    getRange(caller.apiKey, rangeId).then(
+      (value) => ({ ok: true as const, value }),
+      (err: unknown) => ({ ok: false as const, err }),
+    ),
+    getRangeConfigYaml(caller.apiKey, rangeId).then(
+      (value) => ({ ok: true as const, value }),
+      (err: unknown) => ({ ok: false as const, err }),
+    ),
+    hostOps.facts(rangeId).then(
+      (value) => ({ ok: true as const, value }),
+      (err: unknown) => ({ ok: false as const, err }),
+    ),
+    listGoadInstancesSafe(),
+  ])
   if (!plugin.ready) {
     block("plugin_not_ready", null, plugin.problem ?? "The Hot Clone plugin is not ready on the Ludus host.")
   }
 
   let range: RangeObject | null = null
-  try {
-    range = await getRange(caller.apiKey, rangeId)
-  } catch (err) {
-    block("range_not_found", null, isHotcloneError(err) ? err.message : `Range ${rangeId} could not be read from Ludus.`)
+  if (rangeRead.ok) range = rangeRead.value
+  else {
+    block("range_not_found", null, isHotcloneError(rangeRead.err) ? rangeRead.err.message : `Range ${rangeId} could not be read from Ludus.`)
   }
 
   let configYaml: string | null = null
   if (range) {
-    try {
-      configYaml = await getRangeConfigYaml(caller.apiKey, rangeId)
-    } catch (err) {
-      block("config_unreadable", null, isHotcloneError(err) ? err.message : `Could not read range-config.yml for ${rangeId}.`)
+    if (configRead.ok) configYaml = configRead.value
+    else {
+      block("config_unreadable", null, isHotcloneError(configRead.err) ? configRead.err.message : `Could not read range-config.yml for ${rangeId}.`)
     }
   }
 
   let facts: HotcloneHostFacts | null = null
   if (range) {
-    try {
-      facts = await hostOps.facts(rangeId)
-    } catch (err) {
-      block("host_facts_failed", null, isHotcloneError(err) ? err.message : `Could not inspect Proxmox pool ${rangeId}.`)
+    if (factsRead.ok) facts = factsRead.value
+    else {
+      block("host_facts_failed", null, isHotcloneError(factsRead.err) ? factsRead.err.message : `Could not inspect Proxmox pool ${rangeId}.`)
     }
   }
 
@@ -415,6 +455,10 @@ async function runConversionPreflight(
   let goadLab: string | null = null
   let goadExtensions: string[] = []
   let dnsPlan: HotcloneDnsPlan = []
+
+  const routerCheckPromise = configYaml
+    ? assertRouterTemplateReady(caller.apiKey, { configYaml })
+    : Promise.resolve(null)
 
   if (input.kind === "blueprint") {
     const blueprintId = (input.blueprintId ?? "").trim()
@@ -429,7 +473,7 @@ async function runConversionPreflight(
         }
       }
     }
-    const goad = range ? await resolveGoadInstanceForRange(rangeId, range.rangeNumber) : null
+    const goad = range ? await resolveGoadInstanceForRange(rangeId, range.rangeNumber, goadInstances) : null
     if (goad) {
       block("goad_range_as_blueprint", null, `Range ${rangeId} is a GOAD range (${goad.lab}). Convert it as a GOAD source instead.`)
     }
@@ -444,7 +488,7 @@ async function runConversionPreflight(
     if (!isGoadConfigured()) {
       block("goad_not_configured", null, "GOAD is not configured on this LUX server.")
     }
-    const goad = range ? await resolveGoadInstanceForRange(rangeId, range.rangeNumber) : null
+    const goad = range ? await resolveGoadInstanceForRange(rangeId, range.rangeNumber, goadInstances) : null
     if (!goad) {
       block(
         "goad_workspace_missing",
@@ -519,9 +563,8 @@ async function runConversionPreflight(
       )
     }
 
-    // Up-front router template check so unbuilt router templates surface before starting the job.
-    const routerCheck = await assertRouterTemplateReady(caller.apiKey, { configYaml })
-    if (!routerCheck.ok) {
+    const routerCheck = await routerCheckPromise
+    if (routerCheck && !routerCheck.ok) {
       block("router_template_missing", null, routerTemplateBlockMessage(routerCheck))
     }
 
@@ -653,6 +696,7 @@ export async function startSourceConversion(
     targetRangeId,
     payload,
     apiKey: operator.apiKey,
+    assignApiKey: caller.apiKey,
     stepTotal: HOTCLONE_SOURCE_CONVERT_STEPS.length,
   })
   kickJobs()
@@ -730,18 +774,48 @@ async function assertNoSourceAddresses(
       const bad = prefix ? row.ips.filter((ip) => ip.startsWith(prefix)) : []
       if (bad.length > 0) holding.push(`VM ${vmid} (${bad.join(", ")})`)
     }
+    if (holding.length === 0 && silent.length === 0) return
+    if (attempt < sourceConvertTiming.gateAttempts) {
+      await sleep(sourceConvertTiming.gateRetryMs)
+      continue
+    }
     if (holding.length > 0) {
       throw new HotcloneError(
         "guest_readdress_failed",
         `These converted VMs still hold a source range address: ${holding.join("; ")}. Ludus was not started, so the original range is untouched.`,
       )
     }
-    if (silent.length === 0) return
-    if (attempt < sourceConvertTiming.gateAttempts) await sleep(sourceConvertTiming.gateRetryMs)
   }
   throw new HotcloneError(
     "guest_readdress_failed",
     `The guest agent did not answer on VM ${silent.join(", ")}, so its address could not be checked. Ludus was not started.`,
+  )
+}
+
+/** qemu-ga can answer one ping and then drop. Require two good reads before guest scripts. */
+async function waitForStableGuestAgents(
+  jobUuid: string,
+  tgt: string,
+  vmids: number[],
+): Promise<void> {
+  let stable = 0
+  for (let attempt = 1; attempt <= sourceConvertTiming.guestAgentSettleAttempts; attempt++) {
+    const rows = await hostOps.sourceGuestAddresses(jobUuid, tgt, vmids)
+    const byVmid = new Map(rows.map((r) => [r.vmid, r]))
+    const ready = vmids.every((vmid) => byVmid.get(vmid)?.agentOk === true)
+    if (ready) {
+      stable += 1
+      if (stable >= 2) return
+    } else {
+      stable = 0
+    }
+    if (attempt < sourceConvertTiming.guestAgentSettleAttempts) {
+      await sleep(sourceConvertTiming.guestAgentSettleMs)
+    }
+  }
+  throw new HotcloneError(
+    "guest_readdress_failed",
+    "The guest agent did not stay ready on every converted VM. Ludus was not started.",
   )
 }
 
@@ -1208,6 +1282,8 @@ export async function runSourceConvertJob(
   }
 
   try {
+    await assertOriginalRangeNotTesting(payload.sourceRangeId, ctx.apiKey())
+
     await step("create_range", async () => {
       const apiKey = ctx.apiKey()
       const state = st(ctx)
@@ -1222,6 +1298,7 @@ export async function runSourceConvertJob(
           patchState(ctx, { createRangeStartedAt: Date.now() })
           const created = await createRangeForOwner({
             apiKey,
+            adminApiKey: ctx.assignApiKey(),
             rangeId: tgt,
             name: getSource(sourceId)?.label ?? tgt,
             description: SOURCE_RANGE_DESCRIPTION,
@@ -1327,6 +1404,8 @@ export async function runSourceConvertJob(
     await step("clone", async () => {
       const tgtOctet = st(ctx).targetRangeNumber
       if (!tgtOctet) throw new HotcloneError("ludus_error", "Missing target range number.")
+      await assertOriginalRangeNotTesting(payload.sourceRangeId, ctx.apiKey())
+      ctx.log(`Testing mode is off for ${payload.sourceRangeId}.`)
       await withHostCloneLock(ctx.job.id, ctx.log, () => runHostSourceClone(ctx, payload, tgtOctet))
     })
 
@@ -1346,6 +1425,7 @@ export async function runSourceConvertJob(
       if (unsupported.length > 0) {
         throw new HotcloneError("guest_readdress_failed", `No re-address script exists for ${unsupported.map((m) => m.name).join(", ")}.`)
       }
+      await waitForStableGuestAgents(jobUuid, tgt, members.map((m) => m.targetVmid))
       await runSourceGuestScripts(ctx, jobUuid, tgt, members, {
         script: (m) =>
           m.os === "linux"
@@ -1357,7 +1437,25 @@ export async function runSourceConvertJob(
         failCode: "guest_readdress_failed",
         what: "re-address",
       })
-      await assertNoSourceAddresses(jobUuid, tgt, members.map((m) => m.targetVmid), payload.sourceRangeNumber, tgtOctet)
+      try {
+        await assertNoSourceAddresses(jobUuid, tgt, members.map((m) => m.targetVmid), payload.sourceRangeNumber, tgtOctet)
+      } catch (err) {
+        if (!(err instanceof HotcloneError) || err.code !== "guest_readdress_failed") throw err
+        ctx.log("A converted VM still reported a source address. Running re-address again.")
+        await waitForStableGuestAgents(jobUuid, tgt, members.map((m) => m.targetVmid))
+        await runSourceGuestScripts(ctx, jobUuid, tgt, members, {
+          script: (m) =>
+            m.os === "linux"
+              ? { shell: "sh", text: linuxReaddressScript(payload.sourceRangeNumber, tgtOctet) }
+              : { shell: "powershell", text: windowsReaddressScript(payload.sourceRangeNumber, tgtOctet) },
+          marker: HOTCLONE_READDRESS_OK,
+          attempts: sourceConvertTiming.readdressAttempts,
+          retryMs: sourceConvertTiming.readdressRetryMs,
+          failCode: "guest_readdress_failed",
+          what: "re-address",
+        })
+        await assertNoSourceAddresses(jobUuid, tgt, members.map((m) => m.targetVmid), payload.sourceRangeNumber, tgtOctet)
+      }
       ctx.log(`Every converted VM holds a 10.${tgtOctet}. address.`)
     })
 

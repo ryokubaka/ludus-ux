@@ -429,6 +429,7 @@ interface JobRow {
   payload_json: string
   state_json: string
   api_key_enc: string | null
+  assign_api_key_enc: string | null
   cancel_requested: number
   line_count: number
   created_at: number
@@ -467,6 +468,7 @@ function rowToJobInternal(row: JobRow): HotcloneJobInternal {
     payload: parseJson<HotcloneJobPayload>(row.payload_json, {} as HotcloneJobPayload),
     state: parseJson<HotcloneJobState>(row.state_json, {}),
     apiKey: decryptGoadTaskSecret(row.api_key_enc) ?? null,
+    assignApiKey: decryptGoadTaskSecret(row.assign_api_key_enc) ?? null,
   }
 }
 
@@ -492,8 +494,8 @@ export function insertJob(row: NewJobRow): HotcloneJob {
       .prepare(
         `INSERT INTO hotclone_jobs (
            id, kind, source_id, status, step_total, username, actor_username, target_range_id,
-           payload_json, state_json, api_key_enc, created_at, updated_at
-         ) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, '{}', ?, ?, ?)`,
+           payload_json, state_json, api_key_enc, assign_api_key_enc, created_at, updated_at
+         ) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -505,6 +507,7 @@ export function insertJob(row: NewJobRow): HotcloneJob {
         row.targetRangeId ?? null,
         JSON.stringify(row.payload ?? {}),
         encryptGoadTaskSecret(row.apiKey ?? null),
+        encryptGoadTaskSecret(row.assignApiKey ?? null),
         now,
         now,
       )
@@ -599,7 +602,7 @@ const JOB_PATCH_COLUMNS: Record<keyof JobRowPatch, string> = {
   endedAt: "ended_at",
 }
 
-/** A terminal status also sets `api_key_enc` to NULL in the same statement. */
+/** A terminal status also sets `api_key_enc` and `assign_api_key_enc` to NULL in the same statement. */
 export function updateJob(id: string, patch: Partial<JobRowPatch>): void {
   const sets: string[] = []
   const params: Record<string, unknown> = { id, now: Date.now() }
@@ -612,6 +615,7 @@ export function updateJob(id: string, patch: Partial<JobRowPatch>): void {
   }
   if (patch.status && isTerminalJobStatus(patch.status)) {
     sets.push("api_key_enc = NULL")
+    sets.push("assign_api_key_enc = NULL")
     if (patch.endedAt === undefined) sets.push("ended_at = COALESCE(ended_at, @now)")
   }
   sets.push("updated_at = @now")

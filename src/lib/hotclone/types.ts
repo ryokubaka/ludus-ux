@@ -619,6 +619,12 @@ export interface HotcloneJobInternal<P = HotcloneJobPayload, S = HotcloneJobStat
   state: S
   /** Null after a terminal status, or when the stored key cannot be decrypted. */
   apiKey: string | null
+  /**
+   * Admin key used to assign a newly created range. Source jobs run as
+   * `hotclone`, which cannot call `/ranges/assign`. Null when the job has no
+   * separate assign key, after a terminal status, or when decryption fails.
+   */
+  assignApiKey: string | null
 }
 /** `insertJob` input. The store generates `id` (`hcj_…`) and timestamps, and encrypts `apiKey`. */
 export interface NewJobRow {
@@ -630,9 +636,11 @@ export interface NewJobRow {
   payload: HotcloneJobPayload
   /** Plain text. Stored as `api_key_enc`. */
   apiKey?: string | null
+  /** Plain text admin key for `/ranges/assign`. Stored as `assign_api_key_enc`. */
+  assignApiKey?: string | null
   stepTotal?: number
 }
-/** `updateJob` patch. A terminal `status` also clears `api_key_enc` and sets `endedAt` when absent. */
+/** `updateJob` patch. A terminal `status` also clears stored API keys and sets `endedAt` when absent. */
 export interface JobRowPatch {
   status: HotcloneJobStatus
   step: string | null

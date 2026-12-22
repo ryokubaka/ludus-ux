@@ -117,15 +117,15 @@ afterAll(() => {
 })
 
 describe("lux-host Hot Clone operations", () => {
-  it("is version 14 and reports a host without the plugin", () => {
-    expect(run(["version"]).stdout.trim()).toBe("14")
+  it("is version 19 and reports a host without the plugin", () => {
+    expect(run(["version"]).stdout.trim()).toBe("19")
     const out = run(["hotclone-status"])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stdout).toMatch(/^installed=no$/m)
     expect(out.stdout).toMatch(/^cli=missing$/m)
     expect(out.stdout).toMatch(/^api=skipped$/m)
     expect(out.stdout).toMatch(/^needs_repair=no$/m)
-    expect(out.stdout).toMatch(/^lux_host_version=14$/m)
+    expect(out.stdout).toMatch(/^lux_host_version=19$/m)
     expect(out.stdout).toMatch(/^check_json=$/m)
   })
 
@@ -403,6 +403,182 @@ exit 0
     const unverifiedFinalize = run(["hotclone-source-finalize", JOB, "HCBP1234"], "", hostStubs())
     expect(unverifiedFinalize.status).toBe(0)
     expect(unverifiedFinalize.stdout.trim()).toBe("finalized=yes")
+  })
+
+  it("lets source conversion ignore snapshots and still refuses EFI conversion when snapshots exist", () => {
+    const helperText = readFileSync(helper, "utf8")
+    const validateStart = helperText.indexOf("def cmd_validate_source_draft")
+    const validateEnd = helperText.indexOf("def used_vmids")
+    const convertStart = helperText.indexOf("def cmd_convert_efi")
+    const convertEnd = helperText.indexOf("def cmd_unpatch_nodes")
+    expect(validateStart).toBeGreaterThan(-1)
+    expect(validateEnd).toBeGreaterThan(validateStart)
+    expect(convertStart).toBeGreaterThan(-1)
+    expect(convertEnd).toBeGreaterThan(convertStart)
+    expect(helperText.slice(validateStart, validateEnd)).not.toContain("has snapshots")
+    expect(helperText.slice(convertStart, convertEnd)).toContain('fail("VM %d has snapshots" % vmid)')
+  })
+
+  it("waits up to 15 minutes for a slow conversion guest agent and still fails if it never answers", { timeout: 20_000 }, () => {
+    const helperText = readFileSync(helper, "utf8")
+    const pyStart = helperText.indexOf("cat >\"$dir/source-clone.py\" <<'LUX_SC_PY'\n")
+    const pyEnd = helperText.indexOf("\nLUX_SC_PY\n", pyStart)
+    expect(pyStart).toBeGreaterThan(-1)
+    expect(pyEnd).toBeGreaterThan(pyStart)
+    const production = helperText.slice(pyStart, pyEnd)
+    expect(production).toContain("agent_wait_s = 900")
+    expect(production).not.toContain("did not respond within 360s")
+
+    const dir = mkdtempSync(path.join(tmpdir(), "lux-sc-agent-"))
+    cleanup.push(dir)
+    const shortened = production
+      .slice(production.indexOf("\n") + 1)
+      .replace("agent_wait_s = 900", "agent_wait_s = 3")
+      .replace("agent_poll_s = 3", "agent_poll_s = 1")
+      .replace("min_boot_s = 240", "min_boot_s = 0")
+      .replace("started_wait >= 360", "started_wait >= 2")
+    const script = path.join(dir, "source-clone.py")
+    writeFileSync(script, shortened)
+    const plan = path.join(dir, "plan.json")
+    writeFileSync(
+      plan,
+      JSON.stringify({
+        kind: "source_convert",
+        target_range: "HCGLCAIR",
+        storage_type: "cifs",
+        targets: [
+          {
+            source_vmid: 800004,
+            target_vmid: 124,
+            name: "HCGLCAIR-GOAD-W11-25H2",
+            pool: "HCGLCAIR",
+            storage: "ludus",
+            description: "",
+            net: [{ model: "virtio", mac: "BC:24:11:08:FB:44", bridge: "vmbr1002", tag: 10 }],
+          },
+        ],
+      }),
+    )
+
+    const runClone = (qmBody: string) => {
+      const bin = mkdtempSync(path.join(tmpdir(), "lux-sc-qm-"))
+      cleanup.push(bin)
+      writeFileSync(path.join(bin, "qm"), qmBody, { mode: 0o755 })
+      return spawnSync("python3", [script, plan], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
+      })
+    }
+
+    const late = runClone(`#!/bin/sh
+echo "qm $*" >> "${posixPath(path.join(dir, "late.log"))}"
+case "$1" in
+  config) exit 0 ;;
+  status) echo "status: running"; exit 0 ;;
+  guest)
+    nfile="${posixPath(path.join(dir, "late.pings"))}"
+    n=0
+    [ -f "$nfile" ] && n=$(cat "$nfile")
+    n=$((n + 1))
+    echo "$n" > "$nfile"
+    [ "$n" -ge 4 ] && exit 0
+    exit 1
+    ;;
+esac
+exit 0
+`)
+    expect(late.status, late.stdout + late.stderr).toBe(0)
+    expect(late.stdout).toMatch(/Guest agent ready on VM 124/)
+    expect(late.stdout).not.toMatch(/Timed out waiting for guest agent/)
+
+    const silent = runClone(`#!/bin/sh
+case "$1" in
+  status) echo "status: running"; exit 0 ;;
+  guest) exit 1 ;;
+esac
+exit 0
+`)
+    expect(silent.status).toBe(1)
+    expect(silent.stdout).toMatch(/Timed out waiting for guest agent on VM 124/)
+    expect(silent.stdout).toMatch(/"error": "QEMU guest agent did not respond within 3s"/)
+
+    const stopped = runClone(`#!/bin/sh
+case "$1" in
+  status) echo "status: stopped"; exit 0 ;;
+  guest) exit 1 ;;
+esac
+exit 0
+`)
+    expect(stopped.status).toBe(1)
+    expect(stopped.stdout).toMatch(/VM 124 \(HCGLCAIR-GOAD-W11-25H2\) stopped before the guest agent responded/)
+
+    const rebootScript = path.join(dir, "source-clone-reboot.py")
+    writeFileSync(rebootScript, shortened.replace("reset_grace_s = 240", "reset_grace_s = 1"))
+    const statDir = path.join(dir, "stats")
+    const runReboot = (qmBody: string, stat = "0.95 120 0") => {
+      const bin = mkdtempSync(path.join(tmpdir(), "lux-sc-qm-"))
+      cleanup.push(bin)
+      writeFileSync(path.join(bin, "qm"), qmBody, { mode: 0o755 })
+      mkdirSync(statDir, { recursive: true })
+      writeFileSync(path.join(statDir, "124"), stat)
+      return spawnSync("python3", [rebootScript, plan], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}`, LUX_SC_STAT_DIR: statDir },
+      })
+    }
+    const portOff = 'printf "%s\\n" \'name = "org.qemu.guest_agent.0"\' "port 1, guest off, host off"\n'
+    const portOn = 'printf "%s\\n" \'name = "org.qemu.guest_agent.0"\' "port 1, guest on, host off"\n'
+    const recovered = runReboot(`#!/bin/sh
+case "$1" in
+  status) echo "status: running"; exit 0 ;;
+  monitor)
+    if [ -f "${posixPath(path.join(dir, "reset.done"))}" ]; then
+      ${portOn}    else
+      ${portOff}    fi
+    exit 0
+    ;;
+  reset) echo 1 > "${posixPath(path.join(dir, "reset.done"))}"; exit 0 ;;
+  guest) exit 0 ;;
+esac
+exit 0
+`)
+    expect(recovered.status, recovered.stdout + recovered.stderr).toBe(0)
+    expect(recovered.stdout).toMatch(/Resetting VM 124 \(HCGLCAIR-GOAD-W11-25H2\) once/)
+    expect(recovered.stdout).toMatch(/first boot finished/)
+    expect(recovered.stdout).toMatch(/Guest agent ready on VM 124/)
+    expect(recovered.stdout.match(/Resetting VM 124/g)).toHaveLength(1)
+
+    const closed = runReboot(`#!/bin/sh
+echo "$1" >> "${posixPath(path.join(dir, "closed.cmds"))}"
+case "$1" in
+  status) echo "status: running"; exit 0 ;;
+  monitor)
+    ${portOff}    exit 0
+    ;;
+  reset) exit 0 ;;
+  guest) exit 1 ;;
+esac
+exit 0
+`)
+    expect(closed.status).toBe(1)
+    expect(closed.stdout).toMatch(/Resetting VM 124 \(HCGLCAIR-GOAD-W11-25H2\) once/)
+    expect(closed.stdout).toMatch(/Timed out waiting for guest agent on VM 124/)
+    expect(closed.stdout.match(/Resetting VM 124/g)).toHaveLength(1)
+
+    const busy = runReboot(`#!/bin/sh
+case "$1" in
+  status) echo "status: running"; exit 0 ;;
+  monitor)
+    ${portOff}    exit 0
+    ;;
+  reset) echo reset >> "${posixPath(path.join(dir, "busy.resets"))}"; exit 0 ;;
+  guest) exit 1 ;;
+esac
+exit 0
+`, "0.95 0 50000000")
+    expect(busy.status).toBe(1)
+    expect(busy.stdout).toMatch(/Timed out waiting for guest agent on VM 124/)
+    expect(busy.stdout).not.toMatch(/Resetting VM 124/)
   })
 
   it("collects facts with decoded descriptions in the shape parseHostFacts reads", () => {

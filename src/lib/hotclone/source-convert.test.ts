@@ -23,7 +23,7 @@ const m = vi.hoisted(() => ({
     },
     ready: true,
     problem: null,
-    luxHostVersion: 14,
+    luxHostVersion: 19,
     checkedAt: 1,
   } as HotclonePluginStatus,
   adminData: { ranges: [] as Record<string, unknown>[], users: [] as Record<string, unknown>[], ownership: {} as Record<string, string>, ts: 1 },
@@ -126,6 +126,9 @@ function makeFacts(rangeId: string, rangeNumber = 12): HotcloneHostFacts {
 vi.mock("@/lib/admin/admin-data", () => ({
   getAdminData: vi.fn(async () => m.adminData),
 }))
+vi.mock("@/lib/core/pocketbase-client", () => ({
+  fetchPbRangeStatus: vi.fn(async () => ({ testingEnabled: m.testingEnabled })),
+}))
 vi.mock("@/lib/hotclone/plugin-service", () => ({
   getPluginStatus: vi.fn(async () => m.plugin),
 }))
@@ -149,8 +152,9 @@ vi.mock("@/lib/goad/goad-ssh", () => ({
   readGoadDomainSources: vi.fn(async () => ({ hosts: [], domains: [], joins: [], vms: [], plays: [], inventory: [], groups: [] })),
 }))
 vi.mock("@/lib/hotclone/ludus-range", () => ({
-  createRangeForOwner: vi.fn(async (args: { rangeId: string }) => {
+  createRangeForOwner: vi.fn(async (args: { rangeId: string; adminApiKey?: string }) => {
     m.calls.push(`createRange:${args.rangeId}`)
+    if (args.adminApiKey) m.calls.push(`assignKey:${args.adminApiKey}`)
     return { userId: "HCUSER", rangeNumber: m.targetRangeNumber }
   }),
   getRange: vi.fn(async (_k: string, rangeId: string) => ({
@@ -323,6 +327,7 @@ beforeEach(() => {
   sourceConvertTiming.hostJobPollMs = 1
   sourceConvertTiming.readdressRetryMs = 1
   sourceConvertTiming.gateRetryMs = 1
+  sourceConvertTiming.guestAgentSettleMs = 1
   sourceConvertTiming.cleanupRetryMs = 1
   sourceConvertTiming.probeRetryMs = 1
   sourceConvertTiming.deployRetryDelayMs = 1
@@ -384,8 +389,9 @@ describe("listConversionCandidates", () => {
     }
 
     const bpList = await listConversionCandidates(adminCaller, { kind: "blueprint" })
-    // Existing Hot Clone source HCBP0001 is omitted from candidates.
-    expect(bpList.candidates.map((c) => c.rangeId)).not.toContain("HCBP0001")
+    const existingSource = bpList.candidates.find((c) => c.rangeId === "HCBP0001")
+    expect(existingSource).toMatchObject({ eligible: false })
+    expect(existingSource?.reasons.join(" ")).toContain("already a Hot Clone source")
     const alice = bpList.candidates.find((c) => c.rangeId === "ALICE")!
     expect(alice).toMatchObject({ eligible: true, isDefaultRange: true, isPriorHotclone: false, ownerUsername: "alice" })
     const bobClone = bpList.candidates.find((c) => c.rangeId === "BOB-CLONE")!
@@ -439,6 +445,32 @@ describe("preflightSourceConversion & startSourceConversion", () => {
     expect(created.source.blueprintId).toBeNull()
     expect(created.source.matchKey).toBe(`range:${created.source.rangeId}`)
     expect(created.source.ownerUsername).toBe("hotclone")
+    expect(getJobInternal(created.jobId!)!.assignApiKey).toBe(adminCaller.apiKey)
+  })
+
+  it("refuses conversion when the range is already a Hot Clone source", async () => {
+    insertSource({
+      kind: "blueprint",
+      blueprintId: null,
+      matchKey: "range:ALICE",
+      label: "Already converted",
+      rangeId: "ALICE",
+      ownerUsername: "hotclone",
+      status: "ready",
+    })
+    const pre = await preflightSourceConversion(adminCaller, { kind: "blueprint", rangeId: "ALICE" })
+    expect(pre.eligible).toBe(false)
+    expect(pre.blockers.map((b) => b.code)).toContain("already_source")
+    expect(pre.blockers.map((b) => b.message).join(" ")).toContain("already a Hot Clone source")
+  })
+
+  it("allows conversion when original range VMs still have snapshots", async () => {
+    m.rangeConfigYaml = `ludus:\n  - vm_name: "ALICE-dc01"\n    hostname: dc01\n    template: win2022-server-x64-template\n    vlan: 10\n    ip_last_octet: 10\n  - vm_name: "ALICE-kali"\n    hostname: kali\n    template: kali-x64-desktop-template\n    vlan: 10\n    ip_last_octet: 20\n    linux: true\n`
+    m.facts = makeFacts("ALICE", 12)
+    m.facts.vms = m.facts.vms.map((vm) => (vm.name.endsWith("-dc01") ? { ...vm, snapshots: ["testing"] } : vm))
+    const pre = await preflightSourceConversion(adminCaller, { kind: "blueprint", rangeId: "ALICE" })
+    expect(pre.eligible).toBe(true)
+    expect(pre.blockers.map((b) => b.code)).not.toContain("snapshots_present")
   })
 
   it("still enforces blueprint match when an explicit blueprintId is supplied", async () => {
@@ -473,6 +505,7 @@ describe("runSourceConvertJob & rollbackSourceConvert", () => {
         step: async <S extends string>(_name: S, _idx: number, _total: number, fn: () => Promise<void>) => { await fn() },
         cancelled: () => false,
         apiKey: () => internal.apiKey ?? "hc-key-123456",
+        assignApiKey: () => internal.assignApiKey ?? "admin-key-123456",
       },
     }
   }
@@ -521,6 +554,7 @@ describe("runSourceConvertJob & rollbackSourceConvert", () => {
     })
 
     expect(m.calls).toContain("createRange:HCGM1234")
+    expect(m.calls).toContain("assignKey:admin-key-123456")
     expect(m.calls).toContain("putConfig:HCGM1234")
     expect(m.calls).toContain("sourceCloneStart:ALICE->HCGM1234")
     expect(m.calls).toContain("sourceGuestExec:301:powershell")
@@ -531,6 +565,49 @@ describe("runSourceConvertJob & rollbackSourceConvert", () => {
     expect(m.calls).toContain("sourceFinalize:HCGM1234")
     expect(m.calls).not.toContain("deleteRange:ALICE")
     expect(getSource(source.id)).toMatchObject({ status: "ready", published: true, ownerUsername: "hotclone" })
+  })
+
+  it("stops before cloning when testing mode is enabled after the conversion was queued", async () => {
+    m.testingEnabled = true
+    const source = insertSource({
+      kind: "blueprint",
+      blueprintId: "bp-1",
+      matchKey: "bp:bp-1",
+      label: "BP 1",
+      rangeId: "HCBP9999",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    const payload: HotcloneSourceConvertPayload = {
+      kind: "blueprint",
+      sourceRangeId: "ALICE",
+      sourceRangeNumber: 12,
+      targetRangeId: "HCBP9999",
+      sourceConfigYaml: m.rangeConfigYaml,
+      dnsPlan: [],
+      targetStorage: "local",
+      operatorLinuxUser: "hotclone",
+      blueprintId: "bp-1",
+      goadLab: null,
+      goadExtensions: [],
+      sourceGoadInstanceId: null,
+      publish: false,
+      replacesSourceId: null,
+    }
+    const job = insertJob({
+      kind: "source_convert",
+      sourceId: source.id,
+      username: "hotclone",
+      actorUsername: "admin",
+      targetRangeId: "HCBP9999",
+      payload,
+      apiKey: "hc-key-123456",
+      stepTotal: 9,
+    })
+    const { ctx } = makeCtx(job.id)
+    await runSourceConvertJob(ctx, async () => {})
+    expect(m.calls).not.toContain("sourceCloneStart:ALICE->HCBP9999")
+    expect(getJob(job.id)?.error ?? "").toContain("Testing mode is on for this range")
   })
 
   it("rolls back partial VMs, seals handle, deletes the new HC* range on failure, and leaves the original range untouched", async () => {

@@ -1958,7 +1958,7 @@ list_origin_release_refs() {
 
 # ── Hot Clone (pve-hotclone) ─────────────────────────────────────────────────
 # Keep LUX_HOST_VERSION equal to what `version` prints.
-LUX_HOST_VERSION=14
+LUX_HOST_VERSION=19
 HC_BIN=/usr/local/bin/hotclone
 HC_PREFIX=/usr/local/lib/hotclone
 HC_SHARE=/usr/local/share/lux-hotclone
@@ -2210,7 +2210,7 @@ hc_fail() {
 hc_py() {
   local src
   IFS= read -r -d '' src <<'LUX_HC_PY' || true
-import fcntl, glob, json, os, re, subprocess, sys, time
+import fcntl, glob, json, os, re, subprocess, sys, time, urllib.parse
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SOURCE_RANGE_RE = re.compile(r"^HC[0-9A-Z]{6}$")
@@ -2355,10 +2355,10 @@ def images_subdir(row):
     return clean
 
 
-def file_storages():
+def file_storages(rows=None):
     """name → image directory (<root>/<content-dirs.images or images>) for dir, cifs, and nfs."""
     out = {}
-    for row in storage_rows():
+    for row in storage_rows() if rows is None else rows:
         root = file_storage_root(row)
         name = str(row.get("storage") or "")
         if name and root:
@@ -2541,22 +2541,101 @@ def memory_mb(value):
     return int(m.group(1)) if m else 512
 
 
-def vm_facts(node, vmid, dirs, storage_types=None):
-    base = "/nodes/%s/qemu/%d" % (node, vmid)
-    cfg = pvesh_json(base + "/config")
-    if not isinstance(cfg, dict):
-        fail("cannot read the config of VM %d" % vmid, 3)
-    st = pvesh_json(base + "/status/current")
-    st = st if isinstance(st, dict) else {}
-    snaps = pvesh_json(base + "/snapshot")
+def decode_pve_text(value):
+    try:
+        return urllib.parse.unquote(str(value or ""))
+    except Exception:
+        return str(value or "")
+
+
+def read_qemu_conf(path):
+    """Current VM config, decoded description, and snapshot names from a qemu-server conf.
+
+    Returns None when the file cannot be read so the caller can fall back to pvesh.
+    """
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None
+    cfg = {}
+    desc_lines = []
+    snaps = []
+    in_current = True
+    for line in text.splitlines():
+        if line.startswith("[") and line.endswith("]"):
+            name = line[1:-1].strip()
+            if name and name != "current":
+                snaps.append(name)
+            in_current = False
+            continue
+        if not in_current:
+            continue
+        if line.startswith("#"):
+            desc_lines.append(decode_pve_text(line[1:]))
+            continue
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        cfg[key.strip()] = value.strip()
+    if desc_lines:
+        cfg["description"] = "\n".join(desc_lines)
+    elif "description" not in cfg:
+        cfg["description"] = ""
+    return cfg, snaps
+
+
+def qemu_status_by_vmid(node):
+    """One node VM list with qmpstatus. None when pvesh cannot list guests."""
+    data = pvesh_json("/nodes/%s/qemu" % node, "--full", "1")
+    if not isinstance(data, list):
+        return None
+    out = {}
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        vmid = as_int(row.get("vmid"))
+        if vmid:
+            out[vmid] = row
+    return out
+
+
+def vm_runtime_status(st):
     qmp = str(st.get("qmpstatus") or "")
     raw = str(st.get("status") or "")
     if qmp in ("paused", "suspended") or raw == "paused":
-        status = "paused"
-    elif raw in ("running", "stopped"):
-        status = raw
-    else:
-        status = "unknown"
+        return "paused"
+    if raw in ("running", "stopped"):
+        return raw
+    return "unknown"
+
+
+def vm_facts(node, vmid, dirs, storage_types=None, conf_paths=None, status_by_vmid=None):
+    base = "/nodes/%s/qemu/%d" % (node, vmid)
+    cfg = None
+    names = None
+    path = (conf_paths or {}).get(vmid)
+    if path:
+        parsed = read_qemu_conf(path)
+        if parsed:
+            cfg, names = parsed
+    if not isinstance(cfg, dict):
+        cfg = pvesh_json(base + "/config")
+        if not isinstance(cfg, dict):
+            fail("cannot read the config of VM %d" % vmid, 3)
+        snaps = pvesh_json(base + "/snapshot")
+        names = []
+        for snap in snaps if isinstance(snaps, list) else []:
+            name = str(snap.get("name") or "") if isinstance(snap, dict) else ""
+            if name and name != "current":
+                names.append(name)
+    st = None
+    if status_by_vmid is not None:
+        row = status_by_vmid.get(vmid)
+        if isinstance(row, dict):
+            st = row
+    if st is None:
+        st = pvesh_json(base + "/status/current")
+        st = st if isinstance(st, dict) else {}
     nics = []
     for key in cfg:
         m = re.match(r"^net([0-9]+)$", key)
@@ -2564,15 +2643,10 @@ def vm_facts(node, vmid, dirs, storage_types=None):
             nics.append(parse_nic(int(m.group(1)), str(cfg[key])))
     nics.sort(key=lambda n: n["index"])
     disks = [parse_disk(key, str(cfg[key]), dirs, storage_types) for key in sorted(cfg) if DISK_KEY.match(key)]
-    names = []
-    for snap in snaps if isinstance(snaps, list) else []:
-        name = str(snap.get("name") or "") if isinstance(snap, dict) else ""
-        if name and name != "current":
-            names.append(name)
     return {
         "vmid": vmid,
         "name": str(cfg.get("name") or ""),
-        "status": status,
+        "status": vm_runtime_status(st),
         "template": str(cfg.get("template") or "0") == "1",
         "lock": (str(cfg.get("lock") or st.get("lock") or "") or None),
         "ostype": str(cfg.get("ostype") or ""),
@@ -2581,7 +2655,7 @@ def vm_facts(node, vmid, dirs, storage_types=None):
         "description": str(cfg.get("description") or ""),
         "nics": nics,
         "disks": disks,
-        "snapshots": names,
+        "snapshots": names or [],
     }
 
 
@@ -2595,8 +2669,9 @@ def cmd_facts(range_id):
     for row in status_rows if isinstance(status_rows, list) else []:
         if isinstance(row, dict):
             status_by[str(row.get("storage"))] = row
+    rows = storage_rows()
     storage = []
-    for row in storage_rows():
+    for row in rows:
         name = str(row.get("storage") or "")
         if not name:
             continue
@@ -2609,8 +2684,13 @@ def cmd_facts(range_id):
             "supported": storage_supported(row),
         })
     storage_types = {s["name"]: s["type"] for s in storage}
-    dirs = dir_storages()
-    vms = [vm_facts(node, vmid, dirs, storage_types) for vmid in vmids]
+    dirs = file_storages(rows)
+    conf_paths = conf_files()
+    # Live hosts have qemu-server conf files. One guest list then replaces
+    # per-VM config, status, and snapshot pvesh calls. Tests stub pvesh and
+    # have no /etc/pve, so they keep the original per-VM reads.
+    status_by_vmid = qemu_status_by_vmid(node) if any(vmid in conf_paths for vmid in vmids) else None
+    vms = [vm_facts(node, vmid, dirs, storage_types, conf_paths, status_by_vmid) for vmid in vmids]
     print(json.dumps({
         "node": node, "rangeId": range_id, "pool": range_id, "vms": vms, "storage": storage,
         "memAvailableMb": mem_available_mb(), "collectedAt": int(time.time() * 1000),
@@ -2778,11 +2858,8 @@ def cmd_validate_source_draft(path, src, tgt, node):
             fail("VM %d must be running or stopped" % vmid)
         if not agent_enabled(cfg.get("agent")):
             fail("VM %d has QEMU guest agent disabled" % vmid)
-        snaps = pvesh_json(base + "/snapshot")
-        for snap in snaps if isinstance(snaps, list) else []:
-            sname = str(snap.get("name") or "") if isinstance(snap, dict) else ""
-            if sname and sname != "current":
-                fail("VM %d has snapshots" % vmid)
+        # Snapshots stay on the original range. `qm clone --full` copies current
+        # VM state and does not copy snapshot history onto the new source.
         for key in cfg:
             if re.match(r"^tpmstate\d*$", key):
                 fail("VM %d has TPM state" % vmid)
@@ -3666,7 +3743,7 @@ shift || true
 
 case "$op" in
   version)
-    echo 14
+    echo "$LUX_HOST_VERSION"
     ;;
   revision)
     [[ $# -eq 0 ]] || die "revision"
@@ -5162,17 +5239,89 @@ LUX_UPGRADE_EOF
     flock -w 60 8 || hc_fail "allocation lock"
     vmids=$(hc_py allocate-source "$draft" "$2" "$3" "$dir" "$HC_VMID_MIN") || { rm -rf -- "$dir"; exit 3; }
     cat >"$dir/source-clone.py" <<'LUX_SC_PY'
-import json, re, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 
 FILE_STORAGE_TYPES = ("dir", "cifs", "nfs")
 SOURCE_RANGE_RE = re.compile(r"^HC[0-9A-Z]{6}$")
 
-def run(argv, timeout):
+def run(argv, timeout, stdin=None):
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:
         return 124, "", "command timed out"
+
+def guest_port(vmid):
+    # "on" when the guest has opened the virtio-serial agent port, "off" when
+    # it has not, "" when the monitor output does not say. This does not send
+    # a guest-agent command.
+    rc, out, err = run(["qm", "monitor", str(vmid)], 20, stdin="info qtree\n")
+    if rc not in (0, 124):
+        return ""
+    lines = (out + "\n" + err).splitlines()
+    for i, line in enumerate(lines):
+        if "org.qemu.guest_agent.0" not in line:
+            continue
+        window = "\n".join(lines[i:i + 4])
+        match = re.search(r"guest (on|off)", window)
+        if match:
+            return match.group(1)
+    return ""
+
+load_state = {}
+
+def guest_load(vmid, mem_bytes):
+    # ratio of guest RSS to configured RAM, seconds the disk has stayed quiet
+    # while that ratio is high, and current read bytes/sec. A missing pid
+    # reads as not booted. LUX_SC_STAT_DIR is a test seam.
+    stat_dir = os.environ.get("LUX_SC_STAT_DIR")
+    if stat_dir:
+        try:
+            raw = open(os.path.join(stat_dir, str(vmid)), encoding="utf-8").read().split()
+            return float(raw[0]), float(raw[1]), float(raw[2])
+        except Exception:
+            return 0.0, 0.0, 0.0
+    try:
+        pid = int(open("/run/qemu-server/%d.pid" % vmid, encoding="utf-8").read().strip())
+    except Exception:
+        return 0.0, 0.0, 0.0
+    rss = 0
+    read_b = 0
+    try:
+        for line in open("/proc/%d/status" % pid, encoding="utf-8", errors="replace"):
+            if line.startswith("VmRSS:"):
+                rss = int(line.split()[1]) * 1024
+                break
+        for line in open("/proc/%d/io" % pid, encoding="utf-8", errors="replace"):
+            if line.startswith("read_bytes:"):
+                read_b = int(line.split()[1])
+                break
+    except Exception:
+        return 0.0, 0.0, 0.0
+    now = time.monotonic()
+    prev = load_state.get(vmid)
+    idle = 0.0
+    bps = 0.0
+    ratio = (float(rss) / float(mem_bytes)) if mem_bytes else 0.0
+    if prev is not None:
+        dt = max(0.001, now - prev[0])
+        bps = max(0.0, float(read_b - prev[1])) / dt
+        if ratio >= 0.85 and bps < 1000000.0:
+            idle = prev[2] + dt
+    load_state[vmid] = (now, read_b, idle)
+    return ratio, idle, bps
+
+def vm_memory_bytes(vmid):
+    rc, out, _ = run(["qm", "config", str(vmid)], 15)
+    if rc != 0:
+        return 0
+    for line in out.splitlines():
+        if line.startswith("memory:"):
+            try:
+                return int(line.split(":", 1)[1].strip()) * 1024 * 1024
+            except ValueError:
+                return 0
+    return 0
 
 def destroy_all(vmids):
     for vmid in reversed(vmids):
@@ -5246,37 +5395,97 @@ def main():
                             "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": msg})
             failed = True
             break
-        rc, _, err = run(["qm", "start", str(tgt)], 180)
-        if rc != 0:
-            msg = (err.strip() or ("qm start exited %d" % rc))[:300]
-            print("Failed to start VM %d: %s" % (tgt, msg), flush=True)
-            results.append({"source_vmid": src, "target_vmid": tgt, "name": name, "ok": False,
-                            "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": msg})
-            failed = True
-            break
         elapsed = int((time.monotonic() - t0) * 1000)
-        print("Cloned and started VM %d (%s) in %dms." % (tgt, name, elapsed), flush=True)
+        print("Cloned VM %d (%s) in %dms." % (tgt, name, elapsed), flush=True)
         results.append({"source_vmid": src, "target_vmid": tgt, "name": name, "ok": True,
                         "elapsed_ms": elapsed, "error": None})
 
     if not failed and created:
-        print("Waiting for QEMU guest agent on %d cloned VM(s)..." % len(created), flush=True)
-        pending = {r["target_vmid"]: r for r in results if r["ok"]}
-        deadline = time.monotonic() + 360
-        while pending and time.monotonic() < deadline:
-            for tgt in list(pending):
-                rc, _, _ = run(["qm", "guest", "cmd", str(tgt), "ping"], 10)
-                if rc == 0:
-                    print("Guest agent ready on VM %d (%s)." % (tgt, pending[tgt]["name"]), flush=True)
-                    del pending[tgt]
-            if pending:
-                time.sleep(3)
-        if pending:
-            failed = True
-            for tgt, row in pending.items():
+        # Boot one VM at a time. Four Windows guests booting together on the
+        # clone storage keep Windows 11 busy past the moment qemu-ga 106 stops
+        # retrying the virtio-serial port, and the port then stays closed after
+        # the guest is idle. A reset during that first boot just repeats it.
+        print("Starting %d cloned VM(s) one at a time." % len(created), flush=True)
+        agent_wait_s = 900
+        agent_poll_s = 3
+        idle_need_s = 60
+        # Disk-quiet can happen before qemu-ga opens the virtio port. A reset
+        # then leaves the port closed for the rest of that boot. Wait out a
+        # full first boot before resetting, and cold-start once if reset fails.
+        min_boot_s = 240
+        reset_grace_s = 240
+        for row in results:
+            if not row["ok"]:
+                continue
+            tgt = row["target_vmid"]
+            name = row["name"]
+            rc, _, err = run(["qm", "start", str(tgt)], 180)
+            if rc != 0:
+                msg = (err.strip() or ("qm start exited %d" % rc))[:300]
+                print("Failed to start VM %d: %s" % (tgt, msg), flush=True)
                 row["ok"] = False
-                row["error"] = "QEMU guest agent did not respond within 360s"
-                print("Timed out waiting for guest agent on VM %d (%s)." % (tgt, row["name"]), flush=True)
+                row["error"] = msg
+                failed = True
+                break
+            print("Started VM %d (%s). Waiting for its QEMU guest agent." % (tgt, name), flush=True)
+            mem_bytes = vm_memory_bytes(tgt)
+            started_wait = time.monotonic()
+            deadline = started_wait + agent_wait_s
+            warned_slow = False
+            rebooted = False
+            cold_started = False
+            reset_at = 0.0
+            ready = False
+            while time.monotonic() < deadline:
+                rc_st, st_out, _ = run(["qm", "status", str(tgt)], 15)
+                if rc_st == 0 and "status: stopped" in st_out:
+                    row["ok"] = False
+                    row["error"] = "VM stopped before the QEMU guest agent responded"
+                    print("VM %d (%s) stopped before the guest agent responded." % (tgt, name), flush=True)
+                    failed = True
+                    break
+                port = guest_port(tgt)
+                if port != "off":
+                    rc, _, _ = run(["qm", "guest", "cmd", str(tgt), "ping"], 10)
+                    if rc != 0:
+                        rc, _, _ = run(["qm", "guest", "cmd", str(tgt), "ping"], 10)
+                    if rc == 0:
+                        print("Guest agent ready on VM %d (%s)." % (tgt, name), flush=True)
+                        ready = True
+                        break
+                ratio, idle_s, bps = guest_load(tgt, mem_bytes)
+                settled = ratio >= 0.85 and idle_s >= idle_need_s and bps < 1000000.0
+                elapsed = time.monotonic() - started_wait
+                if (not rebooted) and port == "off" and elapsed >= min_boot_s and settled:
+                    print("Resetting VM %d (%s) once. The first boot finished and the guest agent port is still closed." % (tgt, name), flush=True)
+                    rc_r, _, err_r = run(["qm", "reset", str(tgt)], 60)
+                    rebooted = True
+                    reset_at = time.monotonic()
+                    load_state.pop(tgt, None)
+                    deadline = max(deadline, time.monotonic() + reset_grace_s)
+                    if rc_r != 0:
+                        print("Failed to reset VM %d: %s" % (tgt, (err_r.strip() or ("qm reset exited %d" % rc_r))[:200]), flush=True)
+                elif rebooted and (not cold_started) and port == "off" and settled and (time.monotonic() - reset_at) >= min_boot_s:
+                    print("Cold-starting VM %d (%s) once. The guest agent port stayed closed after the reset." % (tgt, name), flush=True)
+                    run(["qm", "stop", str(tgt), "--timeout", "60"], 90)
+                    rc_s, _, err_s = run(["qm", "start", str(tgt)], 180)
+                    cold_started = True
+                    load_state.pop(tgt, None)
+                    deadline = max(deadline, time.monotonic() + reset_grace_s)
+                    if rc_s != 0:
+                        print("Failed to start VM %d: %s" % (tgt, (err_s.strip() or ("qm start exited %d" % rc_s))[:200]), flush=True)
+                if not warned_slow and time.monotonic() - started_wait >= 360:
+                    print("Still waiting for QEMU guest agent; Windows guests can take longer than 360s to answer.", flush=True)
+                    warned_slow = True
+                time.sleep(agent_poll_s)
+            if failed:
+                break
+            if not ready:
+                row["ok"] = False
+                row["error"] = "QEMU guest agent did not respond within %ds" % agent_wait_s
+                print("Timed out waiting for guest agent on VM %d (%s)." % (tgt, name), flush=True)
+                failed = True
+                break
 
     if failed:
         if created:

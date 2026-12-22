@@ -1,6 +1,6 @@
 {
   "name": "ludus-ux",
-  "version": "1.7.4",
+  "version": "1.7.5",
   "description": "Open-source web UI for the Ludus cyber range platform",
   "license": "Apache-2.0",
   "scripts": {
@@ -85,6 +85,7 @@
     "postcss-selector-parser": ">=7.1.6",
     "vite": "8.4.4",
     "zod": ">=4.6.6",
+    "semver@7": ">=7.8.6",
     "minimatch@11": {
       "brace-expansion": "5.0.12"
     },

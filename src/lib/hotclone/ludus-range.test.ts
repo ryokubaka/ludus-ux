@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   insertLuxDeployTagRun: vi.fn(() => "run1"),
   updateLuxDeployTagRunLudusLogId: vi.fn(),
   correlate: vi.fn(async () => null),
+  settings: { ludusUrl: "https://ludus:8080", rootApiKey: "" },
 }))
 
 vi.mock("@/lib/ludus/ludus-client", () => ({
@@ -21,7 +22,7 @@ vi.mock("@/lib/logs/range-log-markers-store", () => ({
   updateLuxDeployTagRunLudusLogId: mocks.updateLuxDeployTagRunLudusLogId,
 }))
 vi.mock("@/lib/range/range-ludus-log-correlate", () => ({ correlateLudusLogIdAfterRangeAction: mocks.correlate }))
-vi.mock("@/lib/settings/settings-store", () => ({ getSettings: () => ({ ludusUrl: "https://ludus:8080", rootApiKey: "" }) }))
+vi.mock("@/lib/settings/settings-store", () => ({ getSettings: () => mocks.settings }))
 vi.mock("@/lib/admin/admin-data", () => ({ bustAdminCache: vi.fn() }))
 vi.mock("@/lib/ludus/ludus-cache-revalidate", () => ({ revalidateLudusResource: vi.fn() }))
 
@@ -57,6 +58,7 @@ function route(table: Array<[string, (path: string, opts: { method?: string; bod
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mocks.settings.rootApiKey = ""
   ludusRangeTiming.pollMs = 1
   ludusRangeTiming.settleGraceMs = 60_000
   ludusRangeTiming.deleteMaxMs = 2_000
@@ -66,7 +68,7 @@ beforeEach(() => {
 describe("createRangeForOwner", () => {
   it("resolves the owner from GET /user, creates, assigns, and records ownership", async () => {
     route([
-      ["GET /user", () => ({ status: 200, data: [{ userID: "AL1", name: "alice" }] })],
+      ["GET /user", () => ({ status: 200, data: [{ userID: "AL1", name: "alice", isAdmin: true }] })],
       ["POST /ranges/create", () => ({ status: 200, data: { rangeNumber: 7 } })],
       ["POST /ranges/assign/AL1/LAB7", () => ({ status: 200, data: {} })],
     ])
@@ -75,6 +77,45 @@ describe("createRangeForOwner", () => {
     const create = mocks.ludusRequest.mock.calls.find((c) => c[0] === "/ranges/create")!
     expect(create[1]).toMatchObject({ useAdminEndpoint: true, body: { rangeID: "LAB7", name: "Lab", userID: ["AL1"] } })
     expect(mocks.setOwnership).toHaveBeenCalledWith("LAB7", "AL1", "admin")
+  })
+
+  it("assigns a hotclone-owned range with the admin key, not ROOT or the owner key", async () => {
+    mocks.settings.rootApiKey = "ROOT.not-for-assign"
+    route([
+      ["GET /user", () => ({ status: 200, data: [{ userID: "hotclone", name: "hotclone", isAdmin: false }] })],
+      ["POST /ranges/create", () => ({ status: 200, data: { rangeNumber: 2 } })],
+      ["POST /ranges/assign/hotclone/HCGLDTB6", () => ({ status: 201, data: {} })],
+    ])
+    await createRangeForOwner({
+      apiKey: "hotclone-key",
+      adminApiKey: "admin-key",
+      rangeId: "HCGLDTB6",
+      name: "Source",
+      ownerHint: "hotclone",
+      assignedBy: "ludusadmin",
+    })
+    const assignCalls = mocks.ludusRequest.mock.calls.filter((c) => String(c[0]).startsWith("/ranges/assign/"))
+    expect(assignCalls).toHaveLength(1)
+    expect(assignCalls[0]![1]).toMatchObject({ method: "POST", apiKey: "admin-key" })
+  })
+
+  it("does not assign with the hotclone key or ROOT when no admin key is available", async () => {
+    mocks.settings.rootApiKey = "ROOT.not-for-assign"
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    route([
+      ["GET /user", () => ({ status: 200, data: [{ userID: "hotclone", name: "hotclone", isAdmin: false }] })],
+      ["POST /ranges/create", () => ({ status: 200, data: { rangeNumber: 2 } })],
+    ])
+    await createRangeForOwner({
+      apiKey: "hotclone-key",
+      rangeId: "HCGLDTB6",
+      name: "Source",
+      ownerHint: "hotclone",
+      assignedBy: "ludusadmin",
+    })
+    expect(mocks.ludusRequest.mock.calls.some((c) => String(c[0]).startsWith("/ranges/assign/"))).toBe(false)
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("assign HCGLDTB6 to hotclone skipped"))
+    warn.mockRestore()
   })
 
   it("maps a conflict to target_exists", async () => {

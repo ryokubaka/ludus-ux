@@ -762,6 +762,11 @@ function runMigrations(db: BetterSqlite3.Database): void {
             AND status IN ('queued','running','rolling_back');
       `)
     },
+
+    // v23 — Hot Clone: keep the admin key that may assign a new HC* range.
+    (db) => {
+      db.exec(`ALTER TABLE hotclone_jobs ADD COLUMN assign_api_key_enc TEXT`)
+    },
   ]
 
   for (let v = current; v < migrations.length; v++) {

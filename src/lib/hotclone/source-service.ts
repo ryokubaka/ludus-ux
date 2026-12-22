@@ -322,6 +322,7 @@ async function createBlueprintSource(
     actorUsername: caller.actorUsername,
     payload,
     apiKey: operator.apiKey,
+    assignApiKey: caller.apiKey,
     stepTotal: 5,
   })
   kickJobs()
@@ -578,6 +579,11 @@ export async function reconcileGoadSource(sourceId: string, apiKey: string | nul
   if (instanceId && instanceId !== source.goadInstanceId) updateSource(sourceId, { goadInstanceId: instanceId })
 
   if (!instanceId) {
+    // Conversion copies the GOAD workspace only after clone and guest cleanup.
+    // The 15-minute fresh-install watchdog must not mark that in-progress source Failed.
+    if (getActiveJobForSource(sourceId)?.kind === "source_convert") {
+      return getSource(sourceId)
+    }
     const ownerTaskRunning = listTasks().some((t) => t.status === "running" && sameOperator(t.username, source.ownerUsername))
     if (Date.now() - source.createdAt > sourceServiceTiming.goadNoWorkspaceMs && !ownerTaskRunning) {
       return updateSource(sourceId, { status: "error", statusDetail: "No GOAD workspace was created for this range." })
@@ -968,6 +974,7 @@ async function sourceCreateJobHandler(ctx: HotcloneJobContext): Promise<void> {
       const source = requireSource(id)
       const created = await createRangeForOwner({
         apiKey: ctx.apiKey(),
+        adminApiKey: ctx.assignApiKey(),
         rangeId: source.rangeId,
         name: `Hot Clone source: ${source.label}`,
         description: SOURCE_RANGE_DESCRIPTION,

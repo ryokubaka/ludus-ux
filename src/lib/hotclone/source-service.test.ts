@@ -108,8 +108,9 @@ vi.mock("@/lib/hotclone/compat", () => ({
   findRawEfiDiskVms: vi.fn(() => m.rawEfiVms),
 }))
 vi.mock("@/lib/hotclone/ludus-range", () => ({
-  createRangeForOwner: vi.fn(async (args: { rangeId: string }) => {
+  createRangeForOwner: vi.fn(async (args: { rangeId: string; adminApiKey?: string }) => {
     m.calls.push(`createRange:${args.rangeId}`)
+    if (args.adminApiKey) m.calls.push(`assignKey:${args.adminApiKey}`)
     return { userId: "AD1", rangeNumber: 5 }
   }),
   getRange: vi.fn(async () => {
@@ -187,7 +188,7 @@ import {
   sourceServiceTiming,
   startSourceDelete,
 } from "@/lib/hotclone/source-service"
-import { getJob, getSource, getSourceInternal, insertClone, insertJob, insertSource, listJobs, updateSource } from "@/lib/hotclone/store"
+import { getJob, getJobInternal, getSource, getSourceInternal, insertClone, insertJob, insertSource, listJobs, updateSource } from "@/lib/hotclone/store"
 
 const prevData = process.env.DATA_DIR
 const dirs: string[] = []
@@ -257,6 +258,7 @@ describe("source_create (blueprint)", () => {
     expect(source.rangeId).toMatch(/^HCBP[0-9A-Z]{4}$/)
     expect(source.contentHash).toBe("hash:blueprint yaml v1")
     expect(jobId).toMatch(/^hcj_/)
+    expect(getJobInternal(jobId!)!.assignApiKey).toBe(admin.apiKey)
     expect(getSourceInternal(source.id)!.configYaml).toBe(`normalized(blueprint yaml v1) for ${source.rangeId}`)
 
     await runJobs()
@@ -265,6 +267,7 @@ describe("source_create (blueprint)", () => {
     expect(job.status).toBe("succeeded")
     expect(m.calls).toEqual([
       `createRange:${source.rangeId}`,
+      `assignKey:${admin.apiKey}`,
       `putConfig:${source.rangeId}`,
       `deploy:${source.rangeId}:null`,
       "wait",
@@ -404,6 +407,52 @@ describe("source_create (GOAD)", () => {
     m.goadTask = { status: "completed", exitCode: 0 }
     expect((await reconcileGoadSource(source.id, null))!.status).toBe("verifying")
     expect((await reconcileGoadSource(source.id, "admin-key-123456"))!.status).toBe("ready")
+  })
+
+  it("does not mark a converting GOAD source Failed while the conversion job is still running", async () => {
+    const source = insertSource({
+      kind: "goad",
+      goadLab: "GOAD-Light",
+      goadExtensions: ["Win11-25H2"],
+      matchKey: "goad:GOAD-Light|Win11-25H2",
+      label: "GOAD-Light",
+      rangeId: "HCGLCAIR",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    getDb()
+      .prepare("UPDATE hotclone_sources SET created_at = ? WHERE id = ?")
+      .run(Date.now() - 16 * 60_000, source.id)
+    insertJob({
+      kind: "source_convert",
+      sourceId: source.id,
+      username: "hotclone",
+      actorUsername: "admin",
+      targetRangeId: "HCGLCAIR",
+      payload: {},
+    })
+    const after = await reconcileGoadSource(source.id, "admin-key-123456")
+    expect(after?.status).toBe("deploying")
+    expect(after?.statusDetail).toBeNull()
+  })
+
+  it("still marks a GOAD source Failed after 15 minutes when no workspace exists and conversion is not running", async () => {
+    const source = insertSource({
+      kind: "goad",
+      goadLab: "GOAD-Mini",
+      goadExtensions: [],
+      matchKey: "goad:GOAD-Mini|",
+      label: "GOAD-Mini",
+      rangeId: "HCABC125",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    getDb()
+      .prepare("UPDATE hotclone_sources SET created_at = ? WHERE id = ?")
+      .run(Date.now() - 16 * 60_000, source.id)
+    const after = await reconcileGoadSource(source.id, "admin-key-123456")
+    expect(after?.status).toBe("error")
+    expect(after?.statusDetail).toBe("No GOAD workspace was created for this range.")
   })
 })
 

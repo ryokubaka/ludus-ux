@@ -46,7 +46,9 @@ export function canSeeInject(
   memberSlotId: string | null,
   inject: Pick<ExerciseInject, "status" | "slotId" | "audience">,
 ): boolean {
-  if (canManageClockAndInjects(isAdmin, cell)) return true
+  if (canManageClockAndInjects(isAdmin, cell)) {
+    return !inject.slotId || memberCanActOnSlot(isAdmin, cell ? { cell, slotId: memberSlotId } : null, inject.slotId)
+  }
   if (cell === null) return false
   if (inject.status !== "delivered") return false
   const spansAllSlots = cell !== "blue" && !memberSlotId

@@ -218,4 +218,22 @@ describe("Exercise cell and slot access", () => {
     expect(memberCanActOnSlot(false, { cell: "blue", slotId: null }, "slotA")).toBe(false)
     expect(memberCanActOnSlot(false, { cell: "blue", slotId: "slotA" }, "slotA")).toBe(true)
   })
+
+  it("limits a slot-scoped white or control member to injects for their own slot and global injects", () => {
+    const scheduledFor = (slotId: string | null) => ({ status: "scheduled" as const, slotId, audience: "blue" as const })
+    for (const cell of ["white", "control"] as const) {
+      expect(canSeeInject(false, cell, "slotA", scheduledFor("slotA"))).toBe(true)
+      expect(canSeeInject(false, cell, "slotA", scheduledFor(null))).toBe(true)
+      expect(canSeeInject(false, cell, "slotA", scheduledFor("slotB"))).toBe(false)
+      expect(canSeeInject(false, cell, null, scheduledFor("slotB"))).toBe(true)
+    }
+  })
+
+  it("stops a slot-scoped control member from widening or leaving their own slot when assigning members", () => {
+    const scopedControl = { cell: "control" as const, slotId: "slotA" }
+    expect(memberCanActOnSlot(false, scopedControl, null)).toBe(false)
+    expect(memberCanActOnSlot(false, scopedControl, "slotB")).toBe(false)
+    expect(memberCanActOnSlot(false, scopedControl, "slotA")).toBe(true)
+    expect(memberCanActOnSlot(false, { cell: "control", slotId: null }, null)).toBe(true)
+  })
 })

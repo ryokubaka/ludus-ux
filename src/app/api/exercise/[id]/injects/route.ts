@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { canManageClockAndInjects, canSeeInject } from "@/lib/exercise/access"
+import { canManageClockAndInjects, canSeeInject, memberCanActOnSlot } from "@/lib/exercise/access"
 import {
   createExerciseInject,
   getExerciseMember,
@@ -54,10 +54,14 @@ export async function POST(
   }>(request)
 
   const audience = isExerciseInjectAudience(body.audience) ? body.audience : "blue"
+  const slotId = typeof body.slotId === "string" && body.slotId.trim() ? body.slotId.trim() : null
+  if (!memberCanActOnSlot(actor.isAdmin, member, slotId)) {
+    return NextResponse.json({ error: "That slot is outside your exercise assignment." }, { status: 403 })
+  }
   try {
     const inject = createExerciseInject({
       exerciseId: id,
-      slotId: typeof body.slotId === "string" && body.slotId.trim() ? body.slotId.trim() : null,
+      slotId,
       title: typeof body.title === "string" ? body.title : "",
       body: typeof body.body === "string" ? body.body : "",
       audience,
@@ -98,13 +102,12 @@ export async function PATCH(
     return NextResponse.json({ error: "Only white cell, exercise control, or admins can deliver or cancel injects." }, { status: 403 })
   }
 
-  if (
-    action === "acknowledge" &&
-    !listExerciseInjects(id).some(
-      (inj) => inj.id === injectId && canSeeInject(actor.isAdmin, member?.cell ?? null, member?.slotId ?? null, inj),
-    )
-  ) {
+  const target = listExerciseInjects(id).find((inj) => inj.id === injectId)
+  if (!target || !canSeeInject(actor.isAdmin, member?.cell ?? null, member?.slotId ?? null, target)) {
     return NextResponse.json({ error: "Inject not found." }, { status: 404 })
+  }
+  if (action !== "acknowledge" && !memberCanActOnSlot(actor.isAdmin, member, target.slotId)) {
+    return NextResponse.json({ error: "That inject is outside your exercise assignment." }, { status: 403 })
   }
 
   try {

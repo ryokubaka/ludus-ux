@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from "next/server"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { canControlExercise } from "@/lib/exercise/access"
+import { canControlExercise, memberCanActOnSlot } from "@/lib/exercise/access"
 import { isExerciseCell } from "@/lib/exercise/types"
 import {
-  getExerciseMemberCell,
+  getExerciseMember,
   getExerciseRecord,
   removeExerciseMember,
   setExerciseMember,
@@ -22,8 +22,8 @@ export async function POST(
     return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   }
   const actor = await resolveExerciseActor(gate.session, request)
-  const actorCell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
-  if (!canControlExercise(actor.isAdmin, actorCell)) {
+  const actorMember = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  if (!canControlExercise(actor.isAdmin, actorMember?.cell ?? null)) {
     return NextResponse.json({ error: "Only exercise control or LUX admins can assign users." }, { status: 403 })
   }
 
@@ -33,6 +33,13 @@ export async function POST(
     return NextResponse.json({ error: "Cell must be blue, red, white, or control." }, { status: 400 })
   }
   const slotId = typeof body.slotId === "string" && body.slotId.trim() ? body.slotId.trim() : null
+  const existing = getExerciseMember(id, username)
+  if (
+    !memberCanActOnSlot(actor.isAdmin, actorMember, slotId) ||
+    (existing && !memberCanActOnSlot(actor.isAdmin, actorMember, existing.slotId))
+  ) {
+    return NextResponse.json({ error: "You can only assign members within your own slot." }, { status: 403 })
+  }
   try {
     const member = setExerciseMember(id, username, body.cell, slotId)
     logLuxRouteAction(request, gate.session, {
@@ -53,11 +60,15 @@ export async function DELETE(
   if (!gate.ok) return gate.response
   const { id } = await context.params
   const actor = await resolveExerciseActor(gate.session, request)
-  const actorCell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
-  if (!canControlExercise(actor.isAdmin, actorCell)) {
+  const actorMember = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  if (!canControlExercise(actor.isAdmin, actorMember?.cell ?? null)) {
     return NextResponse.json({ error: "Only exercise control or LUX admins can remove users." }, { status: 403 })
   }
   const username = request.nextUrl.searchParams.get("username") || ""
+  const existing = getExerciseMember(id, username)
+  if (existing && !memberCanActOnSlot(actor.isAdmin, actorMember, existing.slotId)) {
+    return NextResponse.json({ error: "You can only remove members within your own slot." }, { status: 403 })
+  }
   removeExerciseMember(id, username)
   logLuxRouteAction(request, gate.session, { detail: `exercise=${id} remove_member=${username}` })
   return NextResponse.json({ ok: true })

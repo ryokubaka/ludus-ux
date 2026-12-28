@@ -34,13 +34,14 @@ import { useToast } from "@/hooks/use-toast"
 import { useConfirm } from "@/hooks/use-confirm"
 import { ConfirmBar } from "@/components/ui/confirm-bar"
 
-interface FlatVM extends VMObject {
+interface FlatVM extends Omit<VMObject, "poweredOn"> {
+  poweredOn?: boolean
   rangeID: string
   exerciseId?: string
   canPower?: boolean
 }
 
-function vmDisplayName(vm: VMObject) {
+function vmDisplayName(vm: Pick<VMObject, "name" | "vmName" | "ID">) {
   return vm.name || vm.vmName || `vm-${vm.ID}`
 }
 
@@ -122,7 +123,7 @@ function ConsolePageInner() {
             const rid = range.rangeID || range.name || "range"
             const rawVMs = range.VMs || (range as RangeObject & { vms?: VMObject[] }).vms || []
             const newVMs = dedupeVMs(rawVMs)
-            const prevVMs = prev.filter((v) => v.rangeID === rid)
+            const prevVMs = prev.filter((v): v is FlatVM & VMObject => v.rangeID === rid && v.poweredOn !== undefined)
             const stateUpper = (range.rangeState || "").toString().toUpperCase()
             const vmList = resolveVmListForRangeQuery({
               data: range as RangeObject,
@@ -193,7 +194,6 @@ function ConsolePageInner() {
           rangeNumber: 0,
           name: `${vm.name} (${vm.slotName})`,
           ip: vm.ip || "",
-          poweredOn: false,
           rangeID: `exercise:${vm.rangeId}`,
           exerciseId: vm.exerciseId,
           canPower: vm.canPower,
@@ -290,7 +290,7 @@ function ConsolePageInner() {
   }
 
   const vmRunning = activeVm ? vmIsRunning(activeVm) : false
-  const powerKnown = activeVm ? !activeVm.exerciseId || activeVm.powerState !== undefined : false
+  const powerKnown = activeVm ? activeVm.poweredOn !== undefined || activeVm.powerState !== undefined : false
 
   function rememberPower(proxmoxID: number, on: boolean) {
     const powerState = on ? "running" : "stopped"
@@ -489,7 +489,7 @@ function ConsolePageInner() {
             {activeVm ? (
               <>
                 <Circle
-                  className={`h-2 w-2 shrink-0 ${activeVm.poweredOn ? "fill-status-success text-status-success" : "fill-zinc-500 text-zinc-500"}`}
+                  className={`h-2 w-2 shrink-0 ${activeVm.poweredOn === undefined ? "text-zinc-500" : activeVm.poweredOn ? "fill-status-success text-status-success" : "fill-zinc-500 text-zinc-500"}`}
                 />
                 <span className="max-w-[220px] truncate">{activeVm.name}</span>
               </>
@@ -520,7 +520,7 @@ function ConsolePageInner() {
                       className="flex-1 flex items-center gap-2.5 px-4 py-2 text-left"
                     >
                       <Circle
-                        className={`h-2 w-2 shrink-0 ${vm.poweredOn ? "fill-status-success text-status-success" : "fill-zinc-600 text-zinc-600"}`}
+                        className={`h-2 w-2 shrink-0 ${vm.poweredOn === undefined ? "text-zinc-600" : vm.poweredOn ? "fill-status-success text-status-success" : "fill-zinc-600 text-zinc-600"}`}
                       />
                       <div className="flex-1">
                         <div className="text-xs text-zinc-200 whitespace-nowrap">{vm.name}</div>

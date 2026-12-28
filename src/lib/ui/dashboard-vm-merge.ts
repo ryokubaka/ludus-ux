@@ -62,7 +62,7 @@ function incomingVmSignature(vms: VMObject[]): string {
 }
 
 /** Match vm-table: explicit `poweredOn: false` wins over a stale `powerState`. */
-export function vmIsRunning(vm: VMObject): boolean {
+export function vmIsRunning(vm: Pick<VMObject, "powerState"> & { poweredOn?: boolean }): boolean {
   return vm.poweredOn ?? (vm.powerState === "running")
 }
 

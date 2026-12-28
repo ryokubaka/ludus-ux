@@ -65,6 +65,7 @@
 #   patch-windows-static-ip          (no args; longer Windows async startup; netsh if it fails)
 #   patch-windows-sysprep-netnative  (no args; drop .NET Native 2.2 only when installed)
 #   patch-windows-sysprep-verify     (no args; retry Verify Sysprep after a WinRM reset)
+#   patch-windows-fact-timeout       (no args; 60s per fact group on freshly booted VMs)
 #   patch-router-single-clone        (no args; do not clone a second router; one VMID)
 #   chocolatey-checksums on|off      (group_vars: ignore_chocolatey_checksums for every deploy)
 #   ansible-speedups on|off          (systemd drop-in: pipelining and forks; no playbook edit)

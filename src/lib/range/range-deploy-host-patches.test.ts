@@ -696,6 +696,79 @@ EOF
   })
 })
 
+describe("patch-windows-fact-timeout", () => {
+  const ludusPlaybook = `- name: Deploy the router VM
+  tags: [network]
+  hosts: localhost
+  tasks: []
+
+- name: Configure IP and Hostname for all VMs
+  tags: [assign-ip]
+  hosts: "{{ hostvars['localhost']['range_vms'] | default([]) }}"
+  tasks: []
+
+# Windows
+- name: Configure primary DC
+  gather_timeout: 90
+  hosts: dcs
+  tasks: []
+
+- name: Configure Windows VMs
+  hosts: windows
+  tasks: []
+`
+  type Play = { name: string; gather_timeout?: number }
+  const run = (content: string) =>
+    bash(
+      `
+      set -euo pipefail
+      dir=$(mktemp -d)
+      export LUX_FACT_TIMEOUT_PLAYBOOK="$dir/ludus.yml"
+      printf '%s' "$CONTENT" > "$LUX_FACT_TIMEOUT_PLAYBOOK"
+      bash "$LUX_HOST_HELPER" patch-windows-fact-timeout
+      echo "---FILE---"
+      cat "$LUX_FACT_TIMEOUT_PLAYBOOK"
+      echo "---AGAIN---"
+      bash "$LUX_HOST_HELPER" patch-windows-fact-timeout
+      echo "---FILE---"
+      cat "$LUX_FACT_TIMEOUT_PLAYBOOK"
+      `,
+      { CONTENT: content },
+    )
+
+  it("rejects arguments", () => {
+    const result = bash('bash "$LUX_HOST_HELPER" patch-windows-fact-timeout extra')
+    expect(result.status).toBe(2)
+    expect(result.stderr).toMatch(/lux-host:/)
+  })
+
+  it("allows 60 seconds in the plays that follow a Windows boot, once, and changes nothing else", () => {
+    const result = run(ludusPlaybook)
+    expect(result.status, result.stderr).toBe(0)
+    const [first, second] = result.stdout.split("---AGAIN---\n")
+    const [firstStatus, firstFile] = first!.split("---FILE---\n")
+    const [secondStatus, secondFile] = second!.split("---FILE---\n")
+    expect(firstStatus).toBe("status=ok\nchanged=yes\n")
+    expect(secondStatus).toBe("status=ok\nchanged=no\n")
+    expect(secondFile).toBe(firstFile)
+
+    const plays = yaml.load(firstFile!) as Play[]
+    expect(plays.map((play) => play.gather_timeout)).toEqual([undefined, 60, 90, 60])
+    const original = yaml.load(ludusPlaybook) as Play[]
+    expect(plays.map((play) => ({ ...play, gather_timeout: 0 }))).toEqual(
+      original.map((play) => ({ ...play, gather_timeout: 0 })),
+    )
+  })
+
+  it("skips a playbook without those plays and leaves it unchanged", () => {
+    const other = "- name: Something else\n  hosts: all\n  tasks: []\n"
+    const result = run(other)
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain("status=skipped\nreason=task")
+    expect(result.stdout.split("---FILE---\n")[1]!.split("---AGAIN---")[0]).toBe(other)
+  })
+})
+
 describe("patch-chocolatey-openssh", () => {
   it("inserts an install and a one-time reboot ahead of the Chocolatey bootstrap", () => {
     const result = bash(

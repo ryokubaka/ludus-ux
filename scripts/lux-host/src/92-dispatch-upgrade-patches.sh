@@ -67,6 +67,10 @@
     [[ $# -eq 0 ]] || die "patch-windows-sysprep-verify"
     patch_windows_sysprep_verify
     ;;
+  patch-windows-fact-timeout)
+    [[ $# -eq 0 ]] || die "patch-windows-fact-timeout"
+    patch_windows_fact_timeout
+    ;;
   patch-router-single-clone)
     [[ $# -eq 0 ]] || die "patch-router-single-clone"
     patch_router_single_clone

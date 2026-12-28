@@ -1568,3 +1568,66 @@ patch_adguard_host_dns() {
   printf 'status=ok\nchanged=yes\n'
 }
 
+# Ansible gives Windows 10 seconds per group of facts. A clone that has just
+# booted can take longer, and the play then goes on without that group: the
+# first task fails because ansible_system is undefined. Allow 60 seconds in the
+# plays that gather facts from freshly booted Windows VMs. A play that already
+# sets gather_timeout keeps its own value. LUX_FACT_TIMEOUT_PLAYBOOK is for
+# tests; sudo env_reset drops it.
+patch_windows_fact_timeout() {
+  local playbook
+  if [[ -n "${LUX_FACT_TIMEOUT_PLAYBOOK:-}" ]]; then
+    playbook=$LUX_FACT_TIMEOUT_PLAYBOOK
+    is_abs_path "$playbook" || die "bad playbook path"
+    [[ "$playbook" == /tmp/* ]] || die "bad playbook path"
+    [[ "$(basename -- "$playbook")" == "ludus.yml" ]] || die "bad playbook path"
+  else
+    playbook=/opt/ludus/ansible/range-management/ludus.yml
+    if [[ -e "$playbook" || -L "$playbook" ]]; then
+      realpath_under "$playbook" /opt/ludus/ansible >/dev/null
+    fi
+  fi
+  if [[ ! -f "$playbook" ]]; then
+    printf 'status=skipped\nreason=missing\n'
+    return 0
+  fi
+  assert_not_symlink "$playbook"
+  local out
+  out=$(mktemp)
+  # shellcheck disable=SC2064
+  trap "rm -f $(printf '%q' "$out")" RETURN
+  if ! awk '
+    function flush_play(   i) {
+      for (i = 1; i <= n; i++) {
+        print play[i]
+        if (i == 1 && wanted && !has_timeout) {
+          print "  # BEGIN LUX-FACT-TIMEOUT"
+          print "  gather_timeout: 60"
+          print "  # END LUX-FACT-TIMEOUT"
+        }
+      }
+      n = 0; wanted = 0; has_timeout = 0
+    }
+    /^[[:space:]]*# BEGIN LUX-FACT-TIMEOUT$/ { skip=1; next }
+    /^[[:space:]]*# END LUX-FACT-TIMEOUT$/ { skip=0; next }
+    skip { next }
+    /^- / { flush_play() }
+    /^- name:[[:space:]]*"?(Configure IP and Hostname for all VMs|Sysprep Windows VMs|Configure primary DC|Configure additional DCs|Configure Windows VMs)"?[[:space:]]*$/ {
+      wanted = 1
+      found = 1
+    }
+    /^  gather_timeout:/ { has_timeout = 1 }
+    { play[++n] = $0 }
+    END { flush_play(); if (!found) exit 3 }
+  ' "$playbook" > "$out"; then
+    printf 'status=skipped\nreason=task\n'
+    return 0
+  fi
+  if cmp -s "$out" "$playbook"; then
+    printf 'status=ok\nchanged=no\n'
+    return 0
+  fi
+  cat "$out" > "$playbook"
+  printf 'status=ok\nchanged=yes\n'
+}
+

@@ -246,8 +246,34 @@ export async function waitRangeSettled(
 }
 
 const ANSI_ESCAPE = /\x1b\[[0-9;]*[A-Za-z]/g
-const LUDUS_ERROR_LINE = /\b(?:fatal|ERROR!|FAILED!|UNREACHABLE!)\b|^\s*"?(?:msg|stderr)"?\s*:/i
+const ANSIBLE_FAILURE = /^(?:fatal|failed): \[|\b(?:ERROR|FAILED|UNREACHABLE)!/
+const LOOSE_ERROR = /\bfatal\b|^"?(?:msg|stderr)"?\s*:/i
+const ANSIBLE_DETAIL = /^"?(?:msg|stderr)"?\s*:/i
+const RECAP_FAILURE = /\b(?:unreachable|failed)=[1-9]/
 
+/**
+ * Index of the last task failure Ansible did not ignore, or -1. Ansible keeps
+ * going for the other hosts after one fails, so this can be hundreds of lines
+ * before the end. `...ignoring` is printed after the failure it belongs to.
+ */
+function lastAnsibleFailure(lines: string[]): number {
+  let ignored = false
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trim()
+    if (line === "...ignoring") ignored = true
+    else if (/^(?:TASK|PLAY) \[/.test(line)) ignored = false
+    else if (ANSIBLE_FAILURE.test(line)) {
+      if (!ignored) return i
+      ignored = false
+    }
+  }
+  return -1
+}
+
+/**
+ * The last lines of a deploy log and one line that says why it failed. The
+ * failure comes first in `lines` when it is further back than the tail.
+ */
 export function extractLudusLogFailureTail(
   rawText: string,
   maxLines = 20,
@@ -258,17 +284,24 @@ export function extractLudusLogFailureTail(
     .map((line) => line.trimEnd())
     .filter((line) => line.trim().length > 0)
   if (cleaned.length === 0) return { lines: [], summary: null }
-  const lines = cleaned.slice(-Math.max(1, maxLines))
-  let summary: string | null = null
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const trimmed = lines[i]!.trim()
-    if (LUDUS_ERROR_LINE.test(trimmed)) {
-      summary = trimmed
-      break
+  const tail = cleaned.slice(-Math.max(1, maxLines))
+  const at = lastAnsibleFailure(cleaned)
+  if (at >= 0) {
+    let summary = cleaned[at]!.trim()
+    // The YAML log format puts the message on a later line.
+    if (/=>\s*\{?$/.test(summary)) {
+      const detail = cleaned.slice(at + 1, at + 11).find((line) => ANSIBLE_DETAIL.test(line.trim()))
+      if (detail) summary = `${summary} ${detail.trim()}`
     }
+    const inTail = at >= cleaned.length - tail.length
+    return { lines: inTail ? tail : [summary, ...tail], summary: summary.slice(0, 240) }
   }
-  if (!summary) summary = lines[lines.length - 1]!.trim()
-  return { lines, summary: summary ? summary.slice(0, 240) : null }
+  const trimmed = tail.map((line) => line.trim())
+  const summary =
+    trimmed.findLast((line) => LOOSE_ERROR.test(line) && !/^fatal: \[/.test(line)) ??
+    trimmed.findLast((line) => RECAP_FAILURE.test(line)) ??
+    trimmed[trimmed.length - 1]!
+  return { lines: tail, summary: summary.slice(0, 240) }
 }
 
 /**

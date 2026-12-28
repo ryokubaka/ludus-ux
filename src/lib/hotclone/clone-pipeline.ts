@@ -728,7 +728,7 @@ export async function captureLudusDeployFailure(
 ): Promise<{ lines: string[]; summary: string | null }> {
   const tail = await readRangeLogsTail(apiKey, rangeId)
   if (tail.lines.length > 0) {
-    log(`Last ${tail.lines.length} line(s) of Ludus deploy log for ${rangeId}:`)
+    log(`From the Ludus deploy log for ${rangeId}:`)
     for (const line of tail.lines) log(`Ludus: ${line}`)
   }
   return tail

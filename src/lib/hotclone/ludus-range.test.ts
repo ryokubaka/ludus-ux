@@ -318,6 +318,50 @@ describe("extractLudusLogFailureTail and readRangeLogsTail", () => {
     expect(out.summary).toBe('fatal: [HCBPDESD-router]: FAILED! => {"msg": "role missing"}')
   })
 
+  // Shape of a real log: one VM fails, Ansible finishes the others, and the
+  // recap ends with localhost, which did not fail.
+  const failedVm = `fatal: [LAB-W11]: FAILED! => {"msg": "'ansible_system' is undefined"}`
+  const rest = Array.from({ length: 30 }, (_, i) => `ok: [LAB-DC0${i % 2}]`)
+  const recap = [
+    "PLAY RECAP ****",
+    "LAB-W11    : ok=2   changed=0  unreachable=0  failed=1  skipped=0  rescued=0  ignored=0",
+    "localhost  : ok=50  changed=18 unreachable=0  failed=0  skipped=14 rescued=0  ignored=0",
+  ]
+
+  it("reports a failure that is further back than the tail, and logs it", () => {
+    const out = extractLudusLogFailureTail(["TASK [Include tasks for macOS] ***", failedVm, ...rest, ...recap].join("\n"))
+    expect(out.summary).toBe(failedVm)
+    expect(out.lines).toHaveLength(21)
+    expect(out.lines[0]).toBe(failedVm)
+    expect(out.lines.at(-1)).toMatch(/^localhost/)
+  })
+
+  it("does not blame an ignored failure or a retry", () => {
+    const out = extractLudusLogFailureTail(
+      [
+        "TASK [Configure] ***",
+        failedVm,
+        "TASK [Set static IP] ***",
+        'fatal: [LAB-DC01]: FAILED! => {"msg": "async timeout"}',
+        "...ignoring",
+        "FAILED - RETRYING: [localhost]: Wait for VM to acquire an IP address (30 retries left).",
+        ...recap,
+      ].join("\n"),
+    )
+    expect(out.summary).toBe(failedVm)
+  })
+
+  it("names the VM that failed in the recap when the log has no failure line", () => {
+    expect(extractLudusLogFailureTail([...rest, ...recap].join("\n")).summary).toMatch(/^LAB-W11 .*failed=1/)
+  })
+
+  it("adds the message when the log format puts it on its own line", () => {
+    const out = extractLudusLogFailureTail(
+      ["fatal: [LAB-W11]: FAILED! =>", "    changed: false", "    msg: role missing", ...recap].join("\n"),
+    )
+    expect(out.summary).toBe("fatal: [LAB-W11]: FAILED! => msg: role missing")
+  })
+
   it("reads /range/logs?rangeID=… and returns empty on failure", async () => {
     route([["GET /range/logs?", () => ({ status: 200, data: { result: "TASK [x]\nERROR! the role 'foo' was not found\n" } })]])
     const ok = await readRangeLogsTail("k", "HCBPDESD")

@@ -25,13 +25,16 @@ function host(stubs: Record<string, string> = {}) {
   mkdirSync(bin)
   mkdirSync(path.join(root, "state/jobs"), { recursive: true })
   const helper = path.join(root, "lux-host")
-  writeFileSync(
-    helper,
-    source
-      .replace("HC_STATE=/var/lib/lux-hotclone\n", `HC_STATE=${root}/state\n`)
-      .replace("HC_LOCK=/run/lock/lux-hotclone.lock\n", `HC_LOCK=${root}/hc.lock\n`)
-      .replace("HC_BIN=/usr/local/bin/hotclone\n", `HC_BIN=${bin}/hotclone\n`),
-  )
+  let moved = source
+  for (const [from, to] of [
+    ["HC_STATE=/var/lib/lux-hotclone\n", `HC_STATE=${root}/state\n`],
+    ["HC_LOCK=/run/lock/lux-hotclone.lock\n", `HC_LOCK=${root}/hc.lock\n`],
+    ["HC_BIN=/usr/local/bin/hotclone\n", `HC_BIN=${bin}/hotclone\n`],
+  ]) {
+    if (!moved.includes(from)) throw new Error(`lux-host no longer sets ${from.trim()}; the test would use the real path`)
+    moved = moved.replace(from, to)
+  }
+  writeFileSync(helper, moved)
   const all: Record<string, string> = {
     id: "echo 0",
     hostname: "echo ludus",
@@ -174,12 +177,6 @@ describe("hotclone-target-probe pool evidence", () => {
   })
 })
 
-it("the moved paths are the ones the helper uses", () => {
-  const h = host()
-  h.dir("start")
-  expect(existsSync(h.job)).toBe(true)
-})
-
 it("hotclone-job-cleanup with valid arguments reaches the job's plan", () => {
   const h = host()
   h.unit("inactive")
@@ -187,4 +184,5 @@ it("hotclone-job-cleanup with valid arguments reaches the job's plan", () => {
   expect(res.status).not.toBe(0)
   expect(res.stderr).toContain("clone job not found")
   expect(res.stderr).not.toContain("operation not allowed")
+  expect(existsSync(`${h.root}/hc.lock.start-${JOB}`)).toBe(true)
 })

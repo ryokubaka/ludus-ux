@@ -7,6 +7,7 @@ import {
   canKillCaldera,
   canManageClockAndInjects,
   canManageExercise,
+  canSeeInject,
   canMutateExerciseRange,
   canRecordGrade,
   canSeeEffects,
@@ -188,5 +189,19 @@ describe("Exercise cell and slot access", () => {
     expect(canSendEffect("sent")).toBe(false)
     expect(canSendEffect("killed")).toBe(false)
     expect(canSendEffect("approved")).toBe(true)
+  })
+
+  it("shows a delivered inject only to its audience and slot, while white/control/admin see all", () => {
+    const delivered = { status: "delivered" as const, slotId: "slot1", audience: "blue" as const }
+    expect(canSeeInject(false, "blue", "slot1", delivered)).toBe(true)
+    expect(canSeeInject(false, "blue", "slot2", delivered)).toBe(false)
+    expect(canSeeInject(false, "blue", null, delivered)).toBe(false)
+    expect(canSeeInject(false, "red", null, delivered)).toBe(false)
+    expect(canSeeInject(false, "red", null, { ...delivered, audience: "red" })).toBe(true)
+    expect(canSeeInject(false, "blue", "slot1", { ...delivered, status: "scheduled" })).toBe(false)
+    expect(canSeeInject(false, "blue", "slot2", { ...delivered, slotId: null, audience: "all" })).toBe(true)
+    expect(canSeeInject(false, null, null, delivered)).toBe(false)
+    expect(canSeeInject(false, "white", null, { ...delivered, status: "scheduled" })).toBe(true)
+    expect(canSeeInject(true, null, null, { ...delivered, status: "cancelled" })).toBe(true)
   })
 })

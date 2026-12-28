@@ -417,6 +417,15 @@ export function listAllExerciseRangeIds(): Set<string> {
   return new Set(rows.map((r) => r.range_id))
 }
 
+function approvedScenarioYaml(scenarioId: string): string {
+  const row = getDb()
+    .prepare("SELECT yaml_content, status FROM exercise_scenarios WHERE id = ?")
+    .get(scenarioId) as { yaml_content: string; status: string } | undefined
+  if (!row) throw new Error("Scenario not found.")
+  if (row.status !== "approved") throw new Error("Only an approved scenario can be attached to an exercise.")
+  return row.yaml_content
+}
+
 export function createExerciseRecord(input: {
   name: string
   description?: string
@@ -441,11 +450,7 @@ export function createExerciseRecord(input: {
   let scenarioBlueprint = "ryokubaka-ludus-source-meow/training-range"
 
   if (input.scenarioId) {
-    const scRow = getDb()
-      .prepare("SELECT yaml_content FROM exercise_scenarios WHERE id = ?")
-      .get(input.scenarioId) as { yaml_content: string } | undefined
-    if (!scRow) throw new Error("Scenario not found.")
-    const parsed = parseScenarioYaml(scRow.yaml_content)
+    const parsed = parseScenarioYaml(approvedScenarioYaml(input.scenarioId))
     if (input.startingScore == null) startingScore = parsed.startingScore
     if (input.checkIntervalSeconds == null) checkIntervalSeconds = parsed.checkIntervalSeconds
     scenarioInjects = parsed.injects
@@ -612,6 +617,7 @@ export function updateExerciseSettings(
   if (!name) throw new Error("Exercise name is required.")
   const description = patch.description !== undefined ? patch.description.trim() : current.description
   const scenarioId = patch.scenarioId !== undefined ? patch.scenarioId : current.scenarioId
+  if (patch.scenarioId) approvedScenarioYaml(patch.scenarioId)
   const startingScore =
     patch.startingScore !== undefined
       ? Math.max(10, Math.min(10000, Math.round(patch.startingScore)))
@@ -984,7 +990,7 @@ export function getCatalogForExercise(exerciseId: string): readonly ExerciseCata
   const exercise = getExerciseRecord(exerciseId)
   if (exercise?.scenarioId) {
     const row = getDb()
-      .prepare("SELECT yaml_content FROM exercise_scenarios WHERE id = ?")
+      .prepare("SELECT yaml_content FROM exercise_scenarios WHERE id = ? AND status = 'approved'")
       .get(exercise.scenarioId) as { yaml_content: string } | undefined
     if (row) {
       try {
@@ -1457,12 +1463,13 @@ export function createExerciseInject(input: {
 }
 
 export function updateExerciseInjectStatus(
+  exerciseId: string,
   injectId: string,
   action: "deliver" | "cancel" | "acknowledge",
   username: string,
 ): ExerciseInject {
   const row = getDb().prepare("SELECT * FROM exercise_injects WHERE id = ?").get(injectId) as InjectRow | undefined
-  if (!row) throw new Error("Inject not found.")
+  if (!row || row.exercise_id !== exerciseId) throw new Error("Inject not found.")
   const now = Date.now()
   const by = normalizeExerciseUsername(username)
   if (action === "deliver") {

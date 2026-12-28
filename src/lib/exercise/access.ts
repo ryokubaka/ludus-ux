@@ -1,4 +1,4 @@
-import type { ExerciseCell, ExerciseEffectStatus, ExerciseVmCell } from "@/lib/exercise/types"
+import type { ExerciseCell, ExerciseEffectStatus, ExerciseInject, ExerciseVmCell } from "@/lib/exercise/types"
 
 export type ExerciseVmAction = "list" | "console" | "power" | "mutate"
 
@@ -37,6 +37,21 @@ export function canRecordGrade(isAdmin: boolean, cell: ExerciseCell | null): boo
 
 export function canManageClockAndInjects(isAdmin: boolean, cell: ExerciseCell | null): boolean {
   return isAdmin || cell === "white" || cell === "control"
+}
+
+/** Whether an actor can see (and acknowledge) one inject. White, control, and admins see every inject. */
+export function canSeeInject(
+  isAdmin: boolean,
+  cell: ExerciseCell | null,
+  memberSlotId: string | null,
+  inject: Pick<ExerciseInject, "status" | "slotId" | "audience">,
+): boolean {
+  if (canManageClockAndInjects(isAdmin, cell)) return true
+  if (cell === null) return false
+  if (inject.status !== "delivered") return false
+  const spansAllSlots = cell !== "blue" && !memberSlotId
+  if (inject.slotId && !spansAllSlots && inject.slotId !== memberSlotId) return false
+  return inject.audience === "all" || inject.audience === cell
 }
 
 export function canSeeEffects(isAdmin: boolean, cell: ExerciseCell | null): boolean {

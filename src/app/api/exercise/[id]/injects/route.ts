@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { canManageClockAndInjects } from "@/lib/exercise/access"
+import { canManageClockAndInjects, canSeeInject } from "@/lib/exercise/access"
 import {
   createExerciseInject,
   getExerciseMember,
@@ -25,15 +25,9 @@ export async function GET(
   if (!actor.isAdmin && !member) {
     return NextResponse.json({ error: "Not assigned to this exercise." }, { status: 403 })
   }
-  const all = listExerciseInjects(id)
-  if (canManageClockAndInjects(actor.isAdmin, member?.cell ?? null)) {
-    return NextResponse.json({ injects: all })
-  }
-  const visible = all.filter((inj) => {
-    if (inj.status !== "delivered") return false
-    if (inj.slotId && member?.slotId && inj.slotId !== member.slotId) return false
-    return inj.audience === "all" || inj.audience === member?.cell
-  })
+  const visible = listExerciseInjects(id).filter((inj) =>
+    canSeeInject(actor.isAdmin, member?.cell ?? null, member?.slotId ?? null, inj),
+  )
   return NextResponse.json({ injects: visible })
 }
 
@@ -104,8 +98,17 @@ export async function PATCH(
     return NextResponse.json({ error: "Only white cell, exercise control, or admins can deliver or cancel injects." }, { status: 403 })
   }
 
+  if (
+    action === "acknowledge" &&
+    !listExerciseInjects(id).some(
+      (inj) => inj.id === injectId && canSeeInject(actor.isAdmin, member?.cell ?? null, member?.slotId ?? null, inj),
+    )
+  ) {
+    return NextResponse.json({ error: "Inject not found." }, { status: 404 })
+  }
+
   try {
-    const inject = updateExerciseInjectStatus(injectId, action, actor.username)
+    const inject = updateExerciseInjectStatus(id, injectId, action, actor.username)
     logLuxRouteAction(request, gate.session, { detail: `exercise=${id} inject=${injectId} action=${action}` })
     return NextResponse.json({ inject })
   } catch (err) {

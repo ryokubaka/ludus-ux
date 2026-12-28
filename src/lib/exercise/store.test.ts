@@ -23,6 +23,7 @@ import {
   createExerciseRecord,
   createExerciseSlot,
   decideExerciseEffect,
+  getCatalogForExercise,
   getExerciseSlotCalderaApiKey,
   killExerciseEffect,
   listExerciseGrades,
@@ -32,6 +33,7 @@ import {
   sendExerciseEffect,
   setExerciseMember,
   updateExerciseInjectStatus,
+  updateExerciseSettings,
   updateExerciseLifecycle,
   upsertExerciseVm,
 } from "@/lib/exercise/store"
@@ -208,8 +210,30 @@ describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway in
       createdBy: "white1",
       deliverImmediately: true,
     })
-    const acked = updateExerciseInjectStatus(customInj.id, "acknowledge", "blue1")
+    const acked = updateExerciseInjectStatus(ex.id, customInj.id, "acknowledge", "blue1")
     expect(acked.acknowledgedBy).toBe("blue1")
+
+    const other = createExerciseRecord({ name: "Other", rangeId: "SC2", createdBy: "admin" })
+    expect(() => updateExerciseInjectStatus(other.id, customInj.id, "cancel", "white1")).toThrow(/Inject not found/)
+    expect(listExerciseInjects(ex.id).find((i) => i.id === customInj.id)?.status).toBe("delivered")
+  })
+
+  it("refuses to attach a draft or in-review scenario and ignores an unapproved scenario's catalog", () => {
+    const draft = createExerciseScenarioVersion({ yamlContent: DEFAULT_TRAINING_SCENARIO_YAML, createdBy: "control1" })
+    expect(draft.status).toBe("draft")
+    expect(() =>
+      createExerciseRecord({ name: "Draft run", scenarioId: draft.id, createdBy: "admin" }),
+    ).toThrow(/approved/)
+    reviewExerciseScenario({ scenarioId: draft.id, status: "in_review", reviewedBy: "control1" })
+    const ex = createExerciseRecord({ name: "Plain run", createdBy: "admin" })
+    expect(() => updateExerciseSettings(ex.id, { scenarioId: draft.id })).toThrow(/approved/)
+
+    reviewExerciseScenario({ scenarioId: draft.id, status: "approved", reviewedBy: "control1" })
+    updateExerciseSettings(ex.id, { scenarioId: draft.id })
+    expect(getCatalogForExercise(ex.id).length).toBeGreaterThan(0)
+
+    reviewExerciseScenario({ scenarioId: draft.id, status: "archived", reviewedBy: "control1" })
+    expect(getCatalogForExercise(ex.id)).toEqual([])
   })
 
   it("enforces Gateway Inbox token auth, caps, unplug switch, and proposal review", () => {

@@ -796,11 +796,13 @@ export function ExercisePageClient() {
                 onChange={(e) => setScenarioIdForNew(e.target.value)}
               >
                 <option value="">Built-in default effects</option>
-                {scenarios.map((sc) => (
-                  <option key={sc.id} value={sc.id}>
-                    {sc.name} v{sc.version} ({sc.status})
-                  </option>
-                ))}
+                {scenarios
+                  .filter((sc) => sc.status === "approved")
+                  .map((sc) => (
+                    <option key={sc.id} value={sc.id}>
+                      {sc.name} v{sc.version}
+                    </option>
+                  ))}
               </select>
             </div>
             <div className="flex items-end">

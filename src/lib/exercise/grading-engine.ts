@@ -294,7 +294,7 @@ async function schedulerTick(): Promise<void> {
         (inj) => inj.status === "scheduled" && inj.offsetMinutes != null && inj.offsetMinutes <= elapsedMin,
       )
       for (const inj of dueInjects) {
-        updateExerciseInjectStatus(inj.id, "deliver", "exercise-clock")
+        updateExerciseInjectStatus(ex.id, inj.id, "deliver", "exercise-clock")
       }
     } catch {
       // non-fatal

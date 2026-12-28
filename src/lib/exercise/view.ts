@@ -9,6 +9,7 @@ import {
   canManageExercise,
   canSeeEffects,
   canSeeGrading,
+  canSeeInject,
   decideExerciseVmAccess,
 } from "@/lib/exercise/access"
 import { EXERCISE_EFFECT_CATALOG } from "@/lib/exercise/catalog"
@@ -173,15 +174,9 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
   const scenarioCatalog = getCatalogForExercise(exercise.id)
   const activeCatalog = scenarioCatalog.length > 0 ? scenarioCatalog : EXERCISE_EFFECT_CATALOG
 
-  const allInjects = listExerciseInjects(exercise.id)
-  const visibleInjects =
-    actor.isAdmin || cell === "white" || cell === "control"
-      ? allInjects
-      : allInjects.filter((inj) => {
-          if (inj.status !== "delivered") return false
-          if (inj.slotId && !visibleSlotIds.has(inj.slotId)) return false
-          return inj.audience === "all" || inj.audience === cell
-        })
+  const visibleInjects = listExerciseInjects(exercise.id).filter((inj) =>
+    canSeeInject(actor.isAdmin, cell, member?.slotId ?? null, inj),
+  )
 
   const effects = showEffects
     ? listExerciseEffects(exercise.id).filter((fx) => !member?.slotId || !fx.slotId || fx.slotId === member.slotId)

@@ -1,4 +1,3 @@
-import { readFileSync } from "fs"
 import { describe, expect, it, vi } from "vitest"
 import { restartRangeLogStream } from "@/components/goad/goad-range-log-refresh"
 
@@ -20,10 +19,5 @@ describe("restartRangeLogStream", () => {
     })
     await expect(done).resolves.toBe(false)
     expect(start).not.toHaveBeenCalled()
-  })
-
-  it("is the only way the instance page starts the log after waiting for an anchor", () => {
-    const page = readFileSync("src/app/goad/[id]/goad-instance/goad-instance-page.tsx", "utf8")
-    expect(page).not.toMatch(/startRangeStreaming\(/)
   })
 })

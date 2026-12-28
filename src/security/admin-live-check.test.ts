@@ -1,4 +1,8 @@
 /**
+ * Policy lint, not a behavior test. It scans route and library source for
+ * reads of the cookie's isAdmin and proves nothing about revocation at run
+ * time; session-admin-check.test.ts and the route tests cover that.
+ *
  * An admin branch must use the live Ludus check. The cookie's isAdmin is up to
  * 8 hours old, so a demoted admin keeps any handler that reads it directly.
  * Each exception is written down with its reason. The check is per handler, so
@@ -67,7 +71,7 @@ function delegated(code: string, locals: Map<string, string>, seen = new Set<str
   return out
 }
 
-describe("admin branches use a live admin check", () => {
+describe("policy lint: admin branches use a live admin check", () => {
   it("no route trusts the cookie's isAdmin alone", () => {
     const offenders: string[] = []
     for (const file of routeFiles(API_ROOT)) {

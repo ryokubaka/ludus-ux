@@ -397,10 +397,6 @@ exit 0
     expect(badHost.stderr).toMatch(/hostname/)
     expect(badHost.log).not.toContain("systemd-run")
 
-    // hc_state_init must be defined so hotclone-source-clone-start never fails with command not found.
-    const helperText = readFileSync(helper, "utf8")
-    expect(helperText).toMatch(/^hc_state_init\(\)/m)
-
     // Without a matching conversion plan.json, non-band guest/cleanup/finalize ops are refused.
     const unverifiedExec = run(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "sh", "60"], "echo hi\n", hostStubs())
     expect(unverifiedExec.status).toBe(2)

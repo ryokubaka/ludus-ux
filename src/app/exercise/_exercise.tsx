@@ -190,13 +190,11 @@ export function ExercisePageClient() {
     setError(null)
     setView(data)
     setClockDisplayMs(data.exercise.elapsedMs)
-    if (data.slots.length > 0) {
-      const firstSlot = data.slots[0]!.id
-      setMemberSlotId((cur) => cur || firstSlot)
-      setVmSlotId((cur) => cur || firstSlot)
-      setEffectSlotId((cur) => (cur && data.slots.some((s) => s.id === cur) ? cur : firstSlot))
-      setCalderaSlotId((cur) => (cur && data.slots.some((s) => s.id === cur) ? cur : firstSlot))
-    }
+    const firstSlot = data.slots[0]?.id ?? ""
+    const keepSlot = (cur: string) => (cur && data.slots.some((s) => s.id === cur) ? cur : firstSlot)
+    setVmSlotId(keepSlot)
+    setEffectSlotId(keepSlot)
+    setCalderaSlotId(keepSlot)
     if (data.catalog.length > 0) {
       setCatalogId((cur) => (cur && data.catalog.some((c) => c.id === cur) ? cur : data.catalog[0]!.id))
     }
@@ -429,6 +427,16 @@ export function ExercisePageClient() {
     })
   }
 
+  const effectiveMemberSlotId = !view
+    ? ""
+    : view.memberSlotId
+      ? view.memberSlotId
+      : memberSlotId && view.slots.some((s) => s.id === memberSlotId)
+        ? memberSlotId
+        : memberCell === "blue"
+          ? (view.slots[0]?.id ?? "")
+          : ""
+
   async function addMember() {
     if (!selectedId) return
     await runAction("add-member", async () => {
@@ -438,7 +446,7 @@ export function ExercisePageClient() {
         body: JSON.stringify({
           username: memberName,
           cell: memberCell,
-          slotId: memberCell === "blue" ? memberSlotId || null : null,
+          slotId: effectiveMemberSlotId || null,
         }),
       })
       const data = (await res.json().catch(() => ({}))) as { error?: string }
@@ -1472,14 +1480,15 @@ export function ExercisePageClient() {
                       </select>
                     </div>
                     <div className="space-y-2">
-                      <Label htmlFor="exercise-member-slot">Blue team slot</Label>
+                      <Label htmlFor="exercise-member-slot">Slot</Label>
                       <select
                         id="exercise-member-slot"
-                        disabled={memberCell !== "blue"}
+                        disabled={Boolean(view.memberSlotId)}
                         className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm disabled:opacity-50"
-                        value={memberSlotId}
+                        value={effectiveMemberSlotId}
                         onChange={(e) => setMemberSlotId(e.target.value)}
                       >
+                        {memberCell !== "blue" && !view.memberSlotId ? <option value="">All slots</option> : null}
                         {view.slots.map((s) => (
                           <option key={s.id} value={s.id}>
                             {s.name} ({s.rangeId})

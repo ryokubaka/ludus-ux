@@ -201,7 +201,7 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
     canManageClock: canManageClockAndInjects(actor.isAdmin, cell) && canActExerciseWide(actor.isAdmin, member),
     canManageScenarios: showControl && canActExerciseWide(actor.isAdmin, member),
     slots: seesSlotInfrastructure ? visibleSlots : visibleSlots.map(summarizeSlot),
-    members: showControl ? listExerciseMembers(exercise.id) : [],
+    members: showControl ? listExerciseMembers(exercise.id).filter(inScope) : [],
     vms,
     catalog: showChoose || showApprove ? activeCatalog : [],
     effectTargets: showChoose

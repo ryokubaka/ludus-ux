@@ -96,5 +96,23 @@ describe("exerciseView slot visibility", () => {
     expect(scopedControl.canManageClockAndInjects).toBe(true)
     expect(exerciseView(actor("white-a"), ex.id)!.canManageClock).toBe(false)
   })
+
+  it("lists only own-slot members to slot-scoped control while unscoped control and admins see everyone", () => {
+    const ex = createExerciseRecord({ name: "Member scope", createdBy: "admin" })
+    const slotA = createExerciseSlot({ exerciseId: ex.id, name: "Blue Team 1", rangeId: "MSA" })
+    const slotB = createExerciseSlot({ exerciseId: ex.id, name: "Blue Team 2", rangeId: "MSB" })
+    setExerciseMember(ex.id, "ctl-all", "control")
+    setExerciseMember(ex.id, "ctl-a", "control", slotA.id)
+    setExerciseMember(ex.id, "blue-a", "blue", slotA.id)
+    setExerciseMember(ex.id, "blue-b", "blue", slotB.id)
+    setExerciseMember(ex.id, "red-all", "red")
+    const names = (username: string, isAdmin = false) =>
+      exerciseView({ username, isAdmin, impersonating: false }, ex.id)!.members.map((m) => m.username).sort()
+
+    expect(names("ctl-a")).toEqual(["blue-a", "ctl-a"])
+    const everyone = ["blue-a", "blue-b", "ctl-a", "ctl-all", "red-all"]
+    expect(names("ctl-all")).toEqual(everyone)
+    expect(names("lux-admin", true)).toEqual(everyone)
+  })
 })
 

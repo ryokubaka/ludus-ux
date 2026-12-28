@@ -405,7 +405,7 @@ describe("listConversionCandidates", () => {
       },
       ranges: [
         { rangeID: "HCBP0001", rangeNumber: 10, rangeState: "SUCCESS", testingEnabled: false, VMs: [{ name: "HCBP0001-dc01", poweredOn: true }] },
-        { rangeID: "ALICE", rangeNumber: 12, rangeState: "SUCCESS", testingEnabled: false, VMs: [{ name: "ALICE-dc01", poweredOn: true }] },
+        { rangeID: "ALICE", rangeNumber: 12, rangeState: "SUCCESS", testingEnabled: false, vms: [{ vmName: "ALICE-dc01", powerState: "running" }, { vmName: "ALICE-router-debian11-x64", poweredOn: true }] },
         { rangeID: "BOB-CLONE", rangeNumber: 15, rangeState: "SUCCESS", testingEnabled: false, VMs: [{ name: "BOB-CLONE-dc01", poweredOn: true }] },
         { rangeID: "BOB-TEST", rangeNumber: 16, rangeState: "ERROR", testingEnabled: true, VMs: [] },
         { rangeID: "CAROL-GOAD", rangeNumber: 18, rangeState: "SUCCESS", testingEnabled: false, VMs: [{ name: "CAROL-GOAD-dc01", poweredOn: true }] },
@@ -418,7 +418,7 @@ describe("listConversionCandidates", () => {
     expect(existingSource).toMatchObject({ eligible: false })
     expect(existingSource?.reasons.join(" ")).toContain("already a Hot Clone source")
     const alice = bpList.candidates.find((c) => c.rangeId === "ALICE")!
-    expect(alice).toMatchObject({ eligible: true, isDefaultRange: true, isPriorHotclone: false, ownerUsername: "alice" })
+    expect(alice).toMatchObject({ vmCount: 1, runningVmCount: 1, eligible: true, isDefaultRange: true, isPriorHotclone: false, ownerUsername: "alice" })
     const bobClone = bpList.candidates.find((c) => c.rangeId === "BOB-CLONE")!
     expect(bobClone).toMatchObject({ eligible: true, isDefaultRange: false, isPriorHotclone: true, ownerUsername: "bob" })
     const bobTest = bpList.candidates.find((c) => c.rangeId === "BOB-TEST")!

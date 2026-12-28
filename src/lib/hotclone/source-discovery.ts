@@ -39,7 +39,7 @@ import {
 } from "@/lib/hotclone/store"
 import type { HotcloneDiscoveredSource, HotcloneDiscoveredSourcesResponse, HotcloneSource } from "@/lib/hotclone/types"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
-import { isLudusRangeRouterVmName } from "@/lib/ludus/ludus-range-router-vm"
+import { isLudusRangeRouterVmName, isLudusVmRunning } from "@/lib/ludus/ludus-range-router-vm"
 import { getSettings } from "@/lib/settings/settings-store"
 import { rootPasswordCredsIfSet } from "@/lib/ssh/root-ssh-auth"
 import { logAndSafeError } from "@/lib/ui/safe-client-error"
@@ -153,7 +153,7 @@ async function discover(caller: HotcloneCaller): Promise<Discovered[]> {
       const inst = instances.length === 1 ? instances[0]! : null
       const idKind = sourceKindFromRangeId(rangeId)
       const isGoad = instances.length > 0 || idKind === "goad"
-      const vms = (range.VMs ?? range.vms ?? []).filter((vm) => !isLudusRangeRouterVmName(vm.name || ""))
+      const vms = (range.VMs ?? range.vms ?? []).filter((vm) => !isLudusRangeRouterVmName(vm.name || vm.vmName))
       const state = String(range.rangeState ?? "").trim().toUpperCase()
 
       let reason: string | null = null
@@ -181,7 +181,7 @@ async function discover(caller: HotcloneCaller): Promise<Discovered[]> {
           goadExtensions: sortedExtensions(inst?.extensions ?? []),
           goadInstanceId: inst?.instanceId ?? null,
           vmCount: vms.length,
-          runningVmCount: vms.filter((vm) => vm.poweredOn).length,
+          runningVmCount: vms.filter(isLudusVmRunning).length,
           reason,
         },
       }

@@ -164,6 +164,21 @@ describe("Hot Clone sources found on the Ludus server", () => {
     ])
   })
 
+  it("counts running guests by powerState and rejects a router-only range by vmName", async () => {
+    m.ranges = [
+      range("HCBP0001", { VMs: undefined, vms: [
+        { vmName: "HCBP0001-dc01", powerState: "running" },
+        { vmName: "HCBP0001-router-debian11-x64", powerState: "running" },
+      ] }),
+      range("HCBP0002", { VMs: [{ vmName: "HCBP0002-router-debian11-x64", poweredOn: true }] }),
+    ]
+    const { sources } = await listDiscoveredSources(admin)
+    expect(sources.find((s) => s.rangeId === "HCBP0001")).toMatchObject({ vmCount: 1, runningVmCount: 1, reason: null })
+    expect(sources.find((s) => s.rangeId === "HCBP0002")).toMatchObject({
+      vmCount: 0, runningVmCount: 0, reason: "The range has no deployed VMs.",
+    })
+  })
+
   it("lists only source-shaped ranges of the hotclone user that have no row here", async () => {
     insertSource({ kind: "blueprint", matchKey: "range:HCBP0001", label: "known", rangeId: "HCBP0001", ownerUsername: "hotclone" })
     m.ranges = [

@@ -31,6 +31,8 @@ if [ "$1" = "-un" ]; then echo root; exit 0; fi
 echo 0
 `,
   )
+  stub("hostname", "#!/bin/sh\necho ludus\n")
+  for (const name of ["systemctl", "pgrep", "lvs"]) stub(name, "#!/bin/sh\nexit 1\n")
   const names = ["pvesh", "qm", "chown", "chmod", "mkdir", "rm", "find", "cat", "date", "python3", "curl", "git", "systemd-run", "install", "sudo", "perl", "qemu-img"]
   for (const name of names) stub(name, "#!/bin/sh\necho \"$0 $*\" >> \"${LUX_HOST_STUB_LOG}\"\nexit 0\n")
   for (const [name, body] of Object.entries(stubs)) stub(name, body)
@@ -46,7 +48,7 @@ function run(args: string[], stdin = "", stubs: Record<string, string> = {}, env
   const result = spawnSync("bash", [helper, ...args], {
     input: stdin,
     encoding: "utf8",
-    env: { ...process.env, PATH: bashPath(bin), LUX_HOST_STUB_LOG: posixPath(log), ...env },
+    env: { ...process.env, TMPDIR: bin, PATH: bashPath(bin), LUX_HOST_STUB_LOG: posixPath(log), ...env },
   })
   return {
     status: result.status ?? 1,
@@ -124,6 +126,14 @@ describe("lux-host Hot Clone operations", () => {
     expect(out.stdout).toMatch(/^needs_repair=no$/m)
     expect(out.stdout).toMatch(/^lux_host_version=20$/m)
     expect(out.stdout).toMatch(/^check_json=$/m)
+    expect(out.stdout).toMatch(/^registered=no$/m)
+    const registry = path.join(fixture, "Nodes.pm")
+    writeFileSync(registry, 'use PVE::API2::HotClone;\nsubclass => "PVE::API2::HotClone"\n')
+    try {
+      expect(run(["hotclone-status"]).stdout).toMatch(/^registered=yes$/m)
+    } finally {
+      rmSync(registry)
+    }
   })
 
   it("every new operation rejects a bad argument before it runs a host tool", () => {
@@ -447,7 +457,7 @@ exit 0
       {
         input: draft({ target: { name: "HCBP1234-elk" } }),
         encoding: "utf8",
-        env: { ...process.env, PATH: bashPath(bin), LUX_HOST_STUB_LOG: posixPath(log) },
+        env: { ...process.env, TMPDIR: bin, PATH: bashPath(bin), LUX_HOST_STUB_LOG: posixPath(log) },
       },
     )
     const stubLog = readFileSync(log, "utf8")
@@ -477,7 +487,7 @@ exit 0
     const program = readFileSync(hotcloneHelper(bin), "utf8").split("<<'LUX_HC_PY' || true\n")[1]!.split("\nLUX_HC_PY\n")[0]!
     const invoke = (...args: string[]) => spawnSync("python3", ["-c", program, ...args], {
       encoding: "utf8",
-      env: { ...process.env, PATH: bashPath(bin), LUX_HOST_STUB_LOG: log },
+      env: { ...process.env, TMPDIR: bin, PATH: bashPath(bin), LUX_HOST_STUB_LOG: log },
     })
     const source = invoke("validate-source-draft", plan, "SRC1", "HCBP1234", "ludus")
     expect(source.status, source.stderr).toBe(0)
@@ -1093,6 +1103,7 @@ print(json.dumps({
       expect(res.out).toEqual({ converted: "1", vmid: "118", restarted: "yes", agent_ready: "yes" })
       // Renamed from colliding vm-118-disk-0.qcow2 to vm-118-disk-1.qcow2!
       expect(res.files).toEqual(["vm-118-disk-1.qcow2"])
+      expect(readFileSync(path.join(fixture, "var/lock/qemu-server/lock-118.conf"), "utf8")).toBe("")
       expect(res.conf).toContain("efidisk0: local:118/vm-118-disk-1.qcow2,efitype=4m,pre-enrolled-keys=1,size=4M")
       expect(res.calls.some((c) => c[0] === "qm" && c[1] === "move-disk" && c.includes("--format") && c.includes("qcow2"))).toBe(true)
     } finally {
@@ -1176,7 +1187,6 @@ print(json.dumps({"out1": kv1, "calls1": calls1, "rc2": rc2, "calls2": calls2, "
   })
 })
 
-/** Run with a real /etc/lux-host.update-key inside a user namespace (tmpfs over /etc). */
 function runWithUpdateKey(args: string[], stdin: string, updateKey: string, remote = "a".repeat(40)): RunResult {
   const bin = fakeRootBin({
     python3: REAL_PYTHON,
@@ -1193,20 +1203,16 @@ exit 1
   })
   const log = path.join(bin, "stub.log")
   writeFileSync(log, "")
-  const script = `
-set -e
-mount -t tmpfs tmpfs /etc
-printf '%s' "$LUX_TEST_UPDATE_KEY" > /etc/lux-host.update-key
-exec bash ${JSON.stringify(helper)} "$@"
-`
-  const result = spawnSync("unshare", ["--user", "--map-root-user", "--mount", "bash", "-c", script, "bash", ...args], {
+  mkdirSync(path.join(bin, "etc"))
+  writeFileSync(path.join(bin, "etc/lux-host.update-key"), updateKey)
+  const result = spawnSync("unshare", ["--user", "--map-root-user", "bash", hotcloneHelper(bin), ...args], {
     input: stdin,
     encoding: "utf8",
     env: {
       ...process.env,
       PATH: bashPath(bin),
       LUX_HOST_STUB_LOG: posixPath(log),
-      LUX_TEST_UPDATE_KEY: updateKey,
+      TMPDIR: bin,
       LUX_FAKE_REMOTE: remote,
     },
   })

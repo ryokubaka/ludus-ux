@@ -38,7 +38,7 @@ esac`,
   }
   for (const [name, body] of Object.entries(all)) writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
   writeFileSync(path.join(root, "log"), "")
-  const env = { ...process.env, PATH: bashPath(bin) }
+  const env = { ...process.env, TMPDIR: root, PATH: bashPath(bin) }
   const run = (...args: string[]) => {
     const res = spawnSync("bash", [helper, ...args], { encoding: "utf8", env })
     return { status: res.status, stdout: res.stdout, stderr: res.stderr }

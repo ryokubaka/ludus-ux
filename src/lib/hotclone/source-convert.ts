@@ -128,7 +128,7 @@ import {
 import { reconcilePbAfterFollowOnLudusDeploy } from "@/lib/goad/goad-ludus-reconcile"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { ensureLudusPlatformAnsibleRequirements } from "@/lib/ludus/ludus-platform-ansible-requirements"
-import { isLudusRangeRouterVmName } from "@/lib/ludus/ludus-range-router-vm"
+import { isLudusRangeRouterVmName, isLudusVmRunning } from "@/lib/ludus/ludus-range-router-vm"
 import { routerTemplateBlockMessage } from "@/lib/ludus/ludus-router-template"
 import { assertRouterTemplateReady } from "@/lib/ludus/ludus-router-template-assert"
 import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patches"
@@ -328,8 +328,8 @@ export async function listConversionCandidates(
     const isPriorHotclone = priorHotcloneRangeIds.has(rangeId)
 
     const vms = Array.isArray(range.VMs) ? range.VMs : Array.isArray(range.vms) ? range.vms : []
-    const nonRouterVms = vms.filter((vm) => !isLudusRangeRouterVmName(vm.name || ""))
-    const runningVmCount = nonRouterVms.filter((vm) => vm.poweredOn).length
+    const nonRouterVms = vms.filter((vm) => !isLudusRangeRouterVmName(vm.name || vm.vmName))
+    const runningVmCount = nonRouterVms.filter(isLudusVmRunning).length
     const rangeState = String(range.rangeState ?? "").trim().toUpperCase()
     const rangeNumber = Number.isInteger(range.rangeNumber) ? range.rangeNumber : null
     const testingEnabled = range.testingEnabled === true

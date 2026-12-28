@@ -1,4 +1,4 @@
-import { hotcloneHelper, redirectPve } from "../../test-support/hotclone-helper"
+import { hotcloneHelper } from "../../test-support/hotclone-helper"
 import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -10,8 +10,6 @@ import { parseCleanup } from "@/lib/hotclone/host-parse"
  * `hotclone-job-cleanup` runs as root and destroys VMs. The embedded Python runs here
  * against a fake /etc/pve, with stub `pvesh`, `qm`, and `hotclone` commands.
  */
-const part = readFileSync(path.join(process.cwd(), "scripts/lux-host/src/45-hotclone-python.sh"), "utf8")
-const program = part.split("<<'LUX_HC_PY' || true\n")[1]!.split("\nLUX_HC_PY\n")[0]!
 const dirs: string[] = []
 afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
@@ -23,6 +21,8 @@ type Vm = { vmid: number; name: string; mac: string; pool?: string }
 function cleanup(opts: { plan: { vmid: number; name: string; mac: string }[]; vms: Vm[]; kind?: string; finalized?: boolean; tgt?: string; onStop?: string; resources?: string }) {
   const root = mkdtempSync(path.join(tmpdir(), "lux-job-cleanup-"))
   dirs.push(root)
+  const part = readFileSync(hotcloneHelper(root), "utf8")
+  const program = part.split("<<'LUX_HC_PY' || true\n")[1]!.split("\nLUX_HC_PY\n")[0]!
   const pve = path.join(root, "pve")
   const confDir = path.join(pve, "nodes/ludus/qemu-server")
   const job = path.join(root, "job")
@@ -45,7 +45,7 @@ function cleanup(opts: { plan: { vmid: number; name: string; mac: string }[]; vm
   stub("hotclone", `echo "hotclone $*" >> '${log}'\nrm -f "${confDir}/$3.conf"\nprintf '[{"vmid":%s,"status":"destroyed"}]' "$3"`)
   const res = spawnSync(
     "python3",
-    ["-c", redirectPve(program, pve), "job-cleanup", job, opts.tgt ?? "TGT1", path.join(bin, "hotclone"), "800000", "899999"],
+    ["-c", program, "job-cleanup", job, opts.tgt ?? "TGT1", path.join(bin, "hotclone"), "800000", "899999"],
     { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } },
   )
   return { status: res.status, stderr: res.stderr, rows: res.status === 0 ? parseCleanup(res.stdout) : [], log: readFileSync(log, "utf8") }

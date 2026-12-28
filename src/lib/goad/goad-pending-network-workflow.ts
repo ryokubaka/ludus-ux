@@ -5,7 +5,7 @@
  */
 
 import { getInstanceRangeLocal } from "@/lib/goad/goad-instance-range-store"
-import { getHandoffByTaskId } from "@/lib/goad/goad-deploy-handoff-store"
+import { clearHandoffNetworkRules, getHandoffByTaskId } from "@/lib/goad/goad-deploy-handoff-store"
 import {
   setTaskHasNetworkRules,
   updateTaskPhase,
@@ -22,7 +22,12 @@ import { getSettings } from "@/lib/settings/settings-store"
 import { LUDUS_WAIT_ABSOLUTE_MAX_MS, waitUntilLudusRangeNotDeploying } from "@/lib/range/wait-ludus-range-state"
 import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patches"
 import { waitForNetworkTagDeployCompletion } from "@/lib/range/wait-lux-network-tag-deploy"
-import { readPendingNetworkEnvelope, readUnlinkPendingNetworkSnapshot } from "@/lib/goad/goad-pending-network-fs"
+import {
+  claimPendingNetworkEnvelope,
+  pendingNetworkGeneration,
+  returnPendingNetworkSnapshot,
+  startPendingNetworkGeneration,
+} from "@/lib/goad/goad-pending-network-fs"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
 import { writeAppLog } from "@/lib/logs/app-log"
 import { sameOperator } from "@/lib/users/operator-name"
@@ -85,6 +90,8 @@ export async function runAfterGoadTaskCompleteIfNeeded(args: {
   instanceId?: string
   username?: string
   ludusApiKey?: string
+  /** Only `true` allows skipping the network run when the config already matches. */
+  deployCoversNetwork?: boolean
 }): Promise<void> {
   const { taskId, command, exitCode, status, instanceId, username, ludusApiKey } = args
   if (status !== "completed" || exitCode !== 0) return
@@ -109,13 +116,11 @@ export async function runAfterGoadTaskCompleteIfNeeded(args: {
   if (!key) return
   if (!rangeId) return
 
-  // The file read is destructive. This server workflow and the [id] page
-  // wizard effect can race for the same snapshot: the first caller wins and
-  // the second gets null. Never apply a snapshot that was already applied.
-  const envelope = readPendingNetworkEnvelope(instanceId)
+  // Atomically claim the snapshot via renameSync so concurrent workers or the
+  // [id] page wizard effect never double-consume the same pending-network file.
+  const envelope = claimPendingNetworkEnvelope(instanceId)
   let snapshot: Record<string, unknown> | null
   if (envelope) {
-    readUnlinkPendingNetworkSnapshot(instanceId)
     if (!sameOperator(envelope.username, taskOwner)) {
       writeAppLog({
         category: "app",
@@ -132,21 +137,39 @@ export async function runAfterGoadTaskCompleteIfNeeded(args: {
     snapshot = parseSnapshotJson(handoff?.networkRulesJson)
   }
   if (!snapshot) return
+  // Rules taken from the handoff row had no file, so nothing marked them as the newest yet.
+  const generation = envelope ? pendingNetworkGeneration(instanceId) : startPendingNetworkGeneration(instanceId)
+  clearHandoffNetworkRules({ instanceId, username: taskOwner, taskId })
 
   setTaskHasNetworkRules(taskId, true)
   updateTaskPhase(taskId, "network-deploy")
 
+  // Set once Ludus accepted the deploy, or none is needed. Until then a failure puts the rules back.
+  let applied = false
+  let problem = "Ludus did not accept the network deploy"
   try {
     const cfg = await ludusRequest<{ result: string }>(
       `/range/config?rangeID=${encodeURIComponent(rangeId)}`,
       { apiKey: key, timeout: getProxyLudusTimeoutMs("/range/config", "GET") },
     )
     const yaml = cfg.data?.result
-    if (yaml && !networkSectionEqual(yaml, snapshot)) {
+    if (cfg.error || !yaml) {
+      problem = `could not read the range config: ${cfg.error || "empty answer"}`
+      return
+    }
+    const configMatches = networkSectionEqual(yaml, snapshot)
+    // A matching config only proves the rules were saved. They reached the
+    // router only if the deploy that just finished ran the `network` tag.
+    if (configMatches && args.deployCoversNetwork === true) {
+      applied = true
+      return
+    }
+    if (!configMatches) {
       const merged = mergeNetworkSection(yaml, snapshot)
       const put = await putRangeConfigYaml(key, merged, rangeId)
       if (!put.ok) {
-        console.warn("[pending-network-workflow] setRangeConfig failed:", put.error)
+        problem = `could not save the range config: ${put.error}`
+        return
       }
     }
 
@@ -165,7 +188,7 @@ export async function runAfterGoadTaskCompleteIfNeeded(args: {
       const { assertRouterTemplateReady } = await import("@/lib/ludus/ludus-router-template-assert")
       const router = await assertRouterTemplateReady(key)
       if (!router.ok) {
-        console.warn("[pending-network-workflow] router template gate:", router.error)
+        problem = `the router template is not ready: ${router.error}`
         return
       }
       const tagRunAt = Date.now()
@@ -175,7 +198,9 @@ export async function runAfterGoadTaskCompleteIfNeeded(args: {
         body: { tags: "network" },
         timeout: getProxyLudusTimeoutMs("/range/deploy", "POST"),
       })
+      if (dep.error) problem = `Ludus refused the network deploy: ${dep.error}`
       if (!dep.error) {
+        applied = true
         const tags = filterLudusDeployTags(["network"])
         const tagsCsv = tags.join(",")
         const runId = insertLuxDeployTagRun({
@@ -221,7 +246,24 @@ export async function runAfterGoadTaskCompleteIfNeeded(args: {
     }
   } catch (err) {
     console.error("[pending-network-workflow] error:", err)
+    problem = err instanceof Error ? err.message : String(err)
   } finally {
+    if (!applied) {
+      let kept = false
+      try {
+        kept = returnPendingNetworkSnapshot(instanceId, snapshot, taskOwner, generation)
+      } catch (err) {
+        console.error("[pending-network-workflow] could not keep the rules:", err)
+      }
+      writeAppLog({
+        category: "app",
+        event: "pending_network_not_applied",
+        outcome: "failure",
+        username: taskOwner,
+        detail: `instanceId=${instanceId} taskId=${taskId} ${kept ? "rules kept for the next try" : "rules not kept"}: ${problem}`,
+        level: "warn",
+      })
+    }
     updateTaskPhase(taskId, null)
   }
 }

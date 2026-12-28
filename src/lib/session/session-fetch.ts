@@ -1,3 +1,21 @@
+import { withSessionCookie } from "@/lib/session/mutation-queue"
+
+/** Who the session cookie belongs to now: a name, null when signed out, undefined when it could not be read. */
+export async function fetchCurrentLogin(): Promise<string | null | undefined> {
+  try {
+    const res = await withSessionCookie(() =>
+      fetch("/api/auth/session", { credentials: "include", cache: "no-store" }),
+    )
+    if (res.status === 401) return null
+    if (!res.ok) return undefined
+    const data = (await res.json()) as { authenticated?: boolean; username?: string }
+    if (data.username) return data.username
+    return data.authenticated === false ? null : undefined
+  } catch {
+    return undefined
+  }
+}
+
 let inflight: Promise<Response> | null = null
 
 /**
@@ -10,10 +28,11 @@ let inflight: Promise<Response> | null = null
  */
 export function fetchSharedSession(): Promise<Response> {
   if (!inflight) {
-    inflight = fetch("/api/auth/session", { credentials: "include" })
-    void inflight.finally(() => {
+    inflight = withSessionCookie(() => fetch("/api/auth/session", { credentials: "include" }))
+    const settle = () => {
       inflight = null
-    })
+    }
+    inflight.then(settle, settle)
   }
   return inflight.then((r) => r.clone())
 }

@@ -117,15 +117,15 @@ afterAll(() => {
 })
 
 describe("lux-host Hot Clone operations", () => {
-  it("is version 19 and reports a host without the plugin", () => {
-    expect(run(["version"]).stdout.trim()).toBe("19")
+  it("is version 20 and reports a host without the plugin", () => {
+    expect(run(["version"]).stdout.trim()).toBe("20")
     const out = run(["hotclone-status"])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stdout).toMatch(/^installed=no$/m)
     expect(out.stdout).toMatch(/^cli=missing$/m)
     expect(out.stdout).toMatch(/^api=skipped$/m)
     expect(out.stdout).toMatch(/^needs_repair=no$/m)
-    expect(out.stdout).toMatch(/^lux_host_version=19$/m)
+    expect(out.stdout).toMatch(/^lux_host_version=20$/m)
     expect(out.stdout).toMatch(/^check_json=$/m)
   })
 
@@ -387,6 +387,20 @@ exit 0
     expect(reachesHost.stderr).toMatch(/bridge vmbr1005 does not exist/)
     expect(reachesHost.log).not.toContain("systemd-run")
 
+    // Invalid hostname is rejected by is_node before validation runs.
+    const badHost = run(
+      ["hotclone-source-clone-start", JOB, "SRC1", "HCBP1234"],
+      okDraft,
+      hostStubs({ hostname: "#!/bin/sh\necho 'bad;host'\n" }),
+    )
+    expect(badHost.status).toBe(3)
+    expect(badHost.stderr).toMatch(/hostname/)
+    expect(badHost.log).not.toContain("systemd-run")
+
+    // hc_state_init must be defined so hotclone-source-clone-start never fails with command not found.
+    const helperText = readFileSync(helper, "utf8")
+    expect(helperText).toMatch(/^hc_state_init\(\)/m)
+
     // Without a matching conversion plan.json, non-band guest/cleanup/finalize ops are refused.
     const unverifiedExec = run(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "sh", "60"], "echo hi\n", hostStubs())
     expect(unverifiedExec.status).toBe(2)
@@ -403,6 +417,61 @@ exit 0
     const unverifiedFinalize = run(["hotclone-source-finalize", JOB, "HCBP1234"], "", hostStubs())
     expect(unverifiedFinalize.status).toBe(0)
     expect(unverifiedFinalize.stdout.trim()).toBe("finalized=yes")
+  })
+
+  it.skipIf(lacks("userns"))("hotclone-source-clone-start initializes state via hc_state_init and starts systemd-run", () => {
+    const bin = fakeRootBin({
+      python3: REAL_PYTHON,
+      hostname: "#!/bin/sh\necho ludus\n",
+      pvesh: pveshStub({
+        ...HOST,
+        "/pools/HCBP1234": { poolid: "HCBP1234", members: [] },
+        "/cluster/resources": [{ type: "qemu", vmid: 212 }],
+        "/nodes/ludus/storage": [{ storage: "local", type: "dir", active: 1, content: "images,iso" }],
+        "/nodes/ludus/qemu/212/config": {
+          name: "SRC1-elk",
+          ostype: "l26",
+          agent: "1",
+          scsi0: "local:212/vm-212-disk-0.qcow2,size=32G",
+        },
+        "/nodes/ludus/qemu/212/snapshot": [],
+      }),
+      install: "#!/bin/sh\nexec /usr/bin/install \"$@\"\n",
+      mkdir: "#!/bin/sh\nexec /bin/mkdir \"$@\"\n",
+      chmod: "#!/bin/sh\nexec /bin/chmod \"$@\"\n",
+      find: "#!/bin/sh\nexec /usr/bin/find \"$@\"\n",
+      rm: "#!/bin/sh\nexec /bin/rm \"$@\"\n",
+      cat: "#!/bin/sh\nexec /bin/cat \"$@\"\n",
+      flock: "#!/bin/sh\nexit 0\n",
+      "systemd-run": LOGGING("systemd-run"),
+    })
+    const log = path.join(bin, "stub.log")
+    writeFileSync(log, "")
+    const script = `
+set -e
+mount -t tmpfs tmpfs /var/lib
+mount -t tmpfs tmpfs /run
+/bin/mkdir -p /run/lock
+# Provide a fake bridge dir on tmpfs over /sys/class/net so validate-source-draft passes bridge check.
+mount -t tmpfs tmpfs /sys/class/net
+/bin/mkdir -p /sys/class/net/vmbr1005/bridge
+exec bash ${JSON.stringify(helper)} hotclone-source-clone-start ${JOB} SRC1 HCBP1234
+`
+    const result = spawnSync(
+      "unshare",
+      ["--user", "--map-root-user", "--mount", "bash", "-c", script],
+      {
+        input: draft({ target: { name: "HCBP1234-elk" } }),
+        encoding: "utf8",
+        env: { ...process.env, PATH: bashPath(bin), LUX_HOST_STUB_LOG: posixPath(log) },
+      },
+    )
+    const stubLog = readFileSync(log, "utf8")
+    expect(result.status, `${result.stderr}\n${result.stdout}\n${stubLog}`).toBe(0)
+    expect(result.stderr).not.toContain("command not found")
+    expect(result.stdout).toMatch(/^started$/m)
+    expect(result.stdout).toMatch(/^vmids=\d+$/m)
+    expect(stubLog).toContain(`systemd-run --quiet --unit=lux-hotclone-${JOB} --collect /bin/bash /var/lib/lux-hotclone/jobs/${JOB}/run.sh`)
   })
 
   it("lets source conversion ignore snapshots and still refuses EFI conversion when snapshots exist", () => {
@@ -624,7 +693,7 @@ printf '%s' '[{"filename":"/var/lib/vz/images/212/vm-212-disk-0.qcow2","virtual-
   it("reports a missing host job", () => {
     const out = run(["hotclone-clone-status", JOB, "0"])
     expect(out.status).toBe(0)
-    expect(out.stdout).toBe("state=missing\nrc=-\nbytes=0\n---\n")
+    expect(out.stdout).toBe("startup=tracked\nstate=missing\nrc=-\nbytes=0\n---\n")
   })
 
   it("runs guest commands only inside the target pool", () => {

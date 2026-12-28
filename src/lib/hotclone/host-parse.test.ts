@@ -262,8 +262,16 @@ describe("clone job parsers", () => {
   it("parseCloneStatus keeps the chunk verbatim, including a --- line inside it", () => {
     const status = parseCloneStatus("state=running\nrc=-\nbytes=120\n---\n  freeze 2 VMs\n---\n  212 -> 800000 pause=8ms\n")
     expect(status).toEqual({ state: "running", rc: null, bytes: 120, chunk: "  freeze 2 VMs\n---\n  212 -> 800000 pause=8ms\n" })
-    expect(parseCloneStatus("state=done\nrc=137\nbytes=0\n---\n")).toEqual({ state: "done", rc: 137, bytes: 0, chunk: "" })
-    expect(parseCloneStatus("state=missing\nrc=-\nbytes=0\n---\n").state).toBe("missing")
+    expect(parseCloneStatus("startup=tracked\nstate=done\nrc=137\nbytes=0\n---\n")).toEqual({ state: "done", rc: 137, bytes: 0, chunk: "" })
+    expect(parseCloneStatus("startup=tracked\nstate=missing\nrc=-\nbytes=0\n---\n").state).toBe("missing")
+    expect(parseCloneStatus("startup=tracked\nstate=unknown\nrc=-\nbytes=0\n---\n").state).toBe("starting")
+    expect(parseCloneStatus("startup=tracked\nstate=starting\nrc=-\nbytes=0\n---\n").state).toBe("starting")
+  })
+
+  it("parseCloneStatus takes an older helper's missing or killed job as possibly starting", () => {
+    expect(parseCloneStatus("state=missing\nrc=-\nbytes=0\n---\n").state).toBe("starting")
+    expect(parseCloneStatus("state=done\nrc=137\nbytes=0\n---\n").state).toBe("starting")
+    expect(parseCloneStatus("state=done\nrc=0\nbytes=0\n---\n").state).toBe("done")
   })
 
   it("parseCloneStatus throws on a malformed status", () => {

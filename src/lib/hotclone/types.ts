@@ -41,7 +41,7 @@ export const HOTCLONE_SOURCE_CONVERT_STEPS = [
 export type HotcloneSourceConvertStep = (typeof HOTCLONE_SOURCE_CONVERT_STEPS)[number]
 
 export const HOTCLONE_SOURCE_DELETE_STEPS = [
-  "check_dependents", "remove_goad_workspace", "delete_range", "collect_layers", "forget",
+  "check_dependents", "delete_range", "remove_goad_workspace", "collect_layers", "forget",
 ] as const
 export type HotcloneSourceDeleteStep = (typeof HOTCLONE_SOURCE_DELETE_STEPS)[number]
 
@@ -142,9 +142,14 @@ export interface HotcloneHostFacts {
 }
 export interface HotcloneTargetProbe {
   poolExists: boolean; poolVms: Array<{ name: string; vmid: number }>
+  /** `failed`: the host could not read the pool, so `poolVms` proves nothing. Undefined from a helper before v20. */
+  poolRead?: "ok" | "failed"
+  /** Pool members that are neither VMs nor storage. */
+  otherMembers?: number
   bridgeVmbr: boolean; bridgeSdn: boolean; memAvailableMb: number; node: string
 }
-export type HotcloneHostJobState = "waiting" | "running" | "done" | "missing"
+/** `starting`: the host cannot rule out that the job starts or runs. Only `done` and `missing` mean it does not. */
+export type HotcloneHostJobState = "starting" | "waiting" | "running" | "done" | "missing"
 export interface HotcloneCloneResult {
   target_vmid: number; source_vmid: number; name: string; ok: boolean
   elapsed_ms: number; error: string | null
@@ -204,6 +209,8 @@ export interface HotcloneCloneMember {
 
 // ── Records (API shape, camelCase) ───────────────────────────────────────────
 export interface HotcloneSource {
+  /** A LUX job recorded that it created this range. Without it, Delete keeps the range. */
+  createdByLux?: boolean
   id: string; kind: HotcloneSourceKind
   blueprintId: string | null; goadLab: string | null; goadExtensions: string[]
   matchKey: string; label: string
@@ -346,13 +353,48 @@ export interface HotcloneDeployRequest {
 export interface HotcloneDeployResponse { jobId: string; sourceId: string; targetRangeId: string }
 
 // ── Durable job state (state_json) ───────────────────────────────────────────
-export interface HotcloneDeployState {
+/** Evidence that a job created a range. See `rangeIdentity` in destroy-gate.ts. */
+export interface HotcloneRangeEvidence {
+  /** The name sent with the create. A source's label can change later. */
+  createdRangeName?: string
+  /** True when Ludus returned the job marker right after the create. False when it hides descriptions. */
+  rangeMarkerSeen?: boolean
+  /** Set when this job deleted the range it created. That ID may belong to someone else now. */
+  rangeRemovedAt?: number
+  /** Set right before that delete. Alone, it means LUX never learned whether the delete happened. */
+  rangeDeleteStartedAt?: number
+}
+/** What a rollback left on the host. Guards use it after the job ended as `rollback_failed`. */
+export interface HotcloneRollbackLeftovers {
+  /** Set when the host said the clone job does not run and will not start. */
+  hostJobEndedAt?: number
+  /** VMs the rollback could not remove. Undefined when that is not known. */
+  rollbackVms?: Array<{ vmid: number; name?: string }>
+}
+/** On the source row: which job created its range and workspace. Written once, never from readiness. */
+export interface HotcloneSourceCreation {
+  jobId: string
+  name: string
+  startedAt: number
+  rangeNumber?: number
+  userId?: string
+  markerSeen?: boolean
+  hostJobUuid?: string
+  goadInstanceId?: string
+  /** LUX deleted the range. The ID may belong to someone else now. */
+  rangeRemovedAt?: number
+  /** Set right before that delete. Alone, it means LUX never learned whether the delete happened. */
+  rangeDeleteStartedAt?: number
+}
+export interface HotcloneDeployState extends HotcloneRangeEvidence, HotcloneRollbackLeftovers {
   /** Set before `POST /ranges/create`. A resumed job that finds the range adopts it as its own. */
   createRangeStartedAt?: number
   createdRange?: boolean
   targetRangeNumber?: number
   targetUserId?: string
   prevConfigYaml?: string | null
+  /** Existing targets: the config this job uploads. Rollback replaces only this exact text. */
+  installedConfigYaml?: string
   bridgeKind?: "vmbr" | "sdn"
   hostJobUuid?: string
   hostLogOffset?: number
@@ -364,10 +406,10 @@ export interface HotcloneDeployState {
   goadInstanceId?: string
   completedSteps?: HotcloneDeployStep[]
 }
-export interface HotcloneSourceCreateState {
-  createdRange?: boolean; deployRequestedAt?: number; completedSteps?: HotcloneSourceCreateStep[]
+export interface HotcloneSourceCreateState extends HotcloneRangeEvidence {
+  createRangeStartedAt?: number; createdRange?: boolean; deployRequestedAt?: number; completedSteps?: HotcloneSourceCreateStep[]
 }
-export interface HotcloneSourceConvertState {
+export interface HotcloneSourceConvertState extends HotcloneRangeEvidence, HotcloneRollbackLeftovers {
   createRangeStartedAt?: number
   createdRange?: boolean
   targetRangeNumber?: number
@@ -424,6 +466,9 @@ export interface HotcloneConversionPreflightResponse {
   goadExtensions: string[]
 }
 
+/** `kept` VMs hold a VMID of the job but could not be removed or are not the job's VM. */
+export interface HotcloneJobCleanup { removed: number[]; kept: Array<{ vmid: number; reason: string }> }
+
 // ── Host op interface (implemented in host-ops.ts) ───────────────────────────
 export interface HotcloneHostOps {
   status(): Promise<HotclonePluginStatus>
@@ -442,6 +487,8 @@ export interface HotcloneHostOps {
   cloneStart(jobUuid: string, srcRangeId: string, tgtRangeId: string, draft: HotclonePlanDraft): Promise<{ vmids: number[] }>
   cloneStatus(jobUuid: string, offset: number): Promise<{ state: HotcloneHostJobState; rc: number | null; bytes: number; chunk: string }>
   cleanup(tgtRangeId: string, vmids: number[]): Promise<void>
+  /** Removes only VMs that still match the job's own host plan (VMID, name, MACs, pool). */
+  jobCleanup(jobUuid: string, tgtRangeId: string): Promise<HotcloneJobCleanup>
   guestReboot(tgtRangeId: string, vmid: number, waitSeconds: number): Promise<{ method: "reboot" | "stopstart"; agentOk: boolean; macs: string[] }>
   dependents(sourceVmids: number[]): Promise<HotcloneDependents>
   sourceHeal(srcRangeId: string): Promise<Array<{ vmid: number; status: string; action: "none" | "resumed" | "failed" }>>
@@ -521,6 +568,8 @@ export interface HotcloneSourceInternal extends HotcloneSource {
   configYaml: string | null
   facts: HotcloneHostFacts | null
   dnsPlan: HotcloneDnsPlan | null
+  /** Null for a source that no LUX job created, or that an older LUX created. */
+  creation?: HotcloneSourceCreation | null
 }
 /** `insertSource` input. The store generates `id` (`hcs_…`), `createdAt`, and `updatedAt`. */
 export interface NewSourceRow {

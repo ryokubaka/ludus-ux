@@ -19,13 +19,14 @@ import { blueprintInstallBlock, type HostInventory } from "@/lib/luxai/deploy-re
 import { askHowToBuildRange, offerGoadDeploy } from "@/lib/luxai/goad-offer"
 import { matchGoadDeployRequest, matchOpenRangeRequest, type GoadPlanCatalog } from "@/lib/luxai/goad-plan"
 import { isResumeQuestion } from "@/lib/luxai/resume"
-import type { RangeRuleDraft, RangeTemplateChoice } from "@/lib/luxai/range-vms"
+import { proposeRangeChange } from "@/lib/luxai/range-proposal"
+import { SecretSnapshots } from "@/lib/luxai/secret-snapshots"
+import type { RangeTemplateChoice } from "@/lib/luxai/range-vms"
 import {
   addMessage,
   createRunIfIdle,
   createSession,
   getLuxaiSettings,
-  insertChange,
   listMessages,
   luxaiReady,
   readRun,
@@ -35,7 +36,36 @@ import {
   takeRunAnswer,
   takeRunSteer,
 } from "@/lib/luxai/store"
-import type { LuxaiStreamEvent } from "@/lib/luxai/types"
+import type { LuxaiChoice, LuxaiStreamEvent } from "@/lib/luxai/types"
+
+const ASK_TIMEOUT_MS = 10 * 60 * 1000
+
+async function waitForOperatorAsk(
+  username: string,
+  runId: string,
+  choice: LuxaiChoice,
+  signal: AbortSignal,
+  send: (event: LuxaiStreamEvent) => void,
+): Promise<{ selected: string[]; values: Record<string, string> } | null> {
+  setRunChoice(username, runId, choice)
+  send({ type: "choice", choice })
+  const deadline = Date.now() + ASK_TIMEOUT_MS
+  try {
+    for (;;) {
+      if (signal.aborted) return null
+      const control = readRun(username, runId)
+      if (!control || control.status === "stopped" || control.status === "failed") return null
+      const answer = takeRunAnswer(username, runId, choice.id)
+      if (answer) {
+        return { selected: answer.selected, values: answer.values ?? {} }
+      }
+      if (Date.now() >= deadline) return null
+      await new Promise((resolve) => setTimeout(resolve, Math.min(200, Math.max(10, deadline - Date.now()))))
+    }
+  } finally {
+    setRunChoice(username, runId, null)
+  }
+}
 
 export const maxDuration = 300
 
@@ -86,6 +116,8 @@ export async function POST(request: NextRequest) {
 
   const encoder = new TextEncoder()
   const host = createLiveHost(gate.session, request)
+  const secrets = new SecretSnapshots()
+  const proposer = { host, apiKey: actor.apiKey, username: actor.username, sessionId }
   const stream = new ReadableStream({
     async start(controller) {
       let closed = false
@@ -113,6 +145,8 @@ export async function POST(request: NextRequest) {
               catalog: loaded.catalog,
               ranges: await listRangeChoices(host, actor.apiKey),
               blueprints: await listBlueprintChoices(actor.apiKey, inventory),
+              secrets,
+              readBlueprintConfig: (id) => fetchBlueprintConfig(actor.apiKey, id),
               templates: await listTemplateChoices(actor.apiKey),
               inventory,
               rangeExists: false,
@@ -122,26 +156,7 @@ export async function POST(request: NextRequest) {
               takeAnswer: () => takeRunAnswer(actor.username, runId),
               clearSteer: () => { takeRunSteer(actor.username, runId) },
               onChoice: (choice) => setRunChoice(actor.username, runId, choice),
-              propose: (spec) => insertChange({
-                sessionId,
-                username: actor.username,
-                rangeId: spec.rangeId,
-                kind: spec.args ? "goad_deploy" : "range_create",
-                summary: spec.summary,
-                preview: spec.preview,
-                beforeText: "",
-                afterText: spec.args
-                  ? storedGoadDeploy(spec)
-                  : JSON.stringify({
-                      name: spec.create?.name || spec.rangeId,
-                      rangeId: spec.rangeId,
-                      ...(spec.lab ? { lab: spec.lab, extensions: spec.extensions } : {}),
-                      ...(spec.yaml ? { yaml: spec.yaml } : {}),
-                      ...(spec.deploy ? { deploy: true } : {}),
-                      rules: spec.rules ?? [],
-                    }),
-                revertable: false,
-              }),
+              propose: (spec) => proposeRangeChange(proposer, spec),
               onEvent: send,
             })
           : null
@@ -160,21 +175,8 @@ export async function POST(request: NextRequest) {
                 sessionId,
                 userText: question,
                 host,
-                ask: async (choice) => {
-                  setRunChoice(actor.username, runId, choice)
-                  send({ type: "choice", choice })
-                  for (;;) {
-                    if (request.signal.aborted) return null
-                    const control = readRun(actor.username, runId)
-                    if (!control || control.status === "stopped") return null
-                    const answer = takeRunAnswer(actor.username, runId)
-                    if (answer?.choiceId === choice.id) {
-                      setRunChoice(actor.username, runId, null)
-                      return { selected: answer.selected, values: answer.values ?? {} }
-                    }
-                    await new Promise((resolve) => setTimeout(resolve, 200))
-                  }
-                },
+                secrets,
+                ask: (choice) => waitForOperatorAsk(actor.username, runId, choice, request.signal, send),
               },
               onEvent: send,
             })
@@ -197,17 +199,7 @@ export async function POST(request: NextRequest) {
                 takeRunSteer(actor.username, runId)
               },
               onChoice: (choice) => setRunChoice(actor.username, runId, choice),
-              propose: (spec) => insertChange({
-                sessionId,
-                username: actor.username,
-                rangeId: spec.rangeId,
-                kind: "goad_deploy",
-                summary: spec.summary,
-                preview: spec.preview,
-                beforeText: "",
-                afterText: storedGoadDeploy(spec),
-                revertable: false,
-              }),
+              propose: (spec) => proposeRangeChange(proposer, spec),
               onEvent: send,
             })
           : await runLuxaiAgent({
@@ -226,21 +218,8 @@ export async function POST(request: NextRequest) {
                 sessionId,
                 userText: question,
                 host,
-                ask: async (choice) => {
-                  setRunChoice(actor.username, runId, choice)
-                  send({ type: "choice", choice })
-                  for (;;) {
-                    if (request.signal.aborted) return null
-                    const control = readRun(actor.username, runId)
-                    if (!control || control.status === "stopped") return null
-                    const answer = takeRunAnswer(actor.username, runId)
-                    if (answer?.choiceId === choice.id) {
-                      setRunChoice(actor.username, runId, null)
-                      return { selected: answer.selected, values: answer.values ?? {} }
-                    }
-                    await new Promise((resolve) => setTimeout(resolve, 200))
-                  }
-                },
+                secrets,
+                ask: (choice) => waitForOperatorAsk(actor.username, runId, choice, request.signal, send),
               },
               onEvent: send,
             })
@@ -251,10 +230,11 @@ export async function POST(request: NextRequest) {
         send({ type: "done", text: result.text })
       } catch (err) {
         setRunChoice(actor.username, runId, null)
-        setRunStatus(actor.username, runId, "done")
         const message = err instanceof Error ? err.message : "LUXAI failed."
         const safe = message.slice(0, 500)
-        addMessage(sessionId, "assistant", safe)
+        setRunStatus(actor.username, runId, "failed", { error: safe })
+        const partial = (err as { partial?: unknown } | null)?.partial
+        addMessage(sessionId, "assistant", typeof partial === "string" && partial ? `${partial}\n\n**The answer is not complete.** ${safe}` : safe)
         send({ type: "error", error: safe })
       } finally {
         closed = true
@@ -309,6 +289,17 @@ function blueprintRequirementsText(data: unknown): string {
     return (result as { requirements_yaml: string }).requirements_yaml
   }
   return ""
+}
+
+async function fetchBlueprintConfig(apiKey: string, id: string): Promise<string | null> {
+  try {
+    const configRes = await ludusGet<unknown>(ludusBlueprintApiPath(id, "config"), { apiKey })
+    if (configRes.error || configRes.status >= 400) return null
+    const config = blueprintConfigText(configRes.data).trim()
+    return config || null
+  } catch {
+    return null
+  }
 }
 
 async function blueprintChoiceBlock(apiKey: string, id: string, inventory: HostInventory): Promise<string> {
@@ -433,20 +424,4 @@ async function rangeExists(
   } catch {
     return false
   }
-}
-
-function storedGoadDeploy(spec: {
-  lab: string
-  extensions: string[]
-  args: string
-  create?: { name: string; rangeId: string } | null
-  rules?: RangeRuleDraft[]
-}): string {
-  return JSON.stringify({
-    lab: spec.lab,
-    extensions: spec.extensions,
-    args: spec.args,
-    create: spec.create ?? null,
-    rules: spec.rules ?? [],
-  })
 }

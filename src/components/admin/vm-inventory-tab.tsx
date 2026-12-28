@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
@@ -15,7 +15,6 @@ import {
   type ImpersonationFields,
 } from "@/lib/ui/navigate-to-range-dashboard"
 import { ludusApi, postVmOperationAudit, pruneKnownHosts } from "@/lib/ui/api"
-import type { UserObject } from "@/lib/core/types"
 import {
   groupInventoryRowsByRange,
   vmMatchesTemplateFilter,
@@ -24,6 +23,8 @@ import {
 import { waitForVmPowerConfirmation } from "@/lib/proxmox/wait-for-vm-power-state"
 import { tryToastLudusSlowHttpError } from "@/lib/ludus/ludus-timeout-ui"
 import { useToast } from "@/hooks/use-toast"
+import { fetchAdminRangesData } from "@/components/admin/admin-ranges-data"
+import { ImpersonateDialog } from "@/components/admin/impersonate-dialog"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -55,9 +56,6 @@ import {
   MonitorPlay,
   Download,
   Circle,
-  KeyRound,
-  Terminal,
-  X,
 } from "lucide-react"
 import { cn } from "@/lib/core/utils"
 
@@ -93,8 +91,6 @@ export function VmInventoryTab() {
     displayName: string
     fields: ImpersonationFields
   } | null>(null)
-  const [impersonateApiKey, setImpersonateApiKey] = useState("")
-  const apiKeyInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     if (templateFromUrl) setTemplateFilter(templateFromUrl)
@@ -120,12 +116,7 @@ export function VmInventoryTab() {
 
   const { data: adminUsersData } = useQuery({
     queryKey: queryKeys.adminRangesData(scopeTag),
-    queryFn: async () => {
-      const res = await fetch("/api/admin/ranges-data")
-      if (!res.ok) return { users: [] as UserObject[] }
-      const json = await res.json() as { users?: UserObject[] }
-      return { users: json.users ?? [] }
-    },
+    queryFn: () => fetchAdminRangesData(),
     staleTime: STALE.medium,
   })
 
@@ -186,8 +177,14 @@ export function VmInventoryTab() {
       const payload = (await res.json()) as { vms: RangeVmInventoryRow[]; ts: number }
       queryClient.setQueryData(queryKeys.adminRangeVms(scopeTag), payload)
       await queryClient.invalidateQueries({ queryKey: queryKeys.adminRangesData(scopeTag) })
-    })()
-  }, [queryClient, scopeTag])
+    })().catch((err: unknown) => {
+      toast({
+        variant: "destructive",
+        title: "Could not refresh VMs",
+        description: err instanceof Error ? err.message : "Unknown error",
+      })
+    })
+  }, [queryClient, scopeTag, toast])
 
   const clearPendingPower = useCallback((keys: string[]) => {
     setPowerLoading((prev) => {
@@ -482,8 +479,6 @@ export function VmInventoryTab() {
             displayName: result.displayName,
             fields: result.fields,
           })
-          setImpersonateApiKey("")
-          setTimeout(() => apiKeyInputRef.current?.focus(), 50)
           if (result.message) {
             toast({
               variant: "destructive",
@@ -499,6 +494,12 @@ export function VmInventoryTab() {
           title: "Could not open range",
           description: result.message,
         })
+      } catch (err) {
+        toast({
+          variant: "destructive",
+          title: "Could not open range",
+          description: err instanceof Error ? err.message : "Unknown error",
+        })
       } finally {
         setOpeningRangeId(null)
       }
@@ -506,27 +507,17 @@ export function VmInventoryTab() {
     [adminUsers, openingRangeId, router, selectRange, toast],
   )
 
-  const commitRangeImpersonation = useCallback(async () => {
-    if (!impersonateTarget || !impersonateApiKey.trim()) {
-      toast({ variant: "destructive", title: "API key required" })
-      return
-    }
-    const target = impersonateTarget
-    try {
-      await saveImpersonation({ ...target.fields, apiKey: impersonateApiKey.trim() })
-      persistSelectedRange(target.rangeId)
-      selectRange(target.rangeId)
-      setImpersonateTarget(null)
-      toast({ title: `Now managing as ${target.displayName}` })
-      router.push("/")
-    } catch (err) {
-      toast({
-        variant: "destructive",
-        title: "Impersonation failed",
-        description: err instanceof Error ? err.message : "Unknown error",
-      })
-    }
-  }, [impersonateApiKey, impersonateTarget, router, selectRange, toast])
+  const commitRangeImpersonation = async (
+    target: NonNullable<typeof impersonateTarget>,
+    apiKey: string,
+  ) => {
+    await saveImpersonation({ ...target.fields, apiKey })
+    persistSelectedRange(target.rangeId)
+    selectRange(target.rangeId)
+    setImpersonateTarget(null)
+    toast({ title: `Now managing as ${target.displayName}` })
+    router.push("/")
+  }
 
   const selectedRows = filtered.filter((r) => selected.has(rowKey(r)))
   const selectedCount = selectedRows.length
@@ -537,55 +528,19 @@ export function VmInventoryTab() {
   return (
     <div className="space-y-4">
       {impersonateTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-          <Card className="w-full max-w-md shadow-2xl border-primary/30">
-            <CardHeader className="pb-3">
-              <div className="flex items-center justify-between">
-                <CardTitle className="text-base flex items-center gap-2">
-                  <Terminal className="h-4 w-4 text-primary" />
-                  Open range as{" "}
-                  <code className="text-primary font-mono">{impersonateTarget.displayName}</code>
-                </CardTitle>
-                <Button size="icon-sm" variant="ghost" onClick={() => setImpersonateTarget(null)}>
-                  <X className="h-4 w-4" />
-                </Button>
-              </div>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <Alert>
-                <KeyRound className="h-4 w-4" />
-                <AlertDescription className="text-xs">
-                  Range <code className="font-mono">{impersonateTarget.rangeId}</code> belongs to{" "}
-                  {impersonateTarget.displayName}. Enter their Ludus API key to open the dashboard.
-                </AlertDescription>
-              </Alert>
-              <div className="space-y-1.5">
-                <Label htmlFor="vm-range-impersonate-apikey" className="text-xs">
-                  Ludus API Key
-                </Label>
-                <Input
-                  id="vm-range-impersonate-apikey"
-                  ref={apiKeyInputRef}
-                  type="password"
-                  autoComplete="off"
-                  value={impersonateApiKey}
-                  onChange={(e) => setImpersonateApiKey(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void commitRangeImpersonation()
-                  }}
-                />
-              </div>
-              <div className="flex justify-end gap-2">
-                <Button size="sm" variant="ghost" onClick={() => setImpersonateTarget(null)}>
-                  Cancel
-                </Button>
-                <Button size="sm" onClick={() => void commitRangeImpersonation()} disabled={!impersonateApiKey.trim()}>
-                  Open dashboard
-                </Button>
-              </div>
-            </CardContent>
-          </Card>
-        </div>
+        <ImpersonateDialog
+          title={<>Open range as <code className="font-mono text-primary">{impersonateTarget.displayName}</code></>}
+          description={
+            <>
+              Range <code>{impersonateTarget.rangeId}</code> belongs to {impersonateTarget.displayName}. Enter their
+              Ludus API key to open its dashboard.
+            </>
+          }
+          displayName={impersonateTarget.displayName}
+          submitLabel="Open dashboard"
+          onSubmit={(apiKey) => commitRangeImpersonation(impersonateTarget, apiKey)}
+          onClose={() => setImpersonateTarget(null)}
+        />
       )}
 
       {templateFromUrl && (

@@ -8,12 +8,15 @@
  * (use the Settings form draft without saving first).
  */
 
+import path from "path"
 import { NextRequest, NextResponse } from "next/server"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { getSettings, type RuntimeSettings } from "@/lib/settings/settings-store"
+import { secretsMatch } from "@/lib/settings/settings-public"
 import { sshExec } from "@/lib/ssh/proxmox-ssh"
 import { resolveLudusAdminApiBase } from "@/lib/ludus/ludus-client"
 import {
+  CONTAINER_KEY_COPY_DIR,
   describePrivateKeyPermissionIssue,
   getResolvedPrivateKeyPath,
   probeSshKeyMount,
@@ -37,7 +40,31 @@ type Body = Partial<{
   proxmoxSshUser: string
   proxmoxSshPassword: string
   proxmoxSshKeyPath: string
+  confirmPassword: string
 }>
+
+const ALLOWED_SSH_KEY_DIRS = ["/app/ssh", CONTAINER_KEY_COPY_DIR]
+
+/**
+ * Restrict caller-supplied SSH key paths to mounted SSH key directories (or exact
+ * operator-configured env paths) so callers cannot probe arbitrary container files.
+ */
+function isAllowedSshKeyPath(rawPath: string): boolean {
+  const trimmed = rawPath.trim()
+  if (!trimmed || /[\0\r\n\\]/.test(trimmed)) return false
+  if (!trimmed.startsWith("/")) return false
+  if (trimmed.split("/").some((segment) => segment === "..")) return false
+  const resolved = path.posix.resolve(trimmed)
+  for (const dir of ALLOWED_SSH_KEY_DIRS) {
+    const cleanDir = dir.replace(/\/+$/, "")
+    if (resolved.startsWith(`${cleanDir}/`)) return true
+  }
+  const envPaths = [process.env.PROXMOX_SSH_KEY_PATH, process.env.GOAD_SSH_KEY_PATH]
+    .map((p) => p?.trim())
+    .filter((p): p is string => Boolean(p))
+    .map((p) => path.posix.resolve(p))
+  return envPaths.includes(resolved)
+}
 
 function mergeTestSettings(base: RuntimeSettings, body: Body): RuntimeSettings {
   const next = { ...base }
@@ -66,7 +93,55 @@ export async function POST(request: NextRequest) {
     body = {}
   }
 
-  const effective = mergeTestSettings(getSettings(), body)
+  const saved = getSettings()
+  // The form always sends the saved path back, so an unchanged value is not a probe.
+  if (body.proxmoxSshKeyPath !== undefined && body.proxmoxSshKeyPath !== saved.proxmoxSshKeyPath) {
+    const rawKeyPath = typeof body.proxmoxSshKeyPath === "string" ? body.proxmoxSshKeyPath.trim() : ""
+    if (rawKeyPath && !isAllowedSshKeyPath(rawKeyPath)) {
+      return finishAdminResponse(
+        NextResponse.json(
+          { error: "SSH key path must be a file under /app/ssh (or the configured PROXMOX_SSH_KEY_PATH)." },
+          { status: 400 },
+        ),
+        admin,
+      )
+    }
+  }
+
+  const effective = mergeTestSettings(saved, body)
+
+  const confirmPassword = typeof body.confirmPassword === "string" ? body.confirmPassword : ""
+  const confirmed = secretsMatch(confirmPassword, session.sshPassword ?? "")
+  const explicitSshPassword =
+    typeof body.proxmoxSshPassword === "string" && body.proxmoxSshPassword.trim().length > 0
+
+  const sshEndpointOverridden =
+    effective.sshHost.trim() !== saved.sshHost.trim() ||
+    (effective.sshPort || 22) !== (saved.sshPort || 22)
+  const ludusEndpointOverridden =
+    effective.ludusUrl.trim() !== saved.ludusUrl.trim() ||
+    effective.ludusAdminUrl.trim() !== saved.ludusAdminUrl.trim() ||
+    resolveLudusAdminApiBase(effective) !== resolveLudusAdminApiBase(saved)
+
+  if (!confirmed && ludusEndpointOverridden) {
+    return finishAdminResponse(
+      NextResponse.json(
+        { error: "Re-enter your SSH password to test credentials against a different Ludus URL." },
+        { status: 403 },
+      ),
+      admin,
+    )
+  }
+  if (!confirmed && sshEndpointOverridden && !explicitSshPassword) {
+    return finishAdminResponse(
+      NextResponse.json(
+        { error: "Re-enter your SSH password or supply explicit SSH credentials to test a different SSH host or port." },
+        { status: 403 },
+      ),
+      admin,
+    )
+  }
+
   const apiKey = session.apiKey || ""
 
   const adminBase = resolveLudusAdminApiBase(effective)
@@ -135,7 +210,7 @@ export async function POST(request: NextRequest) {
         rootSsh.user,
         effective.proxmoxSshPassword || "",
         buildRootSshProbeCommand(packerDir),
-        { elevate: false },
+        { elevate: false, keyPath: effective.proxmoxSshKeyPath || "" },
       )
       const probe = parseRootSshProbe(out)
       rootSsh.uid = probe.uid

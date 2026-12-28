@@ -5,6 +5,7 @@
  * Sources are managed with the signed-in admin's own Ludus key (§0.2.9). Route
  * handlers pass a `HotcloneCaller` from `requireSourceAdmin`.
  */
+import type { RangeObject } from "@/lib/core/types"
 import "server-only"
 import { bustAdminCache } from "@/lib/admin/admin-data"
 import { ludusBlueprintPath } from "@/lib/blueprints/blueprint-api-path"
@@ -34,6 +35,9 @@ import {
 import { HOTCLONE_SOURCE_RANGE_ID, HOTCLONE_STATUS_TTL_MS } from "@/lib/hotclone/constants"
 import { ensureHotcloneOperator, HOTCLONE_USERNAME } from "@/lib/hotclone/hotclone-operator"
 import { hotcloneSourceRangeId } from "@/lib/hotclone/source-range-id"
+import { assertClaimedRange, deleteClaimedRange, inspectClaimedRange, type RangeClaim } from "@/lib/hotclone/destroy-gate"
+import { unregisterGoadClone } from "@/lib/hotclone/goad-workspace"
+import { settleRollback } from "@/lib/hotclone/rollback-settle"
 import { HotcloneError, isHotcloneError } from "@/lib/hotclone/errors"
 import { hostOps } from "@/lib/hotclone/host-ops"
 import { kickJobs, registerJobHandler, registerRollbackHandler, type HotcloneJobContext } from "@/lib/hotclone/job-runner"
@@ -43,8 +47,12 @@ import {
   startSourceConversion,
 } from "@/lib/hotclone/source-convert"
 import {
-  createRangeForOwner,
-  deleteRangeAndWait,
+  captureLudusDeployFailure,
+  createOrAdoptRange,
+  sleep,
+  waitForLudusRangeDeploy,
+} from "@/lib/hotclone/clone-pipeline"
+import {
   deployRange,
   getRange,
   getRangeConfigYaml,
@@ -52,8 +60,6 @@ import {
   powerRange,
   putRangeConfigYaml,
   rangeExists,
-  readRangeLogsTail,
-  waitRangeSettled,
 } from "@/lib/hotclone/ludus-range"
 import { getPluginStatus } from "@/lib/hotclone/plugin-service"
 import {
@@ -66,10 +72,12 @@ import {
   parseHotcloneConfig,
 } from "@/lib/hotclone/range-config"
 import {
+  clearSourceCreation,
   deleteSourceRows,
   findPublishedSources,
   findSourcesByMatchKey,
   getActiveJobForSource,
+  getJobInternal,
   getSource,
   getSourceByRangeId,
   getSourceInternal,
@@ -79,8 +87,12 @@ import {
   listJobs,
   listSourcesForGoadLab,
   listSourcesInternal,
+  listUnresolvedRollbacks,
   markCloneReleased,
+  markSourceRangeDeleting,
+  markSourceRangeRemoved,
   publishSourceExclusive,
+  recordSourceCreation,
   retireSourceForSuccessor,
   saveJobState,
   setDependentCount,
@@ -130,10 +142,6 @@ export const sourceServiceTiming = {
 
 const SOURCE_RANGE_DESCRIPTION = "Managed by LUX. Do not deploy, edit, or delete this range by hand."
 const LABEL_MAX = 80
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
 
 function notFound(): HotcloneError {
   return new HotcloneError("source_not_found", "That Hot Clone source does not exist.")
@@ -728,11 +736,12 @@ export function scheduleSourceReconcile(apiKey: string): void {
 
 /** Drops the internal columns from a source. */
 export function publicSource(source: HotcloneSourceInternal | HotcloneSource): HotcloneSource {
-  const { ownerUserId, configYaml, facts, dnsPlan, ...rest } = source as HotcloneSourceInternal
+  const { ownerUserId, configYaml, facts, dnsPlan, creation, ...rest } = source as HotcloneSourceInternal
   void ownerUserId
   void configYaml
   void facts
   void dnsPlan
+  void creation
   return rest
 }
 
@@ -855,11 +864,7 @@ export async function runSourceAction(
 export async function startSourceDelete(caller: HotcloneCaller, id: string): Promise<{ jobId: string }> {
   const source = requireSource(id)
   assertNoActiveJob(id)
-  const vmids = liveSourceVmids(source)
-  if (vmids.length > 0) {
-    const deps = await hostOps.dependents(vmids)
-    if (deps.dependents.length > 0) throw dependentsError(deps)
-  }
+  await assertNoDependents(source)
   const job = insertJob({
     kind: "source_delete",
     sourceId: id,
@@ -873,40 +878,57 @@ export async function startSourceDelete(caller: HotcloneCaller, id: string): Pro
   return { jobId: job.id }
 }
 
-const GOAD_INSTANCE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
-
-function shellSingleQuote(text: string): string {
-  return `'${text.replace(/'/g, `'\\''`)}'`
-}
+type SourceRangeProof =
+  | { state: "ours"; claim: RangeClaim }
+  /** Ludus answered 404, or LUX itself deleted the range. */
+  | { state: "gone"; why: string }
+  | { state: "kept"; why: string }
 
 /**
- * Same owner-then-host order as the GOAD force-delete route: the workspace owner
- * removes it through `lux-host run-as-user`, then a root SSH account directly.
+ * Whether the range that holds this source's ID now is the one a LUX job made for it. Decided from
+ * the source's write-once creation record, never from the number a later check read. A source
+ * without that record (a GOAD install, or one an older LUX built) keeps its range.
  */
-async function removeSourceGoadWorkspace(instanceId: string, ownerLinuxUser: string): Promise<void> {
-  if (!GOAD_INSTANCE_RE.test(instanceId)) throw new HotcloneError("goad_workspace_failed", "Refusing to remove a workspace for this instance ID.")
-  const goadPath = resolveGoadPath().replace(/\/+$/, "")
-  if (!goadPath.startsWith("/opt/") || goadPath === "/opt/ludus" || goadPath.startsWith("/opt/ludus/")) {
-    throw new HotcloneError("goad_workspace_failed", "The GOAD path is not under /opt.")
+async function proveSourceRange(source: HotcloneSourceInternal, apiKey: string): Promise<SourceRangeProof> {
+  const made = source.creation
+  if (!made) return { state: "kept", why: "LUX has no record that it created this range" }
+  if (made.rangeRemovedAt != null) return { state: "gone", why: "the failed build already deleted its range" }
+  const claim: RangeClaim = {
+    jobId: made.jobId,
+    name: made.name,
+    // After an unanswered DELETE the ID may hold a new range, so only the marker counts.
+    markerSeen: made.rangeDeleteStartedAt != null ? true : made.markerSeen,
+    createdNumber: made.rangeNumber,
+    createdUserId: made.userId,
   }
-  const workspace = `${goadPath}/workspace/${instanceId}`
-  const script = `rm -rf -- ${shellSingleQuote(workspace)}\n`
-  let code = 1
   try {
-    code = (await sshExec(["run-as-user", ownerLinuxUser], undefined, { stdin: script })).code
-  } catch {
-    code = 1
-  }
-  if (code !== 0) {
-    try {
-      code = (await sshExec(`rm -rf -- ${shellSingleQuote(workspace)}`)).code
-    } catch {
-      // A non-root host account cannot run an arbitrary rm. The owner attempt stands.
+    const seen = await inspectClaimedRange(apiKey, source.rangeId, claim)
+    if (seen.identity === "ours") return { state: "ours", claim }
+    if (seen.identity === "gone") return { state: "gone", why: "Ludus no longer lists it" }
+    return {
+      state: "kept",
+      why: seen.identity === "other" ? "it is not the range LUX created" : "LUX cannot confirm that it is this source's range",
     }
+  } catch (err) {
+    const status = (err as { ludusStatus?: number }).ludusStatus
+    if (source.readyAt == null && (status === 400 || status === 403)) return { state: "kept", why: "Ludus does not show it to you" }
+    throw err
   }
-  if (code !== 0) throw new HotcloneError("goad_workspace_failed", `Could not remove the GOAD workspace ${instanceId}.`)
-  getDb().prepare("DELETE FROM goad_instance_ranges WHERE instance_id = ?").run(instanceId)
-  invalidateGoadInstanceCache()
+}
+
+async function assertNoDependents(source: HotcloneSourceInternal): Promise<void> {
+  const vmids = liveSourceVmids(source)
+  if (vmids.length === 0) return
+  const deps = await hostOps.dependents(vmids)
+  if (deps.dependents.length > 0) throw dependentsError(deps)
+}
+
+/** A failed conversion may have left a host clone job that still writes to this source's range. */
+async function assertNoHostCloneRuns(rangeId: string): Promise<void> {
+  await Promise.all(listUnresolvedRollbacks(rangeId).map(settleRollback))
+  if (listUnresolvedRollbacks(rangeId).some((job) => !job.hostJobEnded)) {
+    throw new HotcloneError("target_busy", `The host clone job for ${rangeId} may still be running. Try again later.`)
+  }
 }
 
 async function sourceDeleteJobHandler(ctx: HotcloneJobContext): Promise<void> {
@@ -916,11 +938,8 @@ async function sourceDeleteJobHandler(ctx: HotcloneJobContext): Promise<void> {
     await ctx.step("check_dependents", 1, total, async () => {
       const source = requireSource(id)
       assertNoActiveJob(id, ctx.job.id)
-      const vmids = liveSourceVmids(source)
-      if (vmids.length > 0) {
-        const deps = await hostOps.dependents(vmids)
-        if (deps.dependents.length > 0) throw dependentsError(deps)
-      }
+      await assertNoHostCloneRuns(source.rangeId)
+      await assertNoDependents(source)
       updateSource(id, { status: "deleting", published: false, statusDetail: null })
       ctx.log(
         source.readyAt == null
@@ -928,21 +947,53 @@ async function sourceDeleteJobHandler(ctx: HotcloneJobContext): Promise<void> {
           : `No clone depends on ${source.rangeId}.`,
       )
     })
-    await ctx.step("remove_goad_workspace", 2, total, async () => {
+    await ctx.step("delete_range", 2, total, async () => {
       const source = requireSource(id)
-      if (source.kind !== "goad" || !source.goadInstanceId) return
-      await removeSourceGoadWorkspace(source.goadInstanceId, source.ownerUsername)
-      ctx.log(`Removed GOAD workspace ${source.goadInstanceId}.`)
-    })
-    await ctx.step("delete_range", 3, total, async () => {
-      const source = requireSource(id)
+      const proof = await proveSourceRange(source, ctx.apiKey())
+      if (proof.state !== "ours") {
+        ctx.log(
+          `Range ${source.rangeId} was not deleted in Ludus: ${proof.why}. Only the source entry in LUX is removed.${
+            proof.state === "kept" ? " Check the range in Ludus and delete it there if you no longer need it." : ""
+          }`,
+        )
+        // A range that stays keeps its disks. Its VMs may still read these layers.
+        saveJobState<Record<string, unknown>>(ctx.job.id, (s) => ({ ...s, rangeLeft: proof.state === "kept" }))
+        return
+      }
       ctx.log(`Deleting range ${source.rangeId}.`)
-      await deleteRangeAndWait(ctx.apiKey(), source.rangeId)
+      // Exact names from the config LUX recorded. A name that only contains the range ID proves nothing.
+      const config = source.configYaml ? parseHotcloneConfig(source.configYaml, source.rangeId) : null
+      const ownNames = new Set([...(config?.vms ?? []).map((vm) => vm.resolvedName), ...(config?.routerName ? [config.routerName] : [])])
+      await deleteClaimedRange({
+        apiKey: ctx.apiKey(),
+        rangeId: source.rangeId,
+        claim: proof.claim,
+        allowVm: (vm) => ownNames.has(vm.name),
+        recheck: () => assertNoDependents(source),
+        onDeleting: (started) => markSourceRangeDeleting(id, started),
+      })
+      markSourceRangeRemoved(id)
       ctx.log(`Range ${source.rangeId} is gone.`)
+    })
+    await ctx.step("remove_goad_workspace", 3, total, async () => {
+      const source = requireSource(id)
+      const instanceId = source.creation?.goadInstanceId ?? source.goadInstanceId
+      if (source.kind !== "goad" || !instanceId) return
+      // After the range: a check that keeps the range must not cost it its workspace.
+      const proof = await proveSourceRange(source, ctx.apiKey())
+      const jobUuid = source.creation?.hostJobUuid
+      if (proof.state === "kept" || !jobUuid || !source.creation?.goadInstanceId) {
+        const why = proof.state === "kept" ? proof.why : "LUX has no record that it created this workspace"
+        ctx.log(`GOAD workspace ${instanceId} was not removed: ${why}.`)
+        return
+      }
+      // The host removes it only when it carries this conversion's marker.
+      await unregisterGoadClone(instanceId, jobUuid)
+      ctx.log(`Removed GOAD workspace ${instanceId}.`)
     })
     await ctx.step("collect_layers", 4, total, async () => {
       const vmids = liveSourceVmids(requireSource(id))
-      if (vmids.length === 0) return
+      if (vmids.length === 0 || (getJobInternal(ctx.job.id)?.state as { rangeLeft?: boolean })?.rangeLeft) return
       try {
         const gc = await hostOps.sourceGc(vmids)
         ctx.log(`Freed ${gc.freedBytes} bytes in ${gc.removed} files.${gc.skipped.length ? ` Skipped: ${gc.skipped.join(", ")}.` : ""}`)
@@ -969,21 +1020,60 @@ async function sourceCreateJobHandler(ctx: HotcloneJobContext): Promise<void> {
   const total = 5
   const id = ctx.job.sourceId
   const payload = ctx.job.payload as HotcloneSourceCreatePayload
+  const readState = () => (getJobInternal(ctx.job.id)?.state ?? ctx.job.state) as HotcloneSourceCreateState
+  const patchCreateState = (patch: Partial<HotcloneSourceCreateState>) => {
+    const next = saveJobState<HotcloneSourceCreateState>(ctx.job.id, (s) => ({ ...s, ...patch }))
+    ctx.job.state = next
+    return next
+  }
+  /** Throws unless the source's range is still the one this job created. */
+  const assertOwnRange = async () => {
+    const { rangeId, creation } = requireSource(id)
+    await assertClaimedRange(ctx.apiKey(), rangeId, {
+      jobId: ctx.job.id,
+      name: creation?.name ?? "",
+      markerSeen: creation?.markerSeen,
+      createdNumber: creation?.rangeNumber,
+      createdUserId: creation?.userId,
+    })
+  }
   try {
+    // A restart skips the completed steps, and the range can have changed hands since.
+    if (readState().createdRange) await assertOwnRange()
     await ctx.step("create_range", 1, total, async () => {
       const source = requireSource(id)
-      const created = await createRangeForOwner({
+      const state = readState()
+      const name = source.creation?.name ?? `Hot Clone source: ${source.label}`
+      const created = await createOrAdoptRange({
         apiKey: ctx.apiKey(),
+        jobId: ctx.job.id,
         adminApiKey: ctx.assignApiKey(),
         rangeId: source.rangeId,
-        name: `Hot Clone source: ${source.label}`,
+        name,
         description: SOURCE_RANGE_DESCRIPTION,
         ownerHint: source.ownerUsername,
         assignedBy: ctx.job.actorUsername,
+        state: {
+          createRangeStartedAt: state.createRangeStartedAt,
+          createdRange: state.createdRange,
+          rangeMarkerSeen: state.rangeMarkerSeen,
+          targetRangeNumber: source.creation?.rangeNumber,
+          targetUserId: source.creation?.userId,
+        },
+        markCreateStarted: (startedAt) => {
+          patchCreateState({ createRangeStartedAt: startedAt, createdRangeName: startedAt == null ? undefined : name })
+          if (startedAt == null) clearSourceCreation(id, ctx.job.id)
+          else recordSourceCreation(id, ctx.job.id, { name, startedAt })
+        },
+        log: ctx.log,
       })
-      saveJobState<HotcloneSourceCreateState>(ctx.job.id, (s) => ({ ...s, createdRange: true }))
-      updateSource(id, { rangeNumber: created.rangeNumber, ownerUserId: created.userId })
-      ctx.log(`Created range ${source.rangeId} (range number ${created.rangeNumber}).`)
+      patchCreateState({ createdRange: true, rangeMarkerSeen: created.markerSeen })
+      recordSourceCreation(id, ctx.job.id, {
+        rangeNumber: created.rangeNumber,
+        userId: created.userId,
+        markerSeen: created.markerSeen,
+      })
+      updateSource(id, { rangeNumber: created.rangeNumber, ownerUserId: created.userId ?? source.ownerUserId })
     })
     await ctx.step("set_config", 2, total, async () => {
       const source = requireSource(id)
@@ -994,6 +1084,10 @@ async function sourceCreateJobHandler(ctx: HotcloneJobContext): Promise<void> {
     await ctx.step("ludus_deploy", 3, total, async () => {
       const source = requireSource(id)
       const apiKey = ctx.apiKey()
+      if (readState().deployRequestedAt) {
+        ctx.log("Ludus deploy was already started before restart. Waiting for it to finish.")
+        return
+      }
       const router = await assertRouterTemplateReady(apiKey, { configYaml: source.configYaml ?? undefined })
       if (!router.ok) throw new HotcloneError("ludus_deploy_failed", router.error ?? "The router template is not ready.")
       try {
@@ -1025,31 +1119,24 @@ async function sourceCreateJobHandler(ctx: HotcloneJobContext): Promise<void> {
         ctx.log(`Platform Ansible dependency check warning for ${source.ownerUsername}: ${err instanceof Error ? err.message : String(err)}`)
       }
       await ensureRangeDeployHostPatches({}, { configText: source.configYaml })
+      await assertOwnRange()
       const { requestedAt } = await deployRange(apiKey, source.rangeId, null, source.ownerUsername)
-      saveJobState<HotcloneSourceCreateState>(ctx.job.id, (s) => ({ ...s, deployRequestedAt: requestedAt }))
+      patchCreateState({ deployRequestedAt: requestedAt })
       ctx.log("Ludus is deploying the source range. Follow it in Range Logs.")
     })
     await ctx.step("wait_deploy", 4, total, async () => {
       const source = requireSource(id)
-      const requestedAt = (ctx.job.state as HotcloneSourceCreateState).deployRequestedAt ?? Date.now()
-      let lastLog = 0
-      const result = await waitRangeSettled(ctx.apiKey(), source.rangeId, {
+      const requestedAt = readState().deployRequestedAt ?? Date.now()
+      const result = await waitForLudusRangeDeploy({
+        apiKey: ctx.apiKey(),
+        rangeId: source.rangeId,
         requestedAt,
+        log: ctx.log,
         cancelled: () => ctx.cancelled(),
-        onPoll: (rangeState) => {
-          if (Date.now() - lastLog >= 60_000) {
-            lastLog = Date.now()
-            ctx.log(`Range state: ${rangeState}`)
-          }
-        },
       })
       ctx.log(`Ludus deploy ended: ${result}`)
       if (result !== "SUCCESS") {
-        const { lines, summary } = await readRangeLogsTail(ctx.apiKey(), source.rangeId)
-        if (lines.length > 0) {
-          ctx.log(`Last ${lines.length} line(s) of Ludus deploy log for ${source.rangeId}:`)
-          for (const line of lines) ctx.log(`Ludus: ${line}`)
-        }
+        const { summary } = await captureLudusDeployFailure(ctx.apiKey(), source.rangeId, ctx.log)
         const detail = summary
           ? `Ludus deploy failed: ${summary}`
           : `Ludus deploy failed. Open Range Logs for ${source.rangeId}.`
@@ -1149,22 +1236,24 @@ function sameSet(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /**
- * What a deploy screen may offer. Non-admins see published sources only. An admin
- * may also use an unpublished ready source.
+ * What a deploy screen may offer. Non-admins (and admins impersonating another user)
+ * see published sources only. A non-impersonating admin may also use an unpublished
+ * ready source.
  */
 export async function getAvailability(caller: HotcloneCaller, query: HotcloneAvailabilityQuery): Promise<HotcloneAvailability> {
   const empty: HotcloneAvailability = { pluginReady: false, source: null, reason: null, otherExtensionSets: [] }
   const pluginReady = await pluginReadySafe()
   empty.pluginReady = pluginReady
+  const isDirectAdmin = caller.isAdmin && !caller.impersonating
 
   if (query.kind === "blueprint") {
-    if (!caller.isAdmin && !(await callerCanUseBlueprint(caller, query.blueprintId))) return empty
+    if (!isDirectAdmin && !(await callerCanUseBlueprint(caller, query.blueprintId))) return empty
   } else if (!callerCanUseGoad(caller)) {
     return empty
   }
 
   const matchKey = sourceMatchKey(query)
-  const candidates = caller.isAdmin ? findSourcesByMatchKey(matchKey) : findPublishedSources(matchKey)
+  const candidates = isDirectAdmin ? findSourcesByMatchKey(matchKey) : findPublishedSources(matchKey)
   const ordered = [...candidates].sort((a, b) => Number(b.published) - Number(a.published))
   const usable = ordered.find((s) => s.status === "ready" && s.retiredAt == null)
 
@@ -1174,7 +1263,7 @@ export async function getAvailability(caller: HotcloneCaller, query: HotcloneAva
     const seen = new Set<string>()
     for (const s of listSourcesForGoadLab(query.lab)) {
       if (s.retiredAt != null || s.status !== "ready") continue
-      if (!caller.isAdmin && !s.published) continue
+      if (!isDirectAdmin && !s.published) continue
       if (sameSet(s.goadExtensions, want)) continue
       const key = s.goadExtensions.join(",")
       if (seen.has(key)) continue
@@ -1253,8 +1342,9 @@ function summarizeSourceVms(source: HotcloneSourceInternal): { vms: HotcloneRead
  * for non-admins — zero per-source SSH or Ludus calls.
  */
 export async function getReadyCatalog(caller: HotcloneCaller): Promise<HotcloneReadyCatalog> {
+  const isDirectAdmin = caller.isAdmin && !caller.impersonating
   const allSources = listSourcesInternal()
-  if (caller.isAdmin && caller.apiKey) {
+  if (isDirectAdmin && caller.apiKey) {
     const pendingGoad = allSources.filter(
       (s) => s.kind === "goad" && s.retiredAt == null && (s.status === "verifying" || s.status === "deploying"),
     )
@@ -1271,15 +1361,15 @@ export async function getReadyCatalog(caller: HotcloneCaller): Promise<HotcloneR
   const pluginReady = await pluginReadySafe()
   const goadOk = callerCanUseGoad(caller)
   const readySources = listSourcesInternal().filter(
-    (s) => s.status === "ready" && s.retiredAt == null && (caller.isAdmin || s.published),
+    (s) => s.status === "ready" && s.retiredAt == null && (isDirectAdmin || s.published),
   )
-  const hasBlueprints = !caller.isAdmin && readySources.some((s) => s.kind === "blueprint" && !!s.blueprintId)
+  const hasBlueprints = !isDirectAdmin && readySources.some((s) => s.kind === "blueprint" && !!s.blueprintId)
   const allowedBlueprints = hasBlueprints ? await listCallerBlueprintIds(caller) : null
 
   const items: HotcloneReadyItem[] = []
   for (const s of readySources) {
     if (s.kind === "goad" && !goadOk) continue
-    if (s.kind === "blueprint" && !caller.isAdmin) {
+    if (s.kind === "blueprint" && !isDirectAdmin) {
       if (s.blueprintId && !allowedBlueprints?.has(s.blueprintId)) continue
     }
     const { vms, vlans } = summarizeSourceVms(s)

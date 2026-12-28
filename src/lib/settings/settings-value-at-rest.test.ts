@@ -1,6 +1,7 @@
 import crypto from "crypto"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
+  clearDerivedKeyCacheForTests,
   decryptSettingsValueAtRest,
   encryptSettingsValueAtRest,
   isSettingsValueAtRestEncrypted,
@@ -43,5 +44,38 @@ describe("settings-value-at-rest", () => {
   it("wrong secret fails authentication", () => {
     const enc = encryptSettingsValueAtRest("sensitive", secret)
     expect(() => decryptSettingsValueAtRest(enc, "other-secret")).toThrow()
+  })
+
+  it("memoizes PBKDF2 key derivation across repeated calls for the same secret", () => {
+    clearDerivedKeyCacheForTests()
+    const spy = vi.spyOn(crypto, "pbkdf2Sync")
+    try {
+      const enc1 = encryptSettingsValueAtRest("first", secret)
+      const enc2 = encryptSettingsValueAtRest("second", secret)
+      expect(decryptSettingsValueAtRest(enc1, secret)).toBe("first")
+      expect(decryptSettingsValueAtRest(enc2, secret)).toBe("second")
+      expect(spy).toHaveBeenCalledTimes(1)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it("bounds the derived key cache size when many distinct secrets are used", () => {
+    clearDerivedKeyCacheForTests()
+    const spy = vi.spyOn(crypto, "pbkdf2Sync")
+    try {
+      for (let i = 0; i < 20; i++) {
+        const s = `secret-${i}`
+        const enc = encryptSettingsValueAtRest("val", s)
+        expect(decryptSettingsValueAtRest(enc, s)).toBe("val")
+      }
+      // 20 unique secrets -> 20 derivations (not 40, since decrypt reuses encrypt's cached key)
+      expect(spy).toHaveBeenCalledTimes(20)
+      // Oldest secret ("secret-0") was evicted once cache exceeded 16 entries
+      encryptSettingsValueAtRest("again", "secret-0")
+      expect(spy).toHaveBeenCalledTimes(21)
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

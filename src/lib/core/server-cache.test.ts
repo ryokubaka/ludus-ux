@@ -171,3 +171,32 @@ describe("SWRCache", () => {
     expect(cache.size).toBeLessThanOrEqual(256)
   })
 })
+
+describe("invalidation during a fetch", () => {
+  it("does not store or share an answer that started before the invalidation", async () => {
+    const swr = new SWRCache<string>(60_000)
+    const ttl = new TtlCache<string>(60_000)
+    for (const read of [
+      { get: (f: () => Promise<string>) => swr.get("k", f), clear: () => swr.invalidate() },
+      { get: (f: () => Promise<string>) => ttl.resolve("k", f), clear: () => ttl.invalidate() },
+    ]) {
+      let release!: (value: string) => void
+      const before = read.get(() => new Promise((resolve) => { release = resolve }))
+      read.clear()
+      const after = read.get(async () => "new")
+      release("old")
+      await expect(before).resolves.toBe("old")
+      await expect(after).resolves.toBe("new")
+      await expect(read.get(async () => "unused")).resolves.toBe("new")
+    }
+  })
+
+  it("shares one cold-start SWR fetch and retries after a failure", async () => {
+    const cache = new SWRCache<number>(60_000)
+    const fetcher = vi.fn<() => Promise<number>>().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(4)
+    const results = await Promise.allSettled([cache.get("k", fetcher), cache.get("k", fetcher)])
+    expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"])
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    await expect(cache.get("k", fetcher)).resolves.toBe(4)
+  })
+})

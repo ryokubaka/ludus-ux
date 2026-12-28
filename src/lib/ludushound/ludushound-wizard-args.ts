@@ -44,6 +44,93 @@ export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
+const WORKSPACE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
+const IPV4_PART_RE = /^(?:0|[1-9]\d{0,2})$/
+const HOSTNAME_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
+const IPV6_GROUP_RE = /^[0-9a-fA-F]{1,4}$/
+
+/**
+ * Validate a LudusHound workspace ID as a single safe path segment.
+ * Rejects empty values, leading dots (`.`, `..`, `.hidden`), `..`, slashes,
+ * backslashes, whitespace, and characters outside `[a-zA-Z0-9._-]`.
+ */
+export function isValidLudushoundWorkspaceId(workspaceId: string): boolean {
+  if (!workspaceId || workspaceId.length > 128) return false
+  if (!WORKSPACE_ID_RE.test(workspaceId)) return false
+  if (workspaceId.includes("..")) return false
+  return true
+}
+
+export function assertValidLudushoundWorkspaceId(workspaceId: string): string {
+  const trimmed = workspaceId.trim()
+  if (!isValidLudushoundWorkspaceId(trimmed)) {
+    throw new Error("Invalid LudusHound workspaceId")
+  }
+  return trimmed
+}
+
+function isStrictIpv4(value: string): boolean {
+  const parts = value.split(".")
+  if (parts.length !== 4) return false
+  return parts.every((p) => IPV4_PART_RE.test(p) && Number(p) <= 255)
+}
+
+function isStrictIpv6(value: string): boolean {
+  if (!value.includes(":") || !/^[0-9a-fA-F:]+$/.test(value)) return false
+  const halves = value.split("::")
+  if (halves.length > 2) return false
+  const left = halves[0] ? halves[0].split(":") : []
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : []
+  if (!left.every((g) => IPV6_GROUP_RE.test(g))) return false
+  if (!right.every((g) => IPV6_GROUP_RE.test(g))) return false
+  if (halves.length === 1) return left.length === 8
+  return left.length + right.length < 8
+}
+
+/**
+ * Parse and validate a Neo4j server host as a bare hostname, IPv4, or IPv6 literal.
+ * Rejects schemes, ports, paths, query/fragment, userinfo, and whitespace to prevent SSRF/URL injection.
+ */
+export function parseValidNeo4jHost(raw: string): { host: string; urlHost: string } | null {
+  if (typeof raw !== "string") return null
+  if (/[\x00-\x1f\x7f]/.test(raw)) return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 253) return null
+  if (/[\x00-\x20\x7f/\\#@?%"'`]/.test(trimmed)) return null
+
+  if (trimmed.startsWith("[") || trimmed.endsWith("]")) {
+    if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null
+    const inner = trimmed.slice(1, -1)
+    if (!isStrictIpv6(inner)) return null
+    return { host: inner, urlHost: `[${inner}]` }
+  }
+
+  if (trimmed.includes(":")) {
+    if (!isStrictIpv6(trimmed)) return null
+    return { host: trimmed, urlHost: `[${trimmed}]` }
+  }
+
+  if (isStrictIpv4(trimmed)) {
+    return { host: trimmed, urlHost: trimmed }
+  }
+
+  // Reject numeric/octal/hex shorthand IP encodings (e.g. 2130706433, 127.1, 0177.0.0.1, 0x7f000001).
+  if (/^[0-9.]+$/.test(trimmed) || /^0x[0-9a-fA-F]+$/.test(trimmed)) {
+    return null
+  }
+
+  if (trimmed.includes("..")) return null
+  const labels = trimmed.split(".")
+  if (labels.length === 0 || !labels.every((label) => HOSTNAME_LABEL_RE.test(label))) {
+    return null
+  }
+  return { host: trimmed, urlHost: trimmed }
+}
+
+export function isValidNeo4jHost(raw: string): boolean {
+  return parseValidNeo4jHost(raw) !== null
+}
+
 /** Validate inputs before SSH; returns error message or null. */
 export function validateLudushoundArgs(args: LudushoundGenerateArgs): string | null {
   if (!args.output?.trim()) return "Output path is required"
@@ -75,6 +162,9 @@ export function validateLudushoundArgs(args: LudushoundGenerateArgs): string | n
   }
 
   if (!args.server?.trim()) return "BloodHound / Neo4j server host is required"
+  if (!isValidNeo4jHost(args.server.trim())) {
+    return "Invalid BloodHound / Neo4j server host (must be a bare hostname or IPv4/IPv6 address)"
+  }
   if (!args.user?.trim()) return "Neo4j user is required"
   if (!args.pass) return "Neo4j password is required"
   return null

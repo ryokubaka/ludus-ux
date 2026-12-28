@@ -24,7 +24,9 @@ import {
   type HotcloneJobPayload,
   type HotcloneJobState,
   type HotcloneJobStatus,
+  type HotcloneRollbackLeftovers,
   type HotcloneSource,
+  type HotcloneSourceCreation,
   type HotcloneSourceInternal,
   type HotcloneSourceKind,
   type HotcloneSourceStatus,
@@ -120,6 +122,7 @@ interface SourceRow {
   content_hash: string | null
   facts_json: string | null
   dns_plan_json: string | null
+  creation_json: string | null
   compat_json: string | null
   vm_count: number
   ram_mb: number
@@ -190,6 +193,7 @@ function rowToSource(row: SourceRow): HotcloneSource {
     readyAt: row.ready_at,
     lastCheckedAt: row.last_checked_at,
     lastClonedAt: row.last_cloned_at,
+    createdByLux: row.creation_json != null,
   }
 }
 
@@ -200,6 +204,7 @@ function rowToSourceInternal(row: SourceRow): HotcloneSourceInternal {
     configYaml: row.config_yaml,
     facts: parseJson<HotcloneHostFacts | null>(row.facts_json, null),
     dnsPlan: parseJson<HotcloneDnsPlan | null>(row.dns_plan_json, null),
+    creation: parseJson<HotcloneSourceCreation | null>(row.creation_json, null),
   }
 }
 
@@ -351,6 +356,51 @@ export function updateSource(id: string, patch: Partial<SourceRowPatch>): Hotclo
   return getSource(id)!
 }
 
+/** Read, change, and write `creation_json` in one transaction. Not reachable through `updateSource`. */
+function changeSourceCreation(
+  id: string,
+  change: (now: HotcloneSourceCreation | null) => HotcloneSourceCreation | null,
+): void {
+  const db = getDb()
+  db.transaction(() => {
+    const row = db.prepare("SELECT creation_json FROM hotclone_sources WHERE id = ?").get(id) as
+      | { creation_json: string | null }
+      | undefined
+    if (!row) return
+    const before = parseJson<HotcloneSourceCreation | null>(row.creation_json, null)
+    const after = change(before)
+    if (after === before) return
+    db.prepare("UPDATE hotclone_sources SET creation_json = ? WHERE id = ?").run(after ? JSON.stringify(after) : null, id)
+  })()
+}
+
+/**
+ * Records what a job knows about the range and workspace it makes for this source. A value that is
+ * already there wins, and another job's record is never touched.
+ */
+export function recordSourceCreation(id: string, jobId: string, facts: Partial<Omit<HotcloneSourceCreation, "jobId" | "rangeRemovedAt" | "rangeDeleteStartedAt">>): void {
+  const known = Object.fromEntries(Object.entries(facts).filter(([, value]) => value !== undefined)) as typeof facts
+  changeSourceCreation(id, (now) => {
+    if (now) return now.jobId === jobId ? { ...now, ...known, ...now } : now
+    if (known.name === undefined || known.startedAt === undefined) return now
+    return { ...known, jobId, name: known.name, startedAt: known.startedAt }
+  })
+}
+
+/** The create was refused, so this job made no range. Keeps a record that already has a create answer. */
+export function clearSourceCreation(id: string, jobId: string): void {
+  changeSourceCreation(id, (now) => (now?.jobId === jobId && now.rangeNumber == null ? null : now))
+}
+
+export function markSourceRangeRemoved(id: string): void {
+  changeSourceCreation(id, (now) => (now && now.rangeRemovedAt == null ? { ...now, rangeRemovedAt: Date.now() } : now))
+}
+
+/** Right before the range is deleted, or with `false` when Ludus refused the delete. */
+export function markSourceRangeDeleting(id: string, started: boolean): void {
+  changeSourceCreation(id, (now) => (now ? { ...now, rangeDeleteStartedAt: started ? Date.now() : undefined } : now))
+}
+
 /** Adds one to `clone_count` and stamps `last_cloned_at`. */
 export function recordSourceCloned(id: string): void {
   const now = Date.now()
@@ -402,11 +452,11 @@ export function retireSourceForSuccessor(predecessorId: string, successorId: str
   })()
 }
 
-/** One transaction: released clone rows, then the source. */
+/** One transaction: all clone rows for the source, then the source itself. */
 export function deleteSourceRows(id: string): void {
   const db = getDb()
   db.transaction(() => {
-    db.prepare("DELETE FROM hotclone_clones WHERE source_id = ? AND released_at IS NOT NULL").run(id)
+    db.prepare("DELETE FROM hotclone_clones WHERE source_id = ?").run(id)
     db.prepare("DELETE FROM hotclone_sources WHERE id = ?").run(id)
   })()
   dependentCounts().delete(id)
@@ -589,6 +639,47 @@ export function getActiveJobForTarget(rangeId: string): HotcloneJob | null {
   return row ? rowToJob(row) : null
 }
 
+type RollbackState = HotcloneRollbackLeftovers & {
+  hostJobUuid?: string
+  members?: Array<{ targetVmid: number; name: string }>
+  targetVmids?: number[]
+}
+
+export interface UnresolvedRollback {
+  jobId: string
+  targetRangeId: string | null
+  hostJobUuid: string
+  /** The host said the clone job is over. Until then it may still write to the target. */
+  hostJobEnded: boolean
+  /** Null when LUX never learned which VMs the job made. */
+  vms: Array<{ vmid: number; name?: string }> | null
+}
+
+function unresolvedRollback(row: Pick<JobRow, "id" | "status" | "target_range_id" | "state_json">): UnresolvedRollback | null {
+  if (row.status !== "rollback_failed") return null
+  const state = parseJson<RollbackState>(row.state_json, {})
+  if (!state.hostJobUuid) return null
+  const hostJobEnded = state.hostJobEndedAt != null
+  const vms =
+    state.rollbackVms ??
+    state.members?.map((m) => ({ vmid: m.targetVmid, name: m.name })) ??
+    state.targetVmids?.map((vmid) => ({ vmid })) ??
+    null
+  if (hostJobEnded && vms?.length === 0) return null
+  return { jobId: row.id, targetRangeId: row.target_range_id, hostJobUuid: state.hostJobUuid, hostJobEnded, vms }
+}
+
+/** `rollback_failed` jobs whose clone may still run or whose VMs may still exist. The job is over; its protection is not. */
+export function listUnresolvedRollbacks(targetRangeId?: string): UnresolvedRollback[] {
+  const rows = getDb()
+    .prepare(
+      `SELECT id, status, target_range_id, state_json FROM hotclone_jobs
+       WHERE status = 'rollback_failed' ${targetRangeId === undefined ? "" : "AND target_range_id = ?"}`,
+    )
+    .all(...(targetRangeId === undefined ? [] : [targetRangeId])) as JobRow[]
+  return rows.map(unresolvedRollback).filter((job) => job !== null)
+}
+
 const JOB_PATCH_COLUMNS: Record<keyof JobRowPatch, string> = {
   status: "status",
   step: "step",
@@ -739,15 +830,16 @@ export function markCloneReleased(id: string): void {
   getDb().prepare("UPDATE hotclone_clones SET released_at = ? WHERE id = ? AND released_at IS NULL").run(Date.now(), id)
 }
 
-/** Keeps the newest `HOTCLONE_JOB_RETENTION` terminal jobs. Deletes older rows and their log files. */
+/** Keeps the newest `HOTCLONE_JOB_RETENTION` terminal jobs, and any whose rollback is unresolved. Deletes older rows and their log files. */
 export function pruneJobs(): void {
   const db = getDb()
-  const old = db
+  const unresolved = new Set(listUnresolvedRollbacks().map((job) => job.jobId))
+  const old = (db
     .prepare(
       `SELECT id FROM hotclone_jobs WHERE status IN (${TERMINAL_SQL})
        ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?`,
     )
-    .all(HOTCLONE_JOB_RETENTION) as Array<{ id: string }>
+    .all(HOTCLONE_JOB_RETENTION) as Array<{ id: string }>).filter(({ id }) => !unresolved.has(id))
   if (old.length === 0) return
   const del = db.prepare("DELETE FROM hotclone_jobs WHERE id = ?")
   db.transaction(() => {

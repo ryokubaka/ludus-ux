@@ -19,13 +19,14 @@ function buildSshConnectConfig(
   port: number,
   username: string,
   password: string,
+  keyPath?: string,
 ): ConnectConfig {
   const pw = password?.trim()
   const base: ConnectConfig = { host, port, username, readyTimeout: 10000 }
   if (pw) {
     return { ...base, password: pw }
   }
-  const key = readPrivateKey()
+  const key = keyPath === undefined ? readPrivateKey() : readPrivateKey({ proxmoxSshKeyPath: keyPath })
   if (!key) {
     throw new Error(
       "SSH authentication failed: no password and no readable private key (mount ./ssh or set PROXMOX_SSH_KEY_PATH).",
@@ -45,12 +46,17 @@ export function sshExec(
   username: string,
   password: string,
   command: string | readonly string[],
-  options?: { elevate?: boolean; stdin?: string },
+  options?: {
+    elevate?: boolean
+    stdin?: string
+    /** Use this key setting instead of the saved one, e.g. to test a draft. */
+    keyPath?: string
+  },
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     let cfg: ConnectConfig
     try {
-      cfg = buildSshConnectConfig(host, port, username, password)
+      cfg = buildSshConnectConfig(host, port, username, password, options?.keyPath)
     } catch (e) {
       return reject(e)
     }

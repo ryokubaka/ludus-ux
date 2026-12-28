@@ -1,6 +1,22 @@
 #!/bin/sh
 set -e
 
+# .env files created on Windows have CRLF line endings; Docker Compose passes
+# the \r through into the container environment, silently breaking /etc/hosts
+# entries, case patterns, and openssl SAN parsing. Clean the values before
+# anything below, and the app itself, reads them.
+strip_cr() {
+    printf '%s' "${1:-}" | tr -d '\r'
+}
+
+LUDUS_SSH_HOST=$(strip_cr "$LUDUS_SSH_HOST")
+GOAD_SSH_HOST=$(strip_cr "$GOAD_SSH_HOST")
+LUDUS_SERVER_IP=$(strip_cr "$LUDUS_SERVER_IP")
+LUDUS_URL=$(strip_cr "$LUDUS_URL")
+LUDUS_ADMIN_URL=$(strip_cr "$LUDUS_ADMIN_URL")
+TLS_HOSTNAME=$(strip_cr "$TLS_HOSTNAME")
+DISABLE_HTTPS=$(strip_cr "$DISABLE_HTTPS")
+
 # ---------------------------------------------------------------------------
 # Hostname resolution helper
 #
@@ -67,19 +83,7 @@ fi
 TLS_CERT="${TLS_CERT_PATH:-/app/certificates/cert.pem}"
 TLS_KEY="${TLS_KEY_PATH:-/app/certificates/key.pem}"
 
-# ---------------------------------------------------------------------------
-# TLS helpers (defined unconditionally — used in both HTTPS and DISABLE_HTTPS paths)
-# ---------------------------------------------------------------------------
-
-# Strip carriage returns from a value.
-# .env files created on Windows have CRLF line endings; Docker Compose passes
-# the \r through into the container environment, silently breaking regex anchors
-# and openssl SAN parsing.  Always clean values before using them.
-strip_cr() {
-    printf '%s' "${1:-}" | tr -d '\r'
-}
-
-if [ "$(strip_cr "${DISABLE_HTTPS:-false}")" = "true" ]; then
+if [ "${DISABLE_HTTPS:-false}" = "true" ]; then
     echo "[entrypoint] DISABLE_HTTPS=true — skipping TLS, running on plain HTTP"
     # Remove any existing cert so ws-server.ts falls back to HTTP mode
     rm -f "$TLS_CERT" "$TLS_KEY"
@@ -116,14 +120,6 @@ cert_covers_ip() {
     openssl x509 -in "$TLS_CERT" -noout -ext subjectAltName 2>/dev/null \
         | grep -q "IP Address:$1"
 }
-
-# ---------------------------------------------------------------------------
-# Sanitise key env vars (strip Windows \r).
-# Do this once here rather than scattering strip_cr calls everywhere.
-# ---------------------------------------------------------------------------
-LUDUS_SSH_HOST=$(strip_cr "$LUDUS_SSH_HOST")
-LUDUS_SERVER_IP=$(strip_cr "$LUDUS_SERVER_IP")
-TLS_HOSTNAME=$(strip_cr "$TLS_HOSTNAME")
 
 # ---------------------------------------------------------------------------
 # Determine the Docker host gateway IP.
@@ -165,6 +161,7 @@ if [ "$NEEDS_REGEN" = "true" ]; then
     #   HOST_GW_IP                    — Docker host LAN IP, always IP:
     SAN="DNS:localhost,IP:127.0.0.1"
     add_san "$LUDUS_SSH_HOST"
+    add_san "$LUDUS_SERVER_IP"
     add_san "$TLS_HOSTNAME"
     [ -n "$HOST_GW_IP" ] && SAN="$SAN,IP:$HOST_GW_IP"
 
@@ -196,9 +193,19 @@ mkdir -p /app/data/tasks && chown nextjs:nodejs /app/data/tasks
 
 # The Docker socket is typically root:docker mode 660. Put nextjs in that group
 # so Settings → About can ask the local daemon to run the host upgrade script.
-if [ -S /var/run/docker.sock ]; then
+# Docker Desktop shows the socket as gid 0. Joining root's group is only worth it
+# when that group may actually write the socket and nobody else can.
+if [ -S /var/run/docker.sock ] \
+    && ! su -s /bin/sh nextjs -c 'test -w /var/run/docker.sock'; then
     sock_gid=$(stat -c '%g' /var/run/docker.sock 2>/dev/null || true)
-    if [ -n "$sock_gid" ]; then
+    sock_mode=$(stat -c '%a' /var/run/docker.sock 2>/dev/null || true)
+    case "$sock_mode" in
+        *[2367]?) ;;
+        *) sock_gid="" ;;
+    esac
+    if [ -z "$sock_gid" ]; then
+        echo "[entrypoint] The Docker socket is not group-writable. In-app version switching uses the SSH fallback." >&2
+    else
         sock_group=$(awk -F: -v gid="$sock_gid" '$3 == gid { print $1; exit }' /etc/group)
         if [ -z "$sock_group" ]; then
             sock_group=luxdocker

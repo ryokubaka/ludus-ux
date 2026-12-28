@@ -39,7 +39,7 @@
 
 ### LudusHound integration
 
-- **Overview** — `/ludushound` host readiness (repo, binary, collection, BloodHound CE role) with one-click install actions; workspace list under `LUDUSHOUND_PATH/workspaces`
+- **Overview** — `/ludushound` host readiness (repo, binary, collection, BloodHound CE role) with one-click clone, Go, binary, and collection installs for LUX admins; workspace list under `LUDUSHOUND_PATH/workspaces`
 - **Deploy wizard** — Full AD replica (live Neo4j or FilesMapJson) or Attack Path JSON → SSH-run LudusHound → review YAML → Packer template gate → `setRangeConfig` + deploy
 - **Credits** — [LudusHound](https://github.com/bagelByt3s/LudusHound) (bagelByt3s; idea Erik Hunstad); BloodHound CE role by Bad Sector Labs. See `NOTICE`.
 

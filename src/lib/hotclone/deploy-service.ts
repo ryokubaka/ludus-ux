@@ -14,22 +14,37 @@ import { isGoadCatalogName } from "@/lib/goad/goad-wizard-args"
 import { reconcilePbAfterFollowOnLudusDeploy } from "@/lib/goad/goad-ludus-reconcile"
 import { invalidateGoadInstanceCache } from "@/lib/goad/goad-ssh"
 import { assertSourceUsableBy, type HotcloneCaller } from "@/lib/hotclone/access"
+import {
+  assertNoSourceAddresses as assertNoSourceAddressesShared,
+  captureLudusDeployFailure,
+  createOrAdoptRange,
+  errorText,
+  followHostClone,
+  isInHotcloneBand,
+  mapAllocatedCloneMembers,
+  probeResumedHostClone,
+  readFullCloneOutput,
+  readdressScriptForMember,
+  rollbackHostClone,
+  retryWhileBusy as retryWhileBusyShared,
+  rollbackCreatedRange,
+  runGuestScriptsOrdered,
+  sleep,
+  waitForLudusRangeDeploy,
+} from "@/lib/hotclone/clone-pipeline"
 import { evaluateSourceCompatibility } from "@/lib/hotclone/compat"
 import {
   HOTCLONE_DEPLOY_TAGS,
   HOTCLONE_MEMORY_HEADROOM_MB,
   HOTCLONE_SOURCE_RANGE_ID,
   HOTCLONE_TARGET_RANGE_ID,
-  HOTCLONE_VMID_MAX,
-  HOTCLONE_VMID_MIN,
 } from "@/lib/hotclone/constants"
+import { assertClaimedRange, destroyGateTiming, probeTarget, rangeClaimFromState } from "@/lib/hotclone/destroy-gate"
 import { HotcloneError, isHotcloneError } from "@/lib/hotclone/errors"
 import { chooseGoadCloneInstanceId, registerGoadClone, unregisterGoadClone } from "@/lib/hotclone/goad-workspace"
 import {
   HOTCLONE_CLEANUP_OK,
   HOTCLONE_READDRESS_OK,
-  linuxReaddressScript,
-  windowsReaddressScript,
   windowsStaleNetworkScript,
 } from "@/lib/hotclone/guest-scripts"
 import { hostOps } from "@/lib/hotclone/host-ops"
@@ -45,8 +60,6 @@ import {
   type HotcloneJobHandler,
 } from "@/lib/hotclone/job-runner"
 import {
-  createRangeForOwner,
-  deleteRangeAndWait,
   deleteRangeVmsAndWait,
   deployRange,
   getRange,
@@ -54,12 +67,11 @@ import {
   isLudusNotFound,
   putRangeConfigYaml,
   rangeExists,
-  readRangeLogsTail,
-  waitRangeSettled,
 } from "@/lib/hotclone/ludus-range"
 import { buildPlanDraft, rangeBridgeKind } from "@/lib/hotclone/plan"
 import { getPluginStatus } from "@/lib/hotclone/plugin-service"
-import { buildTargetRangeConfig, cloneMembersFromConfig, isRouterVmName } from "@/lib/hotclone/range-config"
+import { buildTargetRangeConfig, cloneMembersFromConfig, configRouterName, isRouterVmName } from "@/lib/hotclone/range-config"
+import { settleRollback } from "@/lib/hotclone/rollback-settle"
 import {
   getCloneByTargetRange,
   getJobInternal,
@@ -67,6 +79,7 @@ import {
   getSourceInternal,
   insertClone,
   insertJob,
+  listUnresolvedRollbacks,
   markCloneReleased,
   recordSourceCloned,
   saveJobState,
@@ -83,7 +96,6 @@ import {
   type HotcloneDeployState,
   type HotcloneDeployStep,
   type HotcloneEntryPoint,
-  type HotcloneGuestShell,
   type HotcloneHostFacts,
   type HotcloneSourceInternal,
 } from "@/lib/hotclone/types"
@@ -92,7 +104,6 @@ import { revalidateLudusResource } from "@/lib/ludus/ludus-cache-revalidate"
 import { routerTemplateBlockMessage } from "@/lib/ludus/ludus-router-template"
 import { assertRouterTemplateReady } from "@/lib/ludus/ludus-router-template-assert"
 import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patches"
-import { removeOwnership } from "@/lib/range/range-ownership-store"
 import { ipv4Octet } from "@/lib/range/sync-ip-prefix"
 import { logAndSafeError } from "@/lib/ui/safe-client-error"
 
@@ -137,21 +148,9 @@ const EXISTING_RANGE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const IN_FLIGHT = new Set(["DEPLOYING", "WAITING"])
 const GUEST_CONCURRENCY = 3
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
-
 function toHotcloneError(err: unknown): HotcloneError {
   if (isHotcloneError(err)) return err
   return new HotcloneError("host_op_failed", logAndSafeError("hotclone/deploy", err, "The deploy failed on the server."))
-}
-
-function inBand(vmid: number): boolean {
-  return Number.isInteger(vmid) && vmid >= HOTCLONE_VMID_MIN && vmid <= HOTCLONE_VMID_MAX
 }
 
 function octetOf(rangeNumber: unknown): number | null {
@@ -282,7 +281,7 @@ export async function startHotcloneDeploy(caller: HotcloneCaller, req: HotcloneD
   const source = getSourceInternal(request.sourceId)
   if (!source) throw new HotcloneError("source_not_found", "That Hot Clone source does not exist.")
   await assertSourceUsableBy(caller, source)
-  if (!source.published && !caller.isAdmin) {
+  if (!source.published && !(caller.isAdmin && !caller.impersonating)) {
     throw new HotcloneError("source_not_published", "That Hot Clone source is not published.")
   }
   if (source.status !== "ready" || source.retiredAt != null) {
@@ -296,6 +295,13 @@ export async function startHotcloneDeploy(caller: HotcloneCaller, req: HotcloneD
   const rangeId = request.target.rangeId
   if (getSourceByRangeId(rangeId)) {
     throw new HotcloneError("target_invalid", `${rangeId} is a Hot Clone source and cannot be a deploy target.`)
+  }
+  await Promise.all(listUnresolvedRollbacks(rangeId).map(settleRollback))
+  if (listUnresolvedRollbacks(rangeId).some((job) => !job.hostJobEnded)) {
+    throw new HotcloneError(
+      "target_busy",
+      `The rollback of an earlier Hot Clone job for ${rangeId} failed, and its clone job on the Ludus host may still be running. Try again later.`,
+    )
   }
   if (request.target.mode === "new") {
     if (await rangeExists(caller.apiKey, rangeId)) {
@@ -346,6 +352,19 @@ function patchState(ctx: HotcloneJobContext, patch: Partial<HotcloneDeployState>
   return next
 }
 
+/** The user who asked for the deploy, from the job. Never an admin here: ownership must be direct. */
+function callerOfJob(ctx: HotcloneJobContext): HotcloneCaller {
+  const payload = ctx.job.payload as HotcloneDeployPayload
+  return {
+    actorUsername: ctx.job.actorUsername,
+    ownerUsername: ctx.job.username,
+    apiKey: ctx.apiKey(),
+    isAdmin: false,
+    impersonating: payload.impersonating,
+    linuxUser: payload.linuxUser,
+  }
+}
+
 function requireSource(ctx: HotcloneJobContext): HotcloneSourceInternal {
   const source = getSourceInternal(ctx.job.sourceId)
   if (!source) throw new HotcloneError("source_not_found", "The Hot Clone source of this job no longer exists.")
@@ -390,20 +409,12 @@ function targetConfig(ctx: HotcloneJobContext, source: HotcloneSourceInternal, o
 
 /** Retries `fn` while the host answers `plugin_busy` (a `lux-hotclone-*` unit is still winding down). */
 async function retryWhileBusy<T>(fn: () => Promise<T>, onWait?: () => void): Promise<T> {
-  const deadline = Date.now() + deployServiceTiming.busyMaxMs
-  let told = false
-  for (;;) {
-    try {
-      return await fn()
-    } catch (err) {
-      if (!isHotcloneError(err) || err.code !== "plugin_busy" || Date.now() >= deadline) throw err
-      if (!told) {
-        told = true
-        onWait?.()
-      }
-      await sleep(deployServiceTiming.busyRetryMs)
-    }
-  }
+  return retryWhileBusyShared(fn, {
+    retryMs: deployServiceTiming.busyRetryMs,
+    maxMs: deployServiceTiming.busyMaxMs,
+    onWait,
+    notifyOnce: true,
+  })
 }
 
 function memberVmidSet(source: HotcloneSourceInternal, facts: HotcloneHostFacts): Set<number> {
@@ -458,157 +469,52 @@ function requireMembers(ctx: HotcloneJobContext): Member[] {
  * again a few times; a source address fails at once.
  */
 async function assertNoSourceAddresses(tgt: string, vmids: number[], srcOctet: number, tgtOctet: number): Promise<void> {
-  const prefix = srcOctet === tgtOctet ? null : `10.${srcOctet}.`
-  let silent: number[] = []
-  for (let attempt = 1; attempt <= Math.max(1, deployServiceTiming.gateAttempts); attempt++) {
-    const rows = await hostOps.guestAddresses(tgt, vmids)
-    const byVmid = new Map(rows.map((row) => [row.vmid, row]))
-    const holding: string[] = []
-    silent = []
-    for (const vmid of vmids) {
-      const row = byVmid.get(vmid)
-      if (!row || !row.agentOk) {
-        silent.push(vmid)
-        continue
-      }
-      const bad = prefix ? row.ips.filter((ip) => ip.startsWith(prefix)) : []
-      if (bad.length > 0) holding.push(`VM ${vmid} (${bad.join(", ")})`)
-    }
-    if (holding.length > 0) {
-      throw new HotcloneError(
-        "guest_readdress_failed",
-        `These clones still hold a source range address: ${holding.join("; ")}. Ludus was not started, so the source range is untouched.`,
-      )
-    }
-    if (silent.length === 0) return
-    if (attempt < deployServiceTiming.gateAttempts) await sleep(deployServiceTiming.gateRetryMs)
-  }
-  throw new HotcloneError(
-    "guest_readdress_failed",
-    `The guest agent did not answer on VM ${silent.join(", ")}, so its address could not be checked. Ludus was not started.`,
-  )
-}
-
-/** Runs one guest script per member, DCs first, with retries. Throws `failCode` naming the VMs that never succeeded. */
-async function runGuestScripts(
-  ctx: HotcloneJobContext,
-  tgt: string,
-  members: Member[],
-  opts: {
-    script: (member: Member) => { shell: HotcloneGuestShell; text: string }
-    marker: string
-    attempts: number
-    retryMs: number
-    failCode: "guest_readdress_failed" | "guest_cleanup_failed"
-    what: string
-  },
-): Promise<void> {
-  const failed: string[] = []
-  const runOne = async (member: Member) => {
-    const { shell, text } = opts.script(member)
-    let last = "no output"
-    for (let attempt = 1; attempt <= opts.attempts; attempt++) {
-      try {
-        const res = await hostOps.guestExec(tgt, member.targetVmid, shell, text)
-        if (res.exitCode === 0 && res.output.includes(opts.marker)) {
-          ctx.log(`${member.name}: ${opts.what} done.`)
-          return
-        }
-        last = `exit ${res.exitCode}: ${res.output.trim().split("\n").slice(-3).join(" | ").slice(0, 400) || "no output"}`
-      } catch (err) {
-        if (isHotcloneError(err) && err.code === "helper_outdated") throw err
-        last = errorText(err)
-      }
-      ctx.log(`${member.name}: ${opts.what} attempt ${attempt} of ${opts.attempts} failed (${last}).`)
-      if (attempt < opts.attempts) await sleep(opts.retryMs)
-    }
-    failed.push(`${member.name}: ${last}`)
-  }
-  for (const group of [members.filter((m) => m.isDc), members.filter((m) => !m.isDc)]) {
-    await mapWithConcurrency(group, GUEST_CONCURRENCY, runOne)
-  }
-  if (failed.length > 0) throw new HotcloneError(opts.failCode, `${opts.what} failed on ${failed.join("; ")}`)
+  return assertNoSourceAddressesShared({
+    fetchAddresses: () => hostOps.guestAddresses(tgt, vmids),
+    vmids,
+    srcOctet,
+    tgtOctet,
+    attempts: deployServiceTiming.gateAttempts,
+    retryMs: deployServiceTiming.gateRetryMs,
+    retryOnSourceAddress: false,
+    subjectLabel: "clones",
+    sourceLabel: "source range",
+  })
 }
 
 // ── Clone step ───────────────────────────────────────────────────────────────
-/** Reads `clone.out` from the start. Used to parse results and to recover VMIDs in rollback. */
-async function readFullCloneOutput(uuid: string): Promise<{ text: string; rc: number | null; state: string }> {
-  let offset = 0
-  let text = ""
-  for (let guard = 0; guard < 256; guard++) {
-    const s = await hostOps.cloneStatus(uuid, offset)
-    if (!s.chunk) return { text, rc: s.rc, state: s.state }
-    text += s.chunk
-    offset += Buffer.byteLength(s.chunk, "utf8")
-    if (offset >= s.bytes) return { text, rc: s.rc, state: s.state }
-  }
-  throw new HotcloneError("host_op_failed", "The host clone log is too large to read.")
-}
-
-/** Follows the host job to its end, copying progress lines into the job log. Never consults cancel. */
-async function followHostClone(ctx: HotcloneJobContext, uuid: string): Promise<void> {
-  let offset = st(ctx).hostLogOffset ?? 0
-  let carry = ""
-  let inJson = false
-  let errors = 0
-  const deadline = Date.now() + deployServiceTiming.cloneMaxMs
-  const emit = (line: string) => {
-    const trimmed = line.replace(/\r$/, "")
-    if (trimmed === "[") inJson = true
-    if (!inJson && trimmed.trim()) ctx.log(trimmed)
-  }
-  for (;;) {
-    let s: Awaited<ReturnType<typeof hostOps.cloneStatus>>
-    try {
-      s = await hostOps.cloneStatus(uuid, offset)
-      errors = 0
-    } catch (err) {
-      errors++
-      if ((isHotcloneError(err) && err.code === "helper_outdated") || errors >= deployServiceTiming.clonePollErrorLimit) throw err
-      await sleep(deployServiceTiming.clonePollMs)
-      continue
-    }
-    if (s.state === "missing") {
-      throw new HotcloneError("clone_failed", "The host clone job disappeared before it finished.")
-    }
-    if (s.chunk) {
-      const text = carry + s.chunk
-      const cut = text.lastIndexOf("\n")
-      carry = cut >= 0 ? text.slice(cut + 1) : text
-      if (cut >= 0) for (const line of text.slice(0, cut).split("\n")) emit(line)
-      offset += Buffer.byteLength(s.chunk, "utf8")
-      patchState(ctx, { hostLogOffset: offset })
-      continue
-    }
-    if (s.state === "done") {
-      if (carry) emit(carry)
-      return
-    }
-    if (Date.now() >= deadline) {
-      throw new HotcloneError("clone_failed", "The host clone job did not finish in time. Rollback waits for it before it removes anything.")
-    }
-    await sleep(deployServiceTiming.clonePollMs)
-  }
-}
-
 async function runCloneStep(ctx: HotcloneJobContext, source: HotcloneSourceInternal, o: Octets, prepared: Prepared | null): Promise<void> {
   const { request } = ctx.job.payload as HotcloneDeployPayload
   const tgt = request.target.rangeId
   let uuid = st(ctx).hostJobUuid
 
+  const follow = (jobUuid: string) =>
+    followHostClone({
+      uuid: jobUuid,
+      initialOffset: st(ctx).hostLogOffset ?? 0,
+      onOffset: (nextOffset) => patchState(ctx, { hostLogOffset: nextOffset }),
+      log: (line) => ctx.log(line),
+      pollMs: deployServiceTiming.clonePollMs,
+      maxMs: deployServiceTiming.cloneMaxMs,
+      pollErrorLimit: deployServiceTiming.clonePollErrorLimit,
+      timeoutMessage: "The host clone job did not finish in time. Rollback waits for it before it removes anything.",
+    })
+
   try {
     if (uuid) {
       // A restart found a host job on record. Poll it; never start a second clone beside it.
-      const probe = await hostOps.cloneStatus(uuid, st(ctx).hostLogOffset ?? 0)
-      const started = (st(ctx).targetVmids?.length ?? 0) > 0
-      if (probe.state === "missing") {
-        if (started) throw new HotcloneError("clone_failed", "The host clone job is gone after a restart. Its result is unknown.")
+      const action = await probeResumedHostClone({
+        uuid,
+        offset: st(ctx).hostLogOffset ?? 0,
+        hasRecordedVmids: (st(ctx).targetVmids?.length ?? 0) > 0,
+      })
+      if (action === "restart_fresh") {
         ctx.log("The clone had not started before the restart. Starting it now.")
         uuid = undefined
         patchState(ctx, { hostJobUuid: undefined, hostLogOffset: 0 })
-      } else if (!started) {
+      } else if (action === "abandon_unrecorded") {
         // The host job exists but LUX never recorded its VMIDs. Let it end, then remove what it made.
-        await followHostClone(ctx, uuid)
+        await follow(uuid)
         throw new HotcloneError("clone_failed", "LUX restarted while the clone was starting. The clone is removed; start the deploy again.")
       } else {
         ctx.log("Resuming: following the clone that is already running on the host.")
@@ -634,23 +540,12 @@ async function runCloneStep(ctx: HotcloneJobContext, source: HotcloneSourceInter
       // Saved before the call: a restart after this line polls this job instead of cloning twice.
       patchState(ctx, { hostJobUuid: uuid, hostLogOffset: 0, cloneDone: false })
       const started = await hostOps.cloneStart(uuid, source.rangeId, tgt, plan.draft)
-      const bySource = new Map(prep.members.map((m) => [m.sourceVmid, m]))
-      const members: Member[] = plan.draft.targets.map((target, i) => {
-        const member = bySource.get(target.source_vmid) as HotcloneCloneMember
-        return {
-          sourceVmid: target.source_vmid,
-          targetVmid: started.vmids[i]!,
-          name: target.name,
-          os: member.os,
-          macs: plan.macsBySourceVmid[target.source_vmid] ?? [],
-          isDc: member.isDc,
-        }
-      })
+      const members = mapAllocatedCloneMembers(plan.draft, prep.members, plan.macsBySourceVmid, started.vmids)
       patchState(ctx, { targetVmids: started.vmids, members })
       ctx.log(`Cloning ${members.length} running VMs into ${tgt} (VMIDs ${started.vmids.join(", ")}).`)
     }
 
-    await followHostClone(ctx, uuid)
+    await follow(uuid)
     const out = await readFullCloneOutput(uuid)
     const { results, progress } = parseCloneOutput(out.text)
     const failedResult = results?.find((r) => !r.ok)
@@ -712,6 +607,74 @@ async function prepareClone(
   return { facts, members }
 }
 
+async function readConfigOrNull(apiKey: string, rangeId: string): Promise<string | null> {
+  try {
+    return await getRangeConfigYaml(apiKey, rangeId)
+  } catch (err) {
+    if (isLudusNotFound(err)) return null
+    throw new HotcloneError("ludus_deploy_failed", `Could not read the config of range ${rangeId}: ${errorText(err)}`)
+  }
+}
+
+const sameConfig = (a: string | null | undefined, b: string | null | undefined) => (a ?? "").trim() === (b ?? "").trim()
+
+/** Ludus may be starting up again together with LUX, so a failed read is tried again. */
+async function readWithRetry<T>(read: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read()
+    } catch (err) {
+      // Ludus may be starting up again together with LUX.
+      if (attempt >= destroyGateTiming.readAttempts) throw err
+      await sleep(destroyGateTiming.readRetryMs)
+    }
+  }
+}
+
+/** The user's key may still reach a range that was given away, so ownership is read again before a write. */
+async function assertStillOwnTarget(ctx: HotcloneJobContext, tgt: string): Promise<void> {
+  const now = await readWithRetry(() => verifyOwnedTargetRange(callerOfJob(ctx), tgt))
+  if (now.rangeNumber !== st(ctx).targetRangeNumber) {
+    throw new HotcloneError("target_exists", `Range ${tgt} was replaced after this job started.`)
+  }
+}
+
+/**
+ * Before VMs are deleted, cloned, or deployed. A config other than the one this job installed means
+ * the owner took the range for something else, for example while LUX was down.
+ */
+async function assertTargetUnchanged(ctx: HotcloneJobContext, tgt: string, installed: string): Promise<void> {
+  const current = await readWithRetry(() => readConfigOrNull(ctx.apiKey(), tgt))
+  if (!sameConfig(current, installed)) {
+    throw new HotcloneError("target_exists", `The config of range ${tgt} changed after this job started. Its VMs were left alone.`)
+  }
+  await assertStillOwnTarget(ctx, tgt)
+}
+
+/** Records what the upload replaces, and what it installs, before an existing range's config changes. */
+async function prepareExistingConfigUpload(ctx: HotcloneJobContext, tgt: string, yaml: string): Promise<void> {
+  const current = await readConfigOrNull(ctx.apiKey(), tgt)
+  const { installedConfigYaml, prevConfigYaml } = st(ctx)
+  if (installedConfigYaml === undefined) {
+    if (!sameConfig(current, prevConfigYaml)) {
+      throw new HotcloneError("target_exists", `The config of range ${tgt} changed after this job started. It was left alone.`)
+    }
+    patchState(ctx, { prevConfigYaml: current, installedConfigYaml: yaml })
+  } else if (!sameConfig(current, installedConfigYaml) && !sameConfig(current, prevConfigYaml)) {
+    throw new HotcloneError("target_exists", `The config of range ${tgt} changed after this job started. It was left alone.`)
+  }
+  await assertStillOwnTarget(ctx, tgt)
+}
+
+/** The router name in the config this job uploads. Null when it cannot be worked out. */
+function targetRouterName(ctx: HotcloneJobContext, source: HotcloneSourceInternal | null, tgt: string): string | null {
+  try {
+    return source ? configRouterName(targetConfig(ctx, source, requireOctets(ctx, source)), tgt) : null
+  } catch {
+    return null
+  }
+}
+
 // ── Steps ────────────────────────────────────────────────────────────────────
 async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
   const payload = ctx.job.payload as HotcloneDeployPayload
@@ -721,30 +684,45 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
   const step = (name: HotcloneDeployStep, fn: () => Promise<void>) => ctx.step(name, index(name), STEP_TOTAL, fn)
   const source = requireSource(ctx)
 
+  // A restart skips the completed steps, and the range can have changed hands since.
+  if (request.target.mode === "new" && st(ctx).createdRange) {
+    await assertClaimedRange(ctx.apiKey(), tgt, rangeClaimFromState(ctx.job.id, st(ctx), request.target.name))
+  }
+
+  const checkExistingTarget = async () => {
+    if (request.target.mode === "existing" && st(ctx).targetRangeNumber != null) await assertStillOwnTarget(ctx, tgt)
+  }
+  await checkExistingTarget()
+  const checkBeforeChange = async () => {
+    if (request.target.mode !== "existing") return
+    // A job from an older LUX did not record what it installed.
+    await assertTargetUnchanged(ctx, tgt, st(ctx).installedConfigYaml ?? targetConfig(ctx, source, requireOctets(ctx, source)))
+  }
+
   await step("create_range", async () => {
     const apiKey = ctx.apiKey()
     if (request.target.mode === "new") {
-      let created: { userId?: string; rangeNumber: number } | null = null
-      if (st(ctx).createRangeStartedAt && !st(ctx).createdRange && (await rangeExists(apiKey, tgt))) {
-        // A restart interrupted this step after Ludus created the range. The preflight proved the ID was free.
-        created = { rangeNumber: (await getRange(apiKey, tgt)).rangeNumber }
-      } else {
-        patchState(ctx, { createRangeStartedAt: Date.now() })
-        created = await createRangeForOwner({
-          apiKey,
-          rangeId: tgt,
-          name: request.target.name,
-          description: request.target.description,
-          ownerHint: ctx.job.username,
-          assignedBy: ctx.job.actorUsername,
-        })
-      }
+      const name = st(ctx).createdRangeName ?? request.target.name
+      const created = await createOrAdoptRange({
+        apiKey,
+        jobId: ctx.job.id,
+        rangeId: tgt,
+        name,
+        description: request.target.description,
+        ownerHint: ctx.job.username,
+        assignedBy: ctx.job.actorUsername,
+        state: st(ctx),
+        markCreateStarted: (startedAt) => {
+          patchState(ctx, { createRangeStartedAt: startedAt, createdRangeName: startedAt == null ? undefined : name })
+        },
+        log: (line) => ctx.log(line),
+      })
       patchState(ctx, {
         createdRange: true,
         targetRangeNumber: created.rangeNumber,
+        rangeMarkerSeen: created.markerSeen,
         ...(created.userId ? { targetUserId: created.userId } : {}),
       })
-      ctx.log(`Created range ${tgt} (range number ${created.rangeNumber}).`)
     } else {
       let prev: string | null = null
       try {
@@ -770,7 +748,9 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
   })
 
   await step("set_config", async () => {
-    await putRangeConfigYaml(ctx.apiKey(), tgt, targetConfig(ctx, source, requireOctets(ctx, source)))
+    const yaml = targetConfig(ctx, source, requireOctets(ctx, source))
+    if (request.target.mode === "existing") await prepareExistingConfigUpload(ctx, tgt, yaml)
+    await putRangeConfigYaml(ctx.apiKey(), tgt, yaml)
     ctx.log("Saved the range config.")
   })
 
@@ -782,7 +762,7 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
     patchState(ctx, { bridgeKind })
     const hasBridge = (p: { bridgeVmbr: boolean; bridgeSdn: boolean }) => (bridgeKind === "sdn" ? p.bridgeSdn : p.bridgeVmbr)
 
-    let probe = await hostOps.targetProbe(tgt, o.tgtN)
+    let probe = await probeTarget(tgt, o.tgtN)
     if (!probe.poolExists) throw new HotcloneError("target_invalid", `The Proxmox pool for ${tgt} does not exist.`)
     let extra = probe.poolVms.filter((vm) => !isRouterVmName(vm.name, null))
     if (extra.length > 0) {
@@ -792,10 +772,13 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
       ctx.log(
         `Existing range ${tgt} has ${extra.length} VM(s) (${extra.map((vm) => vm.name).join(", ")}). Destroying existing VMs before cloning.`,
       )
+      await checkBeforeChange()
       const prevClone = getCloneByTargetRange(tgt)
       if (prevClone && prevClone.releasedAt == null) markCloneReleased(prevClone.id)
       let lastTeardownLog = Date.now()
       await deleteRangeVmsAndWait(ctx.apiKey(), tgt, {
+        // The user confirmed the overwrite of a range they owned then. It must be that range now.
+        confirm: checkBeforeChange,
         onPoll: (remaining, rangeState) => {
           if (Date.now() - lastTeardownLog >= 30_000) {
             lastTeardownLog = Date.now()
@@ -803,17 +786,20 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
           }
         },
       })
-      probe = await hostOps.targetProbe(tgt, o.tgtN)
+      probe = await probeTarget(tgt, o.tgtN)
       if (!probe.poolExists) throw new HotcloneError("target_invalid", `The Proxmox pool for ${tgt} does not exist.`)
       extra = probe.poolVms.filter((vm) => !isRouterVmName(vm.name, null))
-      const leftoverBand = extra.filter((vm) => inBand(vm.vmid)).map((vm) => vm.vmid)
+      const leftoverBand = extra.filter((vm) => isInHotcloneBand(vm.vmid)).map((vm) => vm.vmid)
       if (leftoverBand.length > 0) {
         ctx.log(`Cleaning up remaining Hot Clone VM(s) in ${tgt} (${leftoverBand.join(", ")}).`)
         await retryWhileBusy(
-          () => hostOps.cleanup(tgt, leftoverBand),
+          async () => {
+            const members = (await probeTarget(tgt, o.tgtN)).poolVms.filter((vm) => !isRouterVmName(vm.name, null))
+            await hostOps.cleanup(tgt, members.map((vm) => vm.vmid).filter((vmid) => leftoverBand.includes(vmid)))
+          },
           () => ctx.log("The host is busy. Retrying cleanup of previous Hot Clone VMs."),
         )
-        probe = await hostOps.targetProbe(tgt, o.tgtN)
+        probe = await probeTarget(tgt, o.tgtN)
         if (!probe.poolExists) throw new HotcloneError("target_invalid", `The Proxmox pool for ${tgt} does not exist.`)
         extra = probe.poolVms.filter((vm) => !isRouterVmName(vm.name, null))
       }
@@ -833,20 +819,17 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
       const router = await assertRouterTemplateReady(apiKey, { configYaml: configText })
       if (!router.ok) throw new HotcloneError("ludus_deploy_failed", routerTemplateBlockMessage(router))
       await ensureRangeDeployHostPatches({ tags: "network" }, { configText })
+      await checkBeforeChange()
       const { requestedAt } = await deployRange(apiKey, tgt, "network", ctx.job.username)
-      const result = await waitRangeSettled(apiKey, tgt, { requestedAt })
+      const result = await waitForLudusRangeDeploy({ apiKey, rangeId: tgt, requestedAt, log: (line) => ctx.log(line) })
       if (result !== "SUCCESS") {
-        const { lines, summary } = await readRangeLogsTail(apiKey, tgt)
-        if (lines.length > 0) {
-          ctx.log(`Last ${lines.length} line(s) of Ludus deploy log for ${tgt}:`)
-          for (const line of lines) ctx.log(`Ludus: ${line}`)
-        }
+        const { summary } = await captureLudusDeployFailure(apiKey, tgt, (line) => ctx.log(line))
         throw new HotcloneError(
           "ludus_deploy_failed",
           `Ludus could not build the range network (${result}).${summary ? ` ${summary}` : ""}`,
         )
       }
-      probe = await hostOps.targetProbe(tgt, o.tgtN)
+      probe = await probeTarget(tgt, o.tgtN)
       if (!hasBridge(probe)) throw new HotcloneError("target_invalid", `The network bridge for ${tgt} is still missing on the host.`)
     }
     const need = source.ramMb + HOTCLONE_MEMORY_HEADROOM_MB
@@ -869,6 +852,7 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
         ctx.log(`Source ${source.label}: ${prepared.members.length} VMs to clone.`)
       })
       await step("clone", async () => {
+        await checkBeforeChange()
         await runCloneStep(ctx, source, requireOctets(ctx, source), prepared)
       })
     })
@@ -910,16 +894,17 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
     if (unsupported.length > 0) {
       throw new HotcloneError("guest_readdress_failed", `No re-address script exists for ${unsupported.map((m) => m.name).join(", ")}.`)
     }
-    await runGuestScripts(ctx, tgt, members, {
-      script: (m) =>
-        m.os === "linux"
-          ? { shell: "sh", text: linuxReaddressScript(o.srcOctet, o.tgtOctet) }
-          : { shell: "powershell", text: windowsReaddressScript(o.srcOctet, o.tgtOctet) },
+    await runGuestScriptsOrdered<Member>({
+      members,
+      concurrency: GUEST_CONCURRENCY,
+      exec: (m, shell, text) => hostOps.guestExec(tgt, m.targetVmid, shell, text),
+      script: (m) => readdressScriptForMember(m, o.srcOctet, o.tgtOctet),
       marker: HOTCLONE_READDRESS_OK,
       attempts: deployServiceTiming.readdressAttempts,
       retryMs: deployServiceTiming.readdressRetryMs,
       failCode: "guest_readdress_failed",
       what: "re-address",
+      log: (line) => ctx.log(line),
     })
     await assertNoSourceAddresses(tgt, members.map((m) => m.targetVmid), o.srcOctet, o.tgtOctet)
     ctx.log(`Every clone holds a 10.${o.tgtOctet}. address.`)
@@ -930,9 +915,17 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
     const apiKey = ctx.apiKey()
     let requestedAt = st(ctx).ludusDeployRequestedAt
     if (!requestedAt) {
+      await checkBeforeChange()
       // Gate first, on the first run and on a resumed one (§0.5, H9).
       await assertNoSourceAddresses(tgt, requireMembers(ctx).map((m) => m.targetVmid), o.srcOctet, o.tgtOctet)
-      const state = String((await getRange(apiKey, tgt)).rangeState ?? "").trim().toUpperCase()
+      const range =
+        request.target.mode === "new"
+          ? await assertClaimedRange(apiKey, tgt, rangeClaimFromState(ctx.job.id, st(ctx), request.target.name))
+          : await getRange(apiKey, tgt)
+      if (range.rangeNumber !== o.tgtN) {
+        throw new HotcloneError("target_exists", `Range ${tgt} was replaced after this job started. Ludus was not started on it.`)
+      }
+      const state = String(range.rangeState ?? "").trim().toUpperCase()
       if (IN_FLIGHT.has(state)) {
         // A restart hit between the Ludus request and the state save. That run is this job's.
         requestedAt = Date.now()
@@ -942,6 +935,7 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
         const router = await assertRouterTemplateReady(apiKey, { configYaml: configText })
         if (!router.ok) throw new HotcloneError("ludus_deploy_failed", routerTemplateBlockMessage(router))
         await ensureRangeDeployHostPatches({ tags: HOTCLONE_DEPLOY_TAGS }, { configText })
+        await checkBeforeChange()
         requestedAt = (await deployRange(apiKey, tgt, HOTCLONE_DEPLOY_TAGS, ctx.job.username)).requestedAt
         ctx.log("Ludus is configuring the network. Follow it in Range Logs.")
       }
@@ -949,23 +943,15 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
     } else {
       ctx.log("Resuming: waiting for the Ludus network deploy.")
     }
-    let lastLog = Date.now()
-    const result = await waitRangeSettled(apiKey, tgt, {
+    const result = await waitForLudusRangeDeploy({
+      apiKey,
+      rangeId: tgt,
       requestedAt,
-      onPoll: (rangeState) => {
-        if (Date.now() - lastLog >= 60_000) {
-          lastLog = Date.now()
-          ctx.log(`Range state: ${rangeState}`)
-        }
-      },
+      log: (line) => ctx.log(line),
     })
     ctx.log(`Ludus network deploy ended: ${result}`)
     if (result !== "SUCCESS") {
-      const { lines, summary } = await readRangeLogsTail(apiKey, tgt)
-      if (lines.length > 0) {
-        ctx.log(`Last ${lines.length} line(s) of Ludus deploy log for ${tgt}:`)
-        for (const line of lines) ctx.log(`Ludus: ${line}`)
-      }
+      const { summary } = await captureLudusDeployFailure(apiKey, tgt, (line) => ctx.log(line))
       throw new HotcloneError(
         "ludus_deploy_failed",
         `The Ludus network deploy for ${tgt} ended ${result}.${summary ? ` ${summary}` : ""}`,
@@ -982,13 +968,17 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
     const o = requireOctets(ctx, source)
     const windows = requireMembers(ctx).filter((m) => m.os === "windows")
     if (o.srcOctet === o.tgtOctet || windows.length === 0) return
-    await runGuestScripts(ctx, tgt, windows, {
+    await runGuestScriptsOrdered<Member>({
+      members: windows,
+      concurrency: GUEST_CONCURRENCY,
+      exec: (m, shell, text) => hostOps.guestExec(tgt, m.targetVmid, shell, text),
       script: (m) => ({ shell: "powershell", text: windowsStaleNetworkScript(o.srcOctet, o.tgtOctet, { isDc: m.isDc }) }),
       marker: HOTCLONE_CLEANUP_OK,
       attempts: deployServiceTiming.cleanupAttempts,
       retryMs: deployServiceTiming.cleanupRetryMs,
       failCode: "guest_cleanup_failed",
       what: "Windows network cleanup",
+      log: (line) => ctx.log(line),
     })
   })
 
@@ -1139,21 +1129,6 @@ export const deployJobHandler: HotcloneJobHandler = async (ctx) => {
 }
 
 // ── Rollback ─────────────────────────────────────────────────────────────────
-/** Waits for the host clone job to end. Never stops the unit. Returns the final state, or null on a timeout. */
-async function waitForHostJob(uuid: string): Promise<"done" | "missing" | null> {
-  const deadline = Date.now() + deployServiceTiming.hostJobWaitMs
-  for (;;) {
-    try {
-      const s = await hostOps.cloneStatus(uuid, 0)
-      if (s.state === "done" || s.state === "missing") return s.state
-    } catch {
-      // Keep asking until the deadline.
-    }
-    if (Date.now() >= deadline) return null
-    await sleep(deployServiceTiming.hostJobPollMs)
-  }
-}
-
 /**
  * Removes what the job created (§5.5 "Rollback"). Every action is idempotent and reads
  * only the stored job state, so a restart can run it again. A failing action is logged
@@ -1180,48 +1155,42 @@ export async function rollbackDeploy(ctx: HotcloneJobContext, cause: HotcloneErr
     }
   }
 
-  // 1. The atomic clone is never interrupted. Wait for it, then remove its VMs.
-  let vmids = state.targetVmids ?? []
-  let hostJobEnded = true
-  if (state.hostJobUuid && !state.cloneDone) {
-    ctx.log("Waiting for the host clone job to end.")
-    const ended = await waitForHostJob(state.hostJobUuid)
-    if (ended === null) {
-      hostJobEnded = false
-      left.push(`the host clone job ${state.hostJobUuid}, which is still running`)
-    } else if (ended === "done" && vmids.length === 0) {
-      // `cloneStart` may have reached the host without its answer reaching LUX.
-      try {
-        const out = await readFullCloneOutput(state.hostJobUuid)
-        vmids = (parseCloneOutput(out.text).results ?? []).filter((r) => r.ok).map((r) => r.target_vmid)
-      } catch (err) {
-        ctx.log(`Could not read the host clone result: ${errorText(err)}`)
-      }
-    }
-  }
+  // 1 & 2. The atomic clone is never interrupted. Wait for it, then remove the VMs it made.
+  const { hostJobEnded, vmsLeft } = await rollbackHostClone({
+    hostJobUuid: state.hostJobUuid,
+    cloneDone: state.cloneDone,
+    rangeId: tgt,
+    recordedVmids: state.targetVmids,
+    members: state.members ?? [],
+    waitOpts: { maxMs: deployServiceTiming.hostJobWaitMs, pollMs: deployServiceTiming.hostJobPollMs },
+    busyOpts: { retryMs: deployServiceTiming.busyRetryMs, maxMs: deployServiceTiming.busyMaxMs },
+    cleanupVmids: (vmids) => hostOps.cleanup(tgt, vmids),
+    log: (line) => ctx.log(line),
+    attempt,
+    recordLeft: (item) => left.push(item),
+  })
 
-  // 2. Only VMIDs in the Hot Clone band. The helper checks the band, the name prefix, and the pool again.
-  const cloneVmids = vmids.filter(inBand)
-  if (cloneVmids.length > 0 && hostJobEnded) {
-    await attempt(`VMs ${cloneVmids.join(", ")} on the Ludus host`, async () => {
-      await retryWhileBusy(
-        () => hostOps.cleanup(tgt, cloneVmids),
-        () => ctx.log("The host is still finishing the clone. Retrying the cleanup."),
-      )
-      ctx.log(`Removed cloned VMs ${cloneVmids.join(", ")}.`)
-    })
-  } else if (cloneVmids.length > 0) {
-    left.push(`VMs ${cloneVmids.join(", ")} on the Ludus host`)
+  // Guards read this after the job ends as `rollback_failed`.
+  if (state.hostJobUuid) {
+    saveJobState<HotcloneDeployState>(jobId, (s) => ({
+      ...s,
+      ...(hostJobEnded ? { hostJobEndedAt: s.hostJobEndedAt ?? Date.now() } : {}),
+      ...(vmsLeft ? { rollbackVms: vmsLeft } : {}),
+    }))
   }
 
   // 3. GOAD workspace, only the one this job's marker names.
   if (state.goadInstanceId && state.hostJobUuid) {
     const instanceId = state.goadInstanceId
     const uuid = state.hostJobUuid
-    await attempt(`GOAD workspace ${instanceId}`, async () => {
-      await unregisterGoadClone(instanceId, uuid)
-      ctx.log(`Removed GOAD workspace ${instanceId}.`)
-    })
+    if (!hostJobEnded) {
+      left.push(`GOAD workspace ${instanceId}`)
+    } else {
+      await attempt(`GOAD workspace ${instanceId}`, async () => {
+        await unregisterGoadClone(instanceId, uuid)
+        ctx.log(`Removed GOAD workspace ${instanceId}.`)
+      })
+    }
   }
 
   // 4 and 5 need the Ludus key.
@@ -1232,25 +1201,40 @@ export async function rollbackDeploy(ctx: HotcloneJobContext, cause: HotcloneErr
     apiKey = null
   }
   const prevConfig = typeof state.prevConfigYaml === "string" && state.prevConfigYaml.trim() ? state.prevConfigYaml : null
-  if (state.createdRange === true) {
-    if (!apiKey) {
-      left.push(`range ${tgt}`)
-      ctx.log(`The Ludus key for this job is gone, so range ${tgt} was not deleted.`)
-    } else {
-      const key = apiKey
-      await attempt(`range ${tgt}`, async () => {
-        await deleteRangeAndWait(key, tgt)
-        removeOwnership(tgt)
-        ctx.log(`Deleted range ${tgt}.`)
-      })
-    }
-  } else if (target.mode === "existing" && prevConfig) {
-    if (!apiKey) {
+  const handledCreatedRange = await rollbackCreatedRange({
+    rangeId: tgt,
+    claim: rangeClaimFromState(jobId, state, target.mode === "new" ? target.name : ""),
+    createdRange: state.createdRange,
+    createRangeStartedAt: state.createRangeStartedAt,
+    rangeRemovedAt: state.rangeRemovedAt,
+    routerName: targetRouterName(ctx, source, tgt),
+    onDeleting: (started) =>
+      saveJobState<HotcloneDeployState>(jobId, (s) => ({ ...s, rangeDeleteStartedAt: started ? Date.now() : undefined })),
+    hostJobEnded,
+    apiKey,
+    log: (line) => ctx.log(line),
+    attempt,
+    recordLeft: (item) => left.push(item),
+    onRemoved: () => saveJobState<HotcloneDeployState>(jobId, (s) => ({ ...s, rangeRemovedAt: Date.now() })),
+  })
+  // Without a recorded upload the range still has its own config, unless an older LUX uploaded one.
+  const uploaded = state.installedConfigYaml !== undefined || (state.completedSteps ?? []).includes("set_config")
+  if (!handledCreatedRange && target.mode === "existing" && prevConfig && uploaded) {
+    if (!hostJobEnded) {
+      left.push(`the previous config of range ${tgt}`)
+      ctx.log(`The host clone job may still be running, so the config of ${tgt} was not restored.`)
+    } else if (!apiKey) {
       left.push(`the previous config of range ${tgt}`)
       ctx.log(`The Ludus key for this job is gone, so the config of ${tgt} was not restored.`)
     } else {
       const key = apiKey
       await attempt(`the previous config of range ${tgt}`, async () => {
+        const current = await readConfigOrNull(key, tgt)
+        if (sameConfig(current, prevConfig)) return
+        if (state.installedConfigYaml === undefined || !sameConfig(current, state.installedConfigYaml)) {
+          throw new HotcloneError("target_exists", `The config of ${tgt} is not the one this job uploaded, so it was left alone.`)
+        }
+        await assertStillOwnTarget(ctx, tgt)
         await putRangeConfigYaml(key, tgt, prevConfig)
         ctx.log(`Restored the previous config of ${tgt}.`)
       })

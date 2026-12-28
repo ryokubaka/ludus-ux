@@ -24,7 +24,7 @@ export function layoutSessionFromPayload(payload: CookiePayload | null): LayoutS
   if (!payload) return { session: null, resolved: null, revoked: false }
   const resolved = resolveSessionPayload(payload)
   if (!resolved) return { session: null, resolved: null, revoked: true }
-  return { session: toSessionData(payload), resolved, revoked: false }
+  return { session: toSessionData(resolved), resolved, revoked: false }
 }
 
 /** One cookie read + decrypt per request (deduped via React.cache). */

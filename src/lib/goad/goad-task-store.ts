@@ -57,6 +57,8 @@ export interface GoadTask {
   phase?: "network-deploy" | null
   /** True when this task involved custom firewall rules requiring a network-tag redeploy. */
   hasNetworkRules?: boolean
+  /** The Ludus deploy behind this task includes the `network` tag. Ephemeral; absent means unknown. */
+  deployCoversNetwork?: boolean
 }
 
 type LineSubscriber = (line: string) => void
@@ -127,14 +129,16 @@ function hydrateFromDb(): void {
        WHERE status = 'running'`
     )
 
-    const rows = db
-      .prepare(
-        `SELECT id, command, instance_id, username, status, started_at, ended_at, exit_code, line_count, phase, has_network_rules, ludus_api_key
-         FROM goad_tasks
-         ORDER BY started_at ASC
-         LIMIT ?`
-      )
-      .all(MAX_TASKS) as Row[]
+    const rows = (
+      db
+        .prepare(
+          `SELECT id, command, instance_id, username, status, started_at, ended_at, exit_code, line_count, phase, has_network_rules, ludus_api_key
+           FROM goad_tasks
+           ORDER BY started_at DESC
+           LIMIT ?`
+        )
+        .all(MAX_TASKS) as Row[]
+    ).reverse()
 
     for (const row of rows) {
       const ludusApiKey = decryptGoadTaskSecret(row.ludus_api_key)
@@ -258,6 +262,13 @@ function hydrateFromDb(): void {
         taskOrder.push(taskId)
         console.info(`[task-store] recovered orphaned task ${taskId} (${lineCount} lines, instance: ${recoveredInstanceId ?? "none"})`)
       }
+
+      // Keep in-memory task order chronological and bounded to MAX_TASKS after recovery.
+      taskOrder.sort((a, b) => (taskMap.get(a)?.task.startedAt ?? 0) - (taskMap.get(b)?.task.startedAt ?? 0))
+      while (taskOrder.length > MAX_TASKS) {
+        const drop = taskOrder.shift()
+        if (drop) taskMap.delete(drop)
+      }
     } catch (scanErr) {
       console.warn("[task-store] orphan scan failed:", scanErr)
     }
@@ -283,30 +294,57 @@ function logFileCandidates(taskId: string, instanceId?: string | null): string[]
   ]
 }
 
-function loadLinesFromFile(entry: TaskEntry): void {
-  if (entry.linesLoaded) return
+function readLinesFromFile(task: Pick<GoadTask, "id" | "instanceId">): string[] {
+  const merged: string[] = []
   try {
-    const merged: string[] = []
     // Oldest layout first so a task that moved from flat → _global → per-instance
     // replays in chronological order when multiple files exist.
-    for (const logFile of logFileCandidates(entry.task.id, entry.task.instanceId)) {
+    for (const logFile of logFileCandidates(task.id, task.instanceId)) {
       if (!fs.existsSync(logFile)) continue
       const content = fs.readFileSync(logFile, "utf8")
       for (const line of content.split("\n")) {
         if (line.length > 0) merged.push(line)
       }
     }
-    entry.task.lines = merged
-    entry.task.lineCount = merged.length
   } catch (err) {
-    console.error("[task-store] loadLines failed:", err)
+    console.error("[task-store] readLinesFromFile failed:", err)
   }
+  return merged
+}
+
+/** A running task read back from SQLite starts without its earlier lines. */
+function loadRunningTaskLines(entry: TaskEntry): void {
+  if (entry.linesLoaded) return
+  entry.task.lines = readLinesFromFile(entry.task)
+  entry.task.lineCount = Math.max(entry.task.lineCount, entry.task.lines.length)
   entry.linesLoaded = true
+}
+
+function hasLogFileOnDisk(task: Pick<GoadTask, "id" | "instanceId">): boolean {
+  for (const logFile of logFileCandidates(task.id, task.instanceId)) {
+    if (fs.existsSync(logFile)) return true
+  }
+  return false
+}
+
+function evictCompletedTaskLines(entry: TaskEntry): void {
+  if (entry.task.status === "running") return
+  if (entry.task.lineCount === 0 || hasLogFileOnDisk(entry.task)) {
+    entry.task.lines = []
+    entry.linesLoaded = false
+  }
+}
+
+/** Remove and return the oldest finished task id. A running task still receives lines. */
+function takeOldestFinishedTaskId(keepId?: string): string | undefined {
+  const index = taskOrder.findIndex((id) => id !== keepId && taskMap.get(id)?.task.status !== "running")
+  return index < 0 ? undefined : taskOrder.splice(index, 1)[0]
 }
 
 function evictOldestIfNeeded(): void {
   while (taskOrder.length > MAX_TASKS) {
-    const oldest = taskOrder.shift()!
+    const oldest = takeOldestFinishedTaskId()
+    if (!oldest) return
     const entry = taskMap.get(oldest)
     taskMap.delete(oldest)
     try {
@@ -359,11 +397,13 @@ export function createTask(
   instanceId?: string,
   username?: string,
   ludusApiKey?: string,
+  deployCoversNetwork?: boolean,
 ): string {
   const id = newGoadTaskId()
   const now = Date.now()
   const task: GoadTask = {
     id,
+    deployCoversNetwork,
     command,
     instanceId,
     username,
@@ -409,7 +449,8 @@ export function appendLine(taskId: string, line: string): string | undefined {
   if (!entry) return undefined
 
   const stored = prefixGoadTaskLogLineWithTimestamp(line)
-  entry.task.lines.push(stored)
+  // A finished task's lines were evicted; late output goes to the log file only.
+  if (entry.linesLoaded) entry.task.lines.push(stored)
   entry.task.lineCount++
 
   // Append to log file — O(1), no SQL overhead.
@@ -502,6 +543,8 @@ export function completeTask(
   }
   entry.lineSubscribers.clear()
   entry.closeSubscribers.clear()
+  // Evict completed task log lines from RAM once persisted to disk; future reads load on demand.
+  evictCompletedTaskLines(entry)
   notifyTaskStatus(taskId, status)
 
   void import("@/lib/goad/goad-pending-network-workflow")
@@ -514,6 +557,7 @@ export function completeTask(
         instanceId: entry.task.instanceId,
         username: entry.task.username ?? undefined,
         ludusApiKey: entry.task.ludusApiKey,
+        deployCoversNetwork: entry.task.deployCoversNetwork,
       }),
     )
     .catch((err) => console.error("[goad-task-store] pending-network workflow:", err))
@@ -576,6 +620,11 @@ export function hydrateTaskFromDbIfMissing(taskId: string): boolean {
     if (!row) return false
     taskMap.set(taskId, entryFromDbRow(row))
     if (!taskOrder.includes(taskId)) taskOrder.push(taskId)
+    while (taskOrder.length > MAX_TASKS) {
+      const oldest = takeOldestFinishedTaskId(taskId)
+      if (!oldest) break
+      taskMap.delete(oldest)
+    }
     return true
   } catch (err) {
     console.error("[task-store] hydrateTaskFromDbIfMissing failed:", err)
@@ -589,8 +638,16 @@ export function getTask(taskId: string): GoadTask | null {
   hydrateTaskFromDbIfMissing(taskId)
   const entry = taskMap.get(taskId)
   if (!entry) return null
-  loadLinesFromFile(entry)
-  return entry.task
+  if (entry.task.status === "running") {
+    loadRunningTaskLines(entry)
+    return entry.task
+  }
+  // Completed task: load log lines on demand without retaining them in RAM.
+  const lines = entry.linesLoaded ? entry.task.lines : readLinesFromFile(entry.task)
+  if (lines.length > entry.task.lineCount) {
+    entry.task.lineCount = lines.length
+  }
+  return { ...entry.task, lines }
 }
 
 /** Returns tasks newest-first, up to `limit`. */
@@ -717,17 +774,22 @@ export function subscribeToTask(
     return () => {}
   }
 
-  loadLinesFromFile(entry)
+  if (entry.task.status !== "running") {
+    const lines = entry.linesLoaded ? entry.task.lines : readLinesFromFile(entry.task)
+    for (const line of lines) {
+      try { onLine(line) } catch (err) {
+        console.warn("[task-store] onLine replay error:", (err as Error).message)
+      }
+    }
+    onClose(entry.task.exitCode ?? null)
+    return () => {}
+  }
 
+  loadRunningTaskLines(entry)
   for (const line of entry.task.lines) {
     try { onLine(line) } catch (err) {
       console.warn("[task-store] onLine replay error:", (err as Error).message)
     }
-  }
-
-  if (entry.task.status !== "running") {
-    onClose(entry.task.exitCode ?? null)
-    return () => {}
   }
 
   entry.lineSubscribers.add(onLine)

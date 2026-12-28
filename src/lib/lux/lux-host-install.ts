@@ -83,12 +83,34 @@ export function luxHostSelfUpdateStdin(script: string, key: string): string {
   return `${mac}\n${script}`
 }
 
+function wrapLuxHostInstallWrapper(script: string, runCmd: string): string {
+  const scriptB64 = Buffer.from(script).toString("base64")
+  const wrapper = [
+    "set -u",
+    "umask 077",
+    "stage=$(mktemp -d) || exit 1",
+    "chmod 700 \"$stage\" || { rm -rf -- \"$stage\"; exit 1; }",
+    "trap 'rm -rf -- \"$stage\"' EXIT",
+    "script=\"$stage/install.sh\"",
+    `printf '%s' ${shellSingleQuote(scriptB64)} | base64 -d > "$script" || exit 1`,
+    "chmod 600 \"$script\" || exit 1",
+    `${runCmd}; status=$?; exit $status`,
+  ].join("; ")
+  const wrapperB64 = Buffer.from(wrapper).toString("base64")
+  // Pass the decoded wrapper on FD 3 so original stdin (update key / helper /
+  // sudoers payload) stays on FD 0, with zero predictable /tmp paths and no `$`
+  // or backticks in the outer command string.
+  return `{ printf '%s' ${shellSingleQuote(wrapperB64)} | base64 -d | { exec 3<&0; exec 0<&4; exec 4<&-; exec bash /dev/fd/3; }; } 4<&0`
+}
+
 export function buildLuxHostInstallShell(
   mode: Exclude<LuxHostInstallMode, "self-update">,
 ): string {
   const script = [
     "set -euo pipefail",
     "umask 077",
+    "decoded=\"\"; tmp=\"\"",
+    "trap 'rm -f -- \"$decoded\" \"$decoded.lf\" \"$tmp\"' EXIT",
     "IFS= read -r key",
     "IFS= read -r helper",
     "IFS= read -r sudoers",
@@ -111,17 +133,13 @@ export function buildLuxHostInstallShell(
     "chown root:root /etc/lux-host.update-key",
     "chmod 600 /etc/lux-host.update-key",
   ].join("; ")
-  const scriptB64 = Buffer.from(script).toString("base64")
-  const write = `printf '%s' ${shellSingleQuote(scriptB64)} | base64 -d > /tmp/lux-host-install.sh`
   const run: Record<Exclude<LuxHostInstallMode, "self-update">, string> = {
-    root: "bash /tmp/lux-host-install.sh",
-    helper: `sudo -n ${LUX_HOST_SUDO_BIN} ${shellSingleQuote("bash /tmp/lux-host-install.sh")}`,
-    "sudo-n": "sudo -n bash /tmp/lux-host-install.sh",
-    "sudo-s": "sudo -S -p '' bash /tmp/lux-host-install.sh",
+    root: 'bash "$script"',
+    helper: `sudo -n ${LUX_HOST_SUDO_BIN} "bash $script"`,
+    "sudo-n": 'sudo -n bash "$script"',
+    "sudo-s": `sudo -S -p '' bash "$script"`,
   }
-  const wrapper = `${write} && ${run[mode]}; status=$?; rm -f /tmp/lux-host-install.sh /tmp/lux-host-install.wrap; exit $status`
-  const wrapperB64 = Buffer.from(wrapper).toString("base64")
-  return `printf '%s' ${shellSingleQuote(wrapperB64)} | base64 -d > /tmp/lux-host-install.wrap && bash /tmp/lux-host-install.wrap`
+  return wrapLuxHostInstallWrapper(script, run[mode])
 }
 
 export function buildLuxHostBinaryInstallShell(
@@ -130,6 +148,8 @@ export function buildLuxHostBinaryInstallShell(
   const script = [
     "set -euo pipefail",
     "umask 077",
+    "decoded=\"\"",
+    "trap 'rm -f -- \"$decoded\" \"$decoded.lf\"' EXIT",
     "IFS= read -r helper",
     "mkdir -p /usr/local/sbin",
     "decoded=$(mktemp)",
@@ -141,12 +161,8 @@ export function buildLuxHostBinaryInstallShell(
     "chown root:root /usr/local/sbin/lux-host",
     "chmod 755 /usr/local/sbin/lux-host",
   ].join("; ")
-  const scriptB64 = Buffer.from(script).toString("base64")
-  const write = `printf '%s' ${shellSingleQuote(scriptB64)} | base64 -d > /tmp/lux-host-install.sh`
-  const run = mode === "root" ? "bash /tmp/lux-host-install.sh" : "sudo -n bash /tmp/lux-host-install.sh"
-  const wrapper = `${write} && ${run}; status=$?; rm -f /tmp/lux-host-install.sh /tmp/lux-host-install.wrap; exit $status`
-  const wrapperB64 = Buffer.from(wrapper).toString("base64")
-  return `printf '%s' ${shellSingleQuote(wrapperB64)} | base64 -d > /tmp/lux-host-install.wrap && bash /tmp/lux-host-install.wrap`
+  const run = mode === "root" ? 'bash "$script"' : 'sudo -n bash "$script"'
+  return wrapLuxHostInstallWrapper(script, run)
 }
 
 export function buildLuxHostBinaryAndKeyInstallShell(
@@ -155,6 +171,8 @@ export function buildLuxHostBinaryAndKeyInstallShell(
   const script = [
     "set -euo pipefail",
     "umask 077",
+    "decoded=\"\"",
+    "trap 'rm -f -- \"$decoded\" \"$decoded.lf\"' EXIT",
     "IFS= read -r key",
     "IFS= read -r helper",
     "[[ \"$key\" =~ ^[0-9a-f]{64}$ ]]",
@@ -171,12 +189,8 @@ export function buildLuxHostBinaryAndKeyInstallShell(
     "chown root:root /etc/lux-host.update-key",
     "chmod 600 /etc/lux-host.update-key",
   ].join("; ")
-  const scriptB64 = Buffer.from(script).toString("base64")
-  const write = `printf '%s' ${shellSingleQuote(scriptB64)} | base64 -d > /tmp/lux-host-install.sh`
-  const run = mode === "root" ? "bash /tmp/lux-host-install.sh" : "sudo -n bash /tmp/lux-host-install.sh"
-  const wrapper = `${write} && ${run}; status=$?; rm -f /tmp/lux-host-install.sh /tmp/lux-host-install.wrap; exit $status`
-  const wrapperB64 = Buffer.from(wrapper).toString("base64")
-  return `printf '%s' ${shellSingleQuote(wrapperB64)} | base64 -d > /tmp/lux-host-install.wrap && bash /tmp/lux-host-install.wrap`
+  const run = mode === "root" ? 'bash "$script"' : 'sudo -n bash "$script"'
+  return wrapLuxHostInstallWrapper(script, run)
 }
 
 export function loadLuxHostScriptText(): string {

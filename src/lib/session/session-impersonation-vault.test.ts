@@ -3,7 +3,7 @@ import os from "os"
 import path from "path"
 import { describe, expect, it, beforeEach, afterEach } from "vitest"
 import { resetDbForTests } from "@/lib/core/db"
-import { createSessionCredentials } from "@/lib/session/session-credential-store"
+import { createSessionCredentials, updateSessionCredentials } from "@/lib/session/session-credential-store"
 import { resolveSessionPayload } from "@/lib/session/session-node"
 
 describe("resolveSessionPayload impersonation vault", () => {
@@ -51,6 +51,25 @@ describe("resolveSessionPayload impersonation vault", () => {
     expect(resolved?.apiKey).toBe("admin-key")
     expect(resolved?.impersonationApiKey).toBe("testuser-key")
     expect(resolved?.impersonationUserId).toBe("testuser")
+  })
+
+  it("keeps the vault's identity when an older cookie comes back", () => {
+    const cookie = (user?: string) => ({
+      sessionId: "s3", username: "adminuser", isAdmin: true, loginAt: new Date().toISOString(),
+      impersonationUserId: user, impersonationLudusUserId: user, impersonationSshLogin: user,
+    })
+    const bob = { userId: "bob", ludusUserId: "BO", sshLogin: "bob" }
+    createSessionCredentials("s3", "adminuser", { apiKey: "admin-key" }, 60_000)
+    updateSessionCredentials("s3", { impersonationApiKey: "bob-key", impersonation: bob })
+    for (const stale of [cookie("alice"), cookie()]) {
+      expect(resolveSessionPayload(stale)).toMatchObject({
+        impersonationApiKey: "bob-key", impersonationUserId: "bob", impersonationLudusUserId: "BO", impersonationSshLogin: "bob",
+      })
+    }
+    updateSessionCredentials("s3", { impersonationApiKey: undefined })
+    const ended = resolveSessionPayload(cookie("bob"))!
+    expect(ended.impersonationApiKey).toBeUndefined()
+    expect(ended.impersonationUserId).toBeUndefined()
   })
 
   it("loads impersonation from vault on slim cookie", () => {

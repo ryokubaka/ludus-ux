@@ -555,7 +555,7 @@ export const ludusApi = {
   getTemplateLogHistory: () =>
     get<import("@/lib/core/types").LogHistoryEntry[]>("/templates/logs/history"),
   getTemplateLogHistoryById: (logId: string) =>
-    get<import("@/lib/core/types").LogHistoryDetail>(`/templates/logs/history/${logId}`),
+    get<import("@/lib/core/types").LogHistoryDetail>(`/templates/logs/history/${encodeURIComponent(logId)}`),
 
   // Ansible roles+collections — GET /ansible → [{name, version, type}]
   listAnsible: () => get<import("@/lib/core/types").AnsibleItem[]>("/ansible"),
@@ -576,24 +576,24 @@ export const ludusApi = {
 
   // Range power actions — PUT /range/poweron|poweroff with {"machines": [...names]}
   powerOn: (vmNames?: string[], rangeId?: string) => {
-    const q = rangeId ? `?rangeID=${rangeId}` : ""
+    const q = rangeId ? `?rangeID=${encodeURIComponent(rangeId)}` : ""
     return put(`/range/poweron${q}`, { machines: vmNames ?? [] })
   },
   powerOff: (vmNames?: string[], rangeId?: string) => {
-    const q = rangeId ? `?rangeID=${rangeId}` : ""
+    const q = rangeId ? `?rangeID=${encodeURIComponent(rangeId)}` : ""
     return put(`/range/poweroff${q}`, { machines: vmNames ?? [] })
   },
 
   // Testing mode (rangeId selects which range in Ludus v2 multi-range environments)
   // POST /testing/allow and /testing/deny expect { domains?: string[], ips?: string[] }
   allowDomain: (domain: string, rangeId?: string) =>
-    post(rangeId ? `/testing/allow?rangeID=${rangeId}` : "/testing/allow", { domains: [domain] }),
+    post(rangeId ? `/testing/allow?rangeID=${encodeURIComponent(rangeId)}` : "/testing/allow", { domains: [domain] }),
   denyDomain: (domain: string, rangeId?: string) =>
-    post(rangeId ? `/testing/deny?rangeID=${rangeId}` : "/testing/deny", { domains: [domain] }),
+    post(rangeId ? `/testing/deny?rangeID=${encodeURIComponent(rangeId)}` : "/testing/deny", { domains: [domain] }),
   allowIP: (ip: string, rangeId?: string) =>
-    post(rangeId ? `/testing/allow?rangeID=${rangeId}` : "/testing/allow", { ips: [ip] }),
+    post(rangeId ? `/testing/allow?rangeID=${encodeURIComponent(rangeId)}` : "/testing/allow", { ips: [ip] }),
   denyIP: (ip: string, rangeId?: string) =>
-    post(rangeId ? `/testing/deny?rangeID=${rangeId}` : "/testing/deny", { ips: [ip] }),
+    post(rangeId ? `/testing/deny?rangeID=${encodeURIComponent(rangeId)}` : "/testing/deny", { ips: [ip] }),
 
   // Snapshots — v2 ([docs](https://api-docs.ludus.cloud/)); rangeID matches GET /snapshots/list.
   listSnapshots: (rangeId?: string) => {

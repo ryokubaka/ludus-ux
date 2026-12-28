@@ -5,6 +5,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { queryKeys } from "@/lib/ui/query-keys"
 import { STALE } from "@/lib/ui/query-client"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
+import { fetchSharedSession } from "@/lib/session/session-fetch"
+import { useScopeGeneration } from "@/hooks/use-scope-generation"
 import Link from "next/link"
 import { Card, CardContent } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -29,6 +31,14 @@ import {
   AlertTriangle,
   X,
 } from "lucide-react"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import type { GoadInstance } from "@/lib/core/types"
@@ -50,10 +60,34 @@ interface TaskSummary {
   lineCount: number
 }
 
+interface GoadInstancesResult {
+  configured: boolean
+  instances: GoadInstance[]
+  error: string | null
+}
+
+async function fetchGoadInstances(url: string, headers?: Record<string, string>): Promise<GoadInstancesResult> {
+  const response = await fetch(url, { headers })
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok) return { configured: true, instances: [], error: data.error || `HTTP ${response.status}` }
+  if (data.configured === false) return { configured: false, instances: [], error: null }
+  return { configured: true, instances: data.instances || [], error: data.error ?? null }
+}
+
+/** The task viewer keeps its log in component state, so another identity gets a new page. */
 export function GoadPageClient() {
+  const { id } = useScopeGeneration()
+  return <GoadPage key={id} />
+}
+
+function GoadPage() {
   const shell = useShellSession()
   const [selectedTask, setSelectedTask] = useState<TaskSummary | null>(null)
-  const { lines: taskLines, resumeTask } = useGoadStream()
+  const { lines: taskLines, resumeTask, clear: clearTaskLog } = useGoadStream()
+  const closeTask = () => {
+    setSelectedTask(null)
+    clearTaskLog()
+  }
   const { impersonation, impersonationHeaders } = useImpersonation()
   const scopeTag = useEffectiveScopeTag()
   const { selectedRangeId, selectRange } = useRange()
@@ -96,7 +130,7 @@ export function GoadPageClient() {
       setSessionConfirmed(true)
       return
     }
-    fetch("/api/auth/session")
+    fetchSharedSession()
       .then((r) => r.json())
       .then((d) => {
         const admin = !!d?.isAdmin
@@ -171,19 +205,15 @@ export function GoadPageClient() {
   }
 
   // User-scoped query: respects impersonation, returns instances for current/impersonated user.
+  // Admins read the global list below instead, so one SSH listing serves both sections.
   const {
-    data: instancesData,
-    isLoading: loading,
+    data: userInstancesData,
+    isLoading: userLoading,
     isFetching: instancesFetching,
   } = useQuery({
     queryKey: queryKeys.goadInstancesList(scopeTag, impUser),
-    queryFn: async () => {
-      const response = await fetch("/api/goad/instances", { headers: impersonationHeaders() })
-      const data = await response.json().catch(() => ({}))
-      if (!response.ok) return { configured: true, instances: [] as GoadInstance[], error: data.error || `HTTP ${response.status}` }
-      if (data.configured === false) return { configured: false, instances: [] as GoadInstance[], error: null }
-      return { configured: true, instances: (data.instances || []) as GoadInstance[], error: data.error ?? null }
-    },
+    queryFn: () => fetchGoadInstances("/api/goad/instances", impersonationHeaders()),
+    enabled: !isAdmin,
     // GOAD instances change only when the user deploys a new lab or deletes one.
     // medium stale avoids refetching on every window focus; manual invalidation
     // on deploy/delete keeps the list fresh when it actually changes.
@@ -194,12 +224,7 @@ export function GoadPageClient() {
   // Used for the admin management table so the admin can see and assign every instance.
   const { data: adminInstancesData, isLoading: adminLoading, isFetching: adminFetching } = useQuery({
     queryKey: queryKeys.goadInstancesList(scopeTag, "admin-global"),
-    queryFn: async () => {
-      const response = await fetch("/api/goad/instances?adminView=1")
-      const data = await response.json().catch(() => ({}))
-      if (!response.ok || data.configured === false) return [] as GoadInstance[]
-      return (data.instances || []) as GoadInstance[]
-    },
+    queryFn: () => fetchGoadInstances("/api/goad/instances?adminView=1"),
     staleTime: STALE.medium,
     enabled: isAdmin,
   })
@@ -219,12 +244,14 @@ export function GoadPageClient() {
       .filter((id): id is string => !!id),
   )
 
+  const instancesData = isAdmin ? adminInstancesData : userInstancesData
+  const loading = isAdmin ? adminLoading : userLoading
   const configured = instancesData?.configured ?? true
   const error = instancesData?.error ?? null
 
   // User-scoped instances (current or impersonated user)
   // When impersonating: API already scoped them. When not impersonating as admin: filter from global.
-  const allInstances = adminInstancesData ?? []
+  const allInstances = adminInstancesData?.instances ?? []
   const scopedInstances: GoadInstance[] = (() => {
     if (!isAdmin) return instancesData?.instances ?? []
     const filterUser = impersonation?.username ?? currentUsername
@@ -599,7 +626,7 @@ export function GoadPageClient() {
                   <p className="text-xs font-medium text-muted-foreground font-mono truncate flex-1">
                     {selectedTask.command}
                   </p>
-                  <Button variant="ghost" size="icon-sm" onClick={() => setSelectedTask(null)}>
+                  <Button variant="ghost" size="icon-sm" onClick={closeTask} aria-label="Close log">
                     <X className="h-3.5 w-3.5" />
                   </Button>
                 </div>
@@ -633,8 +660,12 @@ export function GoadPageClient() {
                     key={task.id}
                     className="w-full text-left"
                     onClick={() => {
-                      setSelectedTask(selectedTask?.id === task.id ? null : task)
-                      if (selectedTask?.id !== task.id) resumeTask(task.id)
+                      if (selectedTask?.id === task.id) {
+                        closeTask()
+                        return
+                      }
+                      setSelectedTask(task)
+                      void resumeTask(task.id)
                     }}
                   >
                     <Card className={cn(
@@ -688,78 +719,69 @@ export function GoadPageClient() {
       )}
 
       {/* ── Assign / Reassign dialog ── */}
-      {assignTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-          <Card className="w-full max-w-md shadow-2xl border-yellow-500/30">
-            <CardContent className="p-6 space-y-4">
-              <div className="flex items-center gap-3">
-                <div className="h-10 w-10 rounded-lg bg-yellow-500/10 flex items-center justify-center flex-shrink-0">
-                  <UserCog className="h-5 w-5 text-status-warning" />
-                </div>
-                <div>
-                  <p className="font-semibold text-sm">
-                    {assignTarget.ownerUserId && assignTarget.ownerUserId !== "root" ? "Reassign Instance" : "Assign Instance"}
-                  </p>
-                  <code className="text-xs text-muted-foreground font-mono">{assignTarget.instanceId}</code>
-                  {assignTarget.ownerUserId && (
-                    <p className="text-[11px] text-muted-foreground mt-0.5">
-                      Current owner: <span className="text-foreground font-mono">{assignTarget.ownerUserId}</span>
-                    </p>
-                  )}
-                </div>
-              </div>
+      <Dialog open={!!assignTarget} onOpenChange={(open) => { if (!open && !assigning) setAssignTarget(null) }}>
+        {assignTarget && (
+          <DialogContent className="max-w-md">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2 text-base">
+                <UserCog className="h-4 w-4 text-primary" />
+                {assignTarget.ownerUserId && assignTarget.ownerUserId !== "root" ? "Reassign instance" : "Assign instance"}
+              </DialogTitle>
+              <DialogDescription>
+                Choose who owns <code>{assignTarget.instanceId}</code>.
+                {assignTarget.ownerUserId && <> The current owner is <code>{assignTarget.ownerUserId}</code>.</>}
+              </DialogDescription>
+            </DialogHeader>
 
-              <div className="space-y-1.5">
-                <Label className="text-xs">Target User</Label>
-                {assignUsers.length > 0 ? (
-                  <select
-                    value={assignUserId}
-                    onChange={(e) => setAssignUserId(e.target.value)}
-                    className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring"
-                  >
-                    {assignUsers.map((u) => (
-                      <option key={u.userID} value={u.userID}>{u.userID}</option>
-                    ))}
-                  </select>
-                ) : (
-                  <Input
-                    placeholder="username"
-                    value={assignUserId}
-                    onChange={(e) => setAssignUserId(e.target.value)}
-                  />
-                )}
-              </div>
-
-              <div className="space-y-1.5">
-                <Label className="text-xs">Ludus Range ID <span className="text-muted-foreground">(optional)</span></Label>
-                <Input
-                  placeholder="e.g. username-lab-XXXXX"
-                  value={assignRangeId}
-                  onChange={(e) => setAssignRangeId(e.target.value)}
-                />
-                <p className="text-[11px] text-muted-foreground">
-                  Leave blank to assign the instance without linking a Ludus range.
-                </p>
-              </div>
-
-              <div className="flex gap-2 justify-end pt-1">
-                <Button variant="ghost" size="sm" onClick={() => setAssignTarget(null)} disabled={assigning}>
-                  Cancel
-                </Button>
-                <Button
-                  size="sm"
-                  onClick={handleAssign}
-                  disabled={!assignUserId || assigning}
-                  className="bg-yellow-600 hover:bg-yellow-700 text-white"
+            <div className="space-y-1.5">
+              <Label htmlFor="goad-assign-user">User</Label>
+              {assignUsers.length > 0 ? (
+                <select
+                  id="goad-assign-user"
+                  value={assignUserId}
+                  onChange={(e) => setAssignUserId(e.target.value)}
+                  className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                 >
-                  {assigning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <UserCog className="h-3.5 w-3.5" />}
-                  Assign
-                </Button>
-              </div>
-            </CardContent>
-          </Card>
-        </div>
-      )}
+                  {assignUsers.map((u) => (
+                    <option key={u.userID} value={u.userID}>{u.userID}</option>
+                  ))}
+                </select>
+              ) : (
+                <Input
+                  id="goad-assign-user"
+                  placeholder="username"
+                  value={assignUserId}
+                  onChange={(e) => setAssignUserId(e.target.value)}
+                />
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="goad-assign-range">Range id (optional)</Label>
+              <Input
+                id="goad-assign-range"
+                placeholder="e.g. username-lab-XXXXX"
+                value={assignRangeId}
+                onChange={(e) => setAssignRangeId(e.target.value)}
+                aria-describedby="goad-assign-range-help"
+              />
+              <p id="goad-assign-range-help" className="text-xs text-muted-foreground">
+                Leave blank to assign the instance without linking a Ludus range.
+              </p>
+            </div>
+
+            <DialogFooter className="gap-2 sm:space-x-0">
+              <Button variant="ghost" onClick={() => setAssignTarget(null)} disabled={assigning}>
+                Cancel
+              </Button>
+              <Button onClick={handleAssign} disabled={!assignUserId || assigning}>
+                {assigning ? <Loader2 className="h-4 w-4 animate-spin" /> : <UserCog className="h-4 w-4" />}
+                Assign
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        )}
+      </Dialog>
     </div>
   )
 }

@@ -84,6 +84,14 @@ export function filterHostShellRepoCandidates(paths: readonly string[]): string[
 
 const HOST_DOCKER_SOCKET = (process.env.DOCKER_HOST ?? "unix:///var/run/docker.sock").replace(/'/g, "'\\''")
 
+/**
+ * scripts/lux-git-identity.sh from this build. The host shell is root, so it
+ * must not source the copy in a checkout that another account can write.
+ */
+function gitIdentityShell(): string {
+  return fs.readFileSync(path.join(process.cwd(), "scripts", "lux-git-identity.sh"), "utf8")
+}
+
 /** Shared shell prefix for nsenter host scripts (cwd, PATH, docker CLI). */
 export function hostShellScriptPreambleLines(): string[] {
   return [
@@ -100,17 +108,22 @@ export function hostShellScriptPreamble(): string {
   return hostShellScriptPreambleLines().join("; ")
 }
 
+/** Linux refuses to start a program with a single argument this long (MAX_ARG_STRLEN). */
+export const LINUX_MAX_ARG_BYTES = 131_072
+
 /** Avoid nested sh -c quoting bugs by piping a base64-encoded script to /bin/sh on the host. */
 export function wrapEncodedHostShellScript(innerLines: string[]): string {
   const inner = innerLines.join("\n")
   const b64 = Buffer.from(inner, "utf8").toString("base64")
-  if (b64.length > 240_000) {
-    throw new Error("Host shell script exceeds the encoded size limit")
-  }
   if (!/^[A-Za-z0-9+/=]+$/.test(b64)) {
     throw new Error("Host shell script produced unexpected base64")
   }
-  return `cd / 2>/dev/null || cd /tmp; printf '%s' '${b64}' | base64 -d | /bin/sh`
+  const command = `cd / 2>/dev/null || cd /tmp; printf '%s' '${b64}' | base64 -d | /bin/sh`
+  // The host shell receives this as one argument.
+  if (command.length >= LINUX_MAX_ARG_BYTES) {
+    throw new Error("Host shell script exceeds the size limit of one command argument")
+  }
+  return command
 }
 
 /**
@@ -186,19 +199,40 @@ export function buildHostProbeCmd(opts: LuxHostProbeOptions): string {
     `if [ ! -f "$REPO/scripts/upgrade.sh" ]; then printf 'script=no\\n'; else printf 'script=yes\\n'; fi`,
     `if [ ! -d "$REPO/.git" ]; then printf 'git=no\\n'; else printf 'git=yes\\n'; fi`,
     `if ! cd "$REPO"; then printf 'ok=no\\nreason=not_found\\n'; exit 0; fi`,
+    gitIdentityShell(),
     `GIT_ROOT=$(pwd -P)`,
-    `GIT_CONFIG_COUNT=1`,
+    `GIT_CONFIG_COUNT=9`,
     `GIT_CONFIG_KEY_0=safe.directory`,
     `GIT_CONFIG_VALUE_0="$GIT_ROOT"`,
-    `export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0`,
-    `if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then printf 'git_ok=no\\n'; printf 'ok=no\\nreason=git_failed\\n'; exit 0; fi`,
-    `DIRTY=$(git status --porcelain 2>/dev/null) || { printf 'git_ok=no\\n'; printf 'ok=no\\nreason=git_failed\\n'; exit 0; }`,
+    `GIT_CONFIG_KEY_1=core.fsmonitor`,
+    `GIT_CONFIG_VALUE_1=false`,
+    `GIT_CONFIG_KEY_2=core.hooksPath`,
+    `GIT_CONFIG_VALUE_2=/dev/null`,
+    `GIT_CONFIG_KEY_3=core.sshCommand`,
+    `GIT_CONFIG_VALUE_3=/bin/false`,
+    `GIT_CONFIG_KEY_4=core.pager`,
+    `GIT_CONFIG_VALUE_4=cat`,
+    `GIT_CONFIG_KEY_5=core.autocrlf`,
+    `GIT_CONFIG_VALUE_5=false`,
+    `GIT_CONFIG_KEY_6=protocol.ext.allow`,
+    `GIT_CONFIG_VALUE_6=never`,
+    `GIT_CONFIG_KEY_7=protocol.file.allow`,
+    `GIT_CONFIG_VALUE_7=never`,
+    `GIT_CONFIG_KEY_8=diff.external`,
+    `GIT_CONFIG_VALUE_8=""`,
+    `export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 GIT_CONFIG_KEY_2 GIT_CONFIG_VALUE_2 GIT_CONFIG_KEY_3 GIT_CONFIG_VALUE_3 GIT_CONFIG_KEY_4 GIT_CONFIG_VALUE_4 GIT_CONFIG_KEY_5 GIT_CONFIG_VALUE_5 GIT_CONFIG_KEY_6 GIT_CONFIG_VALUE_6 GIT_CONFIG_KEY_7 GIT_CONFIG_VALUE_7 GIT_CONFIG_KEY_8 GIT_CONFIG_VALUE_8`,
+    `if ! lux_require_owner 2>/dev/null; then printf 'ok=no\\nreason=owner\\n'; exit 0; fi`,
+    `if ! lux_as_owner git rev-parse --is-inside-work-tree >/dev/null 2>&1; then printf 'git_ok=no\\n'; printf 'ok=no\\nreason=git_failed\\n'; exit 0; fi`,
+    `DIRTY=$(lux_as_owner git status --porcelain 2>/dev/null) || { printf 'git_ok=no\\n'; printf 'ok=no\\nreason=git_failed\\n'; exit 0; }`,
     `if [ -n "$DIRTY" ]; then printf 'dirty=yes\\n'; else printf 'dirty=no\\n'; fi`,
-    `printf 'checkout=%s\\n' "$(git describe --tags --exact-match 2>/dev/null || git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"`,
+    `printf 'checkout=%s\\n' "$(lux_as_owner git describe --tags --exact-match 2>/dev/null || lux_as_owner git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"`,
     `printf 'ok=yes\\n'`,
   )
   return wrapEncodedHostShellScript(inner)
 }
+
+const OWNER_SWITCH_REASON =
+  "This clone belongs to an account the Docker host cannot run git as. Install util-linux (runuser or setpriv) on that host, or run scripts/upgrade.sh there as the owner."
 
 export function parseHostProbe(output: string): LuxHostCapability {
   const text = output.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
@@ -220,6 +254,9 @@ export function parseHostProbe(output: string): LuxHostCapability {
       reason:
         "Could not find the LUX git clone on the Docker host. Run Compose from the ludus-ux checkout (with ./data mounted at /app/data), or set LUX_REPO_PATH as an override.",
     }
+  }
+  if (/^reason=owner$/m.test(text)) {
+    return { canSwitch: false, repoPath, dirty: false, checkout: null, reason: OWNER_SWITCH_REASON }
   }
   if (/^git_ok=no$/m.test(text) || /^reason=git_failed$/m.test(text)) {
     return {
@@ -254,8 +291,8 @@ export type LuxOriginRefs = {
 /**
  * List vX.Y.Z heads and tags from the clone's own remote.
  * The remote name comes from `git remote` and is checked before it is used.
- * SSH uses scripts/lux-git-identity.sh: the checkout owner, or on Docker
- * Desktop the Windows profile that started the container.
+ * Git runs as the checkout owner. On Docker Desktop the SSH key comes from the
+ * Windows profile that started the container.
  */
 export function buildHostReleaseRefsCmd(repoPath: string): string {
   if (!isSafeLuxRepoPath(repoPath)) throw new Error("Unsafe repository path")
@@ -267,36 +304,45 @@ if [ ! -f "$REPO/docker-compose.yml" ] || [ ! -f "$REPO/scripts/upgrade.sh" ] ||
   exit 0
 fi
 cd "$REPO" || { printf 'ok=no\\nreason=not_found\\n'; exit 0; }
+${gitIdentityShell()}
+lux_require_owner 2>/dev/null || { printf 'ok=no\\nreason=owner\\n'; exit 0; }
 GIT_ROOT=$(pwd -P)
-export GIT_CONFIG_COUNT=1
+export GIT_CONFIG_COUNT=8
 export GIT_CONFIG_KEY_0=safe.directory
 export GIT_CONFIG_VALUE_0="$GIT_ROOT"
+export GIT_CONFIG_KEY_1=core.fsmonitor
+export GIT_CONFIG_VALUE_1=false
+export GIT_CONFIG_KEY_2=core.hooksPath
+export GIT_CONFIG_VALUE_2=/dev/null
+export GIT_CONFIG_KEY_3=core.pager
+export GIT_CONFIG_VALUE_3=cat
+export GIT_CONFIG_KEY_4=core.autocrlf
+export GIT_CONFIG_VALUE_4=false
+export GIT_CONFIG_KEY_5=protocol.ext.allow
+export GIT_CONFIG_VALUE_5=never
+export GIT_CONFIG_KEY_6=protocol.file.allow
+export GIT_CONFIG_VALUE_6=never
+export GIT_CONFIG_KEY_7=diff.external
+export GIT_CONFIG_VALUE_7=""
 REMOTE=""
-if git remote | grep -qx origin; then
+if lux_as_owner git remote | grep -qx origin; then
   REMOTE=origin
 else
-  REMOTE=$(git remote | head -n 1)
+  REMOTE=$(lux_as_owner git remote | head -n 1)
 fi
 case "$REMOTE" in
   "") printf 'ok=no\\nreason=no_remote\\n'; exit 0 ;;
   *[!A-Za-z0-9._-]*) printf 'ok=no\\nreason=remote\\n'; exit 0 ;;
 esac
-URL=$(git remote get-url "$REMOTE" 2>/dev/null || true)
+URL=$(lux_as_owner git remote get-url "$REMOTE" 2>/dev/null || true)
 URL=$(printf '%s' "$URL" | head -n 1 | tr -d '\\015')
 printf 'url=%s\\n' "$URL"
-if [ -f "$REPO/scripts/lux-git-identity.sh" ]; then
-  . "$REPO/scripts/lux-git-identity.sh"
-fi
 lux_ls() {
-  if command -v lux_run_git >/dev/null 2>&1; then
-    if command -v timeout >/dev/null 2>&1; then
-      lux_run_git "$URL" -- timeout 40 git ls-remote --heads --tags "$REMOTE"
-      return $?
-    fi
-    lux_run_git "$URL" -- git ls-remote --heads --tags "$REMOTE"
+  if command -v timeout >/dev/null 2>&1; then
+    lux_run_git "$URL" -- timeout 40 git ls-remote --heads --tags "$REMOTE"
     return $?
   fi
-  GIT_TERMINAL_PROMPT=0 git ls-remote --heads --tags "$REMOTE"
+  lux_run_git "$URL" -- git ls-remote --heads --tags "$REMOTE"
 }
 refs=$(lux_ls) || { printf 'ok=no\\nreason=ls_remote\\n'; exit 0; }
 printf '%s\\n' "$refs" | while IFS=$(printf '\\011') read -r _sha ref; do
@@ -335,12 +381,14 @@ export function parseHostReleaseRefs(output: string): LuxOriginRefs {
     else tags.add(name)
   }
   if (!/^ok=yes$/m.test(text)) {
-    const reason = /^reason=(not_found|no_remote|remote|ls_remote)$/m.exec(text)?.[1] ?? "ls_remote"
+    const reason = /^reason=(not_found|no_remote|remote|owner|ls_remote)$/m.exec(text)?.[1] ?? "ls_remote"
     const error =
       reason === "not_found"
         ? "Could not find the LUX git clone on this host."
         : reason === "no_remote" || reason === "remote"
           ? "This LUX clone has no usable git remote."
+          : reason === "owner"
+            ? OWNER_SWITCH_REASON
           : "Could not list branches and tags from this install's git remote."
     return { url, heads: [...heads], tags: [...tags], error }
   }
@@ -377,9 +425,15 @@ export function upgradeStartArgs(repoPath: string, tag: string): string[] {
   return args
 }
 
+/**
+ * `script` is this build's joined upgrade script. The host runs it from a
+ * private temporary file, because root must not execute the copy in a checkout
+ * another account can write.
+ */
 export function buildStartUpgradeCmd(
   repoPath: string,
   tag: string,
+  script: string,
   containerRef?: string,
 ): string {
   if (!isSafeLuxRepoPath(repoPath)) {
@@ -393,8 +447,10 @@ export function buildStartUpgradeCmd(
     : "ludus-ux"
   const dataInspect = `_lux_docker inspect -f '{{range .Mounts}}{{if eq .Destination "${LUX_DATA_MOUNT_DEST}"}}{{.Source}}{{end}}{{end}}' ${shellSingleQuote(ref)}`
   const service = [
-    `bash "$REPO/scripts/upgrade.sh" "$TAG" >> "$LOG" 2>&1`,
-    `echo "LUX_UPGRADE_EXIT:$?" >> "$LOG"`,
+    `bash "$LUX_UPGRADE_SCRIPT" "$TAG" >> "$LOG" 2>&1`,
+    `ec=$?`,
+    `rm -f "$LUX_UPGRADE_SCRIPT"`,
+    `echo "LUX_UPGRADE_EXIT:$ec" >> "$LOG"`,
   ].join("; ")
   const trusted = luxUpgradeTrustedSwitchEnv()
   const trustedSetenv = [
@@ -411,7 +467,9 @@ export function buildStartUpgradeCmd(
     `LOG="$DATA/lux-upgrade.log"`,
     `printf '%s\\n' "=== LUX switch to $TAG started $(date -u +%Y-%m-%dT%H:%M:%SZ) ===" > "$LOG"`,
     `command -v systemd-run >/dev/null 2>&1 || { echo "Error: systemd-run not found"; exit 1; }`,
-    `systemd-run --collect --setenv=REPO="$REPO" --setenv=TAG="$TAG" --setenv=LOG="$LOG" --setenv=LUX_UPGRADE_YES=1 ${trustedSetenv} /bin/bash -c ${shellSingleQuote(service)} && echo started`,
+    `SCRIPT=$(mktemp) || { echo "Error: could not create a temporary file"; exit 1; }`,
+    `if ! printf '%s' '${Buffer.from(script, "utf8").toString("base64")}' | base64 -d > "$SCRIPT" || ! bash -n "$SCRIPT"; then rm -f "$SCRIPT"; echo "Error: could not write the upgrade script"; exit 1; fi`,
+    `if systemd-run --collect --setenv=REPO="$REPO" --setenv=TAG="$TAG" --setenv=LOG="$LOG" --setenv=LUX_UPGRADE_YES=1 --setenv=LUX_UPGRADE_SCRIPT="$SCRIPT" ${trustedSetenv} /bin/bash -c ${shellSingleQuote(service)}; then echo started; else rm -f "$SCRIPT"; exit 1; fi`,
   ])
 }
 

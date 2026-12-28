@@ -10,6 +10,8 @@ import {
   LUDUSHOUND_COLLECTION_TARBALL,
   LUDUSHOUND_GIT_URL,
   LUDUSHOUND_GO_VERSION,
+  assertValidLudushoundWorkspaceId,
+  parseValidNeo4jHost,
   shellQuote,
   type LudushoundGenerateArgs,
   buildLudushoundCommand,
@@ -253,9 +255,12 @@ export async function ensureLudushoundWorkspace(
   creds?: SSHCreds,
 ): Promise<string> {
   const root = resolveLudushoundPath()
-  const safeId = workspaceId.replace(/[^a-zA-Z0-9._-]/g, "")
+  const safeId = assertValidLudushoundWorkspaceId(workspaceId)
   const dir = `${root}/workspaces/${safeId}`
-  await sshExec(`mkdir -p ${shellQuote(dir)}/uploads ${shellQuote(dir)}/out`, creds)
+  await sshExec(
+    `mkdir -p ${shellQuote(`${dir}/uploads`)} ${shellQuote(`${dir}/out`)}`,
+    creds,
+  )
   return dir
 }
 
@@ -265,10 +270,11 @@ export async function writeLudushoundRangeId(
   creds?: SSHCreds,
 ): Promise<void> {
   const root = resolveLudushoundPath()
-  const safeId = workspaceId.replace(/[^a-zA-Z0-9._-]/g, "")
-  const file = `${root}/workspaces/${safeId}/.ludushound_range_id`
+  const safeId = assertValidLudushoundWorkspaceId(workspaceId)
+  const dir = `${root}/workspaces/${safeId}`
+  const file = `${dir}/.ludushound_range_id`
   await sshExec(
-    `mkdir -p ${shellQuote(`${root}/workspaces/${safeId}`)} && printf '%s' ${shellQuote(rangeId)} > ${shellQuote(file)}`,
+    `mkdir -p ${shellQuote(dir)} && printf '%s' ${shellQuote(rangeId)} > ${shellQuote(file)}`,
     creds,
   )
 }
@@ -322,8 +328,14 @@ export async function probeNeo4jFromHost(
   pass: string,
   creds?: SSHCreds,
 ): Promise<{ ok: boolean; detail: string }> {
-  const host = server.replace(/['"\\\s]/g, "")
-  const url = `http://${host}:7474/db/neo4j/tx/commit`
+  const parsed = parseValidNeo4jHost(server)
+  if (!parsed) {
+    return {
+      ok: false,
+      detail: "Invalid Neo4j server host. Provide a bare hostname or IPv4/IPv6 address.",
+    }
+  }
+  const url = `http://${parsed.urlHost}:7474/db/neo4j/tx/commit`
   const body = JSON.stringify({
     statements: [{ statement: "MATCH (n:Domain) RETURN n.name AS name LIMIT 5" }],
   })
@@ -331,7 +343,7 @@ export async function probeNeo4jFromHost(
   const auth = Buffer.from(`${user}:${pass}`, "utf8").toString("base64")
   const cmd = [
     `BODY=$(echo ${shellQuote(b64)} | base64 -d)`,
-    `curl -sS -m 15 -o /tmp/lux-lh-neo4j.json -w '%{http_code}' ` +
+    `curl -sS -m 15 -o /dev/null -w '%{http_code}' ` +
       `-H 'Content-Type: application/json' ` +
       `-H @- ` +
       `-d "$BODY" ${shellQuote(url)}`,

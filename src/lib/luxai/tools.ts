@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import yaml from "js-yaml"
 import { LUXAI_LIMITS } from "@/lib/luxai/defaults"
 import { findLabPassword, redactSecrets, userNamedAccount, clipText } from "@/lib/luxai/redact"
+import { hasRedactedPlaceholder, SecretSnapshots } from "@/lib/luxai/secret-snapshots"
 import { sanitizeNetworkRulesYaml } from "@/lib/range/network-rules"
 import { inferOS } from "@/lib/range/range-vm-wizard"
 import { appendRangeIdHostnameNote, stripRangeIdHostnames } from "@/lib/range/hostname-range-id"
@@ -34,7 +35,8 @@ export interface LuxaiHost {
   runGuest(apiKey: string, rangeId: string, host: string, module: string, command: string): Promise<string>
   describeGoad(rangeId: string): Promise<string>
   listGoadCatalog(): Promise<string>
-  createRange(apiKey: string, rangeId: string, name: string): Promise<void>
+  /** `marker` goes into the Ludus description, so a retry can tell this range from a later one with its ID. */
+  createRange(apiKey: string, rangeId: string, name: string, marker: string): Promise<void>
   deleteRange(apiKey: string, rangeId: string): Promise<void>
   fetchDoc(slug: string): Promise<string>
   /**
@@ -59,6 +61,8 @@ export interface ToolContext {
   sessionId: string
   userText: string
   host: LuxaiHost
+  /** Secrets behind the placeholders shown to the model in this answer. Created on first use. */
+  secrets?: SecretSnapshots
   /** Shows a form and waits. Null when the operator stops the run. */
   ask?: (choice: LuxaiChoice) => Promise<{ selected: string[]; values: Record<string, string> } | null>
 }
@@ -97,7 +101,7 @@ export const LUXAI_TOOLS: ToolSpec[] = [
   },
   {
     name: "get_range_config",
-    description: "Read the current range-config YAML.",
+    description: "Read the current range-config YAML. Each secret is shown as [redacted-N]. In a proposal, keep each placeholder on the same VM and key. LUX fills in the value.",
     parameters: objectSchema({ rangeId: rangeIdProp }, ["rangeId"]),
   },
   {
@@ -370,6 +374,9 @@ function summarizeVms(data: unknown): unknown {
 export function prepareUploadedYaml(text: string): string {
   const trimmed = text.trim()
   if (!trimmed) throw new Error("Range config is empty.")
+  if (hasRedactedPlaceholder(trimmed)) {
+    throw new Error("The config still has a [redacted] placeholder instead of a secret. Enter the value or remove that line.")
+  }
   assertYaml(trimmed)
   return stripRangeIdHostnames(sanitizeNetworkRulesYaml(ensureVmOsYaml(trimmed)))
 }
@@ -426,22 +433,14 @@ function assertYaml(text: string): void {
   }
 }
 
-function restoreRedactedLines(proposed: string, current: string): string {
-  if (!proposed.includes("[redacted]")) return proposed
-  const currentByKey = new Map<string, string>()
-  for (const line of current.split("\n")) {
-    const key = line.split(/[:=]/)[0]?.trim()
-    if (key && /password|secret|api[_-]?key/i.test(line)) currentByKey.set(key, line)
+const rangeSource = (id: string) => `range:${id}`
+
+/** A proposal built on an older copy would silently undo whatever changed since. */
+function refuseStaleRead(secrets: SecretSnapshots, id: string, current: string): void {
+  const read = secrets.textOf(rangeSource(id))
+  if (read !== undefined && read !== current) {
+    throw new Error("The range config changed after you read it. Call get_range_config again and base the proposal on the new copy.")
   }
-  return proposed.split("\n").map((line) => {
-    if (!line.includes("[redacted]")) return line
-    const key = line.split(/[:=]/)[0]?.trim()
-    const original = key ? currentByKey.get(key) : undefined
-    if (!original) {
-      throw new Error("A redacted secret could not be copied from the current config. Omit that line instead of sending [redacted].")
-    }
-    return original
-  }).join("\n")
 }
 
 export async function executeTool(
@@ -459,6 +458,7 @@ export async function executeTool(
 }
 
 async function runTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome> {
+  const secrets = (ctx.secrets ??= new SecretSnapshots())
   switch (name) {
     case "list_ranges": {
       const data = await ctx.host.listRanges(ctx.apiKey)
@@ -471,7 +471,7 @@ async function runTool(name: string, args: Record<string, unknown>, ctx: ToolCon
     }
     case "get_range_config": {
       const id = await resolveRangeId(args, ctx)
-      const config = redactSecrets(await ctx.host.readConfig(ctx.apiKey, id))
+      const config = secrets.redact(rangeSource(id), await ctx.host.readConfig(ctx.apiKey, id))
       return { ok: true, text: clipText(config, LUXAI_LIMITS.toolResultMax) }
     }
     case "get_inventory": {
@@ -506,14 +506,36 @@ async function runTool(name: string, args: Record<string, unknown>, ctx: ToolCon
       }
       const answer = await ctx.ask(filled)
       if (!answer) return { ok: false, text: "The operator stopped before answering." }
-      return { ok: true, text: JSON.stringify(answer) }
+      const warnings: string[] = []
+      for (const field of filled.fields ?? []) {
+        const disabledIds = new Set((field.options ?? []).filter((opt) => opt.disabled).map((opt) => opt.id))
+        if (disabledIds.size === 0) continue
+        if (field.kind === "select") {
+          const chosen = answer.values[field.id]
+          if (chosen && disabledIds.has(chosen)) {
+            const opt = field.options?.find((item) => item.id === chosen)
+            warnings.push(`${field.label}: "${opt?.label || chosen}" is unavailable.`)
+          }
+        } else if (field.kind === "check") {
+          for (const chosen of answer.selected) {
+            if (disabledIds.has(chosen)) {
+              const opt = field.options?.find((item) => item.id === chosen)
+              warnings.push(`${field.label}: "${opt?.label || chosen}" is unavailable.`)
+            }
+          }
+        }
+      }
+      return {
+        ok: true,
+        text: JSON.stringify(warnings.length > 0 ? { ...answer, warnings } : answer),
+      }
     }
     case "propose_create_range": {
       const id = await resolveRangeId(args, ctx, true)
       const name = str(args.name)
       if (!name) throw new Error("Range name is empty.")
       const sourceYaml = typeof args.yaml === "string" ? args.yaml : ""
-      const uploaded = prepareUploadedYaml(sourceYaml)
+      const uploaded = prepareUploadedYaml(secrets.restore(sourceYaml, rangeSource(id)))
       const deploy = args.deploy === true
       let exists = false
       try {
@@ -522,14 +544,16 @@ async function runTool(name: string, args: Record<string, unknown>, ctx: ToolCon
       } catch {
         exists = false
       }
+      const current = exists ? await ctx.host.readConfig(ctx.apiKey, id) : ""
+      if (exists) refuseStaleRead(secrets, id, current)
       const supplied = str(args.summary).slice(0, 400)
       const summary = exists && (!supplied || /^create\b/i.test(supplied))
         ? (deploy ? `Deploy ${id}` : `Update ${id}`)
         : (supplied || (deploy ? `Create ${id} and deploy it` : `Create range ${id}`))
       const previewLine = exists
         ? (deploy
-          ? "Edit the range config, then Apply. That uploads this config to the existing range and starts a full deploy."
-          : "Edit the range config, then Apply. That uploads this config to the existing range. It does not deploy.")
+          ? "Edit the range config, then Apply. That uploads this config to the existing range and starts a full deploy. The previous config is kept for revert."
+          : "Edit the range config, then Apply. That uploads this config to the existing range. It does not deploy. The previous config is kept for revert.")
         : (deploy
           ? "Edit the range config, then Apply. That creates the range, uploads this config, and starts a full deploy."
           : "Edit the range config, then Apply. That creates the range and uploads this config.")
@@ -540,9 +564,9 @@ async function runTool(name: string, args: Record<string, unknown>, ctx: ToolCon
         kind: "range_create",
         summary,
         preview: appendRangeIdHostnameNote(sourceYaml, previewLine),
-        beforeText: "",
-        afterText: JSON.stringify({ name, rangeId: id, yaml: uploaded, deploy }),
-        revertable: false,
+        beforeText: current,
+        afterText: JSON.stringify({ name, rangeId: id, yaml: uploaded, deploy, create: !exists }),
+        revertable: exists,
       })
       const resultLine = exists
         ? (deploy
@@ -606,7 +630,8 @@ async function runTool(name: string, args: Record<string, unknown>, ctx: ToolCon
           text: "That range does not exist yet. Call propose_create_range with this same yaml so the operator can edit it before the range is created.",
         }
       }
-      const restored = restoreRedactedLines(next, current)
+      refuseStaleRead(secrets, id, current)
+      const restored = secrets.restore(next, rangeSource(id))
       const uploaded = prepareUploadedYaml(restored)
       const change = insertChange({
         sessionId: ctx.sessionId,

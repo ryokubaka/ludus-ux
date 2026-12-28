@@ -1,7 +1,8 @@
 "use client"
 
-import { useState, useEffect, useCallback, useMemo } from "react"
+import { useState, useEffect, useCallback, useMemo, useRef } from "react"
 import { previewSlice, ShowAllBar } from "@/components/ui/show-all-bar"
+import dynamic from "next/dynamic"
 import { useRouter } from "next/navigation"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import Link from "next/link"
@@ -55,6 +56,7 @@ import { queryKeys } from "@/lib/ui/query-keys"
 import { STALE } from "@/lib/ui/query-client"
 import { useRange } from "@/lib/range/range-context"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
+import { useScopeGeneration } from "@/hooks/use-scope-generation"
 import { useToast } from "@/hooks/use-toast"
 import { tryToastLudusSlowHttpError } from "@/lib/ludus/ludus-timeout-ui"
 import { cn, extractArray } from "@/lib/core/utils"
@@ -85,7 +87,19 @@ import { findReadyBlueprintSource } from "@/lib/hotclone/ready-match"
 import { deployRequestForRangeWizard } from "@/lib/hotclone/deploy-request"
 import { statusBadge } from "@/lib/ui/status-colors"
 import type { HotcloneDeployRequest } from "@/lib/hotclone/types"
-import { NewGoadInstancePageClient } from "@/app/goad/new/_new"
+
+// The GOAD wizard is large and only one of the config methods, so load it when chosen.
+const NewGoadInstancePageClient = dynamic(
+  () => import("@/app/goad/new/_new").then((mod) => mod.NewGoadInstancePageClient),
+  {
+    loading: () => (
+      <div role="status" className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
+        <Loader2 className="h-4 w-4 animate-spin" />
+        Loading the GOAD wizard…
+      </div>
+    ),
+  },
+)
 
 // Config Method is first. Target Range follows for Wizard, YAML, Blueprint, and Range Builder.
 // From GOAD keeps the GOAD wizard's own steps, including its range choice.
@@ -114,6 +128,13 @@ const BUILDER_STEPS = ["Config Method", "Select Range"]
 // GOAD path: the embedded wizard owns Select Lab, Extensions, Range, Network, Review.
 
 export function NewRangePageClient() {
+  // The embedded GOAD wizard switches to hotclone itself and must keep its state.
+  const goadWizardOpenRef = useRef(false)
+  const { id } = useScopeGeneration((tag) => goadWizardOpenRef.current && tag.toLowerCase().endsWith("|hotclone"))
+  return <NewRangePage key={id} goadWizardOpenRef={goadWizardOpenRef} />
+}
+
+function NewRangePage({ goadWizardOpenRef }: { goadWizardOpenRef: { current: boolean } }) {
   const router = useRouter()
   const queryClient = useQueryClient()
   const { toast } = useToast()
@@ -144,6 +165,9 @@ export function NewRangePageClient() {
 
   // ── Config method (chosen on step 0) ────────────────────────────────────────
   const [configMethod, setConfigMethod] = useState<"hotclone" | "wizard" | "yaml" | "blueprint" | "builder" | "goad" | null>(null)
+  useEffect(() => {
+    goadWizardOpenRef.current = configMethod === "goad"
+  }, [configMethod, goadWizardOpenRef])
   const readyCatalogQuery = useHotcloneReadyCatalog(true)
   const readyCatalog = readyCatalogQuery.data ?? null
   const readyCount = readyCatalog?.pluginReady ? readyCatalog.items.length : 0

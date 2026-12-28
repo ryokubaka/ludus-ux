@@ -72,6 +72,19 @@ jobs:
           node-version: "24"
       - run: bash scripts/ci/hygiene.sh
 
+  lux-host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Committed lux-host matches scripts/lux-host/src
+        run: bash scripts/lux-host/build.sh --check
+      - name: ShellCheck
+        run: |
+          docker run --rm -v "$PWD:/mnt:ro" koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d \
+            --severity=error --shell=bash scripts/lux-host/lux-host scripts/lux-host/build.sh scripts/*.sh scripts/ci/*.sh
+          docker run --rm -v "$PWD:/mnt:ro" koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d \
+            --severity=error docker/*.sh docker/nginx/*.sh
+
   changelog:
     runs-on: ubuntu-latest
     steps:
@@ -170,6 +183,7 @@ jobs:
           scan-type: fs
           scan-ref: "."
           severity: CRITICAL,HIGH
+          ignore-unfixed: true
           exit-code: "1"
           skip-dirs: node_modules,.next,.git
 
@@ -186,14 +200,25 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - run: bash scripts/ci/smoke.sh
 
+  # Blocks on advisories that have a fix. Unfixed ones cannot be acted on here.
   trivy-image:
     runs-on: ubuntu-latest
-    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ludus-ux:ci
+            context: .
+            dockerfile: docker/Dockerfile
+          - image: ludus-ux-web:ci
+            context: docker/nginx
+            dockerfile: docker/nginx/Dockerfile
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - run: docker build -f docker/Dockerfile -t ludus-ux:ci .
+      - run: docker build -f "${{ matrix.dockerfile }}" -t "${{ matrix.image }}" "${{ matrix.context }}"
       - uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
         with:
-          image-ref: ludus-ux:ci
+          image-ref: ${{ matrix.image }}
           severity: CRITICAL,HIGH
+          ignore-unfixed: true
           exit-code: "1"

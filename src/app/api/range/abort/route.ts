@@ -34,14 +34,23 @@
 
 import { NextRequest, NextResponse } from "next/server"
 import { resolveSession } from "@/lib/session/session"
-import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
+import {
+  effectiveImpersonatedOperatorUsername,
+  resolveAdminImpersonationFromRequest,
+} from "@/lib/admin/admin-impersonation-request"
+import { liveSessionIsAdmin, refreshRevokedAdminCookie } from "@/lib/session/session-admin-check"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { getSettings } from "@/lib/settings/settings-store"
 import { invokeCleanup } from "@/lib/core/task-cleanup-registry"
-import { abortTask, getRunningTasksForInstance } from "@/lib/goad/goad-task-store"
+import { abortTask, getRunningTasksForInstance, getTask } from "@/lib/goad/goad-task-store"
+import { canAccessGoadTask } from "@/lib/goad/goad-task-api"
+import { assertGoadInstanceAccess } from "@/lib/goad/goad-instance-access"
+import { getInstanceRangeLocal } from "@/lib/goad/goad-instance-range-store"
+import { sameOperator } from "@/lib/users/operator-name"
 import { setPbRangeState } from "@/lib/core/pocketbase-client"
 import type { RangeObject } from "@/lib/core/types"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
+import { callerCanAccessRange } from "@/lib/session/range-access"
 
 
 /** Terminal Ludus range states — reaching any of these means the abort landed. */
@@ -110,29 +119,121 @@ export async function POST(request: NextRequest) {
     body = {}
   }
 
-  const { rangeId, goadInstanceId, goadTaskId, apiKey: bodyApiKey } = body
+  const rangeId = typeof body.rangeId === "string" ? body.rangeId.trim() : ""
+  const goadInstanceId = typeof body.goadInstanceId === "string" ? body.goadInstanceId.trim() : ""
+  const goadTaskId = typeof body.goadTaskId === "string" ? body.goadTaskId.trim() : ""
+  const bodyApiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : ""
   if (!rangeId) {
     return NextResponse.json({ error: "rangeId required" }, { status: 400 })
   }
 
-  // Resolve effective API key — cookie-backed impersonation takes precedence
-  // over the explicit bodyApiKey so admin impersonation is always respected.
+  const isAdmin = await liveSessionIsAdmin(session)
+
+  // Resolve effective API key — cookie-backed impersonation takes precedence.
+  // Non-admins may never substitute an arbitrary apiKey from the request body.
   const { apiKey: impersonateApiKey } = await resolveAdminImpersonationFromRequest(session, request)
-  const effectiveApiKey = bodyApiKey || impersonateApiKey || session.apiKey
+  const effectiveApiKey = impersonateApiKey || (isAdmin && bodyApiKey ? bodyApiKey : "") || session.apiKey
+
+  // Verify the caller owns/can access this range (or is a live admin) before
+  // killing GOAD tasks, invoking root admin abort, or mutating PocketBase.
+  if (!isAdmin) {
+    const accessible = await callerCanAccessRange(rangeId, effectiveApiKey)
+    if (!accessible) {
+      logLuxRouteAction(request, session, {
+        outcome: "failure",
+        detail: `rangeId=${rangeId} forbidden`,
+      })
+      return refreshRevokedAdminCookie(
+        NextResponse.json({ error: "Range not accessible" }, { status: 403 }),
+        session,
+        isAdmin,
+      )
+    }
+  }
 
   // ── 1. Kill any in-flight GOAD task for this range ────────────────────────
-  // Best-effort: we never fail the overall abort because the GOAD kill step
-  // couldn't find a task. Non-GOAD ranges simply skip this step entirely
-  // (no goadTaskId + no running task for goadInstanceId).
+  // Verify GOAD task / instance ownership before killing anything.
   const goadKilled: string[] = []
   const goadMarkedAborted: string[] = []
 
   const taskIdsToKill: string[] = []
+  const callerOperator = await effectiveImpersonatedOperatorUsername(session, request)
+
+  if (!isAdmin && goadInstanceId) {
+    const denied = await assertGoadInstanceAccess(session, request, goadInstanceId)
+    if (denied) {
+      logLuxRouteAction(request, session, {
+        outcome: "failure",
+        detail: `rangeId=${rangeId} goadInstanceId=${goadInstanceId} forbidden`,
+      })
+      return refreshRevokedAdminCookie(denied, session, isAdmin)
+    }
+    const linkedRange = getInstanceRangeLocal(goadInstanceId)
+    if (linkedRange && linkedRange !== rangeId) {
+      logLuxRouteAction(request, session, {
+        outcome: "failure",
+        detail: `rangeId=${rangeId} goadInstanceId=${goadInstanceId} range mismatch`,
+      })
+      return refreshRevokedAdminCookie(
+        NextResponse.json({ error: "GOAD instance does not belong to this range" }, { status: 403 }),
+        session,
+        isAdmin,
+      )
+    }
+  }
+
   if (goadTaskId) {
-    taskIdsToKill.push(goadTaskId)
+    if (isAdmin) {
+      taskIdsToKill.push(goadTaskId)
+    } else {
+      const task = getTask(goadTaskId)
+      // A task LUX no longer has a record of has nothing to kill. The range abort
+      // still runs: a stale id from an open tab must not block it.
+      if (task) {
+        const ownerAllowed = task.username
+          ? sameOperator(task.username, callerOperator) && (await canAccessGoadTask(session, request, task))
+          : Boolean(task.instanceId && !(await assertGoadInstanceAccess(session, request, task.instanceId)))
+        if (!ownerAllowed) {
+          logLuxRouteAction(request, session, {
+            outcome: "failure",
+            detail: `rangeId=${rangeId} goadTaskId=${goadTaskId} forbidden`,
+          })
+          return refreshRevokedAdminCookie(
+            NextResponse.json({ error: "Forbidden" }, { status: 403 }),
+            session,
+            isAdmin,
+          )
+        }
+        if (goadInstanceId && task.instanceId && task.instanceId !== goadInstanceId) {
+          return refreshRevokedAdminCookie(
+            NextResponse.json({ error: "GOAD task does not match instance" }, { status: 403 }),
+            session,
+            isAdmin,
+          )
+        }
+        if (task.instanceId) {
+          const taskLinkedRange = getInstanceRangeLocal(task.instanceId)
+          if (taskLinkedRange && taskLinkedRange !== rangeId) {
+            return refreshRevokedAdminCookie(
+              NextResponse.json({ error: "GOAD task does not belong to this range" }, { status: 403 }),
+              session,
+              isAdmin,
+            )
+          }
+        }
+        taskIdsToKill.push(goadTaskId)
+      }
+    }
   } else if (goadInstanceId) {
     for (const t of getRunningTasksForInstance(goadInstanceId)) {
-      taskIdsToKill.push(t.id)
+      if (isAdmin) {
+        taskIdsToKill.push(t.id)
+      } else if (
+        (t.username ? sameOperator(t.username, callerOperator) : true) &&
+        (await canAccessGoadTask(session, request, t))
+      ) {
+        taskIdsToKill.push(t.id)
+      }
     }
   }
 
@@ -197,29 +298,37 @@ export async function POST(request: NextRequest) {
       outcome: "failure",
       detail: pbError || "Unable to abort the range via Ludus or PocketBase.",
     })
-    return NextResponse.json(
-      {
-        success: false,
-        goadKilled,
-        goadMarkedAborted,
-        ludusAborted,
-        method,
-        pbForced,
-        finalState,
-        error: pbError || "Unable to abort the range via Ludus or PocketBase.",
-      },
-      { status: 502 },
+    return refreshRevokedAdminCookie(
+      NextResponse.json(
+        {
+          success: false,
+          goadKilled,
+          goadMarkedAborted,
+          ludusAborted,
+          method,
+          pbForced,
+          finalState,
+          error: pbError || "Unable to abort the range via Ludus or PocketBase.",
+        },
+        { status: 502 },
+      ),
+      session,
+      isAdmin,
     )
   }
 
   logLuxRouteAction(request, session, { detail: `rangeId=${rangeId} method=${method}` })
-  return NextResponse.json({
-    success: true,
-    goadKilled,
-    goadMarkedAborted,
-    ludusAborted,
-    method,
-    pbForced,
-    finalState,
-  })
+  return refreshRevokedAdminCookie(
+    NextResponse.json({
+      success: true,
+      goadKilled,
+      goadMarkedAborted,
+      ludusAborted,
+      method,
+      pbForced,
+      finalState,
+    }),
+    session,
+    isAdmin,
+  )
 }

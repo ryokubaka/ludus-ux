@@ -13,7 +13,7 @@
 | Feature | Requires |
 |---|---|
 | GOAD lab management | [GOAD](https://github.com/Orange-Cyberdefense/GOAD) on the Ludus server + `python3.11-venv` + **`sudo`** (minimal Debian / Proxmox may not ship `sudo`; install with e.g. `apt install -y sudo` as root before using GOAD from LUX) |
-| LudusHound | On the Ludus server: **`git`** (for one-click clone from LUX) and Packer templates used by generated YAML. LUX can clone to `/opt/LudusHound` (or `LUDUSHOUND_PATH`), install Go when missing, build the binary, and install the Ansible collection from **Integrations → LudusHound**. Needs an existing Neo4j with SharpHound data (or FilesMap / Attack Path). |
+| LudusHound | On the Ludus server: **`git`** (for one-click clone from LUX) and Packer templates used by generated YAML. A LUX admin can clone to `/opt/LudusHound` (or `LUDUSHOUND_PATH`), install Go when missing, build the binary, and install the Ansible collection from **Integrations → LudusHound**. Other users can deploy after that. Needs an existing Neo4j with SharpHound data (or FilesMap / Attack Path). |
 
 ## Verify Docker and Compose
 
@@ -182,6 +182,47 @@ Use this when you already have a **git clone** of the repo on the Docker host. T
 - `LUDUS_TLS_INSECURE`: before 1.5.0 a `.env` without this key skipped certificate checks for Ludus, PocketBase, and Proxmox. It now verifies them. If Ludus still uses its default self-signed certificate, add `LUDUS_TLS_INSECURE=true` to `.env` and run `docker compose up -d`. Until then, login reports that the key is not set.
 - SSH key owner: the image user moved from uid 1001 to `LUX_UID` (default 64532). A key that user cannot read is copied at start into an in-memory `/run/lux-ssh`, so key auth keeps working and the host file is not changed. To use the mounted file directly, `chown` it to `LUX_UID`:`LUX_GID` as in step 3 of the install.
 
+**Upgrading from 1.7.5 or earlier with a signing key or the SSH fallback**
+
+The first switch to 1.8.0 is run by the scripts of the version you have installed. On the Docker socket path that works, and nothing extra is needed. Do that one switch by hand in either of these cases:
+
+- You want the tag's signature checked. 1.7.5 does not pass `LUX_UPGRADE_TRUSTED_KEY` to the app, and its script takes a branch that has the tag's name without checking anything.
+- The app has no Docker socket. The script 1.7.5 sends over SSH is incomplete and stops before it changes the checkout.
+
+Run this on the Docker host as the account that owns the clone. Get the public key and its fingerprint from somewhere other than this repository.
+
+```bash
+cd ludus-ux
+tag=v1.8.0
+git fetch origin "refs/tags/$tag:refs/tags/$tag"
+
+export GNUPGHOME="$(mktemp -d)"        # a keyring with only this key in it
+gpg --import /path/to/lux-release.asc
+gpg --list-keys                        # compare the whole fingerprint
+git -c gpg.program=gpg verify-tag "$tag"
+git cat-file tag "$tag" | head -n 3    # "tag v1.8.0", and the commit it names
+unset GNUPGHOME
+```
+
+Continue only if `gpg` prints `Good signature`, the fingerprint is the one you expect, and the `tag` line has the name you asked for. gpg also warns that the key is not certified, because the keyring is new. Skip the key steps if you do not pin one.
+
+```bash
+git checkout --detach "$(git rev-parse "refs/tags/$tag^{commit}")"
+git status --short                     # must print nothing; remove leftovers first
+docker compose up -d --build
+```
+
+If Git reports `Permission denied`, an earlier in-app switch ran as root. Take back the files Git tracks, then repeat the checkout:
+
+```bash
+sudo chown -R "$(id -un)" .git
+{ printf '.\0'; git ls-tree -rtz --name-only HEAD; } | sudo xargs -0 chown -h "$(id -un)"
+```
+
+To keep the check for later in-app switches, set `LUX_UPGRADE_TRUSTED_KEY` in `.env` before the `docker compose` step.
+
+**Run the script**
+
 ```bash
 cd ludus-ux
 bash scripts/upgrade.sh
@@ -202,7 +243,11 @@ Persistent data (`./data`, `./ssh`, `./docker/nginx/certificates`, `.env`) are o
 
 An admin can upgrade or downgrade without a shell. The page lists `vX.Y.Z` tags and branches from the git remote of this install's clone (a GitHub fork, GitLab, or whatever `origin` points at). A tag is a published release. A `vX.Y.Z` branch with no tag of the same name is marked **Unpublished**. Links open that remote. A newer **stable** tag shows an update banner (pre-releases and unpublished branches are listed, and they do not drive the banner). The switch checks the name out on that same remote.
 
-The switch uses the local Docker daemon. Compose mounts `/var/run/docker.sock` into the app container. The app starts a one-shot container that enters the host namespaces and starts this script with `systemd-run`, so the switch keeps running after that container exits. The host needs `systemd-run`. That path does not use the Proxmox SSH key. SSH is only a fallback when the socket is not mounted. That fallback sends this build's `scripts/upgrade.sh` with an HMAC-SHA256 from the lux-host update key. `lux-host` checks the HMAC against `/etc/lux-host.update-key`, writes the script to a root-owned temp file, and starts that file with `systemd-run`. It refuses an unsigned script and a checkout copy of `scripts/upgrade.sh` that the SSH user can write. The key is created by the one-time Settings lux-host install, or by quickstart when it installs the helper. Without that key, About does not offer the SSH fallback. The Docker socket path does not need the key. The repo path is `LUX_REPO_PATH` when set, otherwise the Compose project directory from `docker inspect ludus-ux`.
+The switch uses the local Docker daemon. Compose mounts `/var/run/docker.sock` into the app container. The app starts a one-shot container that enters the host namespaces and starts the upgrade script with `systemd-run`, so the switch keeps running after that container exits. The host needs `systemd-run`. That path does not use the Proxmox SSH key. SSH is only a fallback when the socket is not mounted. Both paths run the upgrade script built into the running LUX image from a private temporary file, not the copy in the checkout. The SSH fallback sends it with an HMAC-SHA256 from the lux-host update key. `lux-host` checks the HMAC against `/etc/lux-host.update-key`, writes the script to a root-owned temp file, and starts that file with `systemd-run`. It refuses an unsigned script and a checkout copy of `scripts/upgrade.sh` that the SSH user can write. The key is created by the one-time Settings lux-host install, or by quickstart when it installs the helper. Without that key, About does not offer the SSH fallback. The Docker socket path does not need the key. The repo path is `LUX_REPO_PATH` when set, otherwise the Compose project directory from `docker inspect ludus-ux`.
+
+Git runs as the account that owns the clone, never as root. Files in `.git`, and files in the current commit that an older release left owned by root, are given back to that account first. Untracked files are not touched. If root cannot act as the owner because the host has neither `runuser` nor `setpriv` (both are in util-linux), About says so and the switch does not start. Docker Desktop is the exception, because the owner it shows for shared files is not a real account. LUX recognises it by the clone's path: under `/run/desktop/mnt/host/` or `/host_mnt/`, or under `/mnt/<drive letter>/` when `/proc/mounts` lists that drive as `9p` or `drvfs`.
+
+Docker still builds and starts the clone's `docker-compose.yml` and `Dockerfile` as root. Whoever can write the clone can therefore control what runs on the Docker host at the next rebuild. A signing key checks what is checked out, not later edits. Give write access to the clone only to people you trust with root on that host.
 
 Every upgrade and downgrade asks you to confirm first. The dialog covers the host checkout, image rebuild, UI restart, and that `./data`, `./ssh`, and `.env` stay on the host. A downgrade also warns that an older release may not understand settings or schema written by a newer version. A target older than v1.4.0 adds a required acknowledgement: that release has no Releases panel and no in-app upgrade or downgrade, so later changes use `bash scripts/upgrade.sh` on the host.
 

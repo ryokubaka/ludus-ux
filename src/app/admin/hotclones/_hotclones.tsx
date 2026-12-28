@@ -163,7 +163,7 @@ export function HotClonesPageClient() {
   const deleteMutation = useMutation({
     mutationFn: (source: HotcloneSource) => deleteSource(source.id),
     onMutate: (source) => markPending(source.id, true),
-    onSuccess: (_res, source) => toast({ title: "Deleting source", description: `Range ${source.rangeId} is being destroyed.` }),
+    onSuccess: (_res, source) => toast({ title: "Deleting source", description: source.createdByLux ? `Range ${source.rangeId} is being destroyed.` : `Range ${source.rangeId} stays in Ludus.` }),
     onError: (err) => toast({ variant: "destructive", title: "Delete failed", description: errorText(err) }),
     onSettled: (_d, _e, source) => {
       markPending(source.id, false)

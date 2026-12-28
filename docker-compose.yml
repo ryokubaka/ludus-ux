@@ -7,8 +7,12 @@ services:
         # Image user. Baked in at build time from .env. A change needs --build.
         LUX_UID: ${LUX_UID:-64532}
         LUX_GID: ${LUX_GID:-64532}
+        # Compiled into the browser bundle, so a change needs --build.
+        NEXT_PUBLIC_LUX_GOAD_CHAIN_DEBUG: ${NEXT_PUBLIC_LUX_GOAD_CHAIN_DEBUG:-}
     container_name: ludus-ux
     restart: unless-stopped
+    # Node does not reap orphans or take default signals as PID 1.
+    init: true
     expose:
       - "3000"
     environment:
@@ -57,6 +61,17 @@ services:
       - TZ=${TZ:-America/New_York}
       # Host path of this git clone on the Docker host. Empty: discover via `docker inspect`.
       - LUX_REPO_PATH=${LUX_REPO_PATH:-}
+      # Pin for the Ludus SSH host key. Empty: the first key seen is stored.
+      - LUX_SSH_HOST_KEY=${LUX_SSH_HOST_KEY:-}
+      # Public key file on the Docker host that release tags must be signed with. Empty: no check.
+      - LUX_UPGRADE_TRUSTED_KEY=${LUX_UPGRADE_TRUSTED_KEY:-}
+      - LUX_UPGRADE_TRUSTED_FPR=${LUX_UPGRADE_TRUSTED_FPR:-}
+      - LUX_RANGE_VNET_INTERVAL_MS=${LUX_RANGE_VNET_INTERVAL_MS:-}
+      - LUX_IGNORE_CHOCOLATEY_CHECKSUMS=${LUX_IGNORE_CHOCOLATEY_CHECKSUMS:-false}
+      - LUX_ANSIBLE_SPEEDUPS=${LUX_ANSIBLE_SPEEDUPS:-true}
+      # An empty value here would mean 0 ms, so the default is spelled out.
+      - LOG_STREAM_MAX_MS=${LOG_STREAM_MAX_MS:-1800000}
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
     volumes:
       - ${SSH_KEY_PATH:-./ssh}:/app/ssh:ro
       - ${DATA_DIR:-./data}:/app/data
@@ -96,7 +111,8 @@ services:
       ludus-ux:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://ludus-ux:3000/api/health"]
+      # Through this container's own TLS listener. The certificate is self-signed.
+      test: ["CMD-SHELL", "curl -fsSk -o /dev/null https://127.0.0.1/api/health"]
       interval: 30s
       timeout: 10s
       retries: 3

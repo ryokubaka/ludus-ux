@@ -1,7 +1,7 @@
 "use client"
 
 import { usePathname } from "next/navigation"
-import { useEffect, useState, useMemo } from "react"
+import { useEffect, useRef, useState, useMemo } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { cn } from "@/lib/core/utils"
 import { fetchSharedSession } from "@/lib/session/session-fetch"
@@ -141,6 +141,8 @@ function resolveActiveNavHref(pathname: string, items: NavItem[]): string | null
 
 const ADMIN_CACHE_KEY = "ludus-sidebar-is-admin"
 const GOAD_CACHE_KEY = "ludus-sidebar-goad-enabled"
+/** Window focus re-reads the nav flags at most this often. */
+const NAV_FLAGS_MIN_INTERVAL_MS = 60_000
 const LUDUSHOUND_CACHE_KEY = "ludus-sidebar-ludushound-enabled"
 
 function navItemVisible(
@@ -191,6 +193,53 @@ export function Sidebar() {
   const [logoKey, setLogoKey] = useState(0)
   const { ranges, selectedRangeId, selectRange, loading: rangesLoading, rangeSelectionLocked } = useRange()
   const [rangeDropdownOpen, setRangeDropdownOpen] = useState(false)
+  const rangePickerRef = useRef<HTMLDivElement>(null)
+  const rangeButtonRef = useRef<HTMLButtonElement>(null)
+  const rangeListRef = useRef<HTMLDivElement>(null)
+
+  // Capture phase, so Escape closes this list before the mobile drawer sees it.
+  useEffect(() => {
+    if (!rangeDropdownOpen) return
+    const selected = rangeListRef.current?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')
+    const first = rangeListRef.current?.querySelector<HTMLElement>('[role="option"]')
+    ;(selected ?? first)?.focus()
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (!rangePickerRef.current?.contains(e.target as Node)) setRangeDropdownOpen(false)
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation()
+        setRangeDropdownOpen(false)
+        rangeButtonRef.current?.focus()
+        return
+      }
+      if (e.key === "Tab") {
+        setRangeDropdownOpen(false)
+        rangeButtonRef.current?.focus()
+        return
+      }
+      const options = [
+        ...(rangeListRef.current?.querySelectorAll<HTMLElement>('[role="option"]:not(:disabled)') ?? []),
+      ]
+      if (options.length === 0) return
+      const at = options.indexOf(document.activeElement as HTMLElement)
+      let next: number
+      if (e.key === "ArrowDown") next = Math.min(at + 1, options.length - 1)
+      else if (e.key === "ArrowUp") next = Math.max(at - 1, 0)
+      else if (e.key === "Home") next = 0
+      else if (e.key === "End") next = options.length - 1
+      else return
+      e.preventDefault()
+      options[next]?.focus()
+    }
+    document.addEventListener("pointerdown", onPointerDown)
+    document.addEventListener("keydown", onKeyDown, true)
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown)
+      document.removeEventListener("keydown", onKeyDown, true)
+    }
+  }, [rangeDropdownOpen])
 
   const { data: luxReleaseCheck } = useQuery({
     queryKey: ["lux", "releases", "update"],
@@ -246,7 +295,9 @@ export function Sidebar() {
     const cachedLh = sessionStorage.getItem(LUDUSHOUND_CACHE_KEY)
     if (cachedLh !== null) setLudushoundEnabled(cachedLh !== "false")
 
+    let lastRefresh = 0
     const refreshNavFlags = () => {
+      lastRefresh = Date.now()
       fetch("/api/settings")
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
@@ -262,12 +313,16 @@ export function Sidebar() {
         .catch(() => {})
     }
 
+    const refreshOnFocus = () => {
+      if (Date.now() - lastRefresh >= NAV_FLAGS_MIN_INTERVAL_MS) refreshNavFlags()
+    }
+
     refreshNavFlags()
     window.addEventListener("lux-settings-updated", refreshNavFlags)
-    window.addEventListener("focus", refreshNavFlags)
+    window.addEventListener("focus", refreshOnFocus)
     return () => {
       window.removeEventListener("lux-settings-updated", refreshNavFlags)
-      window.removeEventListener("focus", refreshNavFlags)
+      window.removeEventListener("focus", refreshOnFocus)
     }
   }, [])
 
@@ -363,7 +418,12 @@ export function Sidebar() {
             {collapsed ? (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <div className="flex justify-center py-1">
+                  <div
+                    tabIndex={0}
+                    role="img"
+                    aria-label={`Active range: ${selectedRangeId || "none selected"}`}
+                    className="flex justify-center rounded-md py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
                     <Server className="h-5 w-5 text-primary" />
                   </div>
                 </TooltipTrigger>
@@ -373,8 +433,9 @@ export function Sidebar() {
                 </TooltipContent>
               </Tooltip>
             ) : (
-              <div className="relative">
+              <div ref={rangePickerRef} className="relative">
                 <button
+                  ref={rangeButtonRef}
                   type="button"
                   aria-haspopup="listbox"
                   aria-expanded={rangeDropdownOpen}
@@ -401,6 +462,7 @@ export function Sidebar() {
                 </button>
                 {rangeDropdownOpen && (
                   <div
+                    ref={rangeListRef}
                     role="listbox"
                     aria-label="Available ranges"
                     className="absolute left-0 right-0 top-full mt-1 z-50 rounded-md border border-sidebar-border bg-sidebar shadow-lg py-1 max-h-48 overflow-y-auto"
@@ -418,6 +480,7 @@ export function Sidebar() {
                           if (rangeSwitchBlocked) return
                           selectRange(r.rangeID)
                           setRangeDropdownOpen(false)
+                          rangeButtonRef.current?.focus()
                         }}
                         title={
                           rangeSwitchBlocked
@@ -462,7 +525,7 @@ export function Sidebar() {
                 {collapsed && (
                   <div className="h-px bg-sidebar-border/60 mb-2" />
                 )}
-                <ul className="space-y-0.5">
+                <ul aria-label={group.label} className="space-y-0.5">
                   {visibleItems.map((item) => {
                     const Icon = item.icon
                     const isActive = activeNavHref === item.href
@@ -470,11 +533,12 @@ export function Sidebar() {
                     if (collapsed) {
                       const isConsoles = item.href === "/console"
                       return (
-                        <div key={item.href} className="relative group/collapsed">
+                        <li key={item.href} className="relative group/collapsed">
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <AppNavLink
                                 href={item.href}
+                                aria-label={item.label}
                                 aria-current={isActive ? "page" : undefined}
                                 className={navLinkClass(isActive, "flex items-center justify-center rounded-md p-2")}
                               >
@@ -484,12 +548,20 @@ export function Sidebar() {
                             <TooltipContent side="right" className="flex items-center gap-2">
                               {item.label}
                               {item.adminOnly && <Lock className="h-3 w-3 text-muted-foreground/60" />}
-                              {isConsoles && <ExternalLink className="h-3 w-3 text-muted-foreground/60 cursor-pointer"
-                                onClick={(e) => { e.preventDefault(); e.stopPropagation(); window.open("/console", "_blank", "noopener,noreferrer") }}
-                              />}
                             </TooltipContent>
                           </Tooltip>
-                        </div>
+                          {isConsoles && (
+                            <button
+                              type="button"
+                              aria-label="Open Consoles in new window"
+                              title="Open Consoles in new window"
+                              onClick={() => window.open("/console", "_blank", "noopener,noreferrer")}
+                              className="absolute right-0 top-0 rounded-md bg-sidebar p-0.5 text-sidebar-foreground/70 opacity-0 transition-opacity hover:text-sidebar-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover/collapsed:opacity-100"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                            </button>
+                          )}
+                        </li>
                       )
                     }
 
@@ -519,6 +591,7 @@ export function Sidebar() {
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <button
+                                type="button"
                                 onClick={(e) => {
                                   e.preventDefault()
                                   window.open("/console", "_blank", "noopener,noreferrer")
@@ -585,6 +658,7 @@ export function Sidebar() {
           <Tooltip>
             <TooltipTrigger asChild>
               <button
+                type="button"
                 onClick={toggle}
                 className="hidden lg:flex items-center justify-center rounded-md p-1.5 text-muted-foreground
                            hover:bg-sidebar-accent hover:text-sidebar-foreground transition-colors"

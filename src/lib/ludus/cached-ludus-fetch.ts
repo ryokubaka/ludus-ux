@@ -91,8 +91,22 @@ function tagRangeResource(
   cacheTag(ludusRangeIdCacheTag(scopeTag, resource, rangeId))
 }
 
+function assertLudusOk<T>(
+  r: { data?: T; error?: string; status: number },
+  label: string,
+): void {
+  if (r.error || r.status < 200 || r.status >= 300) {
+    throw new Error(
+      typeof r.error === "string" && r.error
+        ? r.error
+        : `${label} unavailable (HTTP ${r.status})`,
+    )
+  }
+}
+
 async function fetchAccessibleRanges(apiKey: string): Promise<RangeAccessEntry[]> {
   const r = await ludusRequest<unknown>("/ranges/accessible", { apiKey })
+  assertLudusOk(r, "Accessible ranges")
   const list = extractArray<RangeAccessEntry>(r.data)
   return [...list].sort((a, b) => (a.rangeNumber ?? 9999) - (b.rangeNumber ?? 9999))
 }
@@ -117,8 +131,9 @@ async function cachedLudusVersionByPartition(partition: string, scopeTag: string
   tagLudusResource(scopeTag, "version")
   cacheLife({ revalidate: 300 })
   const r = await ludusRequest<unknown>("/version", { apiKey: apiKeyForPartition(partition) })
-  if (r.error || r.data == null) {
-    throw new Error(typeof r.error === "string" && r.error ? r.error : "Ludus version unavailable")
+  assertLudusOk(r, "Ludus version")
+  if (r.data == null) {
+    throw new Error("Ludus version unavailable")
   }
   return r.data
 }
@@ -132,6 +147,7 @@ async function cachedTemplatesByPartition(partition: string, scopeTag: string) {
   tagLudusResource(scopeTag, "templates")
   cacheLife({ revalidate: 60 })
   const r = await ludusRequest<unknown>("/templates", { apiKey: apiKeyForPartition(partition) })
+  assertLudusOk(r, "Ludus templates")
   return extractArray<TemplateObject>(r.data)
 }
 
@@ -144,6 +160,7 @@ async function cachedGroupsByPartition(partition: string, scopeTag: string) {
   tagLudusResource(scopeTag, "groups")
   cacheLife({ revalidate: 60 })
   const r = await ludusRequest<unknown>("/groups", { apiKey: apiKeyForPartition(partition) })
+  assertLudusOk(r, "Ludus groups")
   return parseLudusGroupList<GroupObject>(r.data)
 }
 
@@ -156,6 +173,7 @@ async function cachedBlueprintsByPartition(partition: string, scopeTag: string) 
   tagLudusResource(scopeTag, "blueprints")
   cacheLife({ revalidate: 60 })
   const r = await ludusRequest<unknown>("/blueprints", { apiKey: apiKeyForPartition(partition) })
+  assertLudusOk(r, "Ludus blueprints")
   return normalizeBlueprintList(r.data)
 }
 
@@ -168,23 +186,38 @@ async function cachedAnsibleByPartition(partition: string, scopeTag: string) {
   tagLudusResource(scopeTag, "ansible")
   cacheLife({ revalidate: 60 })
   const r = await ludusRequest<unknown>("/ansible", { apiKey: apiKeyForPartition(partition) })
+  assertLudusOk(r, "Ludus ansible catalog")
   return extractArray<AnsibleItem>(r.data)
 }
 
 async function fetchUsersPayload(apiKey: string) {
-  const [usersResult, rangesResult] = await Promise.all([
-    ludusRequest<unknown>("/user/all", { apiKey }).catch(() =>
-      ludusRequest<unknown>("/user", { apiKey }),
-    ),
-    ludusRequest<unknown>("/range/all", { apiKey }).catch(() => ({
-      data: undefined,
-      error: "no ranges",
-      status: 0,
-    })),
+  const [usersAllResult, rangesResult] = await Promise.all([
+    ludusRequest<unknown>("/user/all", { apiKey }),
+    ludusRequest<unknown>("/range/all", { apiKey }),
   ])
-  const userList: UserObject[] = usersResult.data
-    ? (Array.isArray(usersResult.data) ? usersResult.data : [usersResult.data as UserObject])
-    : []
+
+  let usersResult = usersAllResult
+  if (usersResult.error || usersResult.status < 200 || usersResult.status >= 300) {
+    usersResult = await ludusRequest<unknown>("/user", { apiKey })
+  }
+  assertLudusOk(usersResult, "Ludus users")
+  if (usersResult.data == null) {
+    throw new Error("Ludus users unavailable")
+  }
+
+  // Transient / 5xx failures on /range/all should not negative-cache empty range maps.
+  // 403/404 are acceptable (e.g. non-admin or no ranges).
+  if (
+    (rangesResult.error || rangesResult.status < 200 || rangesResult.status >= 300) &&
+    rangesResult.status !== 403 &&
+    rangesResult.status !== 404
+  ) {
+    throw new Error(rangesResult.error || `Ludus ranges unavailable (HTTP ${rangesResult.status})`)
+  }
+
+  const userList: UserObject[] = Array.isArray(usersResult.data)
+    ? (usersResult.data as UserObject[])
+    : [usersResult.data as UserObject]
   const rangeMap: Record<string, string[]> = {}
   if (rangesResult.data && Array.isArray(rangesResult.data)) {
     for (const r of rangesResult.data as RangeObject[]) {
@@ -232,8 +265,9 @@ async function cachedRangeStatusByPartition(partition: string, scopeTag: string,
     `/range?rangeID=${encodeURIComponent(rangeId)}`,
     { apiKey: apiKeyForPartition(partition) },
   )
-  if (r.error || !r.data) {
-    throw new Error(typeof r.error === "string" && r.error ? r.error : "Range status unavailable")
+  assertLudusOk(r, "Range status")
+  if (!r.data) {
+    throw new Error("Range status unavailable")
   }
   const rawVMs = r.data.VMs || (r.data as RangeObject & { vms?: RangeObject["VMs"] }).vms || []
   return { ...r.data, VMs: dedupeVMs(rawVMs) }
@@ -251,6 +285,8 @@ async function cachedRangeLogHistoryByPartition(partition: string, scopeTag: str
     `/range/logs/history?rangeID=${encodeURIComponent(rangeId)}`,
     { apiKey: apiKeyForPartition(partition) },
   )
+  if (r.status === 404) return []
+  assertLudusOk(r, "Range log history")
   return extractArray<LogHistoryEntry>(r.data)
 }
 
@@ -286,8 +322,9 @@ async function cachedRangeConfigByPartition(partition: string, scopeTag: string,
     `/range/config?rangeID=${encodeURIComponent(rangeId)}`,
     { apiKey: apiKeyForPartition(partition) },
   )
-  if (r.error || r.data?.result == null) return null
-  return r.data.result
+  if (r.status === 404) return null
+  assertLudusOk(r, "Range config")
+  return r.data?.result ?? null
 }
 
 export async function cachedSnapshotsView(apiKey: string, scopeTag: string, rangeId: string) {
@@ -303,7 +340,10 @@ async function cachedSnapshotsViewByPartition(partition: string, scopeTag: strin
     { apiKey: apiKeyForPartition(partition) },
   )
   if (r.status === 404) return emptySnapshotsViewData(true)
-  if (r.error || !r.data) return emptySnapshotsViewData()
+  assertLudusOk(r, "Snapshots")
+  if (!r.data) {
+    throw new Error("Snapshots unavailable")
+  }
   return buildSnapshotsViewData(r.data.snapshots ?? [])
 }
 

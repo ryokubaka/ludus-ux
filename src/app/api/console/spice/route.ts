@@ -13,6 +13,23 @@ import { CONSOLE_PAM_PASSWORD_REQUIRED, resolveSessionProxmoxUser } from "@/lib/
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { isNumericId } from "@/lib/core/validate-id"
 
+/** Strip CR, LF, NUL, and ASCII control characters to prevent INI line/section injection in `.vv` files. */
+function sanitizeVvValue(value: string): string {
+  return value.replace(/[\r\n\0\x00-\x1f\x7f]/g, "").trim()
+}
+
+function sanitizeVvCa(ca: string): string {
+  return ca
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x09\x0b-\x1f\x7f]/g, "")
+    .replace(/\n/g, "\\n")
+}
+
+function sanitizeVvTitle(vmName: string, fallback: string): string {
+  const cleaned = sanitizeVvValue(vmName).slice(0, 128)
+  return cleaned || fallback
+}
+
 function formatSpiceVv(
   ticket: SpiceProxyInfo & { password: string; host: string },
   vmName: string,
@@ -22,27 +39,31 @@ function formatSpiceVv(
   // Extra fields like tls-ciphers, enable-smartcard, enable-usb-autoshare, fullscreen
   // are NOT emitted by Proxmox and can interfere with SPICE agent channel negotiation
   // (breaking clipboard sync and dynamic window scaling).
+  const safeHost = sanitizeVvValue(ticket.host)
+  const safePassword = sanitizeVvValue(ticket.password)
+  const safeProxyHost = sanitizeVvValue(proxyHost)
+  const safeTitle = sanitizeVvTitle(vmName, "vm")
   const lines = [
     "[virt-viewer]",
-    `password=${ticket.password}`,
+    `password=${safePassword}`,
   ]
-  if (ticket["host-subject"]) lines.push(`host-subject=${ticket["host-subject"]}`)
-  lines.push(`secure-attention=${ticket["secure-attention"] || "Ctrl+Alt+Ins"}`)
-  lines.push(`toggle-fullscreen=${ticket["toggle-fullscreen"] || "Shift+F11"}`)
-  if (ticket["tls-port"]) lines.push(`tls-port=${ticket["tls-port"]}`)
-  if (ticket.port) lines.push(`port=${ticket.port}`)
+  if (ticket["host-subject"]) lines.push(`host-subject=${sanitizeVvValue(String(ticket["host-subject"]))}`)
+  lines.push(`secure-attention=${sanitizeVvValue(String(ticket["secure-attention"] || "Ctrl+Alt+Ins"))}`)
+  lines.push(`toggle-fullscreen=${sanitizeVvValue(String(ticket["toggle-fullscreen"] || "Shift+F11"))}`)
+  if (ticket["tls-port"]) lines.push(`tls-port=${sanitizeVvValue(String(ticket["tls-port"]))}`)
+  if (ticket.port) lines.push(`port=${sanitizeVvValue(String(ticket.port))}`)
   lines.push("type=spice")
-  lines.push(`release-cursor=${ticket["release-cursor"] || "Ctrl+Alt+R"}`)
+  lines.push(`release-cursor=${sanitizeVvValue(String(ticket["release-cursor"] || "Ctrl+Alt+R"))}`)
   // proxy= is required — without it virt-viewer tries to resolve "pvespiceproxy" directly
-  const proxyUrl = ticket.proxy || `http://${proxyHost}:3128`
+  const proxyUrl = sanitizeVvValue(String(ticket.proxy || `http://${safeProxyHost}:3128`))
   lines.push(`proxy=${proxyUrl}`)
-  if (ticket.ca) lines.push(`ca=${ticket.ca.replace(/\n/g, "\\n")}`)
+  if (ticket.ca) lines.push(`ca=${sanitizeVvCa(String(ticket.ca))}`)
   lines.push("delete-this-file=1")
-  lines.push(`title=${vmName}`)
+  lines.push(`title=${safeTitle}`)
   // resize-guest=1 tells virt-viewer to send resolution-change hints to the guest
   // when the window is resized. Requires spice-vdagent/virtio-win in the guest OS.
   lines.push("resize-guest=1")
-  lines.push(`host=${ticket.host}`)
+  lines.push(`host=${safeHost}`)
   return lines.join("\n") + "\n"
 }
 
@@ -50,10 +71,10 @@ function formatVncVv(host: string, port: string, ticket: string, vmName: string)
   return [
     "[virt-viewer]",
     "type=vnc",
-    `host=${host}`,
-    `port=${port}`,
-    `password=${ticket}`,
-    `title=${vmName}`,
+    `host=${sanitizeVvValue(host)}`,
+    `port=${sanitizeVvValue(port)}`,
+    `password=${sanitizeVvValue(ticket)}`,
+    `title=${sanitizeVvTitle(vmName, "vm")}`,
     "fullscreen=0",
     "delete-this-file=1",
     "toggle-fullscreen=shift+f11",
@@ -62,10 +83,11 @@ function formatVncVv(host: string, port: string, ticket: string, vmName: string)
 }
 
 function vvAttachment(body: string, filename: string, consoleType?: "vnc"): Response {
+  const safeFilename = sanitizeVvValue(filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "console.vv"
   return new Response(body, {
     headers: {
       "Content-Type": "application/x-virt-viewer",
-      "Content-Disposition": `attachment; filename="${filename}"`,
+      "Content-Disposition": `attachment; filename="${safeFilename}"`,
       "Cache-Control": "no-store",
       ...(consoleType ? { "X-Console-Type": consoleType } : {}),
     },
@@ -80,11 +102,12 @@ export async function GET(request: NextRequest) {
 
   const params = request.nextUrl.searchParams
   const vmId = params.get("vmId")
-  const vmName = params.get("vmName") || `vm-${vmId}`
 
   if (!vmId || !isNumericId(vmId)) {
     return NextResponse.json({ error: "vmId must be a numeric VM identifier" }, { status: 400 })
   }
+
+  const vmName = sanitizeVvTitle(params.get("vmName") || "", `vm-${vmId}`)
 
   const password = (session.sshPassword || "").trim()
   if (!password) {
@@ -101,7 +124,8 @@ export async function GET(request: NextRequest) {
     const node = await proxmoxGetNodeForVmid(sshHost, auth, vmId)
     if (!/^[a-zA-Z0-9._-]+$/.test(node)) throw new Error("Invalid Proxmox node name")
 
-    const filename = `${vmName.replace(/[^a-zA-Z0-9._-]/g, "_")}.vv`
+    const safeFileBase = vmName.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "") || `vm-${vmId}`
+    const filename = `${safeFileBase.slice(0, 128)}.vv`
 
     try {
       const ticket = await proxmoxCreateSpiceProxy(sshHost, auth, node, vmId)

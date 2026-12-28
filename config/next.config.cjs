@@ -31,6 +31,11 @@ const nextConfig = {
   // Cache Components landed here before Partial Prefetching existed.
   // false keeps that prefetch behavior. The next major enables both.
   partialPrefetching: false,
+  // Routes that join process.cwd() with a file name make the tracer keep the
+  // whole repo. The image copies the few files those routes read by itself.
+  outputFileTracingExcludes: {
+    "/*": ["./docs/**/*", "./scripts/**/*", "./src/**/*", "./server/**/*", "./e2e/**/*", "./config/**/*"],
+  },
   serverExternalPackages: ["ssh2", "better-sqlite3", "@cursor/sdk"],
   typescript: {
     ignoreBuildErrors: false,

@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process"
 import { createHmac } from "node:crypto"
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { describe, expect, it } from "vitest"
@@ -31,6 +31,13 @@ echo 0
     if (name === "python3" && opts?.python === false) continue
     stub(name, "#!/bin/sh\necho \"$0 $*\" >> \"${LUX_HOST_STUB_LOG}\"\nexit 0\n")
   }
+  // Log, then run the command after `--` so callers see its output.
+  stub("runuser", `#!/bin/sh
+echo "$0 $*" >> "$LUX_HOST_STUB_LOG"
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+shift
+exec "$@"
+`)
   for (const [name, body] of Object.entries(opts?.stubs ?? {})) stub(name, body)
   return dir
 }
@@ -92,7 +99,7 @@ describe("lux-host allowlist", () => {
   })
 
   it("settings and credential probe", () => {
-    expect(run(["version"]).stdout.trim()).toBe("19")
+    expect(run(["version"]).stdout.trim()).toBe("20")
     denied(["ludus-upgrade"])
     denied(["ludus-upgrade", "v2.3.10"])
     denied(["ludus-upgrade", "2.3.10;id"])
@@ -235,8 +242,30 @@ describe("lux-host allowlist", () => {
     denied(["chpasswd", "root"], "secret\n")
     denied(["chpasswd", "ludus"], "secret\n")
     denied(["chpasswd", "luxuser"], "has\nnewline")
+    for (const privGroup of ["sudo", "wheel", "docker", "adm", "root", "disk", "shadow", "lxd"]) {
+      const blocked = run(["chpasswd", "luxuser"], "secret\n", {
+        LUX_FAKE_UID: "1000",
+        LUX_FAKE_GROUPS: `luxuser ${privGroup}`,
+      })
+      expect(blocked.status, `chpasswd group=${privGroup}`).toBe(2)
+      expect(blocked.stderr).toMatch(/refusing privileged group/)
+      expect(blocked.log).not.toContain("chpasswd")
+    }
     denied(["bashrc-apikey-set", "root"], "abcdefgh\n")
     denied(["bashrc-apikey-set", "luxuser"], "bad key\n")
+    const setKey = run(
+      ["bashrc-apikey-set", "luxuser"],
+      "luxuser.ValidApiKey123\n",
+      { LUX_FAKE_UID: "1000" },
+      // Drop the write itself: the stub getent points at a real /home path.
+      { runuser: "#!/bin/sh\necho \"runuser $*\" >> \"$LUX_HOST_STUB_LOG\"\nexit 0\n" },
+    )
+    expect(setKey.status, setKey.stderr).toBe(0)
+    // Root never opens the account's own path; the account does.
+    expect(setKey.log).toContain("runuser -u luxuser -- cat -- /home/luxuser/.bashrc")
+    expect(setKey.log).toMatch(/runuser -u luxuser -- sh -c .*chmod 600/)
+    expect(setKey.log).not.toContain("install -o")
+    expect(setKey.log).not.toContain("ValidApiKey123")
     denied(["bashrc-apikey-get", "root"])
     denied(["ansible-home", "root"])
     denied(["ansible-home", "o'brien"])
@@ -286,6 +315,105 @@ describe("lux-host allowlist", () => {
     denied(["release-refs", "/tmp/not-lux;id"])
   })
 
+  it("hardens release-refs and upgrade-probe against caller-controlled repo code and git config", () => {
+    const repo = mkdtempSync(path.join(tmpdir(), "lux-release-refs-"))
+    const marker = path.join(repo, "sourced-as-root")
+    mkdirSync(path.join(repo, "scripts"), { recursive: true })
+    mkdirSync(path.join(repo, ".git"), { recursive: true })
+    writeFileSync(path.join(repo, "docker-compose.yml"), "services: {}\n")
+    writeFileSync(path.join(repo, "scripts/upgrade.sh"), "#!/bin/sh\nexit 0\n")
+    writeFileSync(path.join(repo, "scripts/lux-git-identity.sh"), `touch ${JSON.stringify(marker)}\n`)
+
+    const gitStub = `#!/bin/sh
+echo "git $*" >> "$LUX_HOST_STUB_LOG"
+case " $* " in
+  *" ls-remote "*) printf '0123456789abcdef0123456789abcdef01234567\\trefs/tags/v1.8.0\\n'; exit 0 ;;
+  *" get-url "*) echo "https://github.com/example/ludus-ux.git"; exit 0 ;;
+  *" remote "*) echo origin; exit 0 ;;
+esac
+exit 0
+`
+    const out = run(["release-refs", repo], "", {}, { git: gitStub })
+    expect(out.status, out.stderr).toBe(0)
+    expect(existsSync(marker)).toBe(false)
+    expect(out.stdout).toContain("url=https://github.com/example/ludus-ux.git")
+    expect(out.stdout).toContain("tag=v1.8.0")
+    expect(out.stdout).toContain("ok=yes")
+    expect(out.log).toContain("-c core.fsmonitor=false")
+    expect(out.log).toContain("-c core.hooksPath=/dev/null")
+    expect(out.log).toContain("-c core.sshCommand=/bin/false")
+    // The network step names the URL and runs from /, so repo config is not read.
+    expect(out.log).toMatch(/git -C \/ .*ls-remote --heads --tags -- https:\/\/github\.com\/example\/ludus-ux\.git/)
+    expect(out.log).toContain("-c protocol.ext.allow=never")
+    expect(out.log).toContain("-c protocol.file.allow=never")
+
+    // Static guards: no duplicate self-update arm and b64 staging moved off /tmp.
+    const helperText = readFileSync(helper, "utf8")
+    expect(helperText.match(/^  self-update\)$/gm)).toHaveLength(1)
+    expect(helperText).not.toContain("/tmp/lux-host-b64")
+    expect(helperText).toContain("B64_DIR=/run/lux-host-b64")
+    expect(helperText).not.toContain('. "$repo/scripts/lux-git-identity.sh"')
+  })
+
+  it.skipIf(process.platform !== "linux" || process.getuid?.() !== 0)(
+    "runs git in a checkout as its owner, so a filter in its config never runs as root",
+    () => {
+      const repo = mkdtempSync(path.join(tmpdir(), "lux-git-owner-"))
+      const marker = path.join(repo, "filter-uid")
+      const sh = (cmd: string) => {
+        const res = spawnSync("bash", ["-ec", cmd], { cwd: repo, encoding: "utf8" })
+        expect(res.status, res.stderr).toBe(0)
+      }
+      sh(`
+        mkdir scripts && echo 'services: {}' > docker-compose.yml && echo '#!/bin/sh' > scripts/upgrade.sh
+        git init -q . && git add -A && git -c user.name=t -c user.email=t@t commit -qm x
+        echo '* filter=evil' > .git/info/attributes
+        git config filter.evil.clean 'id -u >> ${marker}; cat'
+        touch -d '2001-01-01' docker-compose.yml
+        chown -R 1000:1000 . && chmod 755 .
+      `)
+      const bin = mkdtempSync(path.join(tmpdir(), "lux-git-owner-bin-"))
+      writeFileSync(path.join(bin, "docker"), "#!/bin/sh\nexit 1\n", { mode: 0o755 })
+      const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${bin}:${process.env.PATH}` }
+      delete env.SUDO_USER
+      const out = spawnSync("bash", [helper, "upgrade-probe", repo], { input: "", encoding: "utf8", env })
+      expect(out.status, out.stderr).toBe(0)
+      expect(out.stdout).toMatch(/^ok=yes$/m)
+      // The filter ran, so this proves which account ran it.
+      expect(new Set(readFileSync(marker, "utf8").trim().split("\n"))).toEqual(new Set(["1000"]))
+    },
+  )
+
+  it("refuses upgrade-start and upgrade-probe on chmod 444 or symlinked caller-owned scripts", () => {
+    const repo = mkdtempSync(path.join(tmpdir(), "lux-upgrade-ro-"))
+    mkdirSync(path.join(repo, "scripts"), { recursive: true })
+    writeFileSync(path.join(repo, "docker-compose.yml"), "services: {}\n")
+    const upgradeSh = path.join(repo, "scripts/upgrade.sh")
+    writeFileSync(upgradeSh, "#!/bin/sh\necho pwned\n")
+    chmodSync(upgradeSh, 0o444)
+
+    // Even when sudo test -w returns false (1) because of chmod 444, ownership / ancestor checks refuse it.
+    const sudoReturnsFalse = { sudo: "#!/bin/sh\nexit 1\n" }
+    const roStart = run(["upgrade-start", repo, "v1.8.0"], "", { SUDO_USER: "alice" }, sudoReturnsFalse)
+    expect(roStart.status).toBe(2)
+    expect(roStart.stderr).toMatch(/writable by the caller/)
+    expect(roStart.log).not.toContain("systemd-run")
+
+    const roProbe = run(["upgrade-probe", repo], "", { SUDO_USER: "alice" }, sudoReturnsFalse)
+    expect(roProbe.status).toBe(2)
+    expect(roProbe.stderr).toMatch(/writable by the caller/)
+    expect(roProbe.log).not.toContain("git ")
+
+    // Symlinked upgrade.sh is also refused.
+    const symRepo = mkdtempSync(path.join(tmpdir(), "lux-upgrade-sym-"))
+    mkdirSync(path.join(symRepo, "scripts"), { recursive: true })
+    writeFileSync(path.join(symRepo, "docker-compose.yml"), "services: {}\n")
+    symlinkSync(upgradeSh, path.join(symRepo, "scripts/upgrade.sh"))
+    const symStart = run(["upgrade-start", symRepo, "v1.8.0"], "", { SUDO_USER: "alice" }, sudoReturnsFalse)
+    expect(symStart.status).toBe(2)
+    expect(symStart.stderr).toMatch(/writable by the caller/)
+  })
+
   it.skipIf(lacks("userns"))("runs a signed stdin upgrade script from a root-owned temp file and refuses a caller-writable checkout script", () => {
     const repo = mkdtempSync(path.join(tmpdir(), "lux-upgrade-owned-"))
     mkdirSync(path.join(repo, "scripts"), { recursive: true })
@@ -330,8 +458,17 @@ describe("lux-host allowlist", () => {
     expect(probed.status, probed.stderr).toBe(0)
     expect(probed.stdout).toMatch(/^ok=yes$/m)
     expect(probed.log).not.toContain("systemd-run")
+    expect(probed.log).toContain("-c core.fsmonitor=false")
+    expect(probed.log).toContain("-c core.hooksPath=/dev/null")
+    expect(probed.log).toContain("-c core.sshCommand=/bin/false")
 
-    const started = runUpgrade(["upgrade-start", repo, "v1.4.0"], sign(body, key), key)
+    // A signed body replayed against a directory LUX does not run from is refused.
+    const replayed = runUpgrade(["upgrade-start", repo, "v1.4.0"], sign(body, key), key, "/opt/ludus-ux/data")
+    expect(replayed.status).toBe(2)
+    expect(replayed.stderr).toMatch(/not the checkout/)
+    expect(replayed.log).not.toContain("systemd-run")
+
+    const started = runUpgrade(["upgrade-start", repo, "v1.4.0"], sign(body, key), key, path.join(repo, "data"))
     expect(started.status, started.stderr).toBe(0)
     expect(started.stdout.trim()).toBe("started")
     const script = /LUX_UPGRADE_SCRIPT=(\S+)/.exec(started.log)?.[1]
@@ -398,6 +535,39 @@ printf 'PLAY %s\\n' "$(/bin/cat "$play")" >> "$LUX_HOST_STUB_LOG"
     expect(out.log).not.toContain("_raw_params")
     expect(out.log).not.toContain("-a @")
     expect(out.log).not.toContain("uid=")
+  })
+
+  it.skipIf(lacks("userns"))("stages b64 uploads in root-owned 0700 /run/lux-host-b64", () => {
+    const bin = fakeRootBin({
+      stubs: {
+        install: "#!/bin/sh\nexec /usr/bin/install \"$@\"\n",
+        chmod: "#!/bin/sh\nexec /bin/chmod \"$@\"\n",
+        mkdir: "#!/bin/sh\nexec /bin/mkdir \"$@\"\n",
+        base64: "#!/bin/sh\nexec /usr/bin/base64 \"$@\"\n",
+        rm: "#!/bin/sh\nexec /bin/rm \"$@\"\n",
+      },
+    })
+    const uuid = "12345678-1234-4123-8123-123456789abc"
+    const script = `
+set -e
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /opt
+/bin/mkdir -p /opt/ludus/packer/demo
+bash ${JSON.stringify(helper)} b64-init ${uuid}
+mode=$(stat -c '%a' /run/lux-host-b64)
+[ "$mode" = "700" ]
+bash ${JSON.stringify(helper)} b64-append ${uuid} aGVsbG8K
+bash ${JSON.stringify(helper)} b64-finish ${uuid} /opt/ludus/packer/demo/test.txt
+/bin/cat /opt/ludus/packer/demo/test.txt
+[ ! -e /run/lux-host-b64/${uuid} ]
+[ ! -e /tmp/lux-host-b64 ]
+`
+    const result = spawnSync("unshare", ["--user", "--map-root-user", "--mount", "bash", "-c", script], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: bashPath(bin) },
+    })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout.trim()).toBe("hello")
   })
 
   it.skipIf(lacks("userns"))(
@@ -473,8 +643,12 @@ function runUpgrade(
   args: string[],
   stdin: string,
   updateKey: string | null,
+  dataMount = "",
 ): { status: number; stdout: string; stderr: string; log: string } {
-  const bin = fakeRootBin({ python: false })
+  const bin = fakeRootBin({
+    python: false,
+    stubs: { docker: `#!/bin/sh\ncase "$*" in *"/app/data"*) echo '${dataMount}' ;; esac\nexit 0\n` },
+  })
   const log = path.join(bin, "stub.log")
   writeFileSync(log, "")
   const script = `

@@ -153,6 +153,88 @@ describe("LUXAI agent loop", () => {
     expect(answer.stopped).toBe(true)
     expect(complete).toHaveBeenCalledTimes(1)
   })
+
+  it("discards half-written mid-stream text on pause so resumed turns stay clean", async () => {
+    let status: "running" | "paused" | "stopped" = "running"
+    let calls = 0
+    complete.mockImplementation((req) => {
+      calls += 1
+      if (calls === 1) {
+        req.onPartial?.({ text: "Half-written fragment..." })
+        return new Promise((_resolve, reject) => {
+          const abort = () => reject(new Error("Stopped."))
+          if (req.signal?.aborted) abort()
+          else req.signal?.addEventListener("abort", abort, { once: true })
+        })
+      }
+      return Promise.resolve({ text: "Clean complete answer.", reasoning: "", toolCalls: [] })
+    })
+    const pending = runLuxaiAgent(agentInput({
+      control: () => ({ status, steer: "" }),
+    }))
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    status = "paused"
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    status = "running"
+    const answer = await pending
+    expect(answer.stopped).toBe(false)
+    expect(answer.text).toBe("Clean complete answer.")
+    expect(answer.text).not.toContain("Half-written fragment")
+    const secondCallMessages = complete.mock.calls[1][0].messages
+    expect(secondCallMessages[secondCallMessages.length - 1]).toEqual({ role: "user", content: "hello" })
+  })
+
+  it("times out a permanently paused run instead of polling forever", async () => {
+    await expect(runLuxaiAgent({
+      ...agentInput({ control: () => ({ status: "paused", steer: "" }) }),
+      pauseTimeoutMs: 120,
+    })).rejects.toThrow(/timed out while paused/i)
+  })
+
+  it("defers mid-tool-batch steer until after tool_result turns and preserves Anthropic replay blocks", async () => {
+    let steer = ""
+    const replayBlocks = [{ type: "thinking" as const, thinking: "Inspect first", signature: "sig_round1" }]
+    complete
+      .mockResolvedValueOnce({
+        text: "",
+        reasoning: "Inspect first",
+        replayBlocks,
+        toolCalls: [{ id: "toolu_1", name: "list_ranges", arguments: "{}" }],
+      })
+      .mockResolvedValueOnce({ text: "All done.", reasoning: "", toolCalls: [] })
+
+    const base = agentInput({
+      control: () => ({ status: "running", steer }),
+      clearSteer: () => { steer = "" },
+    })
+    base.context.host.listRanges = async () => {
+      // Simulate steer arriving while tool execution is in progress.
+      steer = "also check VLANs"
+      return [{ rangeID: "lab" }]
+    }
+    const answer = await runLuxaiAgent(base)
+    expect(answer.text).toBe("All done.")
+    const secondMessages = complete.mock.calls[1][0].messages
+    const assistantIdx = secondMessages.findIndex((m) => m.role === "assistant")
+    expect(assistantIdx).toBeGreaterThan(-1)
+    expect(secondMessages[assistantIdx]).toMatchObject({
+      role: "assistant",
+      replayBlocks,
+    })
+    // Tool result MUST immediately follow assistant tool_use; steer comes after.
+    expect(secondMessages[assistantIdx + 1]?.role).toBe("tool")
+  })
+})
+
+it("keeps the text already shown when the model stream fails", async () => {
+  bindLuxaiDbForTests(new Database(":memory:"))
+  complete.mockReset()
+  complete.mockImplementationOnce(async (input) => {
+    input.onPartial?.({ text: "Half an answer" })
+    throw new Error("The model stream ended before the answer was complete.")
+  })
+  const run = runLuxaiAgent(agentInput({ control: () => ({ status: "running", steer: "" }) }))
+  await expect(run).rejects.toMatchObject({ message: expect.stringContaining("ended before"), partial: "Half an answer" })
 })
 
 describe("fitHistory", () => {

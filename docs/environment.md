@@ -82,8 +82,8 @@ LUXAI stores each provider's encrypted API key, model, and base URL, plus shared
 | `TLS_KEY_PATH` | Private key path for the app's own HTTPS listener, used only when `DISABLE_HTTPS` is not `true`. Default `/app/certificates/key.pem`. |
 | `LUDUS_TLS_INSECURE` | When `true`, HTTPS and WSS to Ludus, PocketBase, and Proxmox skip certificate checks. Other HTTPS stays verified. When the key is missing from `.env`, certificates are verified. Before 1.5.0 a missing key meant `true`, so an upgraded `.env` written by an older quickstart needs `LUDUS_TLS_INSECURE=true` added for Ludus's default self-signed certificate; login says so when the check fails. Or mount the CA with `NODE_EXTRA_CA_CERTS`. |
 | `LUX_SSH_HOST_KEY` | Optional pin for the Ludus SSH host key. Accepts the fingerprint exactly as `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints it (`SHA256:...`, trailing `=` optional), a public key line (`ssh-ed25519 AAAA... [comment]`), or a `known_hosts` line. A value that is none of those refuses every connection. When unset, the first key seen for that host and port is stored in SQLite and a different key is rejected; an admin can forget a stored key in **Settings → Auth**. |
-| `LUX_UPGRADE_TRUSTED_KEY` | Absolute path on the Docker host to a public key file. When set, an in-app upgrade verifies the tag in a keyring that contains only that key and refuses anything else, including a key already in the host keyring. A value that is not a file is an error. |
-| `LUX_UPGRADE_TRUSTED_FPR` | Optional primary-key fingerprint (40 or 64 hex digits). The tag's signature must match it. A signing subkey still matches its primary key. |
+| `LUX_UPGRADE_TRUSTED_KEY` | Absolute path on the Docker host to a public key file. When set, an in-app upgrade accepts signed release tags only, never a branch, and verifies the tag in a keyring that contains only that key, so a key already in the host keyring does not count. The signature must name the requested tag, and LUX checks out the commit inside the signed text. A value that is not a file is an error. The first switch from 1.7.5 or earlier is not checked; see [Upgrade and downgrade](getting-started.md#upgrade-and-downgrade). |
+| `LUX_UPGRADE_TRUSTED_FPR` | Optional primary-key fingerprint (40 or 64 hex digits). The tag's signature must match it. A signing subkey still matches its primary key. It needs `LUX_UPGRADE_TRUSTED_KEY`. |
 
 **Production:** set a strong **`APP_SECRET`** (32+ random characters, not a placeholder). The app refuses to start in `NODE_ENV=production` if `APP_SECRET` is missing, too short, or matches documented example values.
 
@@ -105,5 +105,8 @@ These have working defaults. Set them only when the default does not fit the dep
 | `LOGIN_RATE_LIMIT_WINDOW_MS` | Login rate-limit window in milliseconds. | `60000` |
 | `GALAXY_SEARCH_RATE_LIMIT_MAX` | Ansible Galaxy search requests allowed per window per client IP. | `30` |
 | `GALAXY_SEARCH_RATE_LIMIT_WINDOW_MS` | Galaxy search rate-limit window in milliseconds. | `60000` |
+| `LOG_STREAM_MAX_MS` | Longest a deploy log stream stays open, in milliseconds. The browser reconnects after that. | `1800000` (30 min) |
+| `TZ` | IANA time zone of the app and nginx containers. | `America/New_York` |
+| `LUX_SERVER_TIMING` | Set to `0` to leave the `Server-Timing` header off API responses. | unset |
 | `LUX_GOAD_CHAIN_DEBUG` | Set to `1` to print Ludus → GOAD → extension trace lines to the server console. `NEXT_PUBLIC_LUX_GOAD_CHAIN_DEBUG=1` does the same in the browser console. | unset |
 

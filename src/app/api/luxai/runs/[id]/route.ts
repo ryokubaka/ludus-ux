@@ -21,13 +21,13 @@ export async function POST(
     : ""
 
   if (action === "pause") {
-    if (run.status !== "running" || !setRunStatus(actor.username, id, "paused")) {
+    if (run.status !== "running" || !setRunStatus(actor.username, id, "paused", { from: ["running"] })) {
       return NextResponse.json({ error: "This answer is not running." }, { status: 409 })
     }
     return NextResponse.json({ ok: true, status: "paused" })
   }
   if (action === "resume") {
-    if (run.status !== "paused" || !setRunStatus(actor.username, id, "running")) {
+    if (run.status !== "paused" || !setRunStatus(actor.username, id, "running", { from: ["paused"] })) {
       return NextResponse.json({ error: "This answer is not paused." }, { status: 409 })
     }
     return NextResponse.json({ ok: true, status: "running" })
@@ -57,9 +57,13 @@ export async function POST(
       }
     }
     const source = runFormSource(actor.username, id)
-    if (source?.choice && source.choice.id === choiceId) {
-      addMessage(source.sessionId, "user", formRecord(source.choice, selected, values))
+    if (!source?.choice) {
+      return NextResponse.json({ error: "There is no active question waiting for an answer." }, { status: 409 })
     }
+    if (source.choice.id !== choiceId) {
+      return NextResponse.json({ error: "That question is no longer active. Answer the current prompt instead." }, { status: 409 })
+    }
+    addMessage(source.sessionId, "user", formRecord(source.choice, selected, values))
     if (!setRunAnswer(actor.username, id, JSON.stringify({ choiceId, selected, values }))) {
       return NextResponse.json({ error: "This answer is not in progress." }, { status: 409 })
     }
@@ -71,7 +75,7 @@ export async function POST(
     if (!setRunSteer(actor.username, id, text)) {
       return NextResponse.json({ error: "This answer is not in progress." }, { status: 409 })
     }
-    if (run.status === "paused") setRunStatus(actor.username, id, "running")
+    if (run.status === "paused") setRunStatus(actor.username, id, "running", { from: ["paused"] })
     return NextResponse.json({ ok: true, status: "running" })
   }
   return NextResponse.json({ error: "Action must be pause, resume, stop, steer, or answer." }, { status: 400 })

@@ -27,8 +27,8 @@ import {
   finalizeGlobalSourceBlueprintInstall,
   rememberBlueprintOperator,
   resolveExistingSourceBlueprintInstall,
-  resolveGlobalBlueprintServiceApiKey,
-  resolveGlobalSourceBlueprintInstallApiKey,
+  resolveGlobalBlueprintServiceApiKeyLive,
+  resolveGlobalSourceBlueprintInstallApiKeyLive,
 } from "@/lib/blueprints/blueprint-global-install"
 import { isSourcePublished } from "@/lib/sources/source-publication"
 import { shareBlueprintWithUsersAs } from "@/lib/blueprints/blueprint-share"
@@ -36,6 +36,8 @@ import { ludusCallerFromGetUser } from "@/lib/ludus/ludus-user-from-profile"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
 import { resolveSession } from "@/lib/session/session"
+import { refreshRevokedAdminCookie } from "@/lib/session/session-admin-check"
+import { normalizeGitSourceUrl } from "@/lib/sources/ludus-source-ref"
 import { blueprintSourcePrefix, installedBlueprintMatchesSource } from "@/lib/sources/registered-ludus-sources"
 import {
   buildLudusApiUrl,
@@ -46,6 +48,7 @@ import {
   listSources,
   sourceGitUrlById,
 } from "@/lib/sources/ludus-source-client"
+import { assertSafeTemplateRepoUrl } from "@/lib/templates/safe-template-repo-url"
 import { fetchAllRepoBlobs, fetchRepoRawFile } from "@/lib/templates/template-repo-client"
 
 export const maxDuration = 300
@@ -78,6 +81,16 @@ function resolveGitUrl(spec: BlueprintSpec): { gitUrl: string; ref: string } {
     return { gitUrl: gitUrlForBadsectorlabs(), ref: spec.ref?.trim() || "main" }
   }
   throw new Error(`Blueprint "${spec.name}" is missing gitUrl for Ludus source registration`)
+}
+
+/**
+ * Ludus already clones this URL. The page sends a registered source's own URL back,
+ * which may be ssh, http, or a private host that a new source could not use.
+ */
+async function isRegisteredSourceUrl(gitUrl: string, apiKey: string): Promise<boolean> {
+  const want = normalizeGitSourceUrl(gitUrl)
+  const sources = await listSources(apiKey).catch(() => [])
+  return sources.some((s) => !!s.url && normalizeGitSourceUrl(s.url) === want)
 }
 
 async function resolveGitUrlForSpec(
@@ -165,6 +178,7 @@ async function importViaSourcesApi(
 ): Promise<{ blueprintID: string; message: string }> {
   const normalized = normalizeBlueprintSpec(spec)
   const { gitUrl, ref } = await resolveGitUrlForSpec(normalized, apiKey)
+  // POST checked a caller-supplied gitUrl; any other URL came from Ludus itself.
   const sourceID = await ensureGitSource(apiKey, gitUrl, ref)
   const { warnings } = await installSourceBlueprints(apiKey, sourceID, [normalized.name])
   const blueprintID = await findInstalledBlueprintId(apiKey, normalized.name, sourceID)
@@ -401,6 +415,9 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "No blueprints specified" }, { status: 400 })
   }
 
+  const viewerApiKey =
+    (await resolveAdminImpersonationFromRequest(session, request)).apiKey || session.apiKey
+
   for (const spec of blueprints) {
     const normalized = normalizeBlueprintSpec(spec)
     if (!isBlueprintInstallName(normalized.name ?? "")) {
@@ -411,15 +428,37 @@ export async function POST(request: NextRequest) {
         { status: 400 },
       )
     }
+    if (spec.gitUrl?.trim()) {
+      const safeGit = assertSafeTemplateRepoUrl(spec.gitUrl)
+      if (!safeGit.ok && !(await isRegisteredSourceUrl(spec.gitUrl, viewerApiKey))) {
+        return NextResponse.json(
+          { error: `Invalid gitUrl for blueprint "${spec.name}": ${safeGit.error}` },
+          { status: 400 },
+        )
+      }
+    }
+    // LUX's own fetches from apiBase are checked again in safeRepoFetch, so a source
+    // Ludus already clones may carry an address LUX itself will not contact.
+    if (spec.apiBase?.trim()) {
+      const safeApi = assertSafeTemplateRepoUrl(spec.apiBase)
+      if (!safeApi.ok && !(spec.gitUrl?.trim() && (await isRegisteredSourceUrl(spec.gitUrl, viewerApiKey)))) {
+        return NextResponse.json(
+          { error: `Invalid apiBase for blueprint "${spec.name}": ${safeApi.error}` },
+          { status: 400 },
+        )
+      }
+    }
   }
 
-  const viewerApiKey =
-    (await resolveAdminImpersonationFromRequest(session, request)).apiKey || session.apiKey
-  const { apiKey: installApiKey, isAdminInstall } = resolveGlobalSourceBlueprintInstallApiKey(session)
+  const {
+    apiKey: installApiKey,
+    isAdminInstall,
+    liveIsAdmin,
+  } = await resolveGlobalSourceBlueprintInstallApiKeyLive(session)
   const effectiveInstallApiKey =
     isAdminInstall && installApiKey ? installApiKey : viewerApiKey
   const globalLookupApiKey =
-    resolveGlobalBlueprintServiceApiKey(session) || effectiveInstallApiKey
+    (await resolveGlobalBlueprintServiceApiKeyLive(session)) || effectiveInstallApiKey
 
   if (isAdminInstall && installApiKey) {
     await rememberBlueprintOperator(installApiKey)
@@ -467,5 +506,5 @@ export async function POST(request: NextRequest) {
     detail: `blueprints=${blueprints.map((b) => b.name).join(",")}`,
   })
 
-  return NextResponse.json({ results: mapped })
+  return refreshRevokedAdminCookie(NextResponse.json({ results: mapped }), session, liveIsAdmin)
 }

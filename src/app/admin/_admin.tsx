@@ -10,7 +10,6 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import {
   Tooltip,
@@ -28,7 +27,6 @@ import {
   Loader2,
   AlertTriangle,
   Terminal,
-  KeyRound,
   X,
   UserCog,
   ChevronRight,
@@ -48,6 +46,8 @@ import { saveImpersonation } from "@/lib/session/impersonation-context"
 import { ludusImpersonationFields } from "@/lib/ludus/ludus-user-from-profile"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { VmInventoryTab } from "@/components/admin/vm-inventory-tab"
+import { fetchAdminRangesData } from "@/components/admin/admin-ranges-data"
+import { ImpersonateDialog } from "@/components/admin/impersonate-dialog"
 import {
   SharedServiceLogPanel,
   type ActiveSharedServiceDeploy,
@@ -101,17 +101,7 @@ export function AdminPageClient() {
       // resolution can actually be retried.
       const force = forceAdminDataRefreshRef.current
       forceAdminDataRefreshRef.current = false
-      const res = await fetch(`/api/admin/ranges-data${force ? "?refresh=1" : ""}`)
-      if (!res.ok) {
-        const d = await res.json().catch(() => ({})) as { error?: string }
-        throw new Error(d.error || `HTTP ${res.status}`)
-      }
-      return res.json() as Promise<{
-        ranges: RangeObject[]
-        users: UserObject[]
-        ownership: Record<string, string>
-        partial?: { unresolvedRangeIDs?: string[]; truncated?: boolean }
-      }>
+      return fetchAdminRangesData(force)
     },
     // Users and ranges are modified by explicit admin actions; medium stale
     // avoids redundant background refetches on window-focus events.
@@ -128,9 +118,7 @@ export function AdminPageClient() {
   const error = adminDataError ? (adminDataError as Error).message : null
 
   const [impersonateTarget, setImpersonateTarget] = useState<ImpersonateTarget | null>(null)
-  const [impersonateApiKey, setImpersonateApiKey] = useState("")
   const [fetchingKey, setFetchingKey] = useState(false)
-  const apiKeyInputRef = useRef<HTMLInputElement>(null)
 
   // rangeID → RangeObject lookup
   const [rangeByID, setRangeByID] = useState<Map<string, RangeObject>>(new Map())
@@ -528,7 +516,16 @@ export function AdminPageClient() {
       )
       const data = await res.json()
       if (res.ok && data.apiKey) {
-        await saveImpersonation({ ...fields, apiKey: data.apiKey })
+        try {
+          await saveImpersonation({ ...fields, apiKey: data.apiKey })
+        } catch (err) {
+          toast({
+            variant: "destructive",
+            title: "Could not start impersonation",
+            description: err instanceof Error ? err.message : "Unknown error",
+          })
+          return
+        }
         toast({ title: `Now managing as ${displayName}` })
         router.push("/")
         return
@@ -549,17 +546,10 @@ export function AdminPageClient() {
     }
     // Fallback: prompt manually
     setImpersonateTarget({ fields, displayName })
-    setImpersonateApiKey("")
-    setTimeout(() => apiKeyInputRef.current?.focus(), 50)
   }, [router, toast])
 
-  const commitImpersonate = async () => {
-    if (!impersonateTarget || !impersonateApiKey.trim()) {
-      toast({ variant: "destructive", title: "API key required" })
-      return
-    }
-    const target = impersonateTarget
-    await saveImpersonation({ ...target.fields, apiKey: impersonateApiKey.trim() })
+  const commitImpersonate = async (target: ImpersonateTarget, apiKey: string) => {
+    await saveImpersonation({ ...target.fields, apiKey })
     toast({ title: `Now managing as ${target.displayName}` })
     setImpersonateTarget(null)
     router.push("/")
@@ -585,7 +575,7 @@ export function AdminPageClient() {
     <div className="space-y-6">
       {/* Global fetching-key overlay */}
       {fetchingKey && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+        <div role="status" className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
           <Card className="w-72 shadow-2xl border-primary/30 text-center">
             <CardContent className="p-6 flex flex-col items-center gap-3">
               <Loader2 className="h-6 w-6 animate-spin text-primary" />
@@ -597,56 +587,19 @@ export function AdminPageClient() {
 
       {/* Fallback impersonation dialog (shown when auto-read fails) */}
       {impersonateTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-          <Card className="w-full max-w-md shadow-2xl border-primary/30">
-            <CardHeader className="pb-3">
-              <div className="flex items-center justify-between">
-                <CardTitle className="text-base flex items-center gap-2">
-                  <Terminal className="h-4 w-4 text-primary" />
-                  Manage as <code className="text-primary font-mono">{impersonateTarget.displayName}</code>
-                </CardTitle>
-                <Button size="icon-sm" variant="ghost" onClick={() => setImpersonateTarget(null)}>
-                  <X className="h-4 w-4" />
-                </Button>
-              </div>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <Alert>
-                <KeyRound className="h-4 w-4" />
-                <AlertDescription className="text-xs">
-                  Could not auto-read the API key from <code>~/.bashrc</code> over host SSH. Enter it manually below.
-                  Commands will run via that host SSH account (root, or <code>sudo -n /usr/local/sbin/lux-host</code>) and <code>sudo -u {impersonateTarget.fields.sshLogin}</code>.
-                </AlertDescription>
-              </Alert>
-              <div className="space-y-1.5">
-                <Label htmlFor="impersonate-apikey" className="text-xs">
-                  {impersonateTarget.displayName}&apos;s Ludus API Key
-                </Label>
-                <Input
-                  id="impersonate-apikey"
-                  ref={apiKeyInputRef}
-                  type="password"
-                  className="font-mono text-xs"
-                  placeholder="e.g. USER.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-                  value={impersonateApiKey}
-                  onChange={(e) => setImpersonateApiKey(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && commitImpersonate()}
-                />
-                <p className="text-xs text-muted-foreground">
-                  Find in their <code className="text-primary">~/.bashrc</code> as{" "}
-                  <code className="text-primary">LUDUS_API_KEY</code>, or reset via the Users page.
-                </p>
-              </div>
-              <div className="flex gap-2 justify-end">
-                <Button variant="ghost" size="sm" onClick={() => setImpersonateTarget(null)}>Cancel</Button>
-                <Button size="sm" onClick={commitImpersonate} disabled={!impersonateApiKey.trim()}>
-                  <Terminal className="h-3.5 w-3.5" />
-                  Manage Ludus Ranges
-                </Button>
-              </div>
-            </CardContent>
-          </Card>
-        </div>
+        <ImpersonateDialog
+          title={<>Manage as <code className="font-mono text-primary">{impersonateTarget.displayName}</code></>}
+          description={
+            <>
+              LUX could not read the API key from <code>~/.bashrc</code> over host SSH. Enter it to manage their ranges.
+              Commands run as <code>{impersonateTarget.fields.sshLogin}</code> on the Ludus host.
+            </>
+          }
+          displayName={impersonateTarget.displayName}
+          submitLabel="Manage Ludus Ranges"
+          onSubmit={(apiKey) => commitImpersonate(impersonateTarget, apiKey)}
+          onClose={() => setImpersonateTarget(null)}
+        />
       )}
 
       {error && (

@@ -56,6 +56,49 @@ export function formatAppLogLine(row: Pick<AppLogRow, "ts" | "category" | "event
   return parts.join(" ")
 }
 
+export const APP_LOG_MAX_ROWS = 10_000
+export const APP_LOG_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000
+export const APP_LOG_PRUNE_INTERVAL_MS = 5 * 60_000
+
+let lastAppLogPruneAt = 0
+
+/**
+ * Prune `lux_app_logs` by age (14 days) and row cap (10,000 newest rows),
+ * throttled to at most once every 5 minutes unless `force` is set.
+ */
+export function pruneAppLogsIfDue(
+  now = Date.now(),
+  opts?: { force?: boolean; maxRows?: number; maxAgeMs?: number },
+): boolean {
+  if (!opts?.force && now - lastAppLogPruneAt < APP_LOG_PRUNE_INTERVAL_MS) {
+    return false
+  }
+  lastAppLogPruneAt = now
+  const maxRows = Math.max(1, opts?.maxRows ?? APP_LOG_MAX_ROWS)
+  const maxAgeMs = Math.max(0, opts?.maxAgeMs ?? APP_LOG_MAX_AGE_MS)
+  try {
+    const db = getDb()
+    db.prepare(`DELETE FROM lux_app_logs WHERE ts < ?`).run(now - maxAgeMs)
+    db.prepare(
+      `DELETE FROM lux_app_logs
+       WHERE id IN (
+         SELECT id FROM lux_app_logs
+         ORDER BY ts DESC
+         LIMIT -1 OFFSET ?
+       )`,
+    ).run(maxRows)
+    return true
+  } catch (err) {
+    logWarn(`[app-log] prune failed: ${err instanceof Error ? err.message : String(err)}`)
+    return false
+  }
+}
+
+/** @internal test helper */
+export function resetAppLogPruneThrottleForTest(): void {
+  lastAppLogPruneAt = 0
+}
+
 export function writeAppLog(input: WriteAppLogInput): AppLogRow {
   const row: AppLogRow = {
     id: input.id ?? randomUUID(),
@@ -76,6 +119,7 @@ export function writeAppLog(input: WriteAppLogInput): AppLogRow {
          VALUES (@id, @ts, @category, @level, @event, @outcome, @username, @ip, @detail)`,
       )
       .run(row)
+    pruneAppLogsIfDue(Date.now())
   } catch (err) {
     logWarn(`[app-log] insert failed: ${err instanceof Error ? err.message : String(err)}`)
   }

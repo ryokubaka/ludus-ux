@@ -4,16 +4,20 @@ import { NextRequest } from "next/server"
 import { assertModelBaseUrl, anthropicMessagesUrl, fetchModelEndpoint, isCloudBlockedAddress, isLocalAddress, normalizeOpenAiBase, prepareModelUrl } from "@/lib/luxai/endpoint-policy"
 import { historyCharBudget } from "@/lib/luxai/defaults"
 import { buildCursorPrompt, completeCursor, cursorFailureDetail, cursorModelParams, cursorRequestModel, extractLuxaiTools, setCursorTurnRunnerForTests } from "@/lib/luxai/cursor"
-import { buildAnthropicBody, buildOpenAiBody, completeProvider, interpretProbe, parseAnthropicBody, parseOpenAiBody, providerHeaders, scrubProviderError, thinkingBudget } from "@/lib/luxai/providers"
+import { buildAnthropicBody, buildOpenAiBody, completeProvider, interpretProbe, resetAnthropicModesForTests, parseAnthropicBody, parseOpenAiBody, providerHeaders, scrubProviderError, thinkingBudget } from "@/lib/luxai/providers"
 import { findLabPassword, redactSecrets, userNamedAccount } from "@/lib/luxai/redact"
 import { LUXAI_SKILLS } from "@/lib/luxai/skills"
 import { DEFAULT_LUXAI_PROMPT } from "@/lib/luxai/defaults"
-import { bindLuxaiDbForTests, createSession, getChangeForUser, getLuxaiSettings, listSessions, saveLuxaiSettings } from "@/lib/luxai/store"
+import { bindLuxaiDbForTests, claimAppliedForRevert, createRunIfIdle, createSession, getChangeForUser, getLuxaiSettings, insertChange, listSessions, pruneOldRuns, readRun, saveLuxaiSettings, activeRun } from "@/lib/luxai/store"
+import { readNdjson, readSse } from "@/lib/luxai/sse"
 import { executeTool, resolveHostName, type LuxaiHost } from "@/lib/luxai/tools"
+import { SecretSnapshots } from "@/lib/luxai/secret-snapshots"
 import { guestAnsibleStdin } from "@/lib/luxai/guest-stdin"
 
 const lookup = async (host: string) => {
   if (host === "model.lab") return ["10.1.2.3"]
+  if (host === "model6.lab") return ["::1"]
+  if (host === "model6-ula.lab") return ["fd00::42"]
   if (host === "public.example") return ["203.0.113.10"]
   if (host === "mixed.example") return ["10.1.2.3", "203.0.113.10"]
   return []
@@ -43,6 +47,10 @@ describe("LUXAI endpoint policy", () => {
     expect(isLocalAddress("169.254.170.2")).toBe(false)
     const pinned = await prepareModelUrl("http://model.lab:11434/v1", "local", lookup)
     expect(pinned).toBe("http://10.1.2.3:11434/v1")
+    const pinnedV6 = await prepareModelUrl("http://model6.lab:11434/v1", "local", lookup)
+    expect(pinnedV6).toBe("http://[::1]:11434/v1")
+    const pinnedV6Ula = await prepareModelUrl("http://model6-ula.lab:11434/v1", "local", lookup)
+    expect(pinnedV6Ula).toBe("http://[fd00::42]:11434/v1")
     expect(normalizeOpenAiBase("http://127.0.0.1:11434/v1/chat/completions")).toBe("http://127.0.0.1:11434/v1")
     expect(anthropicMessagesUrl("https://api.anthropic.com")).toBe("https://api.anthropic.com/v1/messages")
     expect(anthropicMessagesUrl("https://opencode.ai/zen/v1/messages")).toBe("https://opencode.ai/zen/v1/messages")
@@ -172,7 +180,7 @@ describe("LUXAI providers", () => {
     expect(headers.Authorization).toBeUndefined()
     const tools = built.body.tools as Array<{ input_schema: unknown }>
     expect(tools[0].input_schema).toBeTruthy()
-    expect(built.body.thinking).toEqual({ type: "enabled", budget_tokens: 1024 })
+    expect(built.body.thinking).toEqual({ type: "adaptive", display: "summarized" })
     expect(thinkingBudget("high")).toBe(8192)
     const parsed = parseAnthropicBody({
       content: [
@@ -218,6 +226,166 @@ describe("LUXAI providers", () => {
     }, async () => new Response(sse, { headers: { "content-type": "text/event-stream" } }))
     expect(seen).toEqual(["Hel", "Hello"])
     expect(result.text).toBe("Hello")
+  })
+
+  it("preserves and round-trips Anthropic thinking signatures and redacted_thinking blocks", async () => {
+    const sse = [
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}',
+      "",
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Check ranges first."}}',
+      "",
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc123"}}',
+      "",
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque_blob"}}',
+      "",
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"list_ranges","input":{}}}',
+      "",
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{}"}}',
+      "",
+      'event: message_stop',
+      'data: {"type":"message_stop"}',
+    ].join("\n")
+    const streamed = await completeProvider({
+      provider: "anthropic",
+      baseUrl: "https://api.anthropic.com",
+      apiKey: key,
+      model: "claude-sonnet-4-5",
+      messages: [{ role: "user", content: "list ranges" }],
+      tools: [{ name: "list_ranges", description: "List", parameters: { type: "object", properties: {} } }],
+      timeoutMs: 1000,
+    }, async () => new Response(sse, { headers: { "content-type": "text/event-stream" } }))
+    expect(streamed.reasoning).toBe("Check ranges first.")
+    expect(streamed.replayBlocks).toEqual([
+      { type: "thinking", thinking: "Check ranges first.", signature: "sig_abc123" },
+      { type: "redacted_thinking", data: "opaque_blob" },
+      { type: "tool_use", id: "toolu_1", name: "list_ranges", input: {} },
+    ])
+    expect(streamed.toolCalls).toEqual([{ id: "toolu_1", name: "list_ranges", arguments: "{}" }])
+
+    const nextBody = buildAnthropicBody({
+      provider: "anthropic",
+      baseUrl: "https://api.anthropic.com",
+      apiKey: key,
+      model: "claude-sonnet-4-5",
+      messages: [
+        { role: "user", content: "list ranges" },
+        { role: "assistant", content: "", toolCalls: streamed.toolCalls, replayBlocks: streamed.replayBlocks },
+        { role: "tool", toolCallId: "toolu_1", name: "list_ranges", content: "[]" },
+      ],
+      tools: [],
+      timeoutMs: 1000,
+    })
+    const assistantMsg = (nextBody.body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>)[1]
+    expect(assistantMsg.content[0]).toEqual({ type: "thinking", thinking: "Check ranges first.", signature: "sig_abc123" })
+    expect(assistantMsg.content[1]).toEqual({ type: "redacted_thinking", data: "opaque_blob" })
+    expect(assistantMsg.content[2]).toEqual({ type: "tool_use", id: "toolu_1", name: "list_ranges", input: {} })
+
+    const parsed = parseAnthropicBody({
+      content: [
+        { type: "thinking", thinking: "Plan", signature: "sig_nonstream" },
+        { type: "redacted_thinking", data: "blob2" },
+        { type: "text", text: "Done" },
+      ],
+    })
+    expect(parsed.replayBlocks).toEqual([
+      { type: "thinking", thinking: "Plan", signature: "sig_nonstream" },
+      { type: "redacted_thinking", data: "blob2" },
+      { type: "text", text: "Done" },
+    ])
+  })
+
+  it("keeps block order and empty signed thinking when a turn goes back to Claude", () => {
+    const content = [
+      { type: "thinking", thinking: "", signature: "sig_a" },
+      { type: "text", text: " Looking.\n" },
+      { type: "thinking", thinking: "", signature: "sig_b" },
+      { type: "tool_use", id: "toolu_1", name: "list_ranges", input: { a: 1 } },
+    ]
+    expect(parseAnthropicBody({ content }).replayBlocks).toEqual(content)
+  })
+
+  it("falls back from adaptive thinking to a budget, then none, and remembers what the model took", async () => {
+    resetAnthropicModesForTests()
+    const seen: unknown[] = []
+    const reject = (text: string) => new Response(JSON.stringify({ error: { message: text } }), { status: 400 })
+    const fakeFetch = (accept: (thinking: { type: string } | undefined) => boolean) =>
+      (async (_url: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { thinking?: { type: string } }
+        seen.push(body.thinking?.type)
+        return accept(body.thinking)
+          ? new Response(JSON.stringify({ content: [{ type: "text", text: "ok" }] }), { headers: { "content-type": "application/json" } })
+          : reject("thinking type is not supported for this model")
+      }) as typeof fetch
+    const request = (model: string) => ({
+      provider: "anthropic" as const,
+      baseUrl: "https://api.anthropic.com",
+      apiKey: key,
+      model,
+      messages: [{ role: "user" as const, content: "hi" }],
+      tools: [],
+      timeoutMs: 1000,
+    })
+    const old = fakeFetch((thinking) => thinking?.type === "enabled")
+    await completeProvider(request("old-model"), old)
+    await completeProvider(request("old-model"), old)
+    expect(seen).toEqual(["adaptive", "enabled", "enabled"])
+    seen.length = 0
+    await completeProvider(request("plain-model"), fakeFetch((thinking) => !thinking))
+    expect(seen).toEqual(["adaptive", "enabled", undefined])
+    seen.length = 0
+    await expect(completeProvider(request("limited"), (async () => {
+      seen.push("call")
+      return new Response("thinking quota", { status: 429 })
+    }) as typeof fetch)).rejects.toThrow(/429/)
+    expect(seen).toEqual(["call"])
+  })
+
+  it("flushes trailing SSE lines at EOF and parses NDJSON streams without dropping raw JSON lines", async () => {
+    const sseEvents: string[] = []
+    await readSse(
+      new Response('data: {"a":1}\n\ndata: {"a":2}', { headers: { "content-type": "text/event-stream" } }),
+      (data) => sseEvents.push(data),
+    )
+    expect(sseEvents).toEqual(['{"a":1}', '{"a":2}'])
+
+    const ndjsonLines: string[] = []
+    const encoder = new TextEncoder()
+    const chunkedStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"message":{"content":"Hel'))
+        controller.enqueue(encoder.encode('lo"}}\n{"message":{"content":" world"}}'))
+        controller.close()
+      },
+    })
+    await readNdjson(new Response(chunkedStream, { headers: { "content-type": "application/x-ndjson" } }), (line) => {
+      ndjsonLines.push(line)
+    })
+    expect(ndjsonLines).toEqual(['{"message":{"content":"Hello"}}', '{"message":{"content":" world"}}'])
+
+    const partials: string[] = []
+    const ollamaNdjson = [
+      '{"message":{"role":"assistant","content":"Hi","thinking":"step 1"},"done":false}',
+      '{"message":{"role":"assistant","content":" there"},"done":true}',
+    ].join("\n")
+    const result = await completeProvider({
+      provider: "openai",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      apiKey: "",
+      model: "llama3",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [],
+      timeoutMs: 1000,
+      onPartial: (partial) => { if (partial.text) partials.push(partial.text) },
+    }, async () => new Response(ollamaNdjson, { headers: { "content-type": "application/x-ndjson" } }))
+    expect(result.text).toBe("Hi there")
+    expect(result.reasoning).toBe("step 1")
+    expect(partials).toEqual(["Hi", "Hi there"])
   })
 
   it("keeps a Cursor key out of the prompt and reads a tool fence from the stream", async () => {
@@ -377,6 +545,13 @@ describe("LUXAI providers", () => {
     )).toContain("Custom system prompt")
   })
 })
+
+/** Restores placeholders against a config the model has just read. */
+function restoreRedactedLines(proposed: string, read: string): string {
+  const secrets = new SecretSnapshots()
+  secrets.redact("range:lab", read)
+  return secrets.restore(proposed, "range:lab")
+}
 
 describe("LUXAI tools and journal", () => {
   const db = new Database(":memory:")
@@ -632,6 +807,150 @@ describe("LUXAI tools and journal", () => {
   it("refuses a guest stdin key that is not a single token", () => {
     expect(guestAnsibleStdin("luxuser.key12345", "Get-Date")).toBe("luxuser.key12345\nGet-Date")
     expect(() => guestAnsibleStdin("bad key", "id")).toThrow(/API key/)
+  })
+
+  it("initializes schema once per DB, resets stale runs on startup, and prunes old runs", () => {
+    const freshDb = new Database(":memory:")
+    bindLuxaiDbForTests(freshDb)
+    const execSpy = vi.spyOn(freshDb, "exec")
+    getLuxaiSettings()
+    const s = createSession("alice", "perf")
+    listSessions("alice")
+    const r = createRunIfIdle(s.id, "alice")
+    expect(r).toBeTruthy()
+    expect(execSpy).not.toHaveBeenCalled()
+    execSpy.mockRestore()
+
+    // Simulate a server restart with a running and paused run and a reverting change left in SQLite.
+    const s2 = createSession("alice", "paused-chat")
+    const r2 = createRunIfIdle(s2.id, "alice")!
+    freshDb.prepare("UPDATE luxai_runs SET status = 'paused', choice = '{\"id\":\"c1\",\"prompt\":\"p\",\"multiple\":false,\"options\":[]}' WHERE id = ?").run(r2)
+    const ch = insertChange({
+      sessionId: s.id,
+      username: "alice",
+      rangeId: "lab",
+      kind: "range_config",
+      summary: "cfg",
+      preview: "cfg",
+      beforeText: "old",
+      afterText: "new",
+      revertable: true,
+    })
+    freshDb.prepare("UPDATE luxai_changes SET status = 'reverting' WHERE id = ?").run(ch.id)
+
+    // Re-binding simulates a fresh process startup against the existing DB.
+    bindLuxaiDbForTests(freshDb)
+    expect(readRun("alice", r!)?.status).toBe("failed")
+    expect(readRun("alice", r!)?.error).toContain("Interrupted by server restart")
+    expect(readRun("alice", r2)?.status).toBe("failed")
+    expect(activeRun("alice", s.id)).toBeNull()
+    expect(activeRun("alice", s2.id)).toBeNull()
+    expect(createRunIfIdle(s.id, "alice")).toBeTruthy()
+    expect(getChangeForUser("alice", ch.id)?.status).toBe("applied")
+
+    // Atomic revert claim succeeds once and rejects concurrent claim.
+    expect(claimAppliedForRevert(ch.id, "alice")).toBe(true)
+    expect(claimAppliedForRevert(ch.id, "alice")).toBe(false)
+
+    // Bounded pruning removes old/excess completed runs while preserving active runs.
+    const oldTs = Date.now() - 40 * 24 * 60 * 60 * 1000
+    freshDb.prepare(
+      "INSERT INTO luxai_runs (id, session_id, username, status, steer, answer, choice, created_at, updated_at) VALUES (?, ?, 'alice', 'done', '', '', '', ?, ?)",
+    ).run("old-run", s.id, oldTs, oldTs)
+    const pruned = pruneOldRuns({ keepRecent: 1 })
+    expect(pruned).toBeGreaterThanOrEqual(1)
+    expect(readRun("alice", "old-run")).toBeNull()
+    expect(activeRun("alice", s.id)).not.toBeNull()
+
+    bindLuxaiDbForTests(db)
+  })
+
+  it("restores redacted secrets across multiple VMs without key collision", async () => {
+    const currentYaml = [
+      "ludus:",
+      "  - vm_name: dc01",
+      "    hostname: dc01",
+      "    template: win2022-server-x64-template",
+      "    vlan: 10",
+      "    ip_last_octet: 10",
+      "    ram_gb: 4",
+      "    cpus: 2",
+      "    windows:",
+      '      password: "Dc01Secret!"',
+      "  - vm_name: app01",
+      "    hostname: app01",
+      "    template: win2022-server-x64-template",
+      "    vlan: 10",
+      "    ip_last_octet: 20",
+      "    ram_gb: 4",
+      "    cpus: 2",
+      "    windows:",
+      '      password: "App01Secret!"',
+    ].join("\n")
+    const host: LuxaiHost = {
+      listRanges: async () => [{ rangeID: "lab" }],
+      readRange: async () => ({ rangeID: "lab", VMs: [] }),
+      readConfig: async () => currentYaml,
+      writeConfig: async () => undefined,
+      power: async () => undefined,
+      deploy: async () => undefined,
+      readInventory: async () => "",
+      runGuest: async () => "",
+      describeGoad: async () => "",
+      listGoadCatalog: async () => "",
+      createRange: async () => undefined,
+      deleteRange: async () => undefined,
+      startGoadDeploy: async () => "task",
+      fetchDoc: async () => "",
+    }
+    const session = createSession("alice", "secrets")
+    const cfg = await executeTool("get_range_config", { rangeId: "lab" }, {
+      username: "alice", apiKey: "k", sessionId: session.id, userText: "show config", host,
+    })
+    expect(cfg.ok).toBe(true)
+    expect(cfg.text).toContain("[redacted-1]")
+    expect(cfg.text).toContain("[redacted-2]")
+    expect(cfg.text).not.toContain("Dc01Secret!")
+    expect(cfg.text).not.toContain("App01Secret!")
+
+    // Reorder VMs and keep unique placeholders: each VM must get its own password back.
+    const reorderedIndexed = [
+      "ludus:",
+      "  - vm_name: app01",
+      "    hostname: app01",
+      "    template: win2022-server-x64-template",
+      "    vlan: 10",
+      "    ip_last_octet: 21",
+      "    ram_gb: 4",
+      "    cpus: 2",
+      "    windows:",
+      "      password: [redacted-2]",
+      "  - vm_name: dc01",
+      "    hostname: dc01",
+      "    template: win2022-server-x64-template",
+      "    vlan: 10",
+      "    ip_last_octet: 10",
+      "    ram_gb: 4",
+      "    cpus: 2",
+      "    windows:",
+      "      password: [redacted-1]",
+    ].join("\n")
+    const restoredIndexed = restoreRedactedLines(reorderedIndexed, currentYaml)
+    expect(restoredIndexed.indexOf('"App01Secret!"')).toBeLessThan(restoredIndexed.indexOf('"Dc01Secret!"'))
+
+    // Even with plain [redacted] on reordered VMs, VM scope keeps passwords distinct.
+    const reorderedPlain = reorderedIndexed.replace("[redacted-2]", "[redacted]").replace("[redacted-1]", "[redacted]")
+    const restoredPlain = restoreRedactedLines(reorderedPlain, currentYaml)
+    expect(restoredPlain.indexOf('"App01Secret!"')).toBeLessThan(restoredPlain.indexOf('"Dc01Secret!"'))
+    expect(restoredPlain).not.toContain("[redacted")
+
+    // A number that now points at another key is refused instead of copying the wrong secret.
+    expect(() => restoreRedactedLines("api_key: [redacted-1]", currentYaml)).toThrow(/redacted secret/)
+    // Without a matching VM, two different passwords are ambiguous.
+    expect(() => restoreRedactedLines("password: [redacted]", currentYaml)).toThrow(/redacted secret/)
+    expect(restoreRedactedLines("domain_admin_password: [redacted]", "domain_admin_password: S3cret!")).toBe("domain_admin_password: S3cret!")
+    // Extra unmatched [redacted] fails cleanly.
+    expect(() => restoreRedactedLines(`${reorderedPlain}\n      api_key: [redacted]`, currentYaml)).toThrow(/redacted secret/)
   })
 })
 

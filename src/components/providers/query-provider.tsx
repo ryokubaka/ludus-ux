@@ -11,7 +11,8 @@ import { useState, useEffect } from "react"
 import { QueryClientProvider, dehydrate, useQueryClient } from "@tanstack/react-query"
 import { ReactQueryDevtools } from "@tanstack/react-query-devtools"
 import { makeQueryClient } from "@/lib/ui/query-client"
-import { LEGACY_LUX_QUERY_CACHE_KEY, readClientEffectiveScopeTagSync } from "@/lib/session/effective-scope"
+import { LEGACY_LUX_QUERY_CACHE_KEY } from "@/lib/session/effective-scope"
+import { isSignedInScopeTag } from "@/lib/session/client-scope"
 import { isVolatileQueryKey } from "@/lib/ui/query-keys"
 import {
   EffectiveScopeProvider,
@@ -20,6 +21,9 @@ import {
 import { ShellSessionProvider, type ShellSessionSnapshot } from "@/components/providers/shell-session-provider"
 
 const MAX_AGE_MS = 24 * 60 * 60 * 1000 // 24 h
+/** Raise when a persisted query changes shape. Older copies are dropped, not restored. */
+const CACHE_SHAPE = 2
+const cacheKeyFor = (scopeTag: string) => `lux_query_cache_v2:${encodeURIComponent(scopeTag)}`
 
 interface PersistedQuery {
   queryKey: unknown[]
@@ -28,19 +32,23 @@ interface PersistedQuery {
 
 interface PersistedClient {
   timestamp: number
+  shape?: number
   clientState?: { queries?: PersistedQuery[] }
 }
 
 function QueryPersistenceLayer() {
   const scopeTag = useEffectiveScopeTag()
-  const persistenceScopeTag = readClientEffectiveScopeTagSync()
   const queryClient = useQueryClient()
 
   useEffect(() => {
-    const CACHE_KEY = `lux_query_cache_v2:${encodeURIComponent(persistenceScopeTag)}`
+    // Without a login there is no owner for the bucket, and the next user would read it.
+    if (!isSignedInScopeTag(scopeTag)) return
+    const CACHE_KEY = cacheKeyFor(scopeTag)
 
     try {
       localStorage.removeItem(LEGACY_LUX_QUERY_CACHE_KEY)
+      // Shared by every login in releases before 1.8.0.
+      localStorage.removeItem(cacheKeyFor("_pending|self"))
     } catch {
       /* ignore */
     }
@@ -49,7 +57,7 @@ function QueryPersistenceLayer() {
       const raw = localStorage.getItem(CACHE_KEY)
       if (raw) {
         const stored = JSON.parse(raw) as PersistedClient
-        if (Date.now() - stored.timestamp <= MAX_AGE_MS) {
+        if (stored.shape === CACHE_SHAPE && Date.now() - stored.timestamp <= MAX_AGE_MS) {
           for (const q of stored.clientState?.queries ?? []) {
             if (
               q.state.status === "success" &&
@@ -73,11 +81,13 @@ function QueryPersistenceLayer() {
       try {
         const state = dehydrate(queryClient, {
           shouldDehydrateQuery: (q) =>
-            q.state.status === "success" && !isVolatileQueryKey(q.queryKey),
+            q.state.status === "success" &&
+            !isVolatileQueryKey(q.queryKey) &&
+            (q.queryKey[0] !== "@sc" || q.queryKey[1] === scopeTag),
         })
         localStorage.setItem(
           CACHE_KEY,
-          JSON.stringify({ timestamp: Date.now(), clientState: state }),
+          JSON.stringify({ timestamp: Date.now(), shape: CACHE_SHAPE, clientState: state }),
         )
       } catch {
         /* localStorage full or unavailable */
@@ -93,7 +103,7 @@ function QueryPersistenceLayer() {
       if (saveTimer) clearTimeout(saveTimer)
       unsubscribe()
     }
-  }, [queryClient, scopeTag, persistenceScopeTag])
+  }, [queryClient, scopeTag])
 
   return null
 }

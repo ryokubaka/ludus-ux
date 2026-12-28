@@ -4,13 +4,26 @@ import tailwindcssAnimate from "tailwindcss-animate"
 
 const src = path.join(process.cwd(), "src")
 
+// src/lib/ui/status-colors.ts builds these names from a template string, so the
+// scanner never sees them. Keep the list in step with that file.
+const statusClasses = ["success", "warning", "error", "aborted", "neutral", "info"].flatMap((kind) => [
+  `text-status-${kind}`,
+  `bg-status-${kind}/10`,
+  `bg-status-${kind}/20`,
+  `border-status-${kind}/30`,
+])
+
 const config: Config = {
   darkMode: ["class"],
   content: [
     path.join(src, "pages/**/*.{js,ts,jsx,tsx,mdx}"),
     path.join(src, "components/**/*.{js,ts,jsx,tsx,mdx}"),
     path.join(src, "app/**/*.{js,ts,jsx,tsx,mdx}"),
+    path.join(src, "hooks/**/*.{ts,tsx}"),
+    path.join(src, "lib/**/*.{ts,tsx}"),
+    `!${path.join(src, "**/*.test.{ts,tsx}")}`,
   ],
+  safelist: statusClasses,
   theme: {
     container: {
       center: true,

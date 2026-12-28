@@ -13,6 +13,14 @@ export interface SessionCredentialPayload {
   apiKey: string
   sshPassword?: string
   impersonationApiKey?: string
+  /** Who `impersonationApiKey` belongs to. Kept with the key, so a stale cookie cannot pair it with someone else. */
+  impersonation?: SessionImpersonationIdentity
+}
+
+export interface SessionImpersonationIdentity {
+  userId: string
+  ludusUserId: string
+  sshLogin: string
 }
 
 function appSecret(): string {
@@ -32,6 +40,7 @@ function decryptPayload(stored: string): SessionCredentialPayload | null {
       apiKey: parsed.apiKey.trim(),
       sshPassword: parsed.sshPassword,
       impersonationApiKey: parsed.impersonationApiKey?.trim() || undefined,
+      ...(parsed.impersonation ? { impersonation: parsed.impersonation } : {}),
     }
   } catch {
     return null
@@ -93,8 +102,10 @@ export function updateSessionCredentials(
   }
   if ("impersonationApiKey" in partial) {
     merged.impersonationApiKey = partial.impersonationApiKey?.trim() || undefined
+    if (merged.impersonationApiKey) merged.impersonation = partial.impersonation
   } else {
     merged.impersonationApiKey = existing.impersonationApiKey
+    merged.impersonation = existing.impersonation
   }
   getDb()
     .prepare(`UPDATE lux_session_credentials SET payload_enc = ? WHERE session_id = ?`)

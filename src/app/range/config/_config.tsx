@@ -2,8 +2,10 @@
 
 import { useState, useEffect, useRef } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { rangeConfigYaml } from "@/lib/range/range-config-yaml"
 import { queryKeys } from "@/lib/ui/query-keys"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
+import { useScopeGeneration } from "@/hooks/use-scope-generation"
 import { STALE } from "@/lib/ui/query-client"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -87,7 +89,13 @@ function buildDeployToastDescription(
   return parts.join(" · ")
 }
 
+/** Remounts for a new effective user, so nothing the last one loaded or typed stays on screen. */
 export function RangeConfigPageClient() {
+  const { id } = useScopeGeneration()
+  return <RangeConfigPage key={id} />
+}
+
+function RangeConfigPage() {
   const { toast } = useToast()
   const { selectedRangeId, ranges, loading: rangesLoading } = useRange()
   const scopeTag = useEffectiveScopeTag()
@@ -99,6 +107,12 @@ export function RangeConfigPageClient() {
   // Track which range's config is currently loaded in the editor so background
   // refetches don't silently overwrite what the user has typed or saved.
   const lastSyncedRangeRef = useRef<string | null>(null)
+  /** User and range on screen now, for work that finishes after an await. */
+  const viewKey = `${scopeTag}|${selectedRangeId ?? ""}`
+  const viewKeyRef = useRef(viewKey)
+  useEffect(() => {
+    viewKeyRef.current = viewKey
+  }, [viewKey])
   const [deploying, setDeploying] = useState(false)
   const [selectedTags, setSelectedTags] = useState<string[]>([])
   const [selectedLimitHosts, setSelectedLimitHosts] = useState<string[]>([])
@@ -137,10 +151,7 @@ export function RangeConfigPageClient() {
     queryFn: async () => {
       const result = await ludusApi.getRangeConfig(selectedRangeId ?? undefined)
       if (result.error) throw new Error(result.error)
-      const raw = result.data as { result?: string } | string
-      return typeof raw === "string"
-        ? raw
-        : (raw as { result?: string })?.result || JSON.stringify(raw, null, 2)
+      return rangeConfigYaml(result.data)
     },
     enabled: !!selectedRangeId,
     staleTime: STALE.long,
@@ -173,10 +184,11 @@ export function RangeConfigPageClient() {
     setShowLimitSelector(false)
     setShowOnlyRolesSelector(false)
     stopStreaming()
+    clearLogs()
     setDeploying(false)
     setShowLogs(false)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedRangeId])
+  }, [viewKey])
 
   const deployLimitPatternPreview = resolveDeployLimitPattern(
     selectedLimitHosts,
@@ -197,13 +209,13 @@ export function RangeConfigPageClient() {
   // Background refetches must NOT overwrite what the user has typed or already saved —
   // use lastSyncedRangeRef to track which range is currently loaded in the editor.
   useEffect(() => {
-    if (!selectedRangeId || !cachedConfig || typeof cachedConfig !== "string") return
+    if (!selectedRangeId || !cachedConfig) return
     if (lastSyncedRangeRef.current === selectedRangeId) return
     setConfig(cachedConfig)
     setOriginalConfig(cachedConfig)
     setNetworkRules(extractNetworkRules(cachedConfig))
     lastSyncedRangeRef.current = selectedRangeId
-  }, [cachedConfig, selectedRangeId])
+  }, [cachedConfig, selectedRangeId, viewKey])
 
   // On mount: check if a deployment is already running so navigating
   // away and back doesn't lose the in-progress status. Skip entirely when
@@ -211,17 +223,20 @@ export function RangeConfigPageClient() {
   // above.
   useEffect(() => {
     if (!selectedRangeId) return
+    let cancelled = false
     const checkDeployStatus = async () => {
       const rangeResult = await ludusApi.getRangeStatus(selectedRangeId)
+      if (cancelled) return
       if (rangeResult.data?.rangeState === "DEPLOYING") {
         setDeploying(true)
         setShowLogs(true)
         startStreaming(selectedRangeId)
       }
     }
-    checkDeployStatus()
+    void checkDeployStatus()
+    return () => { cancelled = true }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedRangeId])
+  }, [viewKey])
 
   const persistRangeConfig = async (yaml: string): Promise<boolean> => {
     const next = stripRangeIdHostnames(yaml)
@@ -232,6 +247,9 @@ export function RangeConfigPageClient() {
         toast({ variant: "destructive", title: "Save failed", description: result.error })
         return false
       }
+      queryClient.setQueryData(queryKeys.rangeConfig(scopeTag, selectedRangeId), next)
+      // The save landed, but the editor now holds another range's file.
+      if (viewKeyRef.current !== viewKey) return true
       setConfig(next)
       setOriginalConfig(next)
       setNetworkRules(extractNetworkRules(next))
@@ -243,7 +261,6 @@ export function RangeConfigPageClient() {
       } else {
         toast({ title: "Config saved" })
       }
-      queryClient.setQueryData(queryKeys.rangeConfig(scopeTag, selectedRangeId), next)
       return true
     } finally {
       setSaving(false)
@@ -295,10 +312,13 @@ export function RangeConfigPageClient() {
       }
     }
 
-    clearLogs()
-    setShowLogs(true)
-    setDeploying(true)
-    setTimeout(() => logsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 50)
+    // The confirmed range still deploys after a switch; only its log pane is skipped.
+    if (viewKeyRef.current === viewKey) {
+      clearLogs()
+      setShowLogs(true)
+      setDeploying(true)
+      setTimeout(() => logsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 50)
+    }
 
     let deployedVms: Array<{ name?: string }> | undefined
     if (selectedRangeId && (selectedLimitHosts.length > 0 || customLimitPattern.trim())) {
@@ -333,7 +353,7 @@ export function RangeConfigPageClient() {
           error: result.error,
           slowTitle: "Slow response from Ludus",
           onSlow: () => {
-            setDeploying(false)
+            if (viewKeyRef.current === viewKey) setDeploying(false)
             void queryClient.invalidateQueries({ queryKey: queryKeys.rangeStatus(scopeTag, selectedRangeId) })
           },
         })
@@ -341,14 +361,14 @@ export function RangeConfigPageClient() {
         return
       }
       toast({ variant: "destructive", title: "Deploy failed", description: result.error })
-      setDeploying(false)
+      if (viewKeyRef.current === viewKey) setDeploying(false)
       return
     }
     toast({
       title: "Deployment started",
       description: buildDeployToastDescription(tagList, deployLimitPattern, onlyRolesForLudus),
     })
-    startStreaming(selectedRangeId ?? undefined)
+    if (viewKeyRef.current === viewKey) startStreaming(selectedRangeId ?? undefined)
   }
 
   const doDeploy = async () => {
@@ -391,8 +411,10 @@ export function RangeConfigPageClient() {
           error: result.error,
           slowTitle: "Slow response from Ludus",
           onSlow: () => {
-            stopStreaming()
-            setDeploying(false)
+            if (viewKeyRef.current === viewKey) {
+              stopStreaming()
+              setDeploying(false)
+            }
             void queryClient.invalidateQueries({ queryKey: queryKeys.rangeStatus(scopeTag, selectedRangeId) })
           },
         })
@@ -402,8 +424,10 @@ export function RangeConfigPageClient() {
       toast({ variant: "destructive", title: "Abort request failed", description: result.error })
       return
     }
-    stopStreaming()
-    setDeploying(false)
+    if (viewKeyRef.current === viewKey) {
+      stopStreaming()
+      setDeploying(false)
+    }
     toast({ title: "Deploy aborted" })
   }
   const handleAbort = () => confirm("Abort the running deployment?", doAbort)

@@ -4,8 +4,8 @@ import {
   finalizeGlobalSourceBlueprintInstall,
   rememberBlueprintOperator,
   resolveExistingSourceBlueprintInstall,
-  resolveGlobalBlueprintServiceApiKey,
-  resolveGlobalSourceBlueprintInstallApiKey,
+  resolveGlobalBlueprintServiceApiKeyLive,
+  resolveGlobalSourceBlueprintInstallApiKeyLive,
 } from "@/lib/blueprints/blueprint-global-install"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { revalidateAfterSourceMutation } from "@/lib/ludus/ludus-cache-revalidate"
@@ -90,9 +90,9 @@ export async function POST(
     const viewerApiKey =
       (await resolveAdminImpersonationFromRequest(session, request)).apiKey || apiKey
     const { apiKey: adminInstallKey, isAdminInstall } =
-      resolveGlobalSourceBlueprintInstallApiKey(session)
+      await resolveGlobalSourceBlueprintInstallApiKeyLive(session)
     const globalLookupApiKey =
-      resolveGlobalBlueprintServiceApiKey(session) || adminInstallKey || viewerApiKey
+      (await resolveGlobalBlueprintServiceApiKeyLive(session)) || adminInstallKey || viewerApiKey
     const blueprintNames = selection.blueprints ?? []
     const installingBlueprints = blueprintNames.length > 0
 

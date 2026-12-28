@@ -26,6 +26,16 @@ Config file: [`config/playwright.config.ts`](../config/playwright.config.ts).
 
 Authenticated specs need `E2E_ADMIN_USER` and `E2E_ADMIN_PASSWORD` in the environment or in a gitignored `.security-gate.env`; there are no defaults. `E2E_IMPERSONATE_USER` defaults to `testuser`. **Unauthenticated** specs (`e2e/health.spec.ts`, `auth-gate`, `login-ui`, `goad-task-acl`) only need the app reachable. **Authenticated** specs (`navigation`, `logout`, `impersonation`, `goad-instance-tabs`, `goad-instance-deploy`) need valid SSH login and at least one GOAD instance when testing instance tabs; impersonation may need `E2E_LUDUS_API_KEY`. Shared helpers: `e2e/helpers/auth.ts`, `e2e/helpers/goad.ts`. WSL notes: [`playwright.yaml`](playwright.yaml).
 
+## Editing lux-host
+
+`scripts/lux-host/lux-host` is a generated file. Edit the parts in `scripts/lux-host/src/`, then rebuild it:
+
+```bash
+bash scripts/lux-host/build.sh
+```
+
+The script joins the parts in file name order. It stops on a syntax error, a repeated operation name, or a call to a helper that is not defined. Raise `LUX_HOST_VERSION` in the same change so installed hosts pick up the new script. Commit the parts and the generated file together. CI runs `bash scripts/lux-host/build.sh --check`, which fails when they differ, and then ShellCheck.
+
 ## CI
 
 The checks that gate `main` on GitHub and GitLab, and how to run them locally, are in [Security testing](security-testing.md).

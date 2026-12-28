@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from "next/server"
 import { getTask, updateTaskPhase, setTaskHasNetworkRules } from "@/lib/goad/goad-task-store"
 import { assertGoadTaskAccess, toGoadTaskDetail } from "@/lib/goad/goad-task-api"
+import { isGoadRunRequestId, readGoadRunRequest } from "@/lib/goad/goad-run-requests"
 import { resolveSession } from "@/lib/session/session"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 
+/** `taskId` may be the `requestId` sent to /api/goad/execute. 202 while that run has no task yet. */
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ taskId: string }> }
@@ -14,7 +16,13 @@ export async function GET(
     return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
   }
 
-  const { taskId } = await params
+  let { taskId } = await params
+  if (isGoadRunRequestId(taskId)) {
+    const run = readGoadRunRequest(session.username, taskId)
+    if (run.status === "pending") return NextResponse.json({ pending: true }, { status: 202 })
+    if (run.status !== "task") return NextResponse.json({ error: "Task not found" }, { status: 404 })
+    taskId = run.taskId
+  }
   const task = getTask(taskId)
   if (!task) {
     return NextResponse.json({ error: "Task not found" }, { status: 404 })

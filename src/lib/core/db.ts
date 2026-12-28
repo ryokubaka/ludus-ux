@@ -767,6 +767,11 @@ function runMigrations(db: BetterSqlite3.Database): void {
     (db) => {
       db.exec(`ALTER TABLE hotclone_jobs ADD COLUMN assign_api_key_enc TEXT`)
     },
+
+    // v24 — Hot Clone: proof of which job created a source's range. Written once; outlives the job row.
+    (db) => {
+      db.exec(`ALTER TABLE hotclone_sources ADD COLUMN creation_json TEXT`)
+    },
   ]
 
   for (let v = current; v < migrations.length; v++) {

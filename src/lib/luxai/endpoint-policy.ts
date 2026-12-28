@@ -68,6 +68,7 @@ function isMetadataAddress(address: string): boolean {
 }
 
 function isLocalV6(address: string): boolean {
+  if (isIP(address) !== 6) return false
   if (address === "::1") return true
   if (address.startsWith("fe80:")) return true
   if (address.startsWith("fc") || address.startsWith("fd")) return true
@@ -124,9 +125,10 @@ export function anthropicModelsUrl(base: string): string {
 }
 
 export async function defaultAddressLookup(hostname: string): Promise<string[]> {
-  if (isIP(hostname)) return [hostname]
+  const bare = hostname.replace(/^\[|\]$/g, "")
+  if (isIP(bare)) return [bare]
   try {
-    const records = await lookup(hostname, { all: true, verbatim: true })
+    const records = await lookup(bare, { all: true, verbatim: true })
     return records.map((record) => record.address)
   } catch {
     return []
@@ -239,6 +241,15 @@ export async function fetchModelEndpoint(
   }
 }
 
+/** Bracket bare IPv6 literals so URL.hostname / Host values stay valid. */
+export function formatHostLiteral(address: string): string {
+  const trimmed = address.trim()
+  if (trimmed.includes(":") && !(trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    return `[${trimmed}]`
+  }
+  return trimmed
+}
+
 /** Check the URL, and for plain HTTP use the address that passed the check. */
 export async function prepareModelUrl(
   raw: string,
@@ -254,6 +265,10 @@ export async function prepareModelUrl(
   const chosen = addresses.find((address) => (egress === "local" ? isLocalAddress(address) : !isCloudBlockedAddress(address)))
   if (!chosen) throw new Error("Model host did not resolve to an allowed address.")
   const pinned = new URL(parsed.toString())
-  pinned.hostname = chosen
+  const formatted = formatHostLiteral(chosen)
+  pinned.hostname = formatted
+  if (pinned.hostname.replace(/^\[|\]$/g, "").toLowerCase() !== chosen.replace(/^\[|\]$/g, "").toLowerCase()) {
+    throw new Error("Model host resolved to an address that could not be formatted as a URL.")
+  }
   return pinned.toString().replace(/\/$/, "")
 }

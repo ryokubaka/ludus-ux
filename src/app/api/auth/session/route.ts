@@ -1,7 +1,15 @@
 import { NextRequest, NextResponse } from "next/server"
-import { resolveSession, setSessionCookie } from "@/lib/session/session"
+import {
+  clearSessionImpersonation,
+  decryptCookiePayload,
+  maybeMigrateSessionCookie,
+  readCookieToken,
+  resolveSession,
+  setSessionCookie,
+} from "@/lib/session/session"
 import { getSettings } from "@/lib/settings/settings-store"
-import { resolveLudusIsAdmin } from "@/lib/session/session-admin-check"
+import { resolveLudusIsAdmin, sessionHasImpersonation } from "@/lib/session/session-admin-check"
+import { clearSelectedRangeCookie } from "@/lib/range/selected-range-cookie"
 
 export async function GET(request: NextRequest) {
   const session = await resolveSession(request)
@@ -10,31 +18,16 @@ export async function GET(request: NextRequest) {
   }
 
   const ludusIsAdmin = await resolveLudusIsAdmin(session)
-  let isAdmin = session.isAdmin
-  const blueprintOperatorUserId =
-    ludusIsAdmin || session.isAdmin
-      ? getSettings().blueprintOperatorUserId?.trim() || null
-      : null
+  const isAdmin = ludusIsAdmin
+  const blueprintOperatorUserId = isAdmin
+    ? getSettings().blueprintOperatorUserId?.trim() || null
+    : null
 
+  const hasImpersonation = sessionHasImpersonation(session)
   const impersonationLudusPrincipal =
-    session.impersonationUserId?.trim() ? session.impersonationUserId : null
-
-  if (ludusIsAdmin !== session.isAdmin) {
-    isAdmin = ludusIsAdmin
-    const response = NextResponse.json({
-      authenticated: true,
-      username: session.username,
-      isAdmin,
-      loginAt: session.loginAt,
-      blueprintOperatorUserId,
-      impersonationLudusPrincipal:
-        session.impersonationApiKey && impersonationLudusPrincipal
-          ? impersonationLudusPrincipal
-          : null,
-    })
-    await setSessionCookie(response, { ...session, isAdmin: ludusIsAdmin })
-    return response
-  }
+    isAdmin && session.impersonationApiKey && session.impersonationUserId?.trim()
+      ? session.impersonationUserId
+      : null
 
   const response = NextResponse.json({
     authenticated: true,
@@ -42,19 +35,22 @@ export async function GET(request: NextRequest) {
     isAdmin,
     loginAt: session.loginAt,
     blueprintOperatorUserId,
-    impersonationLudusPrincipal:
-      session.impersonationApiKey && impersonationLudusPrincipal
-        ? impersonationLudusPrincipal
-        : null,
+    impersonationLudusPrincipal,
   })
-  await setSessionCookie(response, {
-    sessionId: session.sessionId,
-    username: session.username,
-    isAdmin,
-    loginAt: session.loginAt,
-    impersonationUserId: session.impersonationUserId,
-    impersonationLudusUserId: session.impersonationLudusUserId,
-    impersonationSshLogin: session.impersonationSshLogin,
-  })
+
+  if (!isAdmin && hasImpersonation) {
+    await clearSessionImpersonation(response, { ...session, isAdmin: false })
+    clearSelectedRangeCookie(response)
+    return response
+  }
+
+  // Written only when it has to change. An ordinary read that answers late must not put an older cookie back.
+  if (isAdmin !== session.isAdmin) {
+    await setSessionCookie(response, { ...session, isAdmin })
+  } else {
+    const token = await readCookieToken(request)
+    const payload = token ? await decryptCookiePayload(token) : null
+    if (payload) await maybeMigrateSessionCookie(response, payload)
+  }
   return response
 }

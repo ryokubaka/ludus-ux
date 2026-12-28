@@ -85,6 +85,19 @@ localhost : ok=1 changed=0 unreachable=0 failed=1 skipped=0 rescued=0 ignored=0
     expect(logIndicatesTestingStartComplete(bad)).toBe(false)
   })
 
+  it("does not let an older clean recap hide a newer unreachable run", () => {
+    const failed = TESTING_START_LOG_TAIL.replace("unreachable=0", "unreachable=1")
+    expect(logIndicatesTestingStartComplete(failed)).toBe(false)
+    expect(logIndicatesTestingStartComplete(`${TESTING_START_LOG_TAIL}\n${failed}`)).toBe(false)
+    expect(logIndicatesTestingStartComplete(`${failed}\n${TESTING_START_LOG_TAIL}`)).toBe(true)
+  })
+
+  it("returns when the only recap is at the start of the log", () => {
+    const recap = "PLAY RECAP ****\nlocalhost : ok=1 changed=0 unreachable=0 failed=1 skipped=0"
+    expect(logIndicatesTestingStartComplete(recap)).toBe(false)
+    expect(logIndicatesTestingStopComplete("PLAY RECAP ****")).toBe(false)
+  })
+
   it("slices op log via tail anchor", () => {
     const beforeOp = `${"y".repeat(200)}${TESTING_STOP_LOG_TAIL}`
     const marker: TestingOpLogMarker = {

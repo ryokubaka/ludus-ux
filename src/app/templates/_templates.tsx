@@ -11,6 +11,7 @@ import { fetchProxmoxGuests } from "@/lib/templates/template-proxmox-client"
 import { TemplateBuildHelp } from "@/components/range/builder/template-build-help"
 import { STALE } from "@/lib/ui/query-client"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
+import { useScopeGeneration } from "@/hooks/use-scope-generation"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -487,7 +488,13 @@ function OsBadge({ os }: { os?: LudusOS }) {
   )
 }
 
+/** Remounts for a new effective user, so nothing the last one loaded or typed stays on screen. */
 export function TemplatesPageClient() {
+  const { id } = useScopeGeneration()
+  return <TemplatesPage key={id} />
+}
+
+function TemplatesPage() {
   const { toast } = useToast()
   const router = useRouter()
   const queryClient = useQueryClient()
@@ -620,8 +627,9 @@ export function TemplatesPageClient() {
     }
   }, [])
 
-  // Always poll Packer status while this page is open so builds started from
-  // the assistant (or another tab) still flip Built status without a manual refresh.
+  // Poll Packer status while this page is open so builds started from the
+  // assistant (or another tab) still flip Built status without a manual refresh.
+  // Fast while a build runs, also in a hidden tab. Slow when idle and visible.
   const wasBuildingRef = useRef(false)
   const { data: statusActive } = useQuery({
     queryKey: queryKeys.templateStatus(scopeTag),
@@ -631,7 +639,9 @@ export function TemplatesPageClient() {
       if (result.error && data == null) return false
       return Array.isArray(data) ? data.length > 0 : data != null
     },
-    refetchInterval: 3000,
+    refetchInterval: (query) => (building || query.state.data ? 3_000 : 15_000),
+    refetchIntervalInBackground: building,
+    refetchOnWindowFocus: true,
     staleTime: 0,
   })
 

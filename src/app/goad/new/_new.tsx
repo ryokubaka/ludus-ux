@@ -56,6 +56,7 @@ import { goadChainDebug } from "@/lib/goad/goad-chain-debug"
 import { useDeployLogContext } from "@/lib/logs/deploy-log-context"
 import { useRange } from "@/lib/range/range-context"
 import { impersonateHotcloneOperator, useImpersonation } from "@/lib/session/impersonation-context"
+import { fetchSharedSession } from "@/lib/session/session-fetch"
 import { useShellSession } from "@/components/providers/shell-session-provider"
 import { NetworkRulesEditor } from "@/components/range/network-rules-editor"
 import { type NetworkRule, injectNetworkRules, extractNetworkSection, extractNetworkRules, extractVlansFromConfig } from "@/lib/range/network-rules"
@@ -96,6 +97,7 @@ import {
 } from "@/lib/goad/goad-builder-deploy"
 import { STALE } from "@/lib/ui/query-client"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
+import { useScopeGeneration } from "@/hooks/use-scope-generation"
 
 // ── Template readiness helpers ────────────────────────────────────────────────
 
@@ -208,13 +210,26 @@ function extensionSetsEqual(instanceExtensions: string[] | undefined, wizard: st
   return a.every((v, i) => v === b[i])
 }
 
-export function NewGoadInstancePageClient({
-  embedded = false,
-  onBack,
-}: {
+interface NewGoadInstancePageProps {
   embedded?: boolean
   onBack?: () => void
-} = {}) {
+}
+
+/**
+ * A new identity starts a new wizard. The exception is a Hot Clone source
+ * install, which switches this session to hotclone itself and then continues.
+ */
+export function NewGoadInstancePageClient(props: NewGoadInstancePageProps = {}) {
+  const switchingToHotcloneRef = useRef(false)
+  const { id } = useScopeGeneration((tag) => switchingToHotcloneRef.current && tag.toLowerCase().endsWith("|hotclone"))
+  return <NewGoadInstancePage key={id} {...props} switchingToHotcloneRef={switchingToHotcloneRef} />
+}
+
+function NewGoadInstancePage({
+  embedded = false,
+  onBack,
+  switchingToHotcloneRef,
+}: NewGoadInstancePageProps & { switchingToHotcloneRef: { current: boolean } }) {
   const router = useRouter()
   const { toast } = useToast()
   const scopeTag = useEffectiveScopeTag()
@@ -456,7 +471,7 @@ export function NewGoadInstancePageClient({
       setCurrentUsername(shell.username)
       return
     }
-    fetch("/api/auth/session")
+    fetchSharedSession()
       .then((r) => r.json())
       .then((d) => { if (d.username) setCurrentUsername(d.username) })
       .catch(() => {})
@@ -520,7 +535,8 @@ export function NewGoadInstancePageClient({
       }).catch(() => {})
     }
     if (ctx.networkRulesJson) {
-      fetch(`/api/goad/instances/${encodeURIComponent(newId)}/pending-network`, {
+      const handoffQuery = ctx.handoffId ? `?handoffId=${encodeURIComponent(ctx.handoffId)}` : ""
+      fetch(`/api/goad/instances/${encodeURIComponent(newId)}/pending-network${handoffQuery}`, {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
@@ -1079,9 +1095,11 @@ export function NewGoadInstancePageClient({
     if (hotcloneSourceMode && impersonation?.username?.trim().toLowerCase() !== "hotclone") {
       setHotcloneSourceDeployStarted(true)
       try {
+        switchingToHotcloneRef.current = true
         const switched = await impersonateHotcloneOperator()
         activeImpersonationUser = switched.username
       } catch (err) {
+        switchingToHotcloneRef.current = false
         setHotcloneSourceDeployStarted(false)
         toast({
           variant: "destructive",
@@ -1476,7 +1494,13 @@ export function NewGoadInstancePageClient({
   ])
 
   const handleStop = async () => {
-    await stop()
+    if (!(await stop())) {
+      toast({
+        variant: "destructive",
+        title: "GOAD task was not stopped",
+        description: "The server did not accept the stop. The task may still be running. The reason is in the GOAD log.",
+      })
+    }
     stopRangeStreaming()
 
     // Abort only the ranges we explicitly know are associated with this GOAD

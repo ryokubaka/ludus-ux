@@ -294,6 +294,7 @@ export type ResolveSharedServiceRangeResult =
         | "range_not_found"
         | "range_busy"
         | "range_not_admin_only"
+        | "range_lookup_failed"
         | "shared_deploy_in_progress"
         | "no_admin_range"
     }
@@ -559,8 +560,16 @@ export async function resolveSharedServiceDeployRange(opts: {
 
   // ── Explicit rangeId requested by caller ───────────────────────────────────
   if (requestedRangeId) {
+    if (allRangesRes.error || allRangesRes.status >= 400) {
+      return {
+        ok: false,
+        status: allRangesRes.status >= 400 ? allRangesRes.status : 502,
+        code: "range_lookup_failed",
+        error: `Could not verify range "${requestedRangeId}" in Ludus (${allRangesRes.error || `HTTP ${allRangesRes.status}`}).`,
+      }
+    }
     const match = rangeById.get(requestedRangeId) ?? rangeByLower.get(requestedRangeId.toLowerCase())
-    if (!match && !allRangesRes.error) {
+    if (!match) {
       return {
         ok: false,
         status: 404,
@@ -568,37 +577,35 @@ export async function resolveSharedServiceDeployRange(opts: {
         error: `Range "${requestedRangeId}" was not found in Ludus.`,
       }
     }
-    if (match) {
-      const busyReason = getRangeIneligibilityReason(match)
-      if (busyReason) {
+    const busyReason = getRangeIneligibilityReason(match)
+    if (busyReason) {
+      return {
+        ok: false,
+        status: 409,
+        code: "range_busy",
+        error: busyReason,
+      }
+    }
+    if (service === "nexus") {
+      const adminOnly = await isRangeAdminOnly(
+        match,
+        apiKey,
+        adminUserIdsLower,
+        ownershipMap,
+        callerUserIdLower,
+      )
+      if (!adminOnly) {
         return {
           ok: false,
           status: 409,
-          code: "range_busy",
-          error: busyReason,
-        }
-      }
-      if (service === "nexus") {
-        const adminOnly = await isRangeAdminOnly(
-          match,
-          apiKey,
-          adminUserIdsLower,
-          ownershipMap,
-          callerUserIdLower,
-        )
-        if (!adminOnly) {
-          return {
-            ok: false,
-            status: 409,
-            code: "range_not_admin_only",
-            error: `Range "${match.rangeID}" is accessible to non-admin users. Choose an admin-only range so the Nexus admin password is not written to another user's deploy logs.`,
-          }
+          code: "range_not_admin_only",
+          error: `Range "${match.rangeID}" is accessible to non-admin users. Choose an admin-only range so the Nexus admin password is not written to another user's deploy logs.`,
         }
       }
     }
     return {
       ok: true,
-      rangeId: match?.rangeID ?? requestedRangeId,
+      rangeId: match.rangeID,
       createdRange: false,
       reason: "explicit",
       callerUserId,

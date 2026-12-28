@@ -4,12 +4,14 @@ import { useState, useEffect, useRef, useCallback } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { queryKeys } from "@/lib/ui/query-keys"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
+import { useScopeGeneration } from "@/hooks/use-scope-generation"
 import { STALE } from "@/lib/ui/query-client"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { LogViewer, LogViewerCompound } from "@/components/range/log-viewer"
 import { PaginatedLogHistoryList } from "@/components/range/log-history-list"
+import { useDeployHistoryLog } from "@/components/range/use-deploy-history-log"
 import { VmOperationLogList } from "@/components/range/vm-operation-log-list"
 import { Activity, RefreshCw, Trash2, Download, History, ArrowLeft, ShieldAlert } from "lucide-react"
 import { ludusApi, getImpersonationHeaders, getVmOperationLog } from "@/lib/ui/api"
@@ -20,15 +22,19 @@ import {
 import { useRange } from "@/lib/range/range-context"
 import { useToast } from "@/hooks/use-toast"
 import { cn, extractArray } from "@/lib/core/utils"
-import { isBlankDeployLogLine, isDeployStreamHeartbeat, omitBlankLogLines } from "@/lib/logs/log-line-timestamp"
-import { stampHistoryWithRecordedClock } from "@/lib/logs/deploy-log-clock"
-import { splitLogText } from "@/lib/logs/strip-ansi"
-import { fetchGoadTaskLogLines, fetchGoadTasksForInstance } from "@/lib/goad/goad-task-lines"
+import { followDeployLogStream } from "@/lib/logs/deploy-log-follow"
+import { fetchGoadTasksForInstance } from "@/lib/goad/goad-task-lines"
 import { appendStreamLines, MAX_STREAM_LOG_LINES } from "@/lib/logs/log-buffer"
 import type { LogHistoryEntry } from "@/lib/core/types"
 import type { RangeLogMarkerEnrichment } from "@/lib/logs/range-log-marker-types"
 
+/** Remounts for a new effective user, so nothing the last one loaded or typed stays on screen. */
 export function LogsPageClient() {
+  const { id } = useScopeGeneration()
+  return <LogsPage key={id} />
+}
+
+function LogsPage() {
   const { toast } = useToast()
   const queryClient = useQueryClient()
   const { selectedRangeId, loading: rangesLoading, ranges } = useRange()
@@ -38,15 +44,11 @@ export function LogsPageClient() {
   const [rangeState, setRangeState] = useState<string>("")
   const [loading, setLoading] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
-  const streamGenRef = useRef(0)
+  /** Bumps on every load and stream start, so a late response for another range is dropped. */
+  const loadGenRef = useRef(0)
 
   const rangeSelectionReady =
     !rangesLoading && (ranges.length === 0 || selectedRangeId !== null)
-
-  // ── History state ─────────────────────────────────────────────────────────
-  const [selectedLogId, setSelectedLogId] = useState<string | null>(null)
-  const [historyLines, setHistoryLines] = useState<string[]>([])
-  const [historyLoading, setHistoryLoading] = useState(false)
 
   const { data: historyEntries = [], isLoading: historyListLoading, isFetching: historyRefreshing } = useQuery({
     queryKey: queryKeys.rangeLogHistory(scopeTag, selectedRangeId),
@@ -108,59 +110,13 @@ export function LogsPageClient() {
     staleTime: STALE.short,
   })
 
-  const handleSelectLog = useCallback(async (logId: string) => {
-    setSelectedLogId(logId)
-    setHistoryLines([])
-    setHistoryLoading(true)
-    const tasks = goadTasksForRange ?? []
-    const row = correlateHistoryEntries(historyEntries, tasks).find(
-      (c) => c.deployEntry?.id === logId || c.mergedBatchDeploys?.some((d) => d.id === logId),
-    )
-    const deployIds =
-      row?.mergedBatchDeploys && row.mergedBatchDeploys.length > 0
-        ? [...row.mergedBatchDeploys]
-            .sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime())
-            .map((d) => d.id)
-        : [logId]
-    const lines: string[] = []
-    for (const id of deployIds) {
-      const result = await ludusApi.getRangeLogHistoryById(id, selectedRangeId ?? undefined)
-      if (result.data?.result) {
-        if (deployIds.length > 1) lines.push(`--- Ludus range deploy ${id} ---`)
-        const raw = omitBlankLogLines(splitLogText(result.data.result))
-        lines.push(
-          ...(await stampHistoryWithRecordedClock(
-            selectedRangeId ?? "",
-            raw,
-            result.data.start,
-            result.data.end,
-          )),
-        )
-      } else if (result.error && deployIds.length === 1) {
-        toast({ variant: "destructive", title: "Failed to load log", description: result.error })
-      }
-    }
-    if (row?.goadTask) {
-      const goadLines = await fetchGoadTaskLogLines(row.goadTask.id, getImpersonationHeaders())
-      if (goadLines.length > 0) {
-        if (lines.length > 0) lines.push("")
-        lines.push("--- GOAD ---")
-        lines.push(...goadLines)
-      }
-    }
-    setHistoryLines(lines)
-    setHistoryLoading(false)
-  }, [selectedRangeId, toast, historyEntries, goadTasksForRange])
-
-  const clearHistorySelection = useCallback(() => {
-    setSelectedLogId(null)
-    setHistoryLines([])
-  }, [])
-
-  // Clear history selection when range changes
-  useEffect(() => {
-    clearHistorySelection()
-  }, [selectedRangeId, clearHistorySelection])
+  const {
+    selectedId: selectedLogId,
+    lines: historyLines,
+    loading: historyLoading,
+    select: handleSelectLog,
+    clear: clearHistorySelection,
+  } = useDeployHistoryLog(selectedRangeId, historyEntries, goadTasksForRange)
 
   // Refresh VM operation list when any page writes a new audit row
   // (Dashboard per-VM destroy, GOAD remove-extension, this-page destroy, ...).
@@ -174,6 +130,7 @@ export function LogsPageClient() {
   // ── Live streaming (existing) ─────────────────────────────────────────────
 
   const loadLogs = useCallback(async () => {
+    const request = ++loadGenRef.current
     if (!selectedRangeId) {
       setLines([])
       setRangeState("")
@@ -185,6 +142,7 @@ export function LogsPageClient() {
       ludusApi.getRangeLogs(selectedRangeId),
       ludusApi.getRangeStatus(selectedRangeId),
     ])
+    if (loadGenRef.current !== request) return
     if (logResult.data) {
       const text = logResult.data.result || ""
       const all = text.split("\n").filter((l) => l.trim())
@@ -200,51 +158,28 @@ export function LogsPageClient() {
     abortRef.current?.abort()
     const ctrl = new AbortController()
     abortRef.current = ctrl
-    const gen = ++streamGenRef.current
+    loadGenRef.current++
+    setLoading(false)
     setLines([])
     setIsStreaming(true)
 
-    ;(async () => {
-      try {
-        // No X-Impersonate-Apikey — the server reads the apiKey from the
-        // session cookie via resolveAdminImpersonationFromRequest.
-        const streamUrl = selectedRangeId
-          ? `/api/logs/stream?rangeId=${selectedRangeId}`
-          : "/api/logs/stream"
-        const res = await fetch(streamUrl, { signal: ctrl.signal })
-        if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`)
-        const reader = res.body.getReader()
-        const dec = new TextDecoder()
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          const chunk = dec.decode(value, { stream: true })
-          const newLines = chunk
-            .split("\n")
-            .filter((l) => l.startsWith("data: "))
-            .map((l) => l.slice(6))
-          const displayLines = newLines.filter(
-            (l) => !l.startsWith("[STATE] ") && !l.startsWith("[DONE] ") && !isBlankDeployLogLine(l) && !isDeployStreamHeartbeat(l)
-          )
-          if (displayLines.length) setLines((prev) => appendStreamLines(prev, displayLines))
-          const doneLine = newLines.find((l) => l.startsWith("[DONE] "))
-          if (doneLine) {
-            setRangeState(doneLine.slice(7).trim())
-            loadLogs()
-            queryClient.invalidateQueries({ queryKey: queryKeys.rangeLogHistory(scopeTag, selectedRangeId) })
-          }
-          const stateLine = newLines.findLast?.((l) => l.startsWith("[STATE] ")) ??
-            [...newLines].reverse().find((l) => l.startsWith("[STATE] "))
-          if (stateLine) {
-            setRangeState(stateLine.slice(8).trim())
-          }
-        }
-      } catch (err) {
-        if ((err as Error).name === "AbortError") return
-      } finally {
-        if (gen === streamGenRef.current) setIsStreaming(false)
-      }
-    })()
+    // No impersonation header: the server reads that from the session cookie.
+    void followDeployLogStream({
+      rangeId: selectedRangeId ?? undefined,
+      snapshotStart: false,
+      signal: ctrl.signal,
+      onState: setRangeState,
+      onLines: (fresh) => setLines((prev) => appendStreamLines(prev, fresh)),
+    }).then((end) => {
+      if (end.kind === "aborted" || abortRef.current !== ctrl) return
+      // The Refresh button is enabled again.
+      setIsStreaming(false)
+      if (end.kind === "error") setLines((prev) => appendStreamLines(prev, end.message))
+      if (end.kind !== "done") return
+      setRangeState(end.state)
+      void loadLogs()
+      void queryClient.invalidateQueries({ queryKey: queryKeys.rangeLogHistory(scopeTag, selectedRangeId) })
+    })
   }, [loadLogs, selectedRangeId, queryClient, scopeTag])
 
   const clearLogs = useCallback(() => setLines([]), [])

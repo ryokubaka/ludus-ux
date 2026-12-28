@@ -26,16 +26,20 @@ describe("goadTaskShouldApplyPendingNetwork", () => {
 
 describe("shouldStartPendingNetworkDeploy", () => {
   it("does not deploy when the range config already matches an empty rules snapshot", () => {
-    expect(shouldStartPendingNetworkDeploy(emptyRules, { rules: [] })).toBe(false)
+    expect(shouldStartPendingNetworkDeploy(emptyRules, { rules: [] }, true)).toBe(false)
+  })
+
+  it("deploys matching rules when the finished run left out the network tag", () => {
+    expect(shouldStartPendingNetworkDeploy(emptyRules, { rules: [] }, false)).toBe(true)
   })
 
   it("deploys when the snapshot changes the network section", () => {
-    expect(shouldStartPendingNetworkDeploy(emptyRules, { rules: [] })).toBe(false)
-    expect(shouldStartPendingNetworkDeploy(withRule, { rules: [] })).toBe(true)
+    expect(shouldStartPendingNetworkDeploy(emptyRules, { rules: [] }, true)).toBe(false)
+    expect(shouldStartPendingNetworkDeploy(withRule, { rules: [] }, true)).toBe(true)
   })
 
   it("deploys when the current config could not be read", () => {
-    expect(shouldStartPendingNetworkDeploy(null, { rules: [] })).toBe(true)
-    expect(shouldStartPendingNetworkDeploy(undefined, { rules: [] })).toBe(true)
+    expect(shouldStartPendingNetworkDeploy(null, { rules: [] }, true)).toBe(true)
+    expect(shouldStartPendingNetworkDeploy(undefined, { rules: [] }, true)).toBe(true)
   })
 })

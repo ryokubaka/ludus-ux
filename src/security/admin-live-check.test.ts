@@ -20,6 +20,21 @@ const EXCEPTIONS: Record<string, string> = {
   "auth/session": "Re-checks Ludus and re-signs the cookie when the flag changed.",
 }
 
+/** src/lib files that read the cookie flag, and why each one is safe. */
+const LIB_READS: Record<string, string> = {
+  "session/session-admin-check.ts": "The live check itself.",
+  "session/require-admin.ts": "Compares the cookie with the live answer.",
+  "session/require-admin-page.ts": "Compares the cookie with the live answer.",
+  "session/session-node.ts": "Copies the flag when it re-signs the cookie.",
+  "admin/admin-impersonation-request.ts": "cookieImpersonation is for logs; requests go through the live check.",
+  "blueprints/blueprint-delete-authz.ts": "The route passes the live flag in.",
+  "blueprints/blueprint-global-install.ts": "Only selects the caller's own API key, which Ludus authorizes.",
+  "ludus/ludus-share-picker-server.ts": "Only selects the caller's own API key, which Ludus authorizes.",
+  "sources/source-publication.ts": "Only selects the caller's own API key, which Ludus authorizes.",
+  "sources/list-visible-ludus-sources.ts": "An admin flag adds nothing to the caller's own list.",
+  "core/server-prefetch.ts": "Admin pages pass the session from requireAdminPage.",
+}
+
 function routeFiles(dir: string): string[] {
   const out: string[] = []
   for (const name of readdirSync(dir)) {
@@ -72,5 +87,16 @@ describe("admin branches use a live admin check", () => {
       })
     }
     expect(offenders.sort()).toEqual([])
+  })
+
+  it("a library helper that reads the cookie flag is listed with its reason", () => {
+    const LIB = path.join(process.cwd(), "src", "lib")
+    const reads = readdirSync(LIB, { recursive: true, encoding: "utf8" })
+      .filter((f) => /\.tsx?$/.test(f) && !/\.test\.tsx?$/.test(f))
+      .filter((f) => COOKIE_ADMIN.test(readFileSync(path.join(LIB, f), "utf8")))
+      .map((f) => f.split(path.sep).join("/"))
+    const unlisted = reads.filter((f) => !(f in LIB_READS))
+    expect(unlisted, "check Ludus with liveSessionIsAdmin, or add the reason to LIB_READS").toEqual([])
+    expect(Object.keys(LIB_READS).filter((f) => !reads.includes(f)), "remove stale LIB_READS rows").toEqual([])
   })
 })

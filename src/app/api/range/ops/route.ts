@@ -42,6 +42,8 @@ import {
 } from "@/lib/testing/testing-mode-pb-reconcile"
 import { readLudusRangeLogsForReconcile } from "@/lib/goad/goad-ludus-reconcile"
 import { runTestingStartEfiEnrollPreflight } from "@/lib/proxmox/proxmox-testing-stop-preflight"
+import { hotcloneRangeGuard } from "@/lib/hotclone/guard"
+import { logAndSafeError } from "@/lib/ui/safe-client-error"
 
 async function getEffective(
   request: NextRequest,
@@ -232,6 +234,20 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "opType must be testing_start or testing_stop" }, { status: 400 })
   }
 
+  if (opType === "testing_start") {
+    const hcGuard = hotcloneRangeGuard(rangeId, "testing_start")
+    if (!hcGuard.allowed) {
+      logLuxRouteAction(request, session, {
+        outcome: "failure",
+        detail: `${hcGuard.code} testing_start rangeId=${rangeId}`,
+      })
+      return NextResponse.json(
+        { error: hcGuard.error, code: hcGuard.code },
+        { status: hcGuard.status },
+      )
+    }
+  }
+
   const staleOp = getActiveRangeOp(rangeId, ctx.effectiveUsername)
   if (staleOp) {
     forgetTestingStopRetry(staleOp.id)
@@ -299,7 +315,7 @@ export async function POST(request: NextRequest) {
       })
       logLuxRouteAction(request, session, { outcome: "failure", detail: msg })
       return NextResponse.json(
-        { error: `Cannot start testing mode: UEFI enrollment error — ${msg}` },
+        { error: `Cannot start testing mode: UEFI enrollment error — ${logAndSafeError("range/ops", err, "see the LUX app log")}` },
         { status: 502 },
       )
     }

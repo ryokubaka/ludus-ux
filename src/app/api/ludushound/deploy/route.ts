@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server"
-import { resolveLudushoundSession } from "@/lib/ludushound/ludushound-session"
+import {
+  requireLudushoundSession,
+} from "@/lib/ludushound/ludushound-session"
 import { writeLudushoundRangeId } from "@/lib/ludushound/ludushound-ssh"
+import { isValidLudushoundWorkspaceId } from "@/lib/ludushound/ludushound-wizard-args"
+import { hotcloneRangeGuard } from "@/lib/hotclone/guard"
 import { assertLudushoundTemplatesReady } from "@/lib/templates/ludushound-template-assert"
 import { assertRouterTemplateReady } from "@/lib/ludus/ludus-router-template-assert"
 import { routerTemplateBlockMessage } from "@/lib/ludus/ludus-router-template"
@@ -32,10 +36,9 @@ function buildLudusUrl(path: string): string {
 }
 
 export async function POST(request: NextRequest) {
-  const ctx = await resolveLudushoundSession(request)
-  if (!ctx) {
-    return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
-  }
+  const gate = await requireLudushoundSession(request)
+  if (!gate.ok) return gate.response
+  const { ctx } = gate
 
   const body = (await request.json().catch(() => null)) as DeployBody | null
   if (!body) {
@@ -45,6 +48,21 @@ export async function POST(request: NextRequest) {
   const yaml = body.yaml?.trim()
   if (!rangeId || !yaml) {
     return NextResponse.json({ error: "rangeId and yaml are required" }, { status: 400 })
+  }
+
+  let safeWorkspaceId: string | undefined
+  if (body.workspaceId !== undefined && body.workspaceId !== "") {
+    if (typeof body.workspaceId !== "string" || !isValidLudushoundWorkspaceId(body.workspaceId.trim())) {
+      return NextResponse.json({ error: "Invalid workspaceId" }, { status: 400 })
+    }
+    safeWorkspaceId = body.workspaceId.trim()
+  }
+
+  // Do not allow LudusHound to overwrite or deploy into a protected Hot Clone source or busy target.
+  const hcGuard = hotcloneRangeGuard(rangeId, "deploy")
+  if (!hcGuard.allowed) {
+    logLuxRouteAction(request, ctx.session, { outcome: "failure", detail: hcGuard.error })
+    return NextResponse.json({ error: hcGuard.error, code: hcGuard.code }, { status: hcGuard.status })
   }
 
   if (!body.localRoles) {
@@ -117,8 +135,8 @@ export async function POST(request: NextRequest) {
     )
   }
 
-  if (body.workspaceId?.trim()) {
-    await writeLudushoundRangeId(body.workspaceId.trim(), rangeId, ctx.creds).catch(() => {})
+  if (safeWorkspaceId) {
+    await writeLudushoundRangeId(safeWorkspaceId, rangeId, ctx.creds).catch(() => {})
   }
 
   const tagList = filterLudusDeployTags(

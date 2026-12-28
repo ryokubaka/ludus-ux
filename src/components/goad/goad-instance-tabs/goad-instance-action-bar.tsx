@@ -219,10 +219,10 @@ export function GoadInstanceActionBar({
               className="border-blue-500/30 text-status-info hover:bg-status-info/10"
               onClick={onOpenReassign}
               disabled={controlsLocked}
-              title="Re-assign this GOAD instance (and its range) to a different user"
+              title="Reassign this GOAD instance (and its range) to a different user"
             >
               <UserCog className="h-3.5 w-3.5" />
-              Re-assign
+              Reassign
             </Button>
           )}
           <Button

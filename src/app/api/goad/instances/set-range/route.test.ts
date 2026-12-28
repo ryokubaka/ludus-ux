@@ -5,6 +5,7 @@ const gate = vi.hoisted(() => ({
   tasks: [] as { status: string; instanceId?: string }[],
   order: [] as string[],
   source: null as { id: string; goadInstanceId: string | null } | null,
+  sourceByInstance: null as { id: string; rangeId: string } | null,
   writeError: null as string | null,
 }))
 
@@ -22,6 +23,7 @@ vi.mock("@/lib/goad/goad-task-store", () => ({
 
 vi.mock("@/lib/goad/goad-ssh", () => ({
   listGoadInstances: vi.fn(async () => []),
+  listGoadInstancesResult: vi.fn(async () => ({ ok: true, instances: [{ instanceId: "inst-1", ownerUserId: "bob" }] })),
   chownGoadInstance: vi.fn(async () => {
     gate.order.push("chown")
   }),
@@ -41,6 +43,7 @@ vi.mock("@/lib/goad/goad-instance-range-store", () => ({
 
 vi.mock("@/lib/hotclone/store", () => ({
   getSourceByRangeId: vi.fn(() => gate.source),
+  getSourceByGoadInstance: vi.fn(() => gate.sourceByInstance),
   updateSource: vi.fn(),
 }))
 
@@ -78,6 +81,7 @@ import { resolveSession } from "@/lib/session/session"
 import { chownGoadInstance, listGoadInstances } from "@/lib/goad/goad-ssh"
 import { setInstanceRangeLocal } from "@/lib/goad/goad-instance-range-store"
 import { updateSource } from "@/lib/hotclone/store"
+import { ludusRequest } from "@/lib/ludus/ludus-client"
 
 const originalGoadSshUser = process.env.GOAD_SSH_USER
 
@@ -93,6 +97,7 @@ beforeEach(() => {
   gate.tasks = []
   gate.order = []
   gate.source = null
+  gate.sourceByInstance = null
   gate.writeError = null
   vi.clearAllMocks()
   delete process.env.GOAD_SSH_USER
@@ -145,5 +150,54 @@ describe("POST /api/goad/instances/set-range", () => {
     const res = await POST(post(["inst-1"]))
     expect(res.status).toBe(200)
     expect(updateSource).toHaveBeenCalledWith("hcs_source", { goadInstanceId: "inst-1" })
+  })
+
+  it("blocks a non-admin from overwriting a Hot Clone source range association", async () => {
+    vi.mocked(resolveSession).mockResolvedValue({
+      isAdmin: false,
+      username: "bob",
+      sshPassword: "secret",
+      apiKey: "bob-key",
+    } as never)
+    gate.source = { id: "hcs_source", goadInstanceId: "orig-inst" }
+    const res = await POST(post(["inst-1"]))
+    expect(res.status).toBe(403)
+    expect(updateSource).not.toHaveBeenCalled()
+    expect(setInstanceRangeLocal).not.toHaveBeenCalled()
+  })
+
+  it("blocks a non-admin from associating an instance with another tenant's range", async () => {
+    vi.mocked(resolveSession).mockResolvedValue({
+      isAdmin: false,
+      username: "bob",
+      sshPassword: "secret",
+      apiKey: "bob-key",
+    } as never)
+    vi.mocked(ludusRequest).mockResolvedValue({
+      status: 200,
+      data: [{ rangeID: "bob-range", rangeNumber: 2, accessType: "Direct" }],
+    })
+    const res = await POST(post(["inst-1"]))
+    expect(res.status).toBe(403)
+    expect(setInstanceRangeLocal).not.toHaveBeenCalled()
+  })
+
+  it("blocks a non-admin from reassigning a GOAD instance linked to a Hot Clone source", async () => {
+    vi.mocked(resolveSession).mockResolvedValue({
+      isAdmin: false,
+      username: "bob",
+      sshPassword: "secret",
+      apiKey: "bob-key",
+    } as never)
+    vi.mocked(ludusRequest).mockResolvedValue({
+      status: 200,
+      data: [{ rangeID: "alice-range", rangeNumber: 1, accessType: "Direct" }],
+    })
+    gate.sourceByInstance = { id: "hcs_source", rangeId: "hc-range" }
+    const res = await POST(post(["inst-1"]))
+    expect(res.status).toBe(207)
+    const body = await res.json()
+    expect(body.results[0]).toMatchObject({ instanceId: "inst-1", ok: false, error: "Forbidden" })
+    expect(setInstanceRangeLocal).not.toHaveBeenCalled()
   })
 })

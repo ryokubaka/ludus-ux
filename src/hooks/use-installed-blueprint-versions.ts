@@ -1,7 +1,7 @@
 "use client"
 
 import { useMemo } from "react"
-import { useQueries } from "@tanstack/react-query"
+import { useQueries, type UseQueryResult } from "@tanstack/react-query"
 import { ludusApi } from "@/lib/ui/api"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
 import { queryKeys } from "@/lib/ui/query-keys"
@@ -22,6 +22,13 @@ function aliasKeysForBlueprintId(id: string): string[] {
   return keys
 }
 
+type BlueprintVersion = { id: string; version: string | undefined }
+
+/** Module-level so TanStack Query can memoize the combined value. */
+function combineVersions(results: UseQueryResult<BlueprintVersion>[]) {
+  return results.map((r) => r.data)
+}
+
 /**
  * Ludus GET /blueprints often omits version — fill from GET /blueprints/{id} detail.
  */
@@ -37,7 +44,7 @@ export function useInstalledBlueprintVersions(blueprints: BlueprintListItem[]): 
     [blueprints],
   )
 
-  const detailQueries = useQueries({
+  const details = useQueries({
     queries: needingDetail.map((bp) => {
       const id = (bp.id || bp.blueprintID || "").trim()
       return {
@@ -52,18 +59,19 @@ export function useInstalledBlueprintVersions(blueprints: BlueprintListItem[]): 
         enabled: !!id,
       }
     }),
+    combine: combineVersions,
   })
 
   return useMemo(() => {
     const map = buildInstalledBlueprintVersions(blueprints)
-    for (const q of detailQueries) {
-      const id = q.data?.id?.trim()
-      const version = q.data?.version?.trim()
+    for (const detail of details) {
+      const id = detail?.id?.trim()
+      const version = detail?.version?.trim()
       if (!id || !version) continue
       for (const key of aliasKeysForBlueprintId(id)) {
         if (key && !map.has(key)) map.set(key, version)
       }
     }
     return map
-  }, [blueprints, detailQueries])
+  }, [blueprints, details])
 }

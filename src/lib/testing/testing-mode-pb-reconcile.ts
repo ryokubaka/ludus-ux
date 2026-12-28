@@ -10,6 +10,7 @@
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import {
   parseAnsibleRecapAllOk,
+  parseAnsibleRecapHostLines,
   readLudusAnsibleLogByteLength,
   readLudusAnsibleLogSuffixFromByteOffset,
   readLudusRangeLogsForReconcile,
@@ -32,7 +33,18 @@ export function delayMs(ms: number): Promise<void> {
 
 export type TestingOpLogMarker = RangeOpLogMarker
 
+const MAX_OP_LOG_MARKERS = 200
 const opLogMarkerAtStart = new Map<string, TestingOpLogMarker>()
+
+function setBoundedMarker(opId: string, marker: TestingOpLogMarker): void {
+  opLogMarkerAtStart.delete(opId)
+  opLogMarkerAtStart.set(opId, marker)
+  while (opLogMarkerAtStart.size > MAX_OP_LOG_MARKERS) {
+    const oldest = opLogMarkerAtStart.keys().next()
+    if (oldest.done) break
+    opLogMarkerAtStart.delete(oldest.value)
+  }
+}
 
 function lineBody(line: string): string {
   return splitLeadingWallTimestamp(line).body
@@ -55,7 +67,7 @@ export async function noteTestingOpLogMarker(
     sshFileBytes,
     tailAnchor: log.slice(-TAIL_ANCHOR_CHARS),
   }
-  opLogMarkerAtStart.set(opId, marker)
+  setBoundedMarker(opId, marker)
   saveRangeOpLogMarker(opId, marker)
 }
 
@@ -165,7 +177,7 @@ export async function readTestingOpLogSlice(
 }
 
 function recapRunWindow(log: string, recapIdx: number): string {
-  const prevRecap = log.lastIndexOf("PLAY RECAP", Math.max(0, recapIdx - 1))
+  const prevRecap = recapIdx > 0 ? log.lastIndexOf("PLAY RECAP", recapIdx - 1) : -1
   const start = prevRecap >= 0 ? prevRecap : Math.max(0, recapIdx - 120_000)
   return log.slice(start)
 }
@@ -173,10 +185,15 @@ function recapRunWindow(log: string, recapIdx: number): string {
 function newestCleanRecapIndex(log: string): number {
   let idx = log.length
   while (idx >= 0) {
-    const found = log.lastIndexOf("PLAY RECAP", idx - 1)
+    const found = log.lastIndexOf("PLAY RECAP", idx)
     if (found < 0) return -1
-    if (parseAnsibleRecapAllOk(log, found)) return found
-    idx = found
+    const hostLines = parseAnsibleRecapHostLines(log, found)
+    if (hostLines.length > 0) {
+      // Stop at the newest real recap — never let an older clean recap mask a newer failure/unreachable run.
+      return parseAnsibleRecapAllOk(log, found) ? found : -1
+    }
+    if (found === 0) return -1
+    idx = found - 1
   }
   return -1
 }

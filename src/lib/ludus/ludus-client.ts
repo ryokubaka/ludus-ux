@@ -121,7 +121,6 @@ export async function ludusRequest<T = unknown>(
     }
 
     const response = await ludusFetch(url, fetchOptions)
-    if (timeoutId) clearTimeout(timeoutId)
     const status = response.status
 
     if (status === 204) {
@@ -147,7 +146,6 @@ export async function ludusRequest<T = unknown>(
       return { data: text as unknown as T, status }
     }
   } catch (err) {
-    if (timeoutId) clearTimeout(timeoutId)
     if (err instanceof Error && err.name === "AbortError") {
       const sec = timeout > 0 ? Math.round(timeout / 1000) : 0
       return {
@@ -161,6 +159,8 @@ export async function ludusRequest<T = unknown>(
     const detail = describeFetchFailure(err)
     logWarn(`[ludusRequest] ${method} ${url} ${detail}`)
     return { error: `Connection failed: ${detail}`, status: 0 }
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId)
   }
 }
 

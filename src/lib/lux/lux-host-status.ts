@@ -424,12 +424,20 @@ export async function installLuxHostFromSavedSettings(rootPasswordInput?: string
         buildLuxHostBinaryAndKeyInstallShell("root"),
         luxHostBinaryAndKeyInstallStdin(helperB64, updateKey),
       )
+      setLuxHostUpdateKey(updateKey)
+      resetLuxHostSyncState()
+      invalidatePluginStatus()
     } else {
       const payload = loadLuxHostInstallPayload(user)
       await runAsRoot(
         buildLuxHostInstallShell("root"),
         luxHostInstallStdin(payload.helperB64, payload.sudoersB64, updateKey),
       )
+      // Root install wrote /etc/lux-host.update-key on the host. Persist it now
+      // so a subsequent non-root verify failure does not discard a valid key.
+      setLuxHostUpdateKey(updateKey)
+      resetLuxHostSyncState()
+      invalidatePluginStatus()
       const verify = (
         await proxmoxSshExec(host, port, user, savedPassword, LUX_HOST_VERIFY_CMD, { elevate: false })
       ).trim()
@@ -442,9 +450,6 @@ export async function installLuxHostFromSavedSettings(rootPasswordInput?: string
       }
     }
 
-    setLuxHostUpdateKey(updateKey)
-    resetLuxHostSyncState()
-    invalidatePluginStatus()
     const after = await getLuxHostStatus()
     return {
       ok: true,

@@ -83,7 +83,7 @@ lux_print_banner() {
   echo ""
 }
 
-# Set KEY=VALUE in .env (replaces commented or uncommented lines for that key).
+# Set KEY=VALUE in .env. Replaces the active line, or the first commented one.
 set_kv() {
   export _LUX_K="$1" _LUX_V="$2"
   python3 - <<'PY'
@@ -94,9 +94,11 @@ path = Path(".env")
 lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
 out = []
 seen = False
-pat = re.compile(r"^\s*#?\s*" + re.escape(key) + r"=")
+active = re.compile(r"^\s*(?:export\s+)?" + re.escape(key) + r"\s*=")
+commented = re.compile(r"^\s*#\s*" + re.escape(key) + r"=")
+pat = active if any(active.match(line) for line in lines) else commented
 for line in lines:
-    if pat.match(line):
+    if pat.match(line) and not (seen and pat is commented):
         out.append(f"{key}={val}\n")
         seen = True
     else:
@@ -110,25 +112,29 @@ PY
   unset _LUX_K _LUX_V
 }
 
-# Read KEY from .env in cwd (handles "# KEY=value" commented lines matching set_kv).
+# Read KEY from .env in cwd. A commented "# KEY=value" line is not a setting.
 lux_read_env_kv() {
-  local k="$1"
-  python3 -c "
+  python3 - "$1" <<'PY'
 import re, sys
 from pathlib import Path
-key = sys.argv[1]
-path = Path('.env')
+name = sys.argv[1]
+path = Path(".env")
 if not path.is_file():
     sys.exit(0)
-pat = re.compile(r'^\s*#?\s*' + re.escape(key) + r'=(.*)')
-for line in path.read_text(encoding='utf-8').splitlines():
-    m = pat.match(line)
-    if m:
-        v = m.group(1).strip().strip('\"').strip(\"'\")
-        print(v)
-        sys.exit(0)
-print('')
-" "$k"
+pat = re.compile(r"^\s*(?:export\s+)?" + re.escape(name) + r"\s*=(.*)")
+value = ""
+for line in path.read_text(encoding="utf-8").splitlines():
+    match = pat.match(line)
+    if not match:
+        continue
+    # Same reading as Compose: a commented line is not set, the last one wins,
+    # and " #" starts a comment outside quotes.
+    raw = match.group(1)
+    value = raw.strip()
+    end = value.find(value[0], 1) if value[:1] in ("\"", "'") else -1
+    value = value[1:end] if end > 0 else re.sub(r"\s+#.*$", "", raw).strip()
+print(value)
+PY
 }
 
 lux_require_env_for_actions() {
@@ -404,6 +410,11 @@ lux_prepare_container_ssh_key() {
     echo "[quickstart] LUX_UID and LUX_GID must be numeric. Leaving $key_file unchanged." >&2
     return 0
   fi
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    # Docker Desktop maps bind-mounted files to the container user. Giving the
+    # key away here would only lock the person running this out of it.
+    return 0
+  fi
   if getent passwd "$lux_uid" >/dev/null 2>&1; then
     echo "[quickstart] uid $lux_uid is already an account on this host. Leaving $key_file unchanged." >&2
     echo "[quickstart] Set an unused LUX_UID and LUX_GID in .env, then rebuild: docker compose up -d --build" >&2
@@ -511,6 +522,7 @@ lux_action_docker_up_build() {
   fi
   lux_prepare_container_ssh_key
   lux_compose up -d --build
+  lux_store_pending_update_key
   echo ""
   echo "Compose stack updated."
 }
@@ -545,8 +557,41 @@ lux_action_print_ssh_env_hints() {
 }
 
 
+# Key written to the host but not yet to the LUX database.
+LUX_PENDING_UPDATE_KEY=""
+
+lux_host_data_dir() {
+  local dir="${DATA_DIR:-}"
+  if [[ -z "$dir" ]]; then
+    dir="$(lux_read_env_kv DATA_DIR)"
+  fi
+  dir="${dir:-./data}"
+  if [[ "$dir" != /* ]]; then
+    dir="$ROOT/${dir#./}"
+  fi
+  printf '%s' "$dir"
+}
+
+# The running LUX container owns the database and has the Node version for it.
+lux_record_key_in_container() {
+  local key="$1" cid
+  cid="$(lux_compose ps -q ludus-ux 2>/dev/null)" || return 1
+  [[ -n "$cid" ]] || return 1
+  printf '%s' "$key" | docker exec -i -u nextjs "$cid" \
+    node scripts/lux-host/record-update-key.mjs >/dev/null 2>&1
+}
+
+lux_container_has_secret() {
+  local want="$1" cid
+  cid="$(lux_compose ps -q ludus-ux 2>/dev/null)" || return 1
+  [[ -n "$cid" ]] || return 1
+  [[ "$(docker exec "$cid" printenv APP_SECRET 2>/dev/null)" == "$want" ]]
+}
+
 # Store the update key the way Settings does: AES-GCM in the SQLite settings table.
 # The key is stdin, never argv. APP_SECRET matches the container (`.env`, else the compose default).
+# Host Node works when it has node:sqlite (22.5+) and may write the database,
+# which belongs to the container user after the first start.
 lux_record_host_update_key() {
   local key="$1"
   local secret
@@ -554,8 +599,31 @@ lux_record_host_update_key() {
   if [[ -z "$secret" ]]; then
     secret="change-me-in-production"
   fi
-  printf '%s' "$key" | APP_SECRET="$secret" DATA_DIR="${DATA_DIR:-$ROOT/data}" \
-    node "$ROOT/scripts/lux-host/record-update-key.mjs"
+  if command -v node >/dev/null 2>&1 &&
+    printf '%s' "$key" | APP_SECRET="$secret" DATA_DIR="$(lux_host_data_dir)" \
+      node "$ROOT/scripts/lux-host/record-update-key.mjs" 2>/dev/null; then
+    return 0
+  fi
+  # A container that is about to be recreated still has the old APP_SECRET. What
+  # it stores now, the new one cannot read. Leave the key pending instead.
+  lux_container_has_secret "$secret" || return 1
+  lux_record_key_in_container "$key"
+}
+
+# Call after `compose up`. The container needs a moment before exec works.
+lux_store_pending_update_key() {
+  [[ -n "$LUX_PENDING_UPDATE_KEY" ]] || return 0
+  local tries="${LUX_QS_KEY_TRIES:-30}" i
+  for ((i = 0; i < tries; i++)); do
+    if lux_record_key_in_container "$LUX_PENDING_UPDATE_KEY"; then
+      LUX_PENDING_UPDATE_KEY=""
+      echo "Stored the lux-host update key in LUX."
+      return 0
+    fi
+    sleep 2
+  done
+  echo "The lux-host update key was not stored. The one-time Settings lux-host install is required for the SSH fallback." >&2
+  return 0
 }
 
 # Offer a sudoers drop-in for a non-root PROXMOX_SSH_USER.
@@ -586,7 +654,7 @@ lux_offer_scoped_host_sudo() {
   echo "The sudoers rule allows only that helper. It does not grant every sudo command."
   read -r -p "Install this sudoers rule for ${target_user}? [Y/n] " install_sudo
   install_sudo="${install_sudo:-y}"
-  if [[ ! "${install_sudo,,}" =~ ^y ]]; then
+  if [[ ! "$install_sudo" =~ ^[Yy] ]]; then
     echo "Skipped. Add the rule yourself — docs/ssh-and-auth.md."
     return 0
   fi
@@ -657,20 +725,27 @@ EOS
   }
 
   echo "Installing /usr/local/sbin/lux-host and /etc/sudoers.d/lux-host on ${remote}…"
+  # Version 2 and later take a self-update only when it is signed with the key
+  # that LUX stores, which this script does not have.
+  local installed_version needs_signature=0
+  installed_version="$(lux_ssh_as_target "sudo -n /usr/local/sbin/lux-host version" 2>/dev/null || true)"
+  if [[ "$installed_version" =~ ^[0-9]+$ && "$installed_version" -ge 2 ]]; then
+    needs_signature=1
+  fi
   if lux_ssh_as_target "test \"\$(id -u)\" -eq 0"; then
     if ! lux_send_install | lux_ssh_as_target "$install_cmd"; then
       echo "sudoers install failed. See docs/ssh-and-auth.md." >&2
       return 1
     fi
     wrote_key=1
-  elif lux_ssh_as_target "sudo -n /usr/local/sbin/lux-host version" | grep -qx 2; then
-    echo "lux-host is already the allowlisted helper and cannot replace itself."
-    echo "Install the update from a root shell, or enter a sudo password."
+  elif [[ "$needs_signature" -eq 1 ]] && ! lux_ssh_as_target "sudo -n true"; then
+    echo "lux-host is already installed. LUX keeps it up to date by itself."
+    echo "To replace it and its key now, enter a sudo password. Press Enter to keep it."
     local sudo_pw=""
     read -r -s -p "sudo password for ${target_user} on ${LUDUS_SSH_HOST} (used once to write the rule): " sudo_pw
     echo
     if [[ -z "$sudo_pw" ]]; then
-      echo "Skipped." >&2
+      echo "Kept the installed helper."
       return 0
     fi
     if ! { printf '%s\n' "$sudo_pw"; lux_send_install; } | lux_ssh_as_target "sudo -S -p '' $install_cmd"; then
@@ -680,7 +755,7 @@ EOS
     fi
     unset sudo_pw
     wrote_key=1
-  elif lux_ssh_as_target "sudo -n /usr/local/sbin/lux-host true"; then
+  elif [[ "$needs_signature" -eq 0 ]] && lux_ssh_as_target "sudo -n /usr/local/sbin/lux-host true"; then
     if ! lux_send_install | lux_ssh_as_target "sudo -n /usr/local/sbin/lux-host self-update"; then
       echo "sudoers install failed. See docs/ssh-and-auth.md." >&2
       return 1
@@ -710,14 +785,17 @@ EOS
   fi
 
   if lux_ssh_as_target "sudo -n /usr/local/sbin/lux-host id" | grep -qx 0; then
-    if [[ "$wrote_key" -eq 1 ]] && ! lux_record_host_update_key "$update_key"; then
-      echo "Helper installed, but the update key was not stored. The one-time Settings lux-host install is required for the SSH fallback." >&2
-      return 1
+    if [[ "$wrote_key" -eq 1 ]]; then
+      LUX_PENDING_UPDATE_KEY=""
+      if ! lux_record_host_update_key "$update_key"; then
+        LUX_PENDING_UPDATE_KEY="$update_key"
+        echo "The update key is stored in LUX once its container runs (docker compose up in this script)."
+      fi
     fi
     echo "Installed. ${target_user} can run sudo -n /usr/local/sbin/lux-host. Other sudo commands still need a password."
     return 0
   fi
-  echo "Helper installed but 'sudo -n /usr/local/sbin/lux-host id -u' did not return 0. Check /etc/sudoers.d/lux-host." >&2
+  echo "Helper installed but 'sudo -n /usr/local/sbin/lux-host id' did not return 0. Check /etc/sudoers.d/lux-host." >&2
   return 1
 }
 
@@ -983,7 +1061,7 @@ echo ""
 
 if [[ -f .env ]]; then
   read -r -p ".env already exists. Overwrite? [y/N] " ow
-  if [[ ! "${ow,,}" =~ ^y ]]; then
+  if [[ ! "$ow" =~ ^[Yy] ]]; then
     echo "Aborted."
     exit 0
   fi
@@ -1012,7 +1090,7 @@ fi
 
 read -r -p "Generate APP_SECRET with openssl? [Y/n] " gen_sec
 gen_sec="${gen_sec:-y}"
-if [[ "${gen_sec,,}" =~ ^y ]]; then
+if [[ "$gen_sec" =~ ^[Yy] ]]; then
   if ! command -v openssl &>/dev/null; then
     echo "openssl not found; enter APP_SECRET manually."
     read -r -s -p "APP_SECRET: " APP_SECRET
@@ -1033,7 +1111,7 @@ set_kv "APP_SECRET" "$APP_SECRET"
 
 read -r -p "Ludus uses a self-signed certificate (LUDUS_TLS_INSECURE=true)? [Y/n] " tls_in
 tls_in="${tls_in:-y}"
-if [[ "${tls_in,,}" =~ ^n ]]; then
+if [[ "$tls_in" =~ ^[Nn] ]]; then
   set_kv "LUDUS_TLS_INSECURE" "false"
   echo "Certificate checks stay on. Mount the Ludus CA with NODE_EXTRA_CA_CERTS if it is not public."
 else
@@ -1074,13 +1152,13 @@ set_kv "GOAD_PATH" "$goad_path"
 
 read -r -p "Show GOAD in the UI (ENABLE_GOAD)? [Y/n] " eg
 eg="${eg:-y}"
-if [[ "${eg,,}" =~ ^n ]]; then
+if [[ "$eg" =~ ^[Nn] ]]; then
   set_kv "ENABLE_GOAD" "false"
 else
   set_kv "ENABLE_GOAD" "true"
 fi
 
-if [[ ! "${eg,,}" =~ ^n ]]; then
+if [[ ! "$eg" =~ ^[Nn] ]]; then
   echo ""
   lux_ensure_remote_sudo_for_goad || true
 fi
@@ -1089,12 +1167,16 @@ fi
 echo ""
 read -r -p "Run 'docker compose up -d --build' now? [Y/n] " do_up
 do_up="${do_up:-y}"
-if [[ "${do_up,,}" =~ ^y ]]; then
+if [[ "$do_up" =~ ^[Yy] ]]; then
   lux_compose up -d --build
+  lux_store_pending_update_key
   echo ""
   echo "Stack started."
 else
   echo "Skipped. When ready: docker compose up -d --build (or: docker-compose up -d --build)"
+  if [[ -n "$LUX_PENDING_UPDATE_KEY" ]]; then
+    echo "Then run the one-time Settings lux-host install, so LUX can update lux-host by itself."
+  fi
 fi
 
 echo ""

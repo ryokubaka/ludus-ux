@@ -6,7 +6,7 @@ import type { RangeAccessEntry } from "@/lib/core/types"
 import { queryKeys } from "@/lib/ui/query-keys"
 import { STALE } from "@/lib/ui/query-client"
 import { extractArray } from "@/lib/core/utils"
-import { readClientEffectiveScopeTagSync } from "@/lib/session/effective-scope"
+import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
 import { readImpersonationHeadersFromSessionStorage } from "@/lib/session/impersonation-headers"
 import { syncSelectedRangeCookie } from "@/lib/range/sync-selected-range-cookie"
 
@@ -89,9 +89,14 @@ function accessibleRangesPredicate(q: { queryKey: unknown }): boolean {
 
 export function RangeProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient()
-  /** Storage + login mirror — query key must not lag `useEffectiveScopeTag` after impersonation. */
-  const rangesScopeTag = readClientEffectiveScopeTagSync()
-  const [selectedRangeId, setSelectedRangeId] = useState<string | null>(null)
+  const rangesScopeTag = useEffectiveScopeTag()
+  const [selectedRangeId, setSelectedRangeState] = useState<string | null>(null)
+  /** Same value as the state, readable in a callback before the next render. */
+  const selectedRangeRef = useRef<string | null>(null)
+  const setSelectedRangeId = useCallback((rangeId: string | null) => {
+    selectedRangeRef.current = rangeId
+    setSelectedRangeState(rangeId)
+  }, [])
   const [rangeSelectionLocked, setRangeSelectionLocked] = useState(false)
   const [tabVisible, setTabVisible] = useState(true)
 
@@ -167,18 +172,16 @@ export function RangeProvider({ children }: { children: React.ReactNode }) {
     setSelectedRangeId(first)
     writeStoredRange(first)
     syncSelectedRangeCookie(first)
-  }, [ranges, isLoading, status, selectedRangeId, rangesFetching, queryClient])
+  }, [ranges, isLoading, status, selectedRangeId, rangesFetching, queryClient, setSelectedRangeId])
 
   const selectRange = useCallback((rangeId: string) => {
-    setSelectedRangeId((current) => {
-      if (rangeSelectionLocked && rangeId !== current) return current
-      pendingSelectionRef.current = { id: rangeId, at: Date.now() }
-      writeStoredRange(rangeId)
-      syncSelectedRangeCookie(rangeId)
-      window.dispatchEvent(new Event("range-changed"))
-      return rangeId
-    })
-  }, [rangeSelectionLocked])
+    if (rangeSelectionLocked && rangeId !== selectedRangeRef.current) return
+    pendingSelectionRef.current = { id: rangeId, at: Date.now() }
+    writeStoredRange(rangeId)
+    syncSelectedRangeCookie(rangeId)
+    setSelectedRangeId(rangeId)
+    window.dispatchEvent(new Event("range-changed"))
+  }, [rangeSelectionLocked, setSelectedRangeId])
 
   const refreshRanges = useCallback(async () => {
     // Invalidate every scoped copy of the accessible-ranges query — a single
@@ -199,37 +202,37 @@ export function RangeProvider({ children }: { children: React.ReactNode }) {
       { predicate: accessibleRangesPredicate },
       (current) => (Array.isArray(current) ? current.filter((r) => r.rangeID !== id) : current),
     )
-    setSelectedRangeId((current) => {
-      if (current !== id) return current
-      const cached = queryClient.getQueriesData<RangeAccessEntry[]>({
-        predicate: accessibleRangesPredicate,
-      })
-      const next = cached
+    if (selectedRangeRef.current === id) {
+      const next = queryClient
+        .getQueriesData<RangeAccessEntry[]>({ predicate: accessibleRangesPredicate })
         .flatMap(([, data]) => (Array.isArray(data) ? data : []))
         .find((r) => r.rangeID !== id)?.rangeID ?? null
-      if (next) {
-        writeStoredRange(next)
-        syncSelectedRangeCookie(next)
-        return next
-      }
-      writeStoredRange(null)
-      syncSelectedRangeCookie(null)
-      return null
-    })
+      writeStoredRange(next)
+      syncSelectedRangeCookie(next)
+      setSelectedRangeId(next)
+    }
     await queryClient.invalidateQueries({ predicate: accessibleRangesPredicate })
-  }, [queryClient])
+  }, [queryClient, setSelectedRangeId])
 
   useEffect(() => {
+    let refetchTimer: ReturnType<typeof setTimeout> | undefined
     const handler = () => {
       pendingSelectionRef.current = null
       setSelectedRangeId(null)
       writeStoredRange(null)
       syncSelectedRangeCookie(null)
-      void queryClient.invalidateQueries({ predicate: accessibleRangesPredicate })
+      // After the render that moves the query to the new user's key. Refetching
+      // now would store the new user's ranges under the old key.
+      refetchTimer = setTimeout(() => {
+        void queryClient.invalidateQueries({ predicate: accessibleRangesPredicate })
+      }, 0)
     }
     window.addEventListener("impersonation-changed", handler)
-    return () => window.removeEventListener("impersonation-changed", handler)
-  }, [queryClient])
+    return () => {
+      clearTimeout(refetchTimer)
+      window.removeEventListener("impersonation-changed", handler)
+    }
+  }, [queryClient, setSelectedRangeId])
 
   const value = useMemo<RangeContextValue>(
     () => ({

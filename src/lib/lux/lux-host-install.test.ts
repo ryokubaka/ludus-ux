@@ -36,14 +36,19 @@ describe("lux-host-install", () => {
     expect(renderLuxHostSudoers(TEMPLATE, "user")).not.toContain("__LUX_SSH_USER__")
   })
 
-  it("builds a visudo install with no shell expansions in the transmitted command", () => {
+  it("builds a visudo install with no shell expansions or predictable /tmp paths", () => {
     const cmd = buildLuxHostInstallShell("sudo-s")
     expect(cmd).not.toContain("\n")
     expect(cmd).not.toMatch(/\$/)
+    expect(cmd).not.toContain("`")
+    expect(cmd).not.toContain("/tmp/lux-host-install")
     expect(cmd).not.toContain("secret-password")
     const wrapper = Buffer.from(/printf '%s' '([^']+)'/.exec(cmd)?.[1] ?? "", "base64").toString("utf8")
-    expect(wrapper).toContain("sudo -S -p '' bash /tmp/lux-host-install.sh")
+    expect(wrapper).toContain("mktemp -d")
+    expect(wrapper).toContain("trap 'rm -rf -- \"$stage\"' EXIT")
+    expect(wrapper).toContain('sudo -S -p \'\' bash "$script"')
     expect(wrapper).toContain("exit $status")
+    expect(wrapper).not.toContain("/tmp/lux-host-install")
     const script = Buffer.from(/printf '%s' '([^']+)'/.exec(wrapper)?.[1] ?? "", "base64").toString("utf8")
     expect(script).toContain("visudo -cf")
     expect(script).toContain("mkdir -p /usr/local/sbin")
@@ -90,11 +95,12 @@ describe("lux-host-install", () => {
       env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
     })
     expect(result.status).toBe(0)
-    expect(readFileSync(argsFile, "utf8").split("\n").filter(Boolean)).toEqual([
-      "-n",
-      "/usr/local/sbin/lux-host",
-      "bash /tmp/lux-host-install.sh",
-    ])
+    const loggedArgs = readFileSync(argsFile, "utf8").split("\n").filter(Boolean)
+    expect(loggedArgs.slice(0, 2)).toEqual(["-n", "/usr/local/sbin/lux-host"])
+    expect(loggedArgs[2]).toMatch(/^bash \/tmp\/.+\/install\.sh$/)
+    const stagedPath = loggedArgs[2].replace(/^bash /, "")
+    expect(existsSync(stagedPath)).toBe(false)
+    expect(existsSync(path.dirname(stagedPath))).toBe(false)
     expect(existsSync("/tmp/lux-host-install.sh")).toBe(false)
     expect(existsSync("/tmp/lux-host-install.wrap")).toBe(false)
   })
@@ -208,12 +214,13 @@ sys.exit(0 if hmac.compare_digest(got, mac) and body == want else 1)
 
   it("omits sudo when the SSH account is already root", () => {
     const cmd = buildLuxHostInstallShell("root")
-    expect(cmd.startsWith("printf ")).toBe(true)
+    expect(cmd).toContain("printf '%s' ")
+    expect(cmd).not.toContain("/tmp/lux-host-install")
     expect(cmd).not.toContain("sudo")
   })
 
   it("reads the bundled lux-host version and builds a binary+key root installer without sudoers", () => {
-    expect(bundledLuxHostVersion()).toBeGreaterThanOrEqual(10)
+    expect(bundledLuxHostVersion()).toBe(20)
     const key = "ef".repeat(32)
     const stdin = luxHostBinaryAndKeyInstallStdin("YWJj", key)
     expect(stdin).toBe(`${key}\nYWJj\n`)
@@ -221,8 +228,11 @@ sys.exit(0 if hmac.compare_digest(got, mac) and body == want else 1)
 
     const rootCmd = buildLuxHostBinaryAndKeyInstallShell("root")
     expect(rootCmd).not.toContain(key)
+    expect(rootCmd).not.toContain("/tmp/lux-host-install")
     const wrapper = Buffer.from(/printf '%s' '([^']+)'/.exec(rootCmd)?.[1] ?? "", "base64").toString("utf8")
-    expect(wrapper).toContain("bash /tmp/lux-host-install.sh")
+    expect(wrapper).toContain("mktemp -d")
+    expect(wrapper).toContain('bash "$script"')
+    expect(wrapper).not.toContain("/tmp/lux-host-install")
     expect(wrapper).not.toContain("sudo")
     const script = Buffer.from(/printf '%s' '([^']+)'/.exec(wrapper)?.[1] ?? "", "base64").toString("utf8")
     expect(script).toContain("/usr/local/sbin/lux-host")
@@ -249,12 +259,26 @@ describe("luxHostManualInstallCommand", () => {
     expect(() => luxHostManualInstallCommand("user;rm", "#!/bin/bash\n")).toThrow(/plain Linux/)
   })
 
+  it("renders the manual sudoers block directly from scripts/lux-host/sudoers.in including bridge-ageing", () => {
+    const helper = "#!/bin/bash\necho manual-helper\n"
+    const command = luxHostManualInstallCommand("testuser", helper)
+    const expectedSudoers = renderLuxHostSudoers(
+      readFileSync(path.join(process.cwd(), "scripts/lux-host/sudoers.in"), "utf8"),
+      "testuser",
+    ).replace(/\n$/, "")
+    expect(command).toContain(expectedSudoers)
+    expect(command).toContain("testuser ALL=(root) NOPASSWD: LUX_HOST")
+    expect(command).toContain("ludus ALL=(root) NOPASSWD: /usr/local/sbin/lux-host bridge-ageing *")
+    expect(command).not.toContain("__LUX_SSH_USER__")
+  })
+
   it.skipIf(lacks("visudo"))("installs the helper and sudoers rule from one pasted root shell", () => {
     const helper = "#!/bin/bash\necho manual-helper\n"
     const command = luxHostManualInstallCommand("testuser", helper)
     expect(command).toContain("#!/bin/bash")
     expect(command).toContain("echo manual-helper")
     expect(command).toContain("testuser ALL=(root) NOPASSWD: LUX_HOST")
+    expect(command).toContain("ludus ALL=(root) NOPASSWD: /usr/local/sbin/lux-host bridge-ageing *")
     expect(command).toContain("bash -n \"$decoded\"")
     expect(command).not.toMatch(/scripts\/lux-host/)
 
@@ -264,6 +288,7 @@ describe("luxHostManualInstallCommand", () => {
     expect(readFileSync(`${dir}/sbin/lux-host`, "utf8")).toBe("#!/bin/bash\necho manual-helper\n")
     const rule = readFileSync(`${dir}/sudoers.d/lux-host`, "utf8")
     expect(rule).toContain("testuser ALL=(root) NOPASSWD: LUX_HOST")
+    expect(rule).toContain("ludus ALL=(root) NOPASSWD: /usr/local/sbin/lux-host bridge-ageing *")
     expect(rule).not.toContain("__LUX_SSH_USER__")
   })
 

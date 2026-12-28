@@ -5,6 +5,9 @@ import { useRouter } from "next/navigation"
 import { useQueryClient } from "@tanstack/react-query"
 import { queryKeys } from "@/lib/ui/query-keys"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
+import { useVisiblePolling } from "@/hooks/use-visible-polling"
+import { useScopeGeneration } from "@/hooks/use-scope-generation"
+import { anyLuxaiChatRunning } from "./luxai-running"
 import { useRange } from "@/lib/range/range-context"
 import { getImpersonationHeaders } from "@/lib/ui/api"
 import { Markdown } from "@/components/luxai/markdown"
@@ -36,7 +39,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
-import { guestOutputFailed } from "@/lib/luxai/guest-output"
+import { applyInterrupted, failedChangeNote, guestOutputFailed } from "@/lib/luxai/guest-output"
 import { formRecord, parseFormRecord } from "@/lib/luxai/form-record"
 import { appliedProposalId, isResumeQuestion, resumeQuestion } from "@/lib/luxai/resume"
 import type {
@@ -111,7 +114,14 @@ function emptyPane(): Pane {
   }
 }
 
+/** Transcripts and drafts live in component state, so another identity gets a new page. */
 export function LuxaiPageClient() {
+  const { id, isCurrent } = useScopeGeneration()
+  return <LuxaiPage key={id} isLive={() => isCurrent(id)} />
+}
+
+/** `isLive` is false once another identity replaced this page. Nothing may be sent or opened after that. */
+function LuxaiPage({ isLive }: { isLive: () => boolean }) {
   const router = useRouter()
   const queryClient = useQueryClient()
   const scopeTag = useEffectiveScopeTag()
@@ -133,6 +143,8 @@ export function LuxaiPageClient() {
   const continued = useRef(new Set<string>())
   const continueRef = useRef<(proposalId: string) => void>(() => {})
   const inflight = useRef(new Map<string, Promise<void>>())
+  const isLiveRef = useRef(isLive)
+  isLiveRef.current = isLive
 
   function bump() {
     setViewTick((value) => value + 1)
@@ -156,10 +168,11 @@ export function LuxaiPageClient() {
   }, [])
 
   const refreshSession = useCallback(async (id: string) => {
-    if (inflight.current.has(id)) return
+    if (!isLiveRef.current() || inflight.current.has(id)) return
     const response = await luxaiFetch(`/api/luxai/sessions/${id}`)
     if (!response.ok || inflight.current.has(id)) return
     const body = await response.json() as SessionPayload
+    if (!isLiveRef.current()) return
     const pane = panes.current.get(id) ?? emptyPane()
     const liveTranscript = pane.messages.some((message) => message.id === "pending-assistant")
     if (!(body.run && liveTranscript)) {
@@ -214,12 +227,16 @@ export function LuxaiPageClient() {
     }
   }, [])
 
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      void loadSessions()
-    }, 4000)
-    return () => window.clearInterval(timer)
-  }, [loadSessions])
+  // `bump()` re-renders on every pane change, so reading the ref here stays current.
+  const activeStatus = sessionId ? panes.current.get(sessionId)?.status : undefined
+  const anyRunning = anyLuxaiChatRunning({
+    sessions,
+    panes: panes.current,
+    streaming: inflight.current,
+    selectedId: sessionId,
+  })
+
+  useVisiblePolling(() => void loadSessions(), anyRunning ? 4_000 : 15_000, { runWhenHidden: anyRunning })
 
   function rememberSeen(id: string, at: number) {
     setSeenAt((current) => {
@@ -229,16 +246,16 @@ export function LuxaiPageClient() {
     })
   }
 
-  useEffect(() => {
-    if (!sessionId || sessionId.startsWith("new:")) return
-    const timer = window.setInterval(() => {
-      if (inflight.current.has(sessionId)) return
+  useVisiblePolling(
+    () => {
+      if (!sessionId || inflight.current.has(sessionId)) return
       const current = panes.current.get(sessionId)
       if (!current || current.status === "idle") return
       void refreshSession(sessionId)
-    }, 2000)
-    return () => window.clearInterval(timer)
-  }, [refreshSession, sessionId])
+    },
+    sessionId && !sessionId.startsWith("new:") ? 2_000 : null,
+    { runWhenHidden: activeStatus === "running" },
+  )
 
   useEffect(() => {
     const el = chatScroll.current
@@ -287,6 +304,7 @@ export function LuxaiPageClient() {
   }
 
   async function sendNow(question: string) {
+    if (!isLiveRef.current()) return
     const origin = sessionIdRef.current
     const realOrigin = origin && !origin.startsWith("new:") ? origin : null
     const key = realOrigin ?? `new:${crypto.randomUUID()}`
@@ -474,12 +492,13 @@ export function LuxaiPageClient() {
       if (!response.ok && live) live.error = body.error || `HTTP ${response.status}`
       const href = body.navigate?.href
       const rangeId = body.navigate?.rangeId
-      if (response.ok && href) {
+      if (response.ok && href && isLiveRef.current()) {
         if (rangeId) {
           await refreshRanges()
           if (href === "/") {
             await queryClient.invalidateQueries({ queryKey: queryKeys.rangeStatus(scopeTag, rangeId) })
           }
+          if (!isLiveRef.current()) return
           selectRange(rangeId)
         }
         router.push(href)
@@ -1139,7 +1158,7 @@ function SessionMark({
   if (session.runStatus === "running" || session.runStatus === "paused") {
     return <span className="inline-block h-2 w-2 shrink-0 animate-pulse rounded-full bg-primary" title={session.runStatus === "paused" ? "Paused" : "Working"} />
   }
-  if (!active && session.updatedAt > seenAt && (session.runStatus === "done" || session.runStatus === "stopped")) {
+  if (!active && session.updatedAt > seenAt && (session.runStatus === "done" || session.runStatus === "stopped" || session.runStatus === "failed")) {
     return <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-status-warning" title="Not viewed" />
   }
   return <span className="inline-block h-2 w-2 shrink-0" />
@@ -1279,7 +1298,7 @@ function ChangeCard({
   return (
     <div className={cn("rounded-md border px-3 py-2 text-sm", statusSurface(tone), "text-foreground")}>
       <div className="mb-1 flex items-center gap-2">
-        <Badge variant={badge}>{waiting ? "Applying" : failed ? "Failed" : change.status === "pending" ? "Waiting for Apply" : change.status}</Badge>
+        <Badge variant={badge}>{waiting ? "Applying" : failed ? (applyInterrupted(output) ? "Interrupted" : "Failed") : change.status === "pending" ? "Waiting for Apply" : change.status}</Badge>
         <span className="font-medium">{change.summary}</span>
       </div>
       {change.yaml ? (
@@ -1310,7 +1329,7 @@ function ChangeCard({
       </p>
       {waiting ? <p className="mt-1 text-xs text-muted-foreground">{note || "Sending this to the host. The buttons wait until it answers."}</p> : null}
       {!waiting && change.status === "pending" && note ? <p className="mt-1 text-xs text-destructive">{note}</p> : null}
-      {failed ? <p className="mt-1 text-xs text-destructive">The command ran and failed. This card will not run it again.</p> : null}
+      {failed ? <p className="mt-1 text-xs text-destructive">{failedChangeNote(change.kind, output)}</p> : null}
       {change.status === "pending" || change.status === "applying" ? (
         <div className="mt-2 flex gap-2">
           <Button size="sm" disabled={waiting || (Boolean(change.yaml) && !yaml.trim())} onClick={() => void onAct(change.id, "apply", change.yaml ? yaml : undefined)}>{waiting ? "Applying…" : "Apply"}</Button>

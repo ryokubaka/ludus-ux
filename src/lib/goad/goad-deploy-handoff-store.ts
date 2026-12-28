@@ -105,6 +105,43 @@ export function getHandoffByTaskId(taskId: string): DeployHandoff | null {
   return row ? rowToHandoff(row) : null
 }
 
+/**
+ * Drop the handoff copy of the network rules once a consumer has taken them.
+ * The wizard saves the rules in the pending-network file and in the handoff row.
+ * Call this in the same synchronous step as the file claim, so the page and the
+ * server workflow cannot each find a copy and both start a network deploy.
+ */
+export function clearHandoffNetworkRules(args: { instanceId: string; username: string; taskId?: string }): void {
+  getDb()
+    .prepare(
+      `UPDATE deploy_handoffs SET network_rules_json = NULL
+       WHERE network_rules_json IS NOT NULL AND lower(username) = lower(?)
+         AND (instance_id = ? OR task_id = ?
+              OR task_id IN (SELECT id FROM goad_tasks WHERE instance_id = ?))`
+    )
+    .run(args.username.trim(), args.instanceId, args.taskId ?? null, args.instanceId)
+}
+
+/**
+ * Tie the wizard's handoff to the instance GOAD created, and say whether its
+ * rules are still waiting. A consumer empties `network_rules_json`, so that
+ * column is the record of the claim: a snapshot that arrives after it must not
+ * be stored, or the page would deploy the same rules again. Once tied, either
+ * consumer's `clearHandoffNetworkRules` finds this row by instance.
+ */
+export function attachPendingHandoffToInstance(args: {
+  handoffId: string
+  instanceId: string
+  username: string
+}): boolean {
+  return getDb()
+    .prepare(
+      `UPDATE deploy_handoffs SET instance_id = ?
+       WHERE id = ? AND lower(username) = lower(?) AND network_rules_json IS NOT NULL`
+    )
+    .run(args.instanceId, args.handoffId, args.username.trim()).changes > 0
+}
+
 /** Look up a handoff by instanceId — used as a fallback when taskId is not set yet. */
 export function getHandoffByInstanceId(instanceId: string): DeployHandoff | null {
   const row = getDb()

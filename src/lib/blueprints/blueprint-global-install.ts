@@ -4,8 +4,12 @@ import { ludusBlueprintApiPath } from "@/lib/ludus/ludus-blueprint-proxy-path"
 import { findInstalledBlueprintId, buildLudusApiUrl } from "@/lib/sources/ludus-source-client"
 import { getSettings, updateSettings } from "@/lib/settings/settings-store"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
-import type { UserObject } from "@/lib/core/types"
+import { ludusCallerFromGetUser } from "@/lib/ludus/ludus-user-from-profile"
 import type { ResolvedSession } from "@/lib/session/session"
+import {
+  getCachedLiveSessionIsAdmin,
+  resolveLudusIsAdmin,
+} from "@/lib/session/session-admin-check"
 import { extractLudusList } from "@/lib/core/utils"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
 
@@ -48,18 +52,41 @@ async function ludusJson<T>(
 /** Admin's own Ludus key — never impersonation — for one-time global source installs. */
 export function resolveGlobalSourceBlueprintInstallApiKey(
   session: ResolvedSession,
+  liveIsAdmin?: boolean,
 ): { apiKey: string | null; isAdminInstall: boolean } {
-  if (session.isAdmin && session.apiKey?.trim()) {
+  const effectiveAdmin =
+    liveIsAdmin !== undefined
+      ? liveIsAdmin
+      : (getCachedLiveSessionIsAdmin(session) ?? session.isAdmin)
+  if (effectiveAdmin && session.apiKey?.trim()) {
     return { apiKey: session.apiKey.trim(), isAdminInstall: true }
   }
   return { apiKey: null, isAdminInstall: false }
 }
 
+/** Live-verified variant of resolveGlobalSourceBlueprintInstallApiKey (checks Ludus, never trusts stale cookie). */
+export async function resolveGlobalSourceBlueprintInstallApiKeyLive(
+  session: ResolvedSession,
+): Promise<{ apiKey: string | null; isAdminInstall: boolean; liveIsAdmin: boolean }> {
+  const liveIsAdmin = await resolveLudusIsAdmin(session)
+  const resolved = resolveGlobalSourceBlueprintInstallApiKey(session, liveIsAdmin)
+  return { ...resolved, liveIsAdmin }
+}
+
 /** Ludus key for server-side global blueprint lookup/share (survives non-admin sessions). */
 export function resolveGlobalBlueprintServiceApiKey(
-  session?: { isAdmin?: boolean; apiKey?: string } | null,
+  session?: { isAdmin?: boolean; apiKey?: string; username?: string; sessionId?: string } | null,
+  liveIsAdmin?: boolean,
 ): string | null {
-  if (session?.isAdmin && session.apiKey?.trim()) {
+  const cachedAdmin =
+    session?.username !== undefined
+      ? getCachedLiveSessionIsAdmin({ sessionId: session.sessionId, username: session.username })
+      : undefined
+  const effectiveAdmin =
+    liveIsAdmin !== undefined
+      ? liveIsAdmin
+      : (cachedAdmin ?? session?.isAdmin === true)
+  if (effectiveAdmin && session?.apiKey?.trim()) {
     return session.apiKey.trim()
   }
   const stored = getSettings().blueprintOperatorApiKey?.trim()
@@ -67,15 +94,30 @@ export function resolveGlobalBlueprintServiceApiKey(
   return null
 }
 
-/** Persist installing admin credentials for server-side global blueprint ops. */
+/** Live-verified variant of resolveGlobalBlueprintServiceApiKey (checks Ludus, never trusts stale cookie). */
+export async function resolveGlobalBlueprintServiceApiKeyLive(
+  session?: Pick<ResolvedSession, "isAdmin" | "apiKey" | "username" | "sessionId"> | null,
+): Promise<string | null> {
+  if (session?.apiKey?.trim()) {
+    const liveIsAdmin = await resolveLudusIsAdmin(session)
+    if (liveIsAdmin) return session.apiKey.trim()
+  }
+  const stored = getSettings().blueprintOperatorApiKey?.trim()
+  return stored || null
+}
+
+/** Persist installing admin credentials for server-side global blueprint ops after verifying live admin status. */
 export async function rememberBlueprintOperator(apiKey: string): Promise<void> {
   const key = apiKey.trim()
   if (!key) return
-  updateSettings({ blueprintOperatorApiKey: key })
-  const who = await ludusRequest<UserObject[]>("/user", { apiKey: key })
-  const row = Array.isArray(who.data) ? who.data[0] : who.data
-  const userId = row && typeof row === "object" ? String(row.userID || "").trim() : ""
-  if (userId) updateSettings({ blueprintOperatorUserId: userId })
+  const who = await ludusRequest<unknown>("/user", { apiKey: key })
+  if (who.error || who.status !== 200) return
+  const profile = ludusCallerFromGetUser(who.data, "")
+  if (!profile || profile.user.isAdmin !== true) return
+  updateSettings({
+    blueprintOperatorApiKey: key,
+    ...(profile.userId ? { blueprintOperatorUserId: profile.userId } : {}),
+  })
 }
 
 /** @deprecated Use rememberBlueprintOperator */

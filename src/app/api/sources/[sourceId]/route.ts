@@ -9,6 +9,7 @@ import {
   updateGitSource,
 } from "@/lib/sources/ludus-source-client"
 import { requireSourcesSession } from "@/lib/ludus/ludus-sources-route-helpers"
+import { assertSafeTemplateRepoUrl } from "@/lib/templates/safe-template-repo-url"
 import { logAndSafeError } from "@/lib/ui/safe-client-error"
 
 export const maxDuration = 120
@@ -35,9 +36,18 @@ export async function PATCH(
   }
 
   const ref = body.ref?.trim()
-  const url = body.url?.trim()
-  if (!ref && !url) {
+  const rawUrl = body.url?.trim()
+  if (!ref && !rawUrl) {
     return NextResponse.json({ error: "ref or url is required" }, { status: 400 })
+  }
+
+  let url: string | undefined
+  if (rawUrl) {
+    const safe = assertSafeTemplateRepoUrl(rawUrl)
+    if (!safe.ok) {
+      return NextResponse.json({ error: safe.error }, { status: 400 })
+    }
+    url = safe.apiBase
   }
 
   try {

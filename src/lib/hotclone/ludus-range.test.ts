@@ -43,6 +43,10 @@ import {
 } from "@/lib/hotclone/ludus-range"
 import { HotcloneError } from "@/lib/hotclone/errors"
 
+/** `confirm` that lets the delete go ahead. */
+const yes = { confirm: async () => {} }
+const idle = () => ({ status: 200, data: { rangeNumber: 7, rangeState: "SUCCESS", VMs: [] } })
+
 type Res = { data?: unknown; error?: string; status: number }
 /** Routes `ludusRequest(path, opts)` to a handler keyed by "METHOD path-prefix". */
 function route(table: Array<[string, (path: string, opts: { method?: string; body?: unknown }) => Res]>) {
@@ -216,7 +220,7 @@ describe("powerRange and deleteRangeAndWait", () => {
 
   it("treats a 404 as already deleted", async () => {
     route([["GET /range?", () => ({ status: 404, error: "gone" })]])
-    await deleteRangeAndWait("k", "LAB7")
+    await deleteRangeAndWait("k", "LAB7", yes)
     expect(mocks.ludusRequest.mock.calls.some((c) => c[1]?.method === "DELETE")).toBe(false)
     expect(mocks.removeOwnership).toHaveBeenCalledWith("LAB7")
   })
@@ -231,15 +235,40 @@ describe("powerRange and deleteRangeAndWait", () => {
         return { status: 200, data: {} }
       }],
     ])
-    await deleteRangeAndWait("k", "LAB7")
+    await deleteRangeAndWait("k", "LAB7", yes)
     expect(deleted).toBe(true)
     expect(mocks.removeOwnership).toHaveBeenCalledWith("LAB7")
+  })
+})
+
+describe("the confirm of a delete", () => {
+  const deletes = () => mocks.ludusRequest.mock.calls.filter((c) => c[1]?.method === "DELETE")
+  const no = { confirm: async () => { throw new HotcloneError("target_exists", "changed") } }
+
+  it("stops both deletes when it rejects", async () => {
+    route([["GET /range?", idle], ["DELETE /range", () => ({ status: 200, data: {} })]])
+    await expect(deleteRangeAndWait("k", "LAB7", no)).rejects.toMatchObject({ code: "target_exists" })
+    await expect(deleteRangeVmsAndWait("k", "LAB7", no)).rejects.toMatchObject({ code: "target_exists" })
+    expect(deletes()).toEqual([])
+  })
+
+  it.each([
+    ["Ludus never answers", { status: 0, error: "timeout" }],
+    ["the state stays in flight", { status: 200, data: { rangeState: "DEPLOYING" } }],
+    ["the state is missing", { status: 200, data: { rangeNumber: 7 } }],
+    ["the key may not read the range", { status: 403, error: "forbidden" }],
+  ])("sends no delete when %s", async (_why, answer) => {
+    ludusRangeTiming.deleteMaxMs = 10
+    route([["GET /range?", () => answer], ["DELETE /range?", () => ({ status: 200, data: {} })]])
+    await expect(deleteRangeAndWait("k", "LAB7", yes)).rejects.toMatchObject({ code: "ludus_error" })
+    expect(deletes()).toEqual([])
   })
 })
 
 describe("deleteRangeVmsAndWait", () => {
   it("destroys range VMs and waits until only router or zero VMs remain", async () => {
     const snapshots = [
+      { rangeState: "SUCCESS", VMs: [{ name: "LAB7-dc01" }] },
       { rangeState: "DESTROYING", VMs: [{ name: "LAB7-router-debian13-x64" }, { name: "LAB7-dc01" }] },
       { rangeState: "DESTROYING", VMs: [{ name: "LAB7-router-debian13-x64" }] },
       { rangeState: "SUCCESS", VMs: [{ name: "LAB7-router-debian13-x64" }] },
@@ -252,19 +281,19 @@ describe("deleteRangeVmsAndWait", () => {
       }],
       ["GET /range?", () => ({ status: 200, data: snapshots.shift() ?? { rangeState: "SUCCESS", VMs: [] } })],
     ])
-    await deleteRangeVmsAndWait("k", "LAB7")
+    await deleteRangeVmsAndWait("k", "LAB7", yes)
     expect(calledDelete).toBe(true)
     expect(snapshots).toHaveLength(0)
   })
 
   it("handles 404 from DELETE gracefully", async () => {
-    route([["DELETE /range/LAB7/vms", () => ({ status: 404, error: "not found" })]])
-    await deleteRangeVmsAndWait("k", "LAB7")
+    route([["GET /range?", idle], ["DELETE /range/LAB7/vms", () => ({ status: 404, error: "not found" })]])
+    await deleteRangeVmsAndWait("k", "LAB7", yes)
   })
 
   it("throws when Ludus rejects the destroy request", async () => {
-    route([["DELETE /range/LAB7/vms", () => ({ status: 500, error: "proxmox locked" })]])
-    await expect(deleteRangeVmsAndWait("k", "LAB7")).rejects.toMatchObject({ code: "ludus_error" })
+    route([["GET /range?", idle], ["DELETE /range/LAB7/vms", () => ({ status: 500, error: "proxmox locked" })]])
+    await expect(deleteRangeVmsAndWait("k", "LAB7", yes)).rejects.toMatchObject({ code: "ludus_error" })
   })
 
   it("throws on timeout if non-router VMs remain", async () => {
@@ -273,7 +302,7 @@ describe("deleteRangeVmsAndWait", () => {
       ["DELETE /range/LAB7/vms", () => ({ status: 200, data: {} })],
       ["GET /range?", () => ({ status: 200, data: { rangeState: "SUCCESS", VMs: [{ name: "LAB7-stuck" }] } })],
     ])
-    await expect(deleteRangeVmsAndWait("k", "LAB7")).rejects.toMatchObject({ code: "ludus_error" })
+    await expect(deleteRangeVmsAndWait("k", "LAB7", yes)).rejects.toMatchObject({ code: "ludus_error" })
   })
 })
 

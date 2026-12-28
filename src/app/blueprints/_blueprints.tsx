@@ -66,6 +66,7 @@ import { useToast } from "@/hooks/use-toast"
 import { cn, formatDate } from "@/lib/core/utils"
 import { useRange } from "@/lib/range/range-context"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
+import { useScopeGeneration } from "@/hooks/use-scope-generation"
 import { useShellSession } from "@/components/providers/shell-session-provider"
 import { tryToastLudusSlowHttpError } from "@/lib/ludus/ludus-timeout-ui"
 import { BlueprintDependenciesPanel } from "@/components/blueprints/blueprint-dependencies-panel"
@@ -618,7 +619,13 @@ function AddBlueprintsFromSource({ installedIds, onAdded }: {
   )
 }
 
+/** Remounts for a new effective user, so nothing the last one loaded or typed stays on screen. */
 export function BlueprintsPageClient() {
+  const { id } = useScopeGeneration()
+  return <BlueprintsPage key={id} />
+}
+
+function BlueprintsPage() {
   const router = useRouter()
   const { toast } = useToast()
   const queryClient = useQueryClient()
@@ -815,7 +822,7 @@ export function BlueprintsPageClient() {
     isLoading: loadingShareDirectory,
     isError: shareDirectoryError,
   } = useQuery({
-    queryKey: ["ludus", "share-picker", scopeTag],
+    queryKey: queryKeys.sharePicker(scopeTag),
     queryFn: async () => {
       const r = await ludusApi.fetchSharePickerDirectory()
       if (r.error) throw new Error(r.error)

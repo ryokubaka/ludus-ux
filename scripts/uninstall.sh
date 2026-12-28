@@ -57,16 +57,19 @@ name = sys.argv[1]
 path = Path(".env")
 if not path.is_file():
     sys.exit(0)
-pat = re.compile(r"^\s*#?\s*" + re.escape(name) + r"=(.*)")
+pat = re.compile(r"^\s*(?:export\s+)?" + re.escape(name) + r"\s*=(.*)")
+value = ""
 for line in path.read_text(encoding="utf-8").splitlines():
     match = pat.match(line)
-    if match:
-        value = match.group(1).strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        print(value)
-        sys.exit(0)
-print("")
+    if not match:
+        continue
+    # Same reading as Compose: a commented line is not set, the last one wins,
+    # and " #" starts a comment outside quotes.
+    raw = match.group(1)
+    value = raw.strip()
+    end = value.find(value[0], 1) if value[:1] in ("\"", "'") else -1
+    value = value[1:end] if end > 0 else re.sub(r"\s+#.*$", "", raw).strip()
+print(value)
 PY
 }
 
@@ -179,7 +182,7 @@ lux_uninstall_main() {
   if [[ "$assume_yes" -ne 1 ]]; then
     local answer
     read -r -p "Continue? [y/N] " answer
-    if [[ ! "${answer,,}" =~ ^y ]]; then
+    if [[ ! "$answer" =~ ^[Yy] ]]; then
       echo "Aborted."
       return 0
     fi

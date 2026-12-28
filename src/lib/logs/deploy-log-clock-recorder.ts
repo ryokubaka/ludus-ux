@@ -24,6 +24,8 @@ import {
 const POLL_MS = 2_000
 const ACTIVE_AGE_SEC = 90
 const MAX_LOG_CHARS = 3_000_000
+const PRUNE_INTERVAL_MS = 5 * 60_000
+const MAX_SEEN_BYTES_ENTRIES = 256
 
 type ActiveLog = { id: string; bytes: number }
 
@@ -37,6 +39,32 @@ let passRunning = false
 let activeOpMissing = false
 let consecutiveFailures = 0
 let nextProbeAt = 0
+let lastPruneAt = 0
+
+function setSeenBytes(rangeId: string, bytes: number): void {
+  seenBytes.delete(rangeId)
+  seenBytes.set(rangeId, bytes)
+  while (seenBytes.size > MAX_SEEN_BYTES_ENTRIES) {
+    const oldest = seenBytes.keys().next()
+    if (oldest.done) break
+    seenBytes.delete(oldest.value)
+  }
+}
+
+export function pruneDeployLogClocksIfDue(now = Date.now()): boolean {
+  if (now - lastPruneAt < PRUNE_INTERVAL_MS) return false
+  lastPruneAt = now
+  pruneDeployLogClocks()
+  return true
+}
+
+/** @internal test helper */
+export function resetDeployLogClockRecorderStateForTest(): void {
+  seenBytes.clear()
+  lastPruneAt = 0
+  consecutiveFailures = 0
+  nextProbeAt = 0
+}
 
 function parseActive(text: string): ActiveLog[] {
   const out: ActiveLog[] = []
@@ -144,7 +172,7 @@ export async function recordActiveDeployLogs(): Promise<{ failed: boolean }> {
     if (seenBytes.get(row.id) === row.bytes) continue
     const outcome = await recordOne(row.id, observedAtMs)
     if (outcome === "failed") failed = true
-    else if (outcome === "stamped") seenBytes.set(row.id, row.bytes)
+    else if (outcome === "stamped") setSeenBytes(row.id, row.bytes)
   }
   return { failed }
 }
@@ -161,7 +189,7 @@ export function startDeployLogClockLoop(): void {
     void (async () => {
       let failed = false
       try {
-        pruneDeployLogClocks()
+        pruneDeployLogClocksIfDue()
         const result = await recordActiveDeployLogs()
         failed = result.failed
       } catch (err) {

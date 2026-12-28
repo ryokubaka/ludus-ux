@@ -312,21 +312,37 @@ export async function powerRange(apiKey: string, rangeId: string, on: boolean): 
   if (res.error || res.status >= 400) fail(`Ludus could not power ${on ? "on" : "off"} ${rangeId}`, res)
 }
 
-/** `DELETE /range?rangeID=…&force=true`, then waits until the range is gone. A 404 counts as done. */
-export async function deleteRangeAndWait(apiKey: string, rangeId: string): Promise<void> {
+/**
+ * `DELETE /range?rangeID=…&force=true`, then waits until the range is gone. A 404 counts as done.
+ * The wait for an in-flight run is long enough for the ID or the pool to change, so `confirm` runs
+ * after it, right before the delete, and throws to stop it. Use `deleteClaimedRange` in destroy-gate.ts.
+ */
+export async function deleteRangeAndWait(
+  apiKey: string,
+  rangeId: string,
+  opts: { confirm: (range: RangeObject) => Promise<void> },
+): Promise<void> {
   const deadline = Date.now() + ludusRangeTiming.deleteMaxMs
   // A destroy or deploy in flight must finish before Ludus accepts the delete.
-  while (Date.now() < deadline) {
+  for (;;) {
     const res = await ludusRequest<RangeObject>(`/range?${rangeQuery(rangeId)}`, { apiKey, timeout: 45_000 })
     if (res.status === 404) {
       removeOwnership(rangeId)
       return
     }
-    const state = String(res.data?.rangeState ?? "").trim().toUpperCase()
-    if (state !== "DESTROYING" && !IN_FLIGHT.has(state)) break
+    if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+      fail(`Ludus could not read range ${rangeId}`, res)
+    }
+    // An answer without a state does not say that the range is idle.
+    const state = res.error || res.status >= 400 ? "" : String(res.data?.rangeState ?? "").trim().toUpperCase()
+    if (state && state !== "DESTROYING" && !IN_FLIGHT.has(state)) break
+    if (Date.now() >= deadline) {
+      throw new LudusRangeError(`Range ${rangeId} is ${state || "in an unknown state"}, so it was not deleted.`, 0)
+    }
     await sleep(ludusRangeTiming.pollMs)
   }
 
+  await opts.confirm(await getRange(apiKey, rangeId))
   const del = await ludusRequest(`/range?${rangeQuery(rangeId)}&force=true`, { method: "DELETE", apiKey, timeout: 120_000 })
   if (del.status !== 404 && (del.error || del.status >= 400)) fail(`Ludus could not delete ${rangeId}`, del)
 
@@ -345,12 +361,19 @@ export async function deleteRangeAndWait(apiKey: string, rangeId: string): Promi
 /**
  * `DELETE /range/{rangeID}/vms`, then polls `GET /range` until Ludus finishes
  * destroying non-router VMs while preserving the range itself. A 404 counts as done.
+ * `confirm` sees the range as read right before the delete and throws to stop it.
  */
 export async function deleteRangeVmsAndWait(
   apiKey: string,
   rangeId: string,
-  opts?: { onPoll?: (remaining: number, state: string) => void },
+  opts: { confirm: (range: RangeObject) => Promise<void>; onPoll?: (remaining: number, state: string) => void },
 ): Promise<void> {
+  try {
+    await opts.confirm(await getRange(apiKey, rangeId))
+  } catch (err) {
+    if (isLudusNotFound(err)) return
+    throw err
+  }
   const deadline = Date.now() + ludusRangeTiming.deleteMaxMs
   const del = await ludusRequest(`/range/${encodeURIComponent(rangeId)}/vms`, {
     method: "DELETE",
@@ -386,7 +409,7 @@ export async function deleteRangeVmsAndWait(
       const counted = typeof res.data?.numberOfVMs === "number" ? res.data.numberOfVMs : vms.length
       const extraCounted = counted > vms.length ? Math.max(0, counted - routerCount) : 0
       remaining = Math.max(nonRouter.length, extraCounted)
-      opts?.onPoll?.(remaining, state)
+      opts.onPoll?.(remaining, state)
       if (state !== "DESTROYING" && !IN_FLIGHT.has(state) && remaining === 0) {
         settled = true
         break

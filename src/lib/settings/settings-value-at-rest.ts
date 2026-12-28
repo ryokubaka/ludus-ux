@@ -12,6 +12,9 @@ export const SETTINGS_VALUE_AT_REST_PREFIX_V2 = "enc:v2:"
 
 const SETTINGS_SALT = Buffer.from("ludus-ux-settings-salt-v1", "utf8")
 const PBKDF2_ITERATIONS = 100_000
+const MAX_DERIVED_KEY_CACHE_ENTRIES = 16
+
+const derivedKeyV2Cache = new Map<string, Buffer>()
 
 function appSecret(): string {
   return process.env.APP_SECRET || "change-me-in-production-32-chars!!"
@@ -22,15 +25,33 @@ function deriveKeyV1(appSecretValue: string): Buffer {
   return crypto.createHash("sha256").update(appSecretValue).digest()
 }
 
-/** v2 key — PBKDF2 matching session.ts iteration count. */
+/** v2 key — PBKDF2 matching session.ts iteration count, memoized per process. */
 function deriveKeyV2(appSecretValue: string): Buffer {
-  return crypto.pbkdf2Sync(
+  const cacheKey = crypto.createHash("sha256").update(appSecretValue, "utf8").digest("hex")
+  const cached = derivedKeyV2Cache.get(cacheKey)
+  if (cached) {
+    derivedKeyV2Cache.delete(cacheKey)
+    derivedKeyV2Cache.set(cacheKey, cached)
+    return cached
+  }
+  const derived = crypto.pbkdf2Sync(
     appSecretValue,
     SETTINGS_SALT,
     PBKDF2_ITERATIONS,
     32,
     "sha256",
   )
+  if (derivedKeyV2Cache.size >= MAX_DERIVED_KEY_CACHE_ENTRIES) {
+    const oldest = derivedKeyV2Cache.keys().next().value
+    if (oldest !== undefined) derivedKeyV2Cache.delete(oldest)
+  }
+  derivedKeyV2Cache.set(cacheKey, derived)
+  return derived
+}
+
+/** Test hook to clear the process-local derived key cache. */
+export function clearDerivedKeyCacheForTests(): void {
+  derivedKeyV2Cache.clear()
 }
 
 function encryptWithKey(plaintext: string, key: Buffer, prefix: string): string {

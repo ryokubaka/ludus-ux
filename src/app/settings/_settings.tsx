@@ -325,6 +325,7 @@ function SettingsContent() {
           proxmoxSshUser: draft.proxmoxSshUser,
           ...(draft.proxmoxSshPassword?.trim() ? { proxmoxSshPassword: draft.proxmoxSshPassword } : {}),
           proxmoxSshKeyPath: draft.proxmoxSshKeyPath,
+          ...(endpointChanged ? { confirmPassword } : {}),
         }),
       })
       const data = await res.json().catch(() => null)
@@ -355,6 +356,7 @@ function SettingsContent() {
           proxmoxSshUser: draft.proxmoxSshUser,
           ...(draft.proxmoxSshPassword?.trim() ? { proxmoxSshPassword: draft.proxmoxSshPassword } : {}),
           rootPassword,
+          ...(endpointChanged ? { confirmPassword } : {}),
         }),
       })
       const data = await res.json().catch(() => null) as { error?: string; message?: string } | null
@@ -429,7 +431,7 @@ function SettingsContent() {
             placeholder="Required to change the Ludus URL or SSH host"
           />
           <p className="text-xs text-muted-foreground">
-            Re-enter the password you used to log in. This confirms the new endpoint before API keys are sent there.
+            Re-enter the password you used to log in. This confirms the new endpoint before API keys are sent there, including when you test or install before saving.
           </p>
         </div>
       )}

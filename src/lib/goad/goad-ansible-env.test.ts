@@ -192,6 +192,9 @@ describe("buildGoadGitSafeDirectoryShell", () => {
             ],
             {
               encoding: "utf8",
+              // Not the repo: a git worktree mounted without its main checkout
+              // has a dangling .git file, and git config then exits 128.
+              cwd: base,
               env: {
                 NODE_ENV: process.env.NODE_ENV,
                 PATH: process.env.PATH ?? "/usr/bin:/bin",

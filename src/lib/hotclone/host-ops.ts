@@ -31,6 +31,7 @@ import {
   parseTargetProbe,
 } from "@/lib/hotclone/host-parse"
 import type {
+  HotcloneJobCleanup,
   HotcloneConvertEfiResult,
   HotcloneDependents,
   HotcloneGuestAddresses,
@@ -167,6 +168,14 @@ function parsed<T>(op: string, parse: () => T): T {
   } catch (err) {
     throw new HotcloneError("host_op_failed", err instanceof Error ? err.message : `lux-host ${op} output is not readable`)
   }
+}
+
+/** A VM the helper kept is still there, the same as one it failed to destroy. */
+function assertAllRemoved(rows: ReadonlyArray<{ vmid: number; status: string; error?: string }>): void {
+  const left = rows.filter((row) => row.status === "error" || row.status === "kept")
+  if (left.length === 0) return
+  const list = left.map((row) => (row.error ? `${row.vmid} (${row.error})` : String(row.vmid))).join(", ")
+  throw new HotcloneError("host_op_failed", `hotclone cleanup did not remove VM ${list}.`)
 }
 
 function opLog(out: { stdout: string; stderr: string }, secrets: readonly string[] = []): string {
@@ -348,9 +357,19 @@ export const hostOps: HotcloneHostOps = {
       timeoutMs: INSTALL_TIMEOUT_MS,
     })
     const rows = parsed("hotclone-cleanup", () => parseCleanup(stdout))
-    const failed = rows.filter((row) => row.status === "error").map((row) => row.vmid)
-    if (failed.length > 0) {
-      throw new HotcloneError("host_op_failed", `hotclone cleanup could not destroy VM ${failed.join(", ")}.`)
+    assertAllRemoved(rows)
+  },
+
+  async jobCleanup(jobUuid: string, tgtRangeId: string): Promise<HotcloneJobCleanup> {
+    const stdout = await runStdout(["hotclone-job-cleanup", checkUuid(jobUuid), checkRangeId(tgtRangeId)], {
+      timeoutMs: INSTALL_TIMEOUT_MS,
+    })
+    const rows = parsed("hotclone-job-cleanup", () => parseCleanup(stdout))
+    return {
+      removed: rows.filter((row) => row.status !== "missing" && row.status !== "kept" && row.status !== "error").map((row) => row.vmid),
+      kept: rows
+        .filter((row) => row.status === "kept" || row.status === "error")
+        .map((row) => ({ vmid: row.vmid, reason: row.error ?? row.status })),
     }
   },
 
@@ -469,10 +488,7 @@ export const hostOps: HotcloneHostOps = {
       { timeoutMs: INSTALL_TIMEOUT_MS },
     )
     const rows = parsed("hotclone-source-cleanup", () => parseCleanup(stdout))
-    const failed = rows.filter((row) => row.status === "error").map((row) => row.vmid)
-    if (failed.length > 0) {
-      throw new HotcloneError("host_op_failed", `source conversion cleanup could not destroy VM ${failed.join(", ")}.`)
-    }
+    assertAllRemoved(rows)
   },
 
   async sourceGuestExec(

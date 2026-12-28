@@ -19,6 +19,41 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 
 ## Unreleased
 
+## [1.8.0] - 2026-12-27
+
+**LUX**
+
+- [Breaking] **Admin-only actions** — Converting a Proxmox VM to a template and the LudusHound host installs (Go, repository, collection) now need a Ludus admin.
+- [Breaking] **Previously ignored `.env` values** — Compose now passes `LUX_SSH_HOST_KEY`, `LUX_UPGRADE_TRUSTED_KEY`, `LUX_UPGRADE_TRUSTED_FPR`, and six other documented variables into the container. If they are already in `.env`, SSH host-key pinning and release-tag verification start applying.
+- [Breaking] **Hot Clone source delete** — Delete removes the range only when LUX recorded creating it. For new GOAD sources and sources built before 1.8.0, the range and its GOAD workspace stay in Ludus, and the confirmation says so.
+- [Security] **lux-host v20** — Upgrades run only a signed script against the running LUX checkout. Install files no longer use predictable `/tmp` names. `~/.bashrc` is written as the account with mode 600. Passwords for accounts in `sudo`, `wheel`, `docker`, or `adm` can no longer be changed through LUX.
+- [Security] **Upgrades** — In-app upgrades run the script built into LUX, and Git runs as the owner of the LUX checkout instead of root, with repository hooks and monitors off. When `LUX_UPGRADE_TRUSTED_KEY` is set, only a signed release tag can be installed, and LUX checks out exactly the signed commit. A checkout owned by a normal user with an SSH remote now needs a key in that user's `~/.ssh`; root's key is no longer used. The upgrade from 1.7.5 still runs that release's own script.
+- [Security] **Range and GOAD ownership** — Abort, force state, allowed domains, range linking, state reconcile, and testing-mode checks verify that the caller can access the range or GOAD instance.
+- [Security] **Admin revocation** — A demoted or deleted admin loses admin access and impersonation within about a minute instead of keeping it until sign-out.
+- [Security] **Credential tests** — Testing or installing against a changed Ludus URL or SSH host asks for the current SSH password before saved credentials are sent there.
+- [Security] **Request validation** — The Ludus proxy, GOAD inventories and lab names, LudusHound workspaces, source Git URLs, and SPICE console files reject path traversal and injected values. GOAD runs and console WebSockets reject cross-site requests.
+- [Security] **LUXAI password redaction** — Passwords in range and inventory text are fully hidden from the model, however the YAML writes them. A command or embedded file inside a config that sets a password is hidden as a whole. Before, only the first word or line was hidden.
+- [Security] **postcss-selector-parser** and **semver** 6.x — [GHSA-67xj-gfww-g738](https://github.com/advisories/GHSA-67xj-gfww-g738), [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6).
+- [Fix] **Hot Clone conversion** — Converting an existing range works on a host that has never run a Hot Clone job.
+- [Fix] **Hot Clone restarts and rollback** — A LUX restart during a clone or conversion no longer leaves stray VMs or ranges. Rollback and source delete remove only what the job is recorded as creating; anything unclear is left in place and listed for you to check. A deploy to an existing range stops if its config changed after the job started. When a deploy to an existing range fails, its previous config is put back only if nobody has changed it since.
+- [Fix] **Shared service deploys** — A deploy to a chosen range stops when Ludus cannot confirm which range it is.
+- [Fix] **LUXAI thinking** — Effort works with current Claude models, and thinking is kept across tool calls.
+- [Fix] **LUXAI range changes** — A proposal for an existing range is refused if the config changed since it was read, and hidden passwords are restored only to the VM and account they came from.
+- [Fix] **LUXAI chats** — A restart no longer leaves a chat locked. Paused runs and unanswered questions end after 10 minutes, and reverting a change twice at once applies it once. An answer cut off at the model's output limit says so.
+- [Fix] **GOAD run status** — A deploy with unreachable hosts or a lost SSH connection is marked failed. Stop during an extension install no longer starts the extension phase, and Stop works from the moment a run is started.
+- [Fix] **GOAD network rules** — Rules set in the GOAD wizard are kept when Ludus cannot apply them, and the next deploy or visit to the instance page tries again.
+- [Fix] **GOAD history** — The newest 200 tasks are kept after a restart, not the oldest.
+- [Fix] **Range Configuration** — The editor no longer goes blank after a visit to Range Builder, and the share pickers on Groups and Blueprints no longer break each other.
+- [Fix] **Live logs** — Lines split across network packets are no longer dropped, and switching ranges no longer mixes log streams.
+- [Fix] **Impersonation across tabs** — Starting or ending impersonation in one tab updates the others, and pages no longer keep the previous user's data on screen. A slow request can no longer switch the session back to the previous user.
+- [Fix] **Status colors** — Status badges that lost their color in the production image show it again.
+- [Fix] **Upgrade and quickstart scripts** — The SSH fallback upgrade works again. Running `quickstart.sh` again no longer fails on newer lux-host versions, and commented `.env` lines are ignored.
+- [Improve] **Dialogs and sidebar** — GOAD, admin, and impersonation dialogs trap focus and close with Escape. The range picker supports the keyboard.
+- [Improve] **Upload limit** — nginx accepts request bodies up to 25 MB instead of 500 MB. The largest LUX upload is a 10 MB logo.
+- [Perf] **Background polling** — Hidden tabs stop polling unless work is running there, and idle pages poll less often.
+- [Docs] **Manual upgrade** — `docs/getting-started.md` has a signature-checked upgrade from 1.7.5 or earlier. Use it if you pin a signing key or upgrade over SSH, because the in-app SSH upgrade in those releases stops before it changes anything.
+- [Docs] **API reference** — `docs/openapi.yaml` covers every route. The LudusHound steps in `docs/workflows.md` are back in their own section.
+
 ## [1.7.5] - 2026-12-21
 
 **LUX**

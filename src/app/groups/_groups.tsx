@@ -37,6 +37,7 @@ import { useToast } from "@/hooks/use-toast"
 import { cn, parseLudusGroupList } from "@/lib/core/utils"
 import { useRange } from "@/lib/range/range-context"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
+import { useScopeGeneration } from "@/hooks/use-scope-generation"
 import { findLudusRangeRouterVm, isLudusVmRunning } from "@/lib/ludus/ludus-range-router-vm"
 import { tryToastLudusSlowHttpError } from "@/lib/ludus/ludus-timeout-ui"
 
@@ -163,7 +164,15 @@ function pollRangeStatusWhileRouterOff(q: { state: { data: unknown } }): number 
   return isLudusVmRunning(router) ? false : 2500
 }
 
+const selectPickerUsers = (directory: { users: unknown }) => asUserObjectArray(directory.users)
+
+/** Remounts for a new effective user, so nothing the last one loaded or typed stays on screen. */
 export function GroupsPageClient() {
+  const { id } = useScopeGeneration()
+  return <GroupsPage key={id} />
+}
+
+function GroupsPage() {
   const { toast } = useToast()
   const queryClient = useQueryClient()
   const scopeTag = useEffectiveScopeTag()
@@ -229,12 +238,13 @@ export function GroupsPageClient() {
   )
 
   const { data: pickerUsers = [], isLoading: loadingPickerUsers } = useQuery({
-    queryKey: ["ludus", "share-picker", scopeTag],
+    queryKey: queryKeys.sharePicker(scopeTag),
     queryFn: async () => {
       const r = await ludusApi.fetchSharePickerDirectory()
       if (r.error) throw new Error(r.error)
-      return asUserObjectArray(r.data?.users)
+      return r.data ?? { users: [], groups: [] }
     },
+    select: selectPickerUsers,
     enabled: !!addUserDialog,
     staleTime: STALE.long,
   })

@@ -30,6 +30,16 @@ describe("layoutSessionFromPayload", () => {
     expect(layout.resolved).toBeNull()
   })
 
+  it("shows the shell the same impersonated user as the page data", () => {
+    vi.mocked(getSessionCredentials).mockReturnValue({
+      apiKey: "k", impersonationApiKey: "bob-key", impersonation: { userId: "bob", ludusUserId: "BO", sshLogin: "bob" },
+    })
+    const layout = layoutSessionFromPayload({ ...payload, impersonationUserId: "carol" })
+    expect(layout.session?.impersonationUserId).toBe("bob")
+    expect(layout.resolved?.impersonationUserId).toBe("bob")
+    expect(layout.session).not.toHaveProperty("apiKey")
+  })
+
   it("keeps the session when the vault row is present", () => {
     vi.mocked(getSessionCredentials).mockReturnValue({ apiKey: "user-key", sshPassword: "pw" })
     const layout = layoutSessionFromPayload(payload)

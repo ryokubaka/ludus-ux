@@ -1,3 +1,4 @@
+import { hotcloneHelper, redirectPve } from "../../test-support/hotclone-helper"
 import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -44,7 +45,7 @@ function cleanup(opts: { plan: { vmid: number; name: string; mac: string }[]; vm
   stub("hotclone", `echo "hotclone $*" >> '${log}'\nrm -f "${confDir}/$3.conf"\nprintf '[{"vmid":%s,"status":"destroyed"}]' "$3"`)
   const res = spawnSync(
     "python3",
-    ["-c", program.replaceAll("/etc/pve", pve), "job-cleanup", job, opts.tgt ?? "TGT1", path.join(bin, "hotclone"), "800000", "899999"],
+    ["-c", redirectPve(program, pve), "job-cleanup", job, opts.tgt ?? "TGT1", path.join(bin, "hotclone"), "800000", "899999"],
     { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } },
   )
   return { status: res.status, stderr: res.stderr, rows: res.status === 0 ? parseCleanup(res.stdout) : [], log: readFileSync(log, "utf8") }
@@ -111,7 +112,9 @@ describe("hotclone-job-cleanup", () => {
   })
 
   it("rejects bad arguments in the dispatcher", () => {
-    const helper = path.join(process.cwd(), "scripts/lux-host/lux-host")
+    const root = mkdtempSync(path.join(tmpdir(), "lux-cleanup-dispatch-"))
+    dirs.push(root)
+    const helper = hotcloneHelper(root)
     for (const args of [[], ["not-a-uuid", "TGT1"], ["0f8e2b9c-1d2a-4b3c-8d4e-5f6a7b8c9d0e", "../x"]]) {
       expect(spawnSync("bash", [helper, "hotclone-job-cleanup", ...args], { encoding: "utf8" }).status).not.toBe(0)
     }

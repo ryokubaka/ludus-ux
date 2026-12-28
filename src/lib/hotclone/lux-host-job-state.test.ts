@@ -1,7 +1,4 @@
-/**
- * The real helper, with only its state and lock paths moved into a temp directory. systemd,
- * Proxmox, and `hotclone` are stub commands. `flock` is real.
- */
+import { hotcloneHelper } from "../../test-support/hotclone-helper"
 import { spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -11,7 +8,6 @@ import { bashPath } from "../../test-support/bash-path"
 import { parseCloneStatus, parseTargetProbe } from "@/lib/hotclone/host-parse"
 
 const JOB = "0f8e2b9c-1d2a-4b3c-8d4e-5f6a7b8c9d0e"
-const source = readFileSync(path.join(process.cwd(), "scripts/lux-host/lux-host"), "utf8")
 const dirs: string[] = []
 afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
@@ -24,17 +20,7 @@ function host(stubs: Record<string, string> = {}) {
   const job = path.join(root, "state/jobs", JOB)
   mkdirSync(bin)
   mkdirSync(path.join(root, "state/jobs"), { recursive: true })
-  const helper = path.join(root, "lux-host")
-  let moved = source
-  for (const [from, to] of [
-    ["HC_STATE=/var/lib/lux-hotclone\n", `HC_STATE=${root}/state\n`],
-    ["HC_LOCK=/run/lock/lux-hotclone.lock\n", `HC_LOCK=${root}/hc.lock\n`],
-    ["HC_BIN=/usr/local/bin/hotclone\n", `HC_BIN=${bin}/hotclone\n`],
-  ]) {
-    if (!moved.includes(from)) throw new Error(`lux-host no longer sets ${from.trim()}; the test would use the real path`)
-    moved = moved.replace(from, to)
-  }
-  writeFileSync(helper, moved)
+  const helper = hotcloneHelper(root)
   const all: Record<string, string> = {
     id: "echo 0",
     hostname: "echo ludus",

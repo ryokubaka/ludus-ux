@@ -19,10 +19,8 @@
 import net from "net"
 import { Client as SSHClient } from "ssh2"
 import { attachSshHostVerifier, explainSshHostKeyError } from "@/lib/ssh/ssh-host-key"
-import { getSettings } from "@/lib/settings/settings-store"
+import { ADMIN_TUNNEL_PORT, getSettings } from "@/lib/settings/settings-store"
 import { readPrivateKey, getSshKeyPassphrase } from "@/lib/ssh/root-ssh-auth"
-
-export const ADMIN_TUNNEL_PORT = 18081
 
 /**
  * Pipe one local socket through one SSH connection. Whichever side ends first
@@ -136,16 +134,16 @@ export function recheckAdminUrl(
   const { everyMs = 30_000, checksWhileUp = 10, reachable = acceptsTcp } = opts
   let left = checksWhileUp
   const check = async () => {
-    if (process.env.LUDUS_ADMIN_URL !== TUNNEL_URL) return
+    if (process.env.LUDUS_ADMIN_URL?.trim() || process.env.LUX_AUTO_ADMIN_HOST !== "") return
     const { host, port } = adminTunnelTarget()
     if (!host) return
     const direct = await reachable(host, 8081)
-    if (process.env.LUDUS_ADMIN_URL !== TUNNEL_URL) return
+    if (process.env.LUDUS_ADMIN_URL?.trim() || process.env.LUX_AUTO_ADMIN_HOST !== "") return
     const current = adminTunnelTarget()
     if (current.host === host) {
       if (direct) {
-        process.env.LUDUS_ADMIN_URL = `https://${host}:8081`
-        console.log(`[admin-tunnel] ${host}:8081 answers now. LUDUS_ADMIN_URL → https://${host}:8081`)
+        process.env.LUX_AUTO_ADMIN_HOST = host
+        console.log(`[admin-tunnel] ${host}:8081 answers now. Admin URL → https://${host}:8081`)
         return
       }
       if (current.port === port && await reachable(host, port)) {
@@ -198,7 +196,7 @@ export async function startAdminTunnel(): Promise<void> {
   if (!sshHost || (!password && !readPrivateKey())) {
     console.log("[admin-tunnel] SSH not configured (set the SSH account in Settings or .env, or mount a key in ./ssh, then restart LUX). Skipping the tunnel.")
     // Without SSH there is no tunnel to fall back to.
-    if (sshHost && !adminUrlAtBoot) process.env.LUDUS_ADMIN_URL = `https://${sshHost}:8081`
+    if (!adminUrlAtBoot) process.env.LUX_AUTO_ADMIN_HOST = "*"
     return
   }
 
@@ -207,11 +205,11 @@ export async function startAdminTunnel(): Promise<void> {
     adminUrlAtBoot = process.env.LUDUS_ADMIN_URL?.trim() || ""
     if (!adminUrlAtBoot) {
       adminUrlAtBoot = adminTunnelTarget().host === sshHost ? probed : TUNNEL_URL
-      process.env.LUDUS_ADMIN_URL = adminUrlAtBoot
+      process.env.LUX_AUTO_ADMIN_HOST = adminUrlAtBoot === TUNNEL_URL ? "" : sshHost
       if (adminUrlAtBoot === TUNNEL_URL) recheckAdminUrl()
     }
   }
-  const shouldPointEnvAtTunnel = meansTunnel(adminUrlAtBoot)
+  const shouldPointEnvAtTunnel = !!process.env.LUDUS_ADMIN_URL?.trim() && meansTunnel(adminUrlAtBoot)
 
   return new Promise<void>((resolve) => {
     const server = net.createServer(openAdminTunnel)
@@ -227,7 +225,7 @@ export async function startAdminTunnel(): Promise<void> {
         console.log(`[admin-tunnel] LUDUS_ADMIN_URL → ${TUNNEL_URL} (forward to ${sshHost}:8081)`)
       } else {
         console.log(
-          `[admin-tunnel] Listening on 127.0.0.1:${ADMIN_TUNNEL_PORT} → ${sshHost}:8081; LUDUS_ADMIN_URL unchanged (${adminUrlAtBoot})`,
+          `[admin-tunnel] Listening on 127.0.0.1:${ADMIN_TUNNEL_PORT} → ${sshHost}:8081; admin URL (${adminUrlAtBoot})`,
         )
       }
       resolve()

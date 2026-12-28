@@ -24,7 +24,7 @@ vi.mock("@/lib/ssh/root-ssh-auth", async (importOriginal) => ({
 import { storeVncSession } from "@/lib/proxmox/vnc-token-store"
 import { acceptsTcp, bridgeAdminSocket, defaultAdminUrl, meansTunnel, openAdminTunnel, recheckAdminUrl, startAdminTunnel } from "./admin-tunnel"
 import { resetDbForTests } from "@/lib/core/db"
-import { updateSettings } from "@/lib/settings/settings-store"
+import { getSettings, updateSettings } from "@/lib/settings/settings-store"
 import { attachVncUpgrade, keepAlive, safeCloseCode, vncUpgradeOriginAllowed } from "./vnc-proxy"
 
 describe("console WebSocket origin", () => {
@@ -231,11 +231,14 @@ describe("default admin API URL", () => {
     vi.stubEnv("LUDUS_SSH_HOST", "ludus.example")
     vi.stubEnv("PROXMOX_SSH_PASSWORD", "")
     vi.stubEnv("LUDUS_ADMIN_URL", "")
+    vi.stubEnv("LUX_AUTO_ADMIN_HOST", undefined)
     await startAdminTunnel()
-    expect(process.env.LUDUS_ADMIN_URL).toBe("https://ludus.example:8081")
+    expect(getSettings().ludusAdminUrl).toBe("https://ludus.example:8081")
+    vi.stubEnv("LUDUS_SSH_HOST", "changed.example")
+    expect(getSettings().ludusAdminUrl).toBe("https://changed.example:8081")
     vi.stubEnv("LUDUS_ADMIN_URL", "https://other.example:9443")
     await startAdminTunnel()
-    expect(process.env.LUDUS_ADMIN_URL).toBe("https://other.example:9443")
+    expect(getSettings().ludusAdminUrl).toBe("https://other.example:9443")
   })
 
   it("treats only a loopback 8081 or the tunnel port as the tunnel", () => {
@@ -255,32 +258,35 @@ describe("default admin API URL", () => {
       let up = false
       let direct = false
       const reachable = async (_host: string, port: number) => (port === 8081 ? direct : up)
-      vi.stubEnv("LUDUS_ADMIN_URL", "https://127.0.0.1:18081")
+      vi.stubEnv("LUDUS_ADMIN_URL", "")
+      vi.stubEnv("LUX_AUTO_ADMIN_HOST", "")
       recheckAdminUrl({ everyMs: 10, checksWhileUp: 3, reachable })
       await vi.advanceTimersByTimeAsync(200)
-      expect(process.env.LUDUS_ADMIN_URL).toBe("https://127.0.0.1:18081")
+      expect(getSettings().ludusAdminUrl).toBe("https://127.0.0.1:18081")
       up = true
       await vi.advanceTimersByTimeAsync(10)
       direct = true
       await vi.advanceTimersByTimeAsync(10)
-      expect(process.env.LUDUS_ADMIN_URL).toBe("https://ludus.example:8081")
+      expect(getSettings().ludusAdminUrl).toBe("https://ludus.example:8081")
 
       // sshd was up at startup and Ludus opens 8081 a little later.
       direct = false
-      vi.stubEnv("LUDUS_ADMIN_URL", "https://127.0.0.1:18081")
+      vi.stubEnv("LUDUS_ADMIN_URL", "")
+      vi.stubEnv("LUX_AUTO_ADMIN_HOST", "")
       recheckAdminUrl({ everyMs: 10, checksWhileUp: 3, reachable })
       await vi.advanceTimersByTimeAsync(20)
       direct = true
       await vi.advanceTimersByTimeAsync(10)
-      expect(process.env.LUDUS_ADMIN_URL).toBe("https://ludus.example:8081")
+      expect(getSettings().ludusAdminUrl).toBe("https://ludus.example:8081")
 
       // sshd is up and 8081 stays closed: settle on the tunnel.
       direct = false
-      vi.stubEnv("LUDUS_ADMIN_URL", "https://127.0.0.1:18081")
+      vi.stubEnv("LUDUS_ADMIN_URL", "")
+      vi.stubEnv("LUX_AUTO_ADMIN_HOST", "")
       recheckAdminUrl({ everyMs: 10, checksWhileUp: 3, reachable })
       await vi.advanceTimersByTimeAsync(100)
       expect(vi.getTimerCount()).toBe(0)
-      expect(process.env.LUDUS_ADMIN_URL).toBe("https://127.0.0.1:18081")
+      expect(getSettings().ludusAdminUrl).toBe("https://127.0.0.1:18081")
     } finally {
       vi.useRealTimers()
     }
@@ -288,6 +294,8 @@ describe("default admin API URL", () => {
 })
 
 describe("admin tunnel account", () => {
+  afterEach(() => vi.unstubAllEnvs())
+
   it("signs in with the account saved in Settings, not the one in .env, and follows a change", async () => {
     const logins: string[] = []
     const sshd = new ssh2.Server({ hostKeys: [ssh2.utils.generateKeyPairSync("ed25519").private] }, (client) => {
@@ -337,7 +345,8 @@ describe("admin tunnel account", () => {
     resetDbForTests()
     vi.stubEnv("DATA_DIR", dir)
     vi.stubEnv("LUDUS_SSH_HOST", "old.example")
-    vi.stubEnv("LUDUS_ADMIN_URL", "https://127.0.0.1:18081")
+    vi.stubEnv("LUDUS_ADMIN_URL", "")
+    vi.stubEnv("LUX_AUTO_ADMIN_HOST", "")
     try {
       const probes: string[] = []
       recheckAdminUrl({
@@ -349,10 +358,16 @@ describe("admin tunnel account", () => {
         },
       })
       await vi.advanceTimersByTimeAsync(10)
-      expect(process.env.LUDUS_ADMIN_URL).toBe("https://127.0.0.1:18081")
+      expect(getSettings().ludusAdminUrl).toBe("https://127.0.0.1:18081")
       await vi.advanceTimersByTimeAsync(10)
       expect(probes).toEqual(["old.example:8081", "new.example:8081"])
-      expect(process.env.LUDUS_ADMIN_URL).toBe("https://new.example:8081")
+      expect(getSettings().ludusAdminUrl).toBe("https://new.example:8081")
+      updateSettings({ sshHost: "next.example" })
+      expect(getSettings().ludusAdminUrl).toBe("https://127.0.0.1:18081")
+      vi.stubEnv("LUDUS_ADMIN_URL", "https://new.example:8081")
+      expect(getSettings().ludusAdminUrl).toBe("https://new.example:8081")
+      updateSettings({ ludusAdminUrl: "https://custom.example:9443" })
+      expect(getSettings().ludusAdminUrl).toBe("https://custom.example:9443")
     } finally {
       vi.useRealTimers()
       resetDbForTests()

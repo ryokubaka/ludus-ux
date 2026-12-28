@@ -1,3 +1,4 @@
+import { hotcloneHelper } from "../../test-support/hotclone-helper"
 import { spawnSync } from "node:child_process"
 import { createHmac } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
@@ -8,7 +9,10 @@ import { bashPath, posixPath } from "../../test-support/bash-path"
 import { lacks } from "../../test-support/host-capabilities"
 import { parseHostFacts } from "@/lib/hotclone/host-parse"
 
-const helper = path.join(process.cwd(), "scripts/lux-host/lux-host")
+const fixture = mkdtempSync(path.join(tmpdir(), "lux-hc-helper-"))
+const helper = hotcloneHelper(fixture)
+const opt = posixPath(fixture) + "/opt"
+mkdirSync(path.join(fixture, "opt"))
 const JOB = "0f8e2b9c-1d2a-4b3c-8d4e-5f6a7b8c9d0e"
 const OTHER_JOB = "11111111-2222-4333-8444-555555555555"
 const REAL_PYTHON = "#!/bin/sh\nexec /usr/bin/python3 \"$@\"\n"
@@ -16,6 +20,7 @@ const LOGGING = (name: string) => `#!/bin/sh\necho "${name} $*" >> "\${LUX_HOST_
 
 function fakeRootBin(stubs: Record<string, string> = {}): string {
   const dir = mkdtempSync(path.join(tmpdir(), "lux-host-hc-"))
+  cleanup.push(dir)
   const stub = (name: string, body: string) => writeFileSync(path.join(dir, name), body, { mode: 0o755 })
   stub(
     "id",
@@ -100,18 +105,7 @@ function draft(overrides: { target?: Record<string, unknown>; nic?: Record<strin
   return JSON.stringify({ version: 1, node: "ludus", storage: "local", targets: [target], ...overrides.top })
 }
 
-/** A temp GOAD root under /opt. The helper only accepts /opt/*. */
-function optRoot(): string | null {
-  try {
-    return mkdtempSync("/opt/lux-hc-test-")
-  } catch {
-    return null
-  }
-}
-const optProbe = optRoot()
-const noOpt = optProbe === null
-if (optProbe) rmSync(optProbe, { recursive: true, force: true })
-const cleanup: string[] = []
+const cleanup: string[] = [fixture]
 afterAll(() => {
   for (const dir of cleanup) rmSync(dir, { recursive: true, force: true })
 })
@@ -210,20 +204,20 @@ describe("lux-host Hot Clone operations", () => {
     denied(["hotclone-source-heal", "../SRC1"])
     denied(["hotclone-source-gc"])
     denied(["hotclone-source-gc", "x"])
-    const ws = ["/opt/goad", "src-inst", "dst-inst", "alice", "SRC1", "TGT1", "26", "28", JOB]
+    const ws = [`${opt}/goad`, "src-inst", "dst-inst", "alice", "SRC1", "TGT1", "26", "28", JOB]
     denied(["goad-clone-workspace", ...ws.slice(0, 8)])
-    denied(["goad-clone-workspace", "/opt/ludus/goad", ...ws.slice(1)])
+    denied(["goad-clone-workspace", `${opt}/ludus/goad`, ...ws.slice(1)])
     denied(["goad-clone-workspace", "/etc/goad", ...ws.slice(1)])
-    denied(["goad-clone-workspace", "/opt/goad/../etc", ...ws.slice(1)])
-    denied(["goad-clone-workspace", "/opt/goad", "same", "same", ...ws.slice(3)])
+    denied(["goad-clone-workspace", `${opt}/goad/../etc`, ...ws.slice(1)])
+    denied(["goad-clone-workspace", `${opt}/goad`, "same", "same", ...ws.slice(3)])
     denied(["goad-clone-workspace", ...ws.slice(0, 6), "256", "28", JOB])
     denied(["goad-clone-workspace", ...ws.slice(0, 7), "0", JOB])
     denied(["goad-clone-workspace", ...ws.slice(0, 8), "bad"])
     denied(["goad-clone-workspace", ws[0], ws[1], ws[2], "root", ...ws.slice(4)], "", /refusing/)
-    denied(["goad-remove-workspace", "/opt/ludus/goad", "inst", JOB])
-    denied(["goad-remove-workspace", "/opt/goad", "../inst", JOB])
-    denied(["goad-remove-workspace", "/opt/goad", "inst", "bad"])
-    denied(["goad-remove-workspace", "/opt/lux-hc-no-such-root", "inst", JOB], "", /missing/)
+    denied(["goad-remove-workspace", `${opt}/ludus/goad`, "inst", JOB])
+    denied(["goad-remove-workspace", `${opt}/goad`, "../inst", JOB])
+    denied(["goad-remove-workspace", `${opt}/goad`, "inst", "bad"])
+    denied(["goad-remove-workspace", `${opt}/lux-hc-no-such-root`, "inst", JOB], "", /missing/)
   })
 
   it("resolves a 0.2.x tag on the host and refuses a commit the caller names", () => {
@@ -366,7 +360,6 @@ exit 0
       expect(out.log).not.toContain("systemd-run")
       expect(out.log).not.toContain("pvesh")
     }
-    // A well-formed draft reaches the host checks. This container has no range bridge.
     const good = start(draft())
     expect(good.status).toBe(2)
     expect(good.stderr).toMatch(/bridge vmbr1005 does not exist/)
@@ -443,19 +436,11 @@ exit 0
     })
     const log = path.join(bin, "stub.log")
     writeFileSync(log, "")
-    const script = `
-set -e
-mount -t tmpfs tmpfs /var/lib
-mount -t tmpfs tmpfs /run
-/bin/mkdir -p /run/lock
-# Provide a fake bridge dir on tmpfs over /sys/class/net so validate-source-draft passes bridge check.
-mount -t tmpfs tmpfs /sys/class/net
-/bin/mkdir -p /sys/class/net/vmbr1005/bridge
-exec bash ${JSON.stringify(helper)} hotclone-source-clone-start ${JOB} SRC1 HCBP1234
-`
+    const cloneHelper = hotcloneHelper(bin)
+    mkdirSync(path.join(bin, "sys/class/net/vmbr1005/bridge"), { recursive: true })
     const result = spawnSync(
       "unshare",
-      ["--user", "--map-root-user", "--mount", "bash", "-c", script],
+      ["--user", "--map-root-user", "bash", cloneHelper, "hotclone-source-clone-start", JOB, "SRC1", "HCBP1234"],
       {
         input: draft({ target: { name: "HCBP1234-elk" } }),
         encoding: "utf8",
@@ -467,7 +452,7 @@ exec bash ${JSON.stringify(helper)} hotclone-source-clone-start ${JOB} SRC1 HCBP
     expect(result.stderr).not.toContain("command not found")
     expect(result.stdout).toMatch(/^started$/m)
     expect(result.stdout).toMatch(/^vmids=\d+$/m)
-    expect(stubLog).toContain(`systemd-run --quiet --unit=lux-hotclone-${JOB} --collect /bin/bash /var/lib/lux-hotclone/jobs/${JOB}/run.sh`)
+    expect(stubLog).toContain(`systemd-run --quiet --unit=lux-hotclone-${JOB} --collect /bin/bash ${bin}/state/jobs/${JOB}/run.sh`)
   })
 
   it("lets source conversion ignore snapshots and still refuses EFI conversion when snapshots exist", () => {
@@ -800,9 +785,8 @@ print(json.dumps([qcow_chain_path(${JSON.stringify(root)}, rel) for rel, _ in ca
     expect(JSON.parse(out.stdout)).toEqual({ dependents: [], layer_bytes: 0 })
   })
 
-  it.skipIf(noOpt)("removes a GOAD workspace only when the marker holds this job", () => {
-    const root = optRoot()!
-    cleanup.push(root)
+  it("removes a GOAD workspace only when the marker holds this job", () => {
+    const root = mkdtempSync(path.join(fixture, "opt", "lux-hc-test-"))
     const dest = path.join(root, "workspace", "inst1")
     mkdirSync(dest, { recursive: true })
     const remove = (job: string) => run(["goad-remove-workspace", root, "inst1", job])
@@ -825,9 +809,8 @@ print(json.dumps([qcow_chain_path(${JSON.stringify(root)}, rel) for rel, _ in ca
     expect(ok.log).toContain(`rm -rf -- ${dest}`)
   })
 
-  it.skipIf(noOpt)("copies a GOAD workspace and rewrites the range, instance, and addresses", () => {
-    const root = optRoot()!
-    cleanup.push(root)
+  it("copies a GOAD workspace and rewrites the range, instance, and addresses", () => {
+    const root = mkdtempSync(path.join(fixture, "opt", "lux-hc-test-"))
     const src = path.join(root, "workspace", "85ba0a-goad-mini-ludus")
     mkdirSync(path.join(src, "provider"), { recursive: true })
     writeFileSync(

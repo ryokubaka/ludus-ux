@@ -21,6 +21,8 @@ import {
 } from "@/lib/settings/settings-value-at-rest"
 import { goadPathFromEnv, ludusInstallPathFromEnv, ludushoundPathFromEnv } from "@/lib/settings/install-path-env"
 
+export const ADMIN_TUNNEL_PORT = 18081
+
 /** Keys whose ciphertext does not match the current APP_SECRET. Logged once. */
 const undecryptableSettings = new Set<string>()
 
@@ -295,6 +297,12 @@ export function getSettings(): EffectiveSettings {
   effective.rootApiKey = normalizeLudusApiKeyInput(overrides.rootApiKey) || env.rootApiKey
   effective.ludusUrl = effective.ludusUrl.trim()
   effective.ludusAdminUrl = effective.ludusAdminUrl.trim()
+  const detected = process.env.LUX_AUTO_ADMIN_HOST
+  if (!effective.ludusAdminUrl && detected !== undefined) {
+    const host = effective.sshHost.replace(/\r/g, "").trim()
+    if (host && (detected === "*" || detected === host)) effective.ludusAdminUrl = `https://${host}:8081`
+    else if (detected !== "*") effective.ludusAdminUrl = `https://127.0.0.1:${ADMIN_TUNNEL_PORT}`
+  }
   return effective
 }
 

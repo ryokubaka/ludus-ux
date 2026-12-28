@@ -800,8 +800,11 @@ export function updateExerciseSlot(
 }
 
 export function deleteExerciseSlot(slotId: string): boolean {
-  const res = getDb().prepare("DELETE FROM exercise_slots WHERE id = ?").run(slotId)
-  return res.changes > 0
+  const db = getDb()
+  return db.transaction(() => {
+    db.prepare("DELETE FROM exercise_members WHERE slot_id = ? AND cell != 'blue'").run(slotId)
+    return db.prepare("DELETE FROM exercise_slots WHERE id = ?").run(slotId).changes > 0
+  })()
 }
 
 // ── Members ───────────────────────────────────────────────────────────────────

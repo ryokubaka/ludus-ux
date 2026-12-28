@@ -524,13 +524,19 @@ export async function dispatchApprovedEffectToCaldera(
       }
     }
     const added = await calderaAddPotentialLink(slot, opId, effect.calderaAgentPaw, effect.calderaAbilityId)
-    if (!added.ok) {
+    if (!added.ok || !added.data?.id) {
       return { dispatchedViaCaldera: true, error: added.error || "Caldera failed to submit ability link." }
+    }
+    if (added.data.status === undefined || added.data.status === -1) {
+      const approved = await calderaDecideLink(slot, opId, added.data.id, "approve")
+      if (!approved.ok) {
+        return { dispatchedViaCaldera: true, error: approved.error || "Caldera failed to approve ability link." }
+      }
     }
     return {
       dispatchedViaCaldera: true,
       calderaOperationId: opId,
-      calderaLinkId: added.data?.id,
+      calderaLinkId: added.data.id,
     }
   }
 

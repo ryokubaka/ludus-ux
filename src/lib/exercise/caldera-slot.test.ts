@@ -153,4 +153,58 @@ describe("Slot VM classification and per-slot Caldera connector", () => {
     const killed = await calderaKillOperation(slot, "op-123")
     expect(killed.ok).toBe(true)
   })
+
+  it("approves a newly added paused ability link so an approved effect actually runs", async () => {
+    const ex = createExerciseRecord({ name: "Ability Dispatch", createdBy: "admin" })
+    const slot = createExerciseSlot({
+      exerciseId: ex.id,
+      name: "Blue Team 1",
+      rangeId: "CAL3",
+      calderaUrl: "http://10.6.99.10:8888",
+      calderaApiKey: "caldera-red-secret",
+      calderaTransport: "direct",
+    })
+    const fx = chooseExerciseEffect({
+      exerciseId: ex.id,
+      slotId: slot.id,
+      catalogId: "caldera:ab-9",
+      label: "Single ability",
+      chosenBy: "red1",
+      calderaOperationId: "op-9",
+      calderaAbilityId: "ab-9",
+      calderaAgentPaw: "paw-9",
+    })
+    const approvedFx = decideExerciseEffect({ effectId: fx.id, decidedBy: "white1", decision: "approve" })
+
+    // Caldera link states (app/objects/secondclass/c_link.py): PAUSE=-1, EXECUTE=-3
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ id: "link-9", paw: "paw-9", status: -1 }),
+    })
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ id: "link-9", paw: "paw-9", status: -3 }),
+    })
+    const dispatched = await dispatchApprovedEffectToCaldera(approvedFx, slot)
+    expect(dispatched).toMatchObject({ dispatchedViaCaldera: true, calderaOperationId: "op-9", calderaLinkId: "link-9" })
+    expect(dispatched.error).toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const [approveUrl, approveInit] = fetchMock.mock.calls[1] as [string, RequestInit]
+    expect(approveUrl).toBe("http://10.6.99.10:8888/api/v2/operations/op-9/links/link-9")
+    expect(approveInit.method).toBe("PATCH")
+    expect(JSON.parse(String(approveInit.body)).status).toBe(-3)
+
+    fetchMock.mockReset()
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ id: "link-10", paw: "paw-9", status: -1 }),
+    })
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 500, text: async () => "boom" })
+    const failed = await dispatchApprovedEffectToCaldera(approvedFx, slot)
+    expect(failed.error).toBeTruthy()
+  })
 })
+

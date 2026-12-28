@@ -24,6 +24,8 @@ import {
   createExerciseRecord,
   createExerciseSlot,
   decideExerciseEffect,
+  deleteExerciseSlot,
+  getExerciseMember,
   getCatalogForExercise,
   getExerciseSlotCalderaApiKey,
   killExerciseEffect,
@@ -208,6 +210,24 @@ describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway in
       scenarioReviewDenial({ isAdmin: false, username: "ctl-a", scenarioId: scripted.id, status: "archived" }),
     ).toBeNull()
     expect(scenarioReviewDenial({ isAdmin: true, username: "admin", scenarioId: scripted.id, status: "approved" })).toBeNull()
+  })
+
+  it("removes slot-scoped red, white, and control members with their deleted slot instead of unscoping them", () => {
+    const ex = createExerciseRecord({ name: "Slot delete", createdBy: "admin" })
+    const slotA = createExerciseSlot({ exerciseId: ex.id, name: "Blue Team 1", rangeId: "DELA" })
+    const slotB = createExerciseSlot({ exerciseId: ex.id, name: "Blue Team 2", rangeId: "DELB" })
+    setExerciseMember(ex.id, "ctl-b", "control", slotB.id)
+    setExerciseMember(ex.id, "white-b", "white", slotB.id)
+    setExerciseMember(ex.id, "blue-b", "blue", slotB.id)
+    setExerciseMember(ex.id, "ctl-all", "control")
+    setExerciseMember(ex.id, "blue-a", "blue", slotA.id)
+
+    expect(deleteExerciseSlot(slotB.id)).toBe(true)
+    expect(getExerciseMember(ex.id, "ctl-b")).toBeNull()
+    expect(getExerciseMember(ex.id, "white-b")).toBeNull()
+    expect(getExerciseMember(ex.id, "blue-b")?.slotId).toBeNull()
+    expect(getExerciseMember(ex.id, "ctl-all")?.slotId).toBeNull()
+    expect(getExerciseMember(ex.id, "blue-a")?.slotId).toBe(slotA.id)
   })
 
   it("encrypts per-slot Caldera API keys at rest and enforces unique proxmoxId across slots", () => {

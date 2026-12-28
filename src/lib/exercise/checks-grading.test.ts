@@ -71,6 +71,13 @@ describe("Out-of-band QEMU guest-agent checks and scoring", () => {
     expect(
       interpretGuestCheckResult({ ok: true, exitCode: 1, stdout: "BLOCKED", stderr: "" }).status,
     ).toBe("blocked")
+    // An interpreter crash or unreachable PLC (exit 2, 127, ...) proves nothing about remediation.
+    expect(
+      interpretGuestCheckResult({ ok: true, exitCode: 2, stdout: "ERROR:[Errno 111] Connection refused", stderr: "" }).status,
+    ).toBe("error")
+    expect(interpretGuestCheckResult({ ok: true, exitCode: 127, stdout: "", stderr: "not found" }).status).toBe("error")
+    expect(interpretGuestCheckResult({ ok: true, exitCode: 0, stdout: "RUNNING", stderr: "" }, 1).status).toBe("blocked")
+    expect(interpretGuestCheckResult({ ok: true, exitCode: 2, stdout: "", stderr: "" }, 1).status).toBe("error")
     // Never falsely mark blocked when guest-agent is unreachable or VM is off!
     expect(
       interpretGuestCheckResult({ ok: false, exitCode: null, stdout: "", stderr: "", error: "QEMU guest agent not running" })

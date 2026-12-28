@@ -2581,6 +2581,32 @@ paths:
       operationId: runSlotCalderaAction
       security:
         - sessionCookie: []
+  /api/exercise/{id}/members:
+    post:
+      tags: [Range]
+      summary: Assign a user to a cell and optional slot (control within its own slot, or admin)
+      operationId: setExerciseMember
+      security:
+        - sessionCookie: []
+    delete:
+      tags: [Range]
+      summary: Remove a member (query `username`; control within its own slot, or admin)
+      operationId: removeExerciseMember
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/vms:
+    post:
+      tags: [Range]
+      summary: Map a Proxmox VM into an exercise slot as blue or red (admin only)
+      operationId: upsertExerciseVm
+      security:
+        - sessionCookie: []
+    delete:
+      tags: [Range]
+      summary: Remove a mapped exercise VM (admin only)
+      operationId: removeExerciseVm
+      security:
+        - sessionCookie: []
   /api/exercise/{id}/vms/{proxmoxId}/power:
     post:
       tags: [Range]
@@ -2658,6 +2684,20 @@ paths:
       tags: [Range]
       summary: Record a blue candidate alert (never feeds red ground truth)
       operationId: createExerciseCandidateAlert
+      security:
+        - sessionCookie: []
+  /api/exercise/console:
+    get:
+      tags: [Range]
+      summary: List brokered exercise VMs the caller may open, or with `vmId` the view-only decision for one VM
+      operationId: listExerciseConsoleVms
+      security:
+        - sessionCookie: []
+  /api/exercise/me:
+    get:
+      tags: [Range]
+      summary: Whether the exercise module is visible to the caller, their cells, and grading access
+      operationId: getExerciseMe
       security:
         - sessionCookie: []
   /api/exercise/scenarios:

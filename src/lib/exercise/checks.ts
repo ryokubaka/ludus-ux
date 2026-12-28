@@ -31,7 +31,8 @@ function assertNoControlChars(value: string, field: string): string {
  *
  * Convention:
  * - Exit code `inEffectExitCode` (default `0`) => red effect is STILL IN EFFECT.
- * - Exit code `1` (or other non-matching exit code) => red effect is BLOCKED / REMEDIATED.
+ * - The opposite code (`1`, or `0` when `inEffectExitCode` is `1`) => BLOCKED / REMEDIATED.
+ * - Any other exit code => the check itself failed and proves nothing.
  */
 export function buildGuestAgentCheckCommand(spec: ExerciseCheckSpec): {
   argv: string[]
@@ -108,15 +109,20 @@ export function buildGuestAgentCheckCommand(spec: ExerciseCheckSpec): {
       // Lightweight raw Modbus TCP FC03 (Read Holding Registers) probe via Python stdlib (no extra packages needed).
       const py = [
         "import socket, struct, sys",
-        `s = socket.create_connection((${JSON.stringify(host)}, ${port}), timeout=5)`,
-        `req = struct.pack('>HHHBBHH', 1, 0, 6, 1, 3, ${reg}, 1)`,
-        "s.sendall(req)",
-        "resp = s.recv(256)",
-        "s.close()",
-        "val = struct.unpack('>H', resp[9:11])[0]",
+        "try:",
+        `    s = socket.create_connection((${JSON.stringify(host)}, ${port}), timeout=5)`,
+        `    s.sendall(struct.pack('>HHHBBHH', 1, 0, 6, 1, 3, ${reg}, 1))`,
+        "    resp = s.recv(256)",
+        "    s.close()",
+        "    if len(resp) < 11 or resp[7] != 3:",
+        "        raise ValueError('short or exception Modbus reply')",
+        "    val = struct.unpack('>H', resp[9:11])[0]",
+        "except Exception as e:",
+        "    print(f'ERROR:{e}')",
+        "    sys.exit(2)",
         `print(f'REG[${reg}]={val} EXPECTED=${expected}')`,
         `sys.exit(0 if val != ${expected} else 1)`,
-      ].join("; ")
+      ].join("\n")
       return { argv: ["/usr/bin/python3", "-c", py], inEffectExitCode }
     }
 
@@ -151,5 +157,9 @@ export function interpretGuestCheckResult(
   if (result.exitCode === inEffectExitCode) {
     return { status: "in_effect", snippet: output || `exit ${result.exitCode} (in effect)` }
   }
-  return { status: "blocked", snippet: output || `exit ${result.exitCode} (blocked)` }
+  const blockedExitCode = inEffectExitCode === 1 ? 0 : 1
+  if (result.exitCode === blockedExitCode) {
+    return { status: "blocked", snippet: output || `exit ${result.exitCode} (blocked)` }
+  }
+  return { status: "error", snippet: output || `exit ${result.exitCode} (check failed)` }
 }

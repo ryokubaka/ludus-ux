@@ -5,7 +5,7 @@
  *  causing spurious reconnects on Ludus' ~10 s log-flush intervals. */
 const DEPLOY_STREAM_STALL_MS = 15_000
 
-import { useState, useEffect, useRef, useCallback, Suspense } from "react"
+import { useState, useEffect, useRef, useCallback, useMemo, Suspense } from "react"
 import { useParams, usePathname, useRouter } from "next/navigation"
 import { useDeployLogContext } from "@/lib/logs/deploy-log-context"
 import Link from "next/link"
@@ -77,7 +77,6 @@ import {
 } from "@/lib/range/network-rules"
 import { LUDUS_WAIT_ABSOLUTE_MAX_MS, waitUntilLudusRangeNotDeploying } from "@/lib/range/wait-ludus-range-state"
 import { waitForNetworkTagDeployCompletion } from "@/lib/range/wait-lux-network-tag-deploy"
-import { fetchDeployElapsedAnchorMs } from "@/lib/range/range-deploy-elapsed-anchor"
 import { useAbortRange } from "@/lib/ui/use-abort-range"
 import {
   parseAnsibleInstalledSets,
@@ -88,7 +87,7 @@ import { queryKeys } from "@/lib/ui/query-keys"
 import { STALE } from "@/lib/ui/query-client"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
 import { useScopeGeneration } from "@/hooks/use-scope-generation"
-import { restartRangeLogStream } from "@/components/goad/goad-range-log-refresh"
+import { autoStartRangeLog, refreshRangeLog, type RangeLogControls } from "@/components/goad/goad-range-log-refresh"
 import { useShellSession } from "@/components/providers/shell-session-provider"
 import {
   normalizeGoadInstanceTab,
@@ -280,45 +279,26 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
   }, [instance?.ludusRangeId])
   /** Destroy keeps the Ludus deploy log closed. */
   const suppressRangeLogsRef = useRef(false)
+  const rangeLogControls = useMemo<RangeLogControls>(() => ({
+    gen: rangeLogGen,
+    lock: rangeLogRefreshLock,
+    suppressed: suppressRangeLogsRef,
+    fetchHistory: (historyId) => ludusApi.getRangeLogHistory(historyId),
+    start: startRangeStreaming,
+    stop: stopRangeStreaming,
+    needsStart: rangeStreamNeedsStart,
+    refreshState: refreshRangeStateFromServer,
+    setBusy: setRangeLogRefreshBusy,
+    schedule: (fn, ms) => { window.setTimeout(fn, ms) },
+  }), [startRangeStreaming, stopRangeStreaming, rangeStreamNeedsStart, refreshRangeStateFromServer])
   /** Reconnect without being asked. Every start that waits for the anchor goes through here or Refresh. */
-  const autoStartRangeLogs = useCallback((rid: string, isWanted: () => boolean): Promise<boolean> => {
-    const gen = rangeLogGen.current
-    return restartRangeLogStream({
-      rangeId: rid,
-      isCurrent: () => rangeLogGen.current === gen && !suppressRangeLogsRef.current && isWanted(),
-      loadAnchor: (id) => fetchDeployElapsedAnchorMs((historyId) => ludusApi.getRangeLogHistory(historyId), id),
-      start: startRangeStreaming,
-    })
-  }, [startRangeStreaming])
+  const autoStartRangeLogs = useCallback(
+    (rid: string, isWanted: () => boolean): Promise<boolean> => autoStartRangeLog(rangeLogControls, rid, isWanted),
+    [rangeLogControls],
+  )
   const handleRefreshRangeLogs = useCallback(() => {
-    const rid = instance?.ludusRangeId?.trim()
-    if (!rid || rangeLogRefreshLock.current) return
-    rangeLogRefreshLock.current = true
-    setRangeLogRefreshBusy(true)
-    stopRangeStreaming()
-    const gen = rangeLogGen.current
-    void (async () => {
-      const started = await restartRangeLogStream({
-        rangeId: rid,
-        isCurrent: () => rangeLogGen.current === gen && rangeStreamNeedsStart(rid),
-        loadAnchor: (id) => fetchDeployElapsedAnchorMs((historyId) => ludusApi.getRangeLogHistory(historyId), id),
-        start: startRangeStreaming,
-      })
-      if (rangeLogGen.current !== gen) return
-      if (started) void refreshRangeStateFromServer(rid)
-      window.setTimeout(() => {
-        if (rangeLogGen.current !== gen) return
-        rangeLogRefreshLock.current = false
-        setRangeLogRefreshBusy(false)
-      }, 750)
-    })()
-  }, [
-    instance?.ludusRangeId,
-    stopRangeStreaming,
-    startRangeStreaming,
-    rangeStreamNeedsStart,
-    refreshRangeStateFromServer,
-  ])
+    void refreshRangeLog(rangeLogControls, instance?.ludusRangeId)
+  }, [rangeLogControls, instance?.ludusRangeId])
 
   // Track when the GOAD process started so we can show a live elapsed timer.
   const [goadStreamStartedAt, setGoadStreamStartedAt] = useState<number | null>(null)

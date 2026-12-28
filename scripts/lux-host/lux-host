@@ -449,7 +449,7 @@ lux_git_select_uid() {
 
 lux_run_as_git_uid() {
   local entry user home gid
-  if [[ "$LUX_GIT_UID" == "0" ]]; then
+  if [[ "$LUX_GIT_UID" == "$EUID" ]]; then
     "$@"
     return $?
   fi

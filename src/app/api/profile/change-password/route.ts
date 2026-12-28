@@ -23,8 +23,9 @@ import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 function constantTimeSecretEqual(presented: string, expected: string): boolean {
   if (!presented || !expected) return false
-  const a = crypto.createHash("sha256").update(presented, "utf8").digest()
-  const b = crypto.createHash("sha256").update(expected, "utf8").digest()
+  const a = Buffer.from(presented, "utf8")
+  const b = Buffer.from(expected, "utf8")
+  if (a.length !== b.length) return false
   return crypto.timingSafeEqual(a, b)
 }
 

@@ -192,7 +192,7 @@ describe.skipIf(!root || !has("runuser"))("git during an upgrade run by root", (
     // Tracked, but readable by root alone: an upgrade never writes that mode.
     chownSync(path.join(repo, "VERSION"), 0, 0)
     chmodSync(path.join(repo, "VERSION"), 0o600)
-    const restore = () => execFileSync("sh", ["-c", `. ${process.cwd()}/scripts/lux-git-identity.sh; lux_restore_checkout_owner`], {
+    const restore = () => execFileSync("sh", ["-c", '. "$1"; lux_restore_checkout_owner', "restore", path.join(process.cwd(), "scripts", "lux-git-identity.sh")], {
       cwd: repo, stdio: "pipe", env: { ...process.env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
     })
     restore()

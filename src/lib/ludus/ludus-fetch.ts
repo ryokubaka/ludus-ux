@@ -7,6 +7,16 @@
 import http from "http"
 import https from "https"
 import { isLudusTlsInsecure } from "@/lib/settings/tls-insecure-env"
+import { sanitizeLogArgument } from "@/lib/logs/log-safe"
+
+function requestError(err: unknown): Error {
+  const source = err instanceof Error ? err : new Error(String(err))
+  const out = new Error(sanitizeLogArgument(source.message))
+  out.name = source.name
+  const code = (source as NodeJS.ErrnoException).code
+  if (code !== undefined) Object.assign(out, { code })
+  return out
+}
 
 function headerRecord(headers: HeadersInit | undefined): Record<string, string> {
   const out: Record<string, string> = {}
@@ -73,7 +83,7 @@ function insecureRequest(input: string | URL, init?: RequestInit): Promise<Respo
         settled = true
         cleanup()
         req.destroy()
-        reject(err)
+        reject(requestError(err))
       }
       const abort = () => {
         fail(Object.assign(new Error("The operation was aborted"), { name: "AbortError" }))

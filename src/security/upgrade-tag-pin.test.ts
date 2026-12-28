@@ -19,7 +19,8 @@ let trustedFpr = ""
 let otherFpr = ""
 let commit = ""
 
-const isolatedEnv = () => ({
+const isolatedEnv = (): NodeJS.ProcessEnv => ({
+  NODE_ENV: "test",
   PATH: process.env.PATH ?? "/usr/bin:/bin",
   HOME: base,
   GNUPGHOME: ambient,

@@ -461,6 +461,13 @@ export function submitGatewayProposal(input: {
   return asGatewayProposal(row)
 }
 
+export function getGatewayProposal(id: string): ExerciseGatewayProposal | null {
+  const row = getDb().prepare("SELECT * FROM exercise_gateway_proposals WHERE id = ?").get(id) as
+    | GatewayProposalRow
+    | undefined
+  return row ? asGatewayProposal(row) : null
+}
+
 export function listGatewayProposals(status?: "pending" | "accepted" | "rejected"): ExerciseGatewayProposal[] {
   const rows = status
     ? (getDb()

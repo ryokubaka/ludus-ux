@@ -9,10 +9,12 @@
  *   blue-team analyst currently attached to the same VM.
  * - Once in normal RFB message mode, ONLY read-only viewing messages pass
  *   through: SetPixelFormat (0), SetEncodings (2), FramebufferUpdateRequest (3),
- *   ClientFence (248), EnableContinuousUpdates (250).
+ *   EnableContinuousUpdates (150), ClientFence (248).
+ * - SetEncodings never advertises the xvp pseudo-encoding (-309), so the
+ *   server never enables xvp power control for the observer.
  * - Interactive / mutating messages are silently dropped: KeyEvent (4),
- *   PointerEvent (5), ClientCutText (6), SetDesktopSize (251), QEMU Extended
- *   Key Event (255, sub=0).
+ *   PointerEvent (5), ClientCutText (6), xvp (250), SetDesktopSize (251),
+ *   QEMU Extended Key Event (255, sub=0).
  * - Any unknown message type fails closed (sets `fatalError` so the WS proxy
  *   closes the socket instead of forwarding unparsed bytes upstream).
  */
@@ -35,6 +37,7 @@ type Phase =
   | "closed"
 
 const MAX_BUFFER_BYTES = 2 * 1024 * 1024
+const XVP_PSEUDO_ENCODING = -309
 
 export class RfbViewOnlyFilter {
   private phase: Phase = "version"
@@ -135,7 +138,13 @@ export class RfbViewOnlyFilter {
           const count = this.buf.readUInt16BE(2)
           const total = 4 + count * 4
           if (this.buf.length < total) return { forward, droppedCount, fatalError: null }
-          forward.push(Buffer.from(this.buf.subarray(0, total)))
+          const kept: Buffer[] = []
+          for (let off = 4; off < total; off += 4) {
+            if (this.buf.readInt32BE(off) !== XVP_PSEUDO_ENCODING) kept.push(this.buf.subarray(off, off + 4))
+          }
+          const header = Buffer.from(this.buf.subarray(0, 4))
+          header.writeUInt16BE(kept.length, 2)
+          forward.push(Buffer.concat([header, ...kept]))
           this.buf = this.buf.subarray(total)
           break
         }
@@ -179,6 +188,13 @@ export class RfbViewOnlyFilter {
           this.totalDropped++
           break
         }
+        case 150: {
+          // EnableContinuousUpdates: fixed 10 bytes — ALLOW
+          if (this.buf.length < 10) return { forward, droppedCount, fatalError: null }
+          forward.push(Buffer.from(this.buf.subarray(0, 10)))
+          this.buf = this.buf.subarray(10)
+          break
+        }
         case 248: {
           // ClientFence (TigerVNC / noVNC): 1 + 3 pad + 4 flags + 1 len + len bytes — ALLOW
           if (this.buf.length < 9) return { forward, droppedCount, fatalError: null }
@@ -190,10 +206,11 @@ export class RfbViewOnlyFilter {
           break
         }
         case 250: {
-          // EnableContinuousUpdates: fixed 10 bytes — ALLOW
-          if (this.buf.length < 10) return { forward, droppedCount, fatalError: null }
-          forward.push(Buffer.from(this.buf.subarray(0, 10)))
-          this.buf = this.buf.subarray(10)
+          // xvp (shutdown / reboot / reset): fixed 4 bytes — DROP
+          if (this.buf.length < 4) return { forward, droppedCount, fatalError: null }
+          this.buf = this.buf.subarray(4)
+          droppedCount++
+          this.totalDropped++
           break
         }
         case 251: {

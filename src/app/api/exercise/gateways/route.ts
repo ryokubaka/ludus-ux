@@ -2,11 +2,12 @@ import { NextRequest, NextResponse } from "next/server"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { canSeeWhiteViews } from "@/lib/exercise/access"
+import { canControlExercise } from "@/lib/exercise/access"
 import {
   createExerciseGateway,
   decideGatewayProposal,
   enqueueGatewayWork,
+  getGatewayProposal,
   listExerciseGateways,
   listGatewayProposals,
   listGatewayWork,
@@ -16,22 +17,37 @@ import { listExerciseMembershipsForUser } from "@/lib/exercise/store"
 import { isExerciseGatewayKind } from "@/lib/exercise/types"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
-function actorCanReviewInbox(isAdmin: boolean, username: string): boolean {
-  if (isAdmin) return true
-  return listExerciseMembershipsForUser(username).some((m) => canSeeWhiteViews(false, m.cell))
+function controlledExerciseIds(username: string): Set<string> {
+  return new Set(
+    listExerciseMembershipsForUser(username)
+      .filter((m) => canControlExercise(false, m.cell))
+      .map((m) => m.exerciseId),
+  )
+}
+
+function inControlledExercise(exerciseId: string | null, controlled: Set<string>): boolean {
+  return exerciseId !== null && controlled.has(exerciseId)
 }
 
 export async function GET(request: NextRequest) {
   const gate = await requireSession(request)
   if (!gate.ok) return gate.response
   const actor = await resolveExerciseActor(gate.session, request)
-  if (!actorCanReviewInbox(actor.isAdmin, actor.username)) {
-    return NextResponse.json({ error: "Gateway inbox is restricted to white cell, control, and admins." }, { status: 403 })
+  if (actor.isAdmin) {
+    return NextResponse.json({
+      gateways: listExerciseGateways(),
+      work: listGatewayWork(),
+      proposals: listGatewayProposals(),
+    })
+  }
+  const controlled = controlledExerciseIds(actor.username)
+  if (controlled.size === 0) {
+    return NextResponse.json({ error: "Gateway inbox is restricted to exercise control and admins." }, { status: 403 })
   }
   return NextResponse.json({
     gateways: listExerciseGateways(),
-    work: listGatewayWork(),
-    proposals: listGatewayProposals(),
+    work: listGatewayWork().filter((w) => inControlledExercise(w.exerciseId, controlled)),
+    proposals: listGatewayProposals().filter((p) => inControlledExercise(p.exerciseId, controlled)),
   })
 }
 
@@ -58,13 +74,19 @@ export async function POST(request: NextRequest) {
   const action = typeof body.action === "string" ? body.action : ""
 
   if (action === "decide_proposal") {
-    if (!actorCanReviewInbox(actor.isAdmin, actor.username)) {
-      return NextResponse.json({ error: "Only white cell, exercise control, or admins can review proposals." }, { status: 403 })
-    }
     const proposalId = typeof body.proposalId === "string" ? body.proposalId : ""
     const decision = body.decision === "accept" || body.decision === "reject" ? body.decision : null
     if (!proposalId || !decision) {
       return NextResponse.json({ error: "proposalId and decision (accept or reject) are required." }, { status: 400 })
+    }
+    if (!actor.isAdmin) {
+      const proposal = getGatewayProposal(proposalId)
+      if (!proposal || !inControlledExercise(proposal.exerciseId, controlledExerciseIds(actor.username))) {
+        return NextResponse.json(
+          { error: "Only exercise control for the proposal's exercise, or LUX admins, can review it." },
+          { status: 403 },
+        )
+      }
     }
     try {
       const result = decideGatewayProposal({

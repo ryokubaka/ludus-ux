@@ -104,15 +104,15 @@ describe("Slot VM classification and per-slot Caldera connector", () => {
     expect((init.headers as Record<string, string>).KEY).toBe("caldera-red-secret")
     expect(JSON.parse(String(init.body)).autonomous).toBe(0)
 
-    // Approve link (-2)
+    // Caldera link states (app/objects/secondclass/c_link.py): EXECUTE=-3, DISCARD=-2, PAUSE=-1
     fetchMock.mockResolvedValueOnce({
       ok: true,
       status: 200,
-      text: async () => JSON.stringify({ id: "link-1", status: -2 }),
+      text: async () => JSON.stringify({ id: "link-1", status: -3 }),
     })
     const approvedLink = await calderaDecideLink(slot, "op-123", "link-1", "approve")
     expect(approvedLink.ok).toBe(true)
-    expect(JSON.parse(String((fetchMock.mock.calls[1]![1] as RequestInit).body)).status).toBe(-2)
+    expect(JSON.parse(String((fetchMock.mock.calls[1]![1] as RequestInit).body)).status).toBe(-3)
 
     // Dispatch approved LUX effect backed by a paused Caldera link
     const fx = chooseExerciseEffect({
@@ -128,11 +128,21 @@ describe("Slot VM classification and per-slot Caldera connector", () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       status: 200,
-      text: async () => JSON.stringify({ id: "link-2", status: -2 }),
+      text: async () => JSON.stringify({ id: "link-2", status: -3 }),
     })
     const dispatched = await dispatchApprovedEffectToCaldera(approvedFx, slot)
     expect(dispatched.dispatchedViaCaldera).toBe(true)
     expect(dispatched.error).toBeUndefined()
+    expect(JSON.parse(String((fetchMock.mock.calls[2]![1] as RequestInit).body)).status).toBe(-3)
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ id: "link-3", status: -2 }),
+    })
+    const discarded = await calderaDecideLink(slot, "op-123", "link-3", "discard")
+    expect(discarded.ok).toBe(true)
+    expect(JSON.parse(String((fetchMock.mock.calls[3]![1] as RequestInit).body)).status).toBe(-2)
 
     // Kill operation
     fetchMock.mockResolvedValueOnce({

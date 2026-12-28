@@ -889,7 +889,7 @@ export function ExercisePageClient() {
                 Slots &amp; Cells ({view.slots.length})
               </Button>
             )}
-            {view.canSeeGrading && (
+            {view.canControl && (
               <Button type="button" size="sm" variant={tab === "scenarios" ? "default" : "ghost"} onClick={() => setTab("scenarios")}>
                 Scenarios &amp; Gateway
               </Button>
@@ -1561,7 +1561,7 @@ export function ExercisePageClient() {
             </div>
           )}
 
-          {tab === "scenarios" && view.canSeeGrading && (
+          {tab === "scenarios" && view.canControl && (
             <div className="space-y-6">
               <Card>
                 <CardHeader className="flex flex-row items-center justify-between space-y-0">

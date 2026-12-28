@@ -1176,9 +1176,20 @@ export function markExerciseEffectFailed(effectId: string, errorMessage: string)
   return getExerciseEffect(effectId)!
 }
 
+/**
+ * Kill an effect. Pending or approved effects become `killed`. An effect that
+ * already landed stays `sent` (keeping its score, checks, and AAR history) and
+ * only records the kill note.
+ */
 export function killExerciseEffect(effectId: string, decidedBy: string, reason?: string): ExerciseEffect {
   const effect = getExerciseEffect(effectId)
   if (!effect) throw new Error("Effect not found.")
+  if (effect.status === "sent") {
+    getDb()
+      .prepare("UPDATE exercise_effects SET error_message = ? WHERE id = ?")
+      .run(reason?.slice(0, 500) ?? "Killed by white cell.", effectId)
+    return getExerciseEffect(effectId)!
+  }
   getDb()
     .prepare(
       "UPDATE exercise_effects SET status = 'killed', decided_by = COALESCE(decided_by, ?), decided_at = COALESCE(decided_at, ?), error_message = ? WHERE id = ?",

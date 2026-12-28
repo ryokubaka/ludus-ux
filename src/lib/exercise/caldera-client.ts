@@ -382,8 +382,8 @@ export async function calderaCreateManualOperation(
 }
 
 /**
- * Approve (`status: -2`) or discard/reject (`status: -3`) a single paused link
- * in a manual-mode Caldera operation.
+ * Approve (`status: -3`, Caldera EXECUTE) or discard/reject (`status: -2`,
+ * Caldera DISCARD) a single paused link in a manual-mode Caldera operation.
  */
 export async function calderaDecideLink(
   slot: ExerciseSlot,
@@ -391,7 +391,7 @@ export async function calderaDecideLink(
   linkId: string,
   decision: "approve" | "discard",
 ): Promise<CalderaResponse<CalderaLink>> {
-  const status = decision === "approve" ? -2 : -3
+  const status = decision === "approve" ? -3 : -2
   return calderaRequest<CalderaLink>(
     slot,
     "PATCH",

@@ -33,6 +33,7 @@ import {
   type ExerciseActor,
   type ExerciseCell,
   type ExerciseRecord,
+  type ExerciseSlot,
   type ExerciseVm,
 } from "@/lib/exercise/types"
 
@@ -107,6 +108,12 @@ export function listConsoleVmsForActor(actor: ExerciseActor): Array<
   return out
 }
 
+export type ExerciseSlotSummary = Pick<ExerciseSlot, "id" | "exerciseId" | "name" | "rangeId" | "status">
+
+function summarizeSlot(slot: ExerciseSlot): ExerciseSlotSummary {
+  return { id: slot.id, exerciseId: slot.exerciseId, name: slot.name, rangeId: slot.rangeId, status: slot.status }
+}
+
 export function exerciseView(actor: ExerciseActor, exerciseId: string) {
   ensureExerciseCheckScheduler()
   const exercise = getExerciseRecord(exerciseId)
@@ -117,10 +124,11 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
 
   const allSlots = listExerciseSlots(exercise.id)
   const visibleSlots =
-    actor.isAdmin || !member?.slotId
+    actor.isAdmin || (!member?.slotId && cell !== "blue")
       ? allSlots
-      : allSlots.filter((s) => s.id === member.slotId)
+      : allSlots.filter((s) => s.id === member?.slotId)
   const visibleSlotIds = new Set(visibleSlots.map((s) => s.id))
+  const seesSlotInfrastructure = actor.isAdmin || cell === "white" || cell === "control"
 
   const allVms = listExerciseVms(exercise.id)
   const vms = allVms
@@ -194,7 +202,7 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
     canSeeEffects: showEffects,
     canSeeGrading: showGrading,
     canManageClockAndInjects: canManageClockAndInjects(actor.isAdmin, cell),
-    slots: visibleSlots,
+    slots: seesSlotInfrastructure ? visibleSlots : visibleSlots.map(summarizeSlot),
     members: showControl ? listExerciseMembers(exercise.id) : [],
     vms,
     catalog: showChoose || showApprove ? activeCatalog : [],

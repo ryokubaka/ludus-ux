@@ -14,6 +14,7 @@ import {
   setExerciseGatewayPlugState,
   submitGatewayProposal,
 } from "@/lib/exercise/gateway-store"
+import { computeExerciseScoreboard } from "@/lib/exercise/grading-engine"
 import { DEFAULT_TRAINING_SCENARIO_YAML } from "@/lib/exercise/scenario"
 import {
   approveAndSendExerciseEffect,
@@ -23,6 +24,7 @@ import {
   createExerciseSlot,
   decideExerciseEffect,
   getExerciseSlotCalderaApiKey,
+  killExerciseEffect,
   listExerciseGrades,
   listExerciseInjects,
   listExerciseSlots,
@@ -114,6 +116,39 @@ describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway in
       note: "Blue restored the account.",
     })
     expect(blocked.status).toBe("blocked")
+  })
+
+  it("kills a pending effect but keeps a landed effect sent so its score and history remain", () => {
+    const { exercise, slot } = seed()
+    const pending = chooseExerciseEffect({
+      exerciseId: exercise.id,
+      slotId: slot.id,
+      catalogId: "disable-blue-service",
+      chosenBy: "red1",
+      targetProxmoxId: 101,
+    })
+    expect(killExerciseEffect(pending.id, "white1", "Stop it.").status).toBe("killed")
+
+    const landed = approveAndSendExerciseEffect(
+      chooseExerciseEffect({
+        exerciseId: exercise.id,
+        slotId: slot.id,
+        catalogId: "create-blue-account",
+        chosenBy: "red1",
+        targetProxmoxId: 101,
+      }).id,
+      "white1",
+    )
+    const before = computeExerciseScoreboard(exercise.id)[0]!
+    expect(before.effectsInEffect).toBe(1)
+
+    const afterKill = killExerciseEffect(landed.id, "white1", "Caldera op stopped.")
+    expect(afterKill.status).toBe("sent")
+    expect(afterKill.sentAt).toBe(landed.sentAt)
+    expect(afterKill.errorMessage).toBe("Caldera op stopped.")
+    const after = computeExerciseScoreboard(exercise.id)[0]!
+    expect(after.effectsInEffect).toBe(1)
+    expect(after.currentScore).toBe(before.currentScore)
   })
 
   it("encrypts per-slot Caldera API keys at rest and enforces unique proxmoxId across slots", () => {

@@ -36,6 +36,44 @@ afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 })
 
+describe("PowerShell check quoting", () => {
+  // PowerShell language spec 2.3.5.2: U+0027, U+2018, U+2019, U+201A and U+201B all delimit a
+  // verbatim string, and inside one a pair of those characters stands for one literal quote.
+  const PS_SINGLE_QUOTES = new Set(["'", "\u2018", "\u2019", "\u201A", "\u201B"])
+  function readVerbatimString(script: string, start: number): { value: string; end: number } {
+    if (!PS_SINGLE_QUOTES.has(script[start]!)) throw new Error("not a verbatim string")
+    let value = ""
+    let i = start + 1
+    while (i < script.length) {
+      const ch = script[i]!
+      if (PS_SINGLE_QUOTES.has(ch)) {
+        if (PS_SINGLE_QUOTES.has(script[i + 1] ?? "")) {
+          value += ch
+          i += 2
+          continue
+        }
+        return { value, end: i + 1 }
+      }
+      value += ch
+      i += 1
+    }
+    throw new Error("unterminated verbatim string")
+  }
+
+  it.each(["C:\\x\u2019; whoami; \u2019", "C:\\x\u2018; whoami; \u201B", "C:\\x\u201A; whoami; '", "C:\\it's here"])(
+    "keeps file path %j inside one PowerShell literal",
+    (filePath) => {
+      const { argv } = buildGuestAgentCheckCommand({ kind: "windows_file_exists", os: "windows", filePath })
+      const script = Buffer.from(argv[argv.length - 1]!, "base64").toString("utf16le")
+      const marker = "Test-Path -LiteralPath "
+      const start = script.indexOf(marker) + marker.length
+      const literal = readVerbatimString(script, start)
+      expect(literal.value).toBe(filePath)
+      expect(script.slice(literal.end).startsWith(") {")).toBe(true)
+    },
+  )
+})
+
 describe("Out-of-band QEMU guest-agent checks and scoring", () => {
   it("builds safe encoded PowerShell / sh / Modbus check commands and rejects unsafe inputs", () => {
     const winUser = buildGuestAgentCheckCommand({

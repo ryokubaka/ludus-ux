@@ -78,9 +78,8 @@ export function ExerciseGradingPageClient() {
     }
     setError(null)
     setView(data)
-    if (data.slots?.length) {
-      setAlertSlotId((cur) => cur || data.slots[0]!.id)
-    }
+    const slots = data.slots ?? []
+    setAlertSlotId((cur) => (cur && slots.some((s) => s.id === cur) ? cur : (slots[0]?.id ?? "")))
   }, [])
 
   useEffect(() => {

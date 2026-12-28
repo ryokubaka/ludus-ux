@@ -10,7 +10,7 @@ function encodePowerShellCommand(script: string): string {
 }
 
 function psSingleQuote(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`
+  return `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`
 }
 
 function shSingleQuote(value: string): string {

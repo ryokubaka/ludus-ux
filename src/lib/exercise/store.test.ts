@@ -169,6 +169,21 @@ describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway in
     ).toMatch(/do not control/)
     expect(scenarioReviewDenial({ isAdmin: true, username: "admin", scenarioId: usedByB.id, status: "archived" })).toBeNull()
 
+    const slotA = createExerciseSlot({ exerciseId: exA.id, name: "Blue Team 1", rangeId: "SCOPEA" })
+    setExerciseMember(exA.id, "ctl-scoped", "control", slotA.id)
+    const usedByA = createExerciseScenarioVersion({
+      yamlContent: DEFAULT_TRAINING_SCENARIO_YAML,
+      createdBy: "admin",
+      status: "approved",
+    })
+    updateExerciseSettings(exA.id, { scenarioId: usedByA.id })
+    expect(
+      scenarioReviewDenial({ isAdmin: false, username: "ctl-scoped", scenarioId: usedByA.id, status: "archived" }),
+    ).toMatch(/do not control/)
+    expect(
+      scenarioReviewDenial({ isAdmin: false, username: "ctl-a", scenarioId: usedByA.id, status: "archived" }),
+    ).toBeNull()
+
     const unattached = createExerciseScenarioVersion({ yamlContent: DEFAULT_TRAINING_SCENARIO_YAML, createdBy: "ctl-a" })
     expect(
       scenarioReviewDenial({ isAdmin: false, username: "ctl-a", scenarioId: unattached.id, status: "approved" }),

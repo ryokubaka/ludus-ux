@@ -16,7 +16,7 @@ import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 function actorCanEditScenarios(isAdmin: boolean, username: string): boolean {
   if (isAdmin) return true
-  return listExerciseMembershipsForUser(username).some((m) => canControlExercise(false, m.cell))
+  return listExerciseMembershipsForUser(username).some((m) => canControlExercise(false, m.cell) && !m.slotId)
 }
 
 export async function GET(request: NextRequest) {

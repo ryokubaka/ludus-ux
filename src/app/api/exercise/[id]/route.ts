@@ -2,10 +2,10 @@ import { NextRequest, NextResponse } from "next/server"
 import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { canControlExercise, canManageClockAndInjects } from "@/lib/exercise/access"
+import { canActExerciseWide, canControlExercise, canManageClockAndInjects } from "@/lib/exercise/access"
 import {
   deleteExerciseRecord,
-  getExerciseMemberCell,
+  getExerciseMember,
   getExerciseRecord,
   updateExerciseLifecycle,
   updateExerciseSettings,
@@ -37,7 +37,9 @@ export async function PATCH(
     return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   }
   const actor = await resolveExerciseActor(gate.session, request)
-  const cell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  const cell = member?.cell ?? null
+  const exerciseWide = canActExerciseWide(actor.isAdmin, member)
   const body = await parseJsonBody<{
     clockAction?: unknown
     name?: unknown
@@ -49,7 +51,7 @@ export async function PATCH(
 
   try {
     if (typeof body.clockAction === "string") {
-      if (!canManageClockAndInjects(actor.isAdmin, cell)) {
+      if (!canManageClockAndInjects(actor.isAdmin, cell) || !exerciseWide) {
         return NextResponse.json({ error: "Only white cell, exercise control, or admins can control the clock." }, { status: 403 })
       }
       const action = body.clockAction
@@ -61,7 +63,7 @@ export async function PATCH(
       return NextResponse.json({ exercise })
     }
 
-    if (!canControlExercise(actor.isAdmin, cell)) {
+    if (!canControlExercise(actor.isAdmin, cell) || !exerciseWide) {
       return NextResponse.json({ error: "Only exercise control or LUX admins can update exercise settings." }, { status: 403 })
     }
     const exercise = updateExerciseSettings(id, {

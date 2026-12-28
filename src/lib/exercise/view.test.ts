@@ -81,4 +81,20 @@ describe("exerciseView slot visibility", () => {
     expect(exerciseView(actor("red-a"), ex.id)!.effects.map((fx) => fx.id)).toEqual([fxA.id])
     expect(exerciseView(actor("red-all"), ex.id)!.effects).toHaveLength(2)
   })
+
+  it("withholds clock and scenario controls from slot-scoped white and control members", () => {
+    const ex = createExerciseRecord({ name: "Scoped control", createdBy: "admin" })
+    const slotA = createExerciseSlot({ exerciseId: ex.id, name: "Blue Team 1", rangeId: "SWA" })
+    setExerciseMember(ex.id, "ctl-all", "control")
+    setExerciseMember(ex.id, "ctl-a", "control", slotA.id)
+    setExerciseMember(ex.id, "white-a", "white", slotA.id)
+
+    const unscoped = exerciseView(actor("ctl-all"), ex.id)!
+    expect([unscoped.canManageClock, unscoped.canManageScenarios]).toEqual([true, true])
+    const scopedControl = exerciseView(actor("ctl-a"), ex.id)!
+    expect([scopedControl.canManageClock, scopedControl.canManageScenarios]).toEqual([false, false])
+    expect(scopedControl.canManageClockAndInjects).toBe(true)
+    expect(exerciseView(actor("white-a"), ex.id)!.canManageClock).toBe(false)
+  })
 })
+

@@ -20,7 +20,7 @@ import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 function controlledExerciseIds(username: string): Set<string> {
   return new Set(
     listExerciseMembershipsForUser(username)
-      .filter((m) => canControlExercise(false, m.cell))
+      .filter((m) => canControlExercise(false, m.cell) && !m.slotId)
       .map((m) => m.exerciseId),
   )
 }

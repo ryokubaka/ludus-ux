@@ -71,6 +71,14 @@ export function memberCanActOnSlot(
   return slotId === member.slotId
 }
 
+/** Exercise-wide actions (clock, settings, scenarios, gateway review) need an admin or an unscoped member. */
+export function canActExerciseWide(
+  isAdmin: boolean,
+  member: Pick<ExerciseMember, "slotId"> | null,
+): boolean {
+  return isAdmin || (member !== null && !member.slotId)
+}
+
 export function canSeeEffects(isAdmin: boolean, cell: ExerciseCell | null): boolean {
   return isAdmin || cell === "red" || cell === "white" || cell === "control"
 }

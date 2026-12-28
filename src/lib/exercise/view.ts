@@ -3,6 +3,7 @@ import "server-only"
 import {
   canApproveEffect,
   canChooseEffect,
+  canActExerciseWide,
   canControlExercise,
   canKillCaldera,
   canManageClockAndInjects,
@@ -197,6 +198,8 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
     canSeeEffects: showEffects,
     canSeeGrading: showGrading,
     canManageClockAndInjects: canManageClockAndInjects(actor.isAdmin, cell),
+    canManageClock: canManageClockAndInjects(actor.isAdmin, cell) && canActExerciseWide(actor.isAdmin, member),
+    canManageScenarios: showControl && canActExerciseWide(actor.isAdmin, member),
     slots: seesSlotInfrastructure ? visibleSlots : visibleSlots.map(summarizeSlot),
     members: showControl ? listExerciseMembers(exercise.id) : [],
     vms,

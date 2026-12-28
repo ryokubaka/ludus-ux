@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import {
+  canActExerciseWide,
   canAccessExerciseRange,
   canApproveEffect,
   canChooseEffect,
@@ -235,5 +236,12 @@ describe("Exercise cell and slot access", () => {
     expect(memberCanActOnSlot(false, scopedControl, "slotB")).toBe(false)
     expect(memberCanActOnSlot(false, scopedControl, "slotA")).toBe(true)
     expect(memberCanActOnSlot(false, { cell: "control", slotId: null }, null)).toBe(true)
+  })
+
+  it("keeps exercise-wide actions for admins and unscoped members only", () => {
+    expect(canActExerciseWide(true, null)).toBe(true)
+    expect(canActExerciseWide(false, null)).toBe(false)
+    expect(canActExerciseWide(false, { slotId: null })).toBe(true)
+    expect(canActExerciseWide(false, { slotId: "slotA" })).toBe(false)
   })
 })

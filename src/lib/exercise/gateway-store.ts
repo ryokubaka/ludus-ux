@@ -260,7 +260,7 @@ export function scenarioReviewDenial(input: {
   if (!scenario) return null
   const controlled = new Set(
     listExerciseMembershipsForUser(input.username)
-      .filter((m) => m.cell === "control")
+      .filter((m) => m.cell === "control" && !m.slotId)
       .map((m) => m.exerciseId),
   )
   const attached = getDb()

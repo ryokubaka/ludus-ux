@@ -41,6 +41,8 @@ type ExerciseView = {
   canSeeEffects: boolean
   canSeeGrading: boolean
   canManageClockAndInjects: boolean
+  canManageClock: boolean
+  canManageScenarios: boolean
   slots: ExerciseSlot[]
   members: ExerciseMember[]
   vms: VmView[]
@@ -843,7 +845,7 @@ export function ExercisePageClient() {
               <span className="rounded-md border border-border px-2.5 py-1 font-mono text-xs">
                 {formatClock(clockDisplayMs)}
               </span>
-              {view.canManageClockAndInjects && (
+              {view.canManageClock && (
                 <div className="flex items-center gap-1">
                   {view.exercise.status !== "running" && (
                     <Button type="button" size="sm" onClick={() => void controlClock(view.exercise.status === "paused" ? "resume" : "start")}>
@@ -891,7 +893,7 @@ export function ExercisePageClient() {
                 Slots &amp; Cells ({view.slots.length})
               </Button>
             )}
-            {view.canControl && (
+            {view.canManageScenarios && (
               <Button type="button" size="sm" variant={tab === "scenarios" ? "default" : "ghost"} onClick={() => setTab("scenarios")}>
                 Scenarios &amp; Gateway
               </Button>
@@ -1563,7 +1565,7 @@ export function ExercisePageClient() {
             </div>
           )}
 
-          {tab === "scenarios" && view.canControl && (
+          {tab === "scenarios" && view.canManageScenarios && (
             <div className="space-y-6">
               <Card>
                 <CardHeader className="flex flex-row items-center justify-between space-y-0">

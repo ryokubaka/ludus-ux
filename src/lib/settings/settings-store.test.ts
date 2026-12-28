@@ -132,6 +132,15 @@ describe("a value saved in Settings wins over .env", () => {
     expect(buildConnectConfig().username).toBe("ludusadmin")
     expect(buildConnectConfig().password).toBeUndefined()
   })
+
+  it("never sends the PROXMOX_SSH_PASSWORD for a different GOAD_SSH_USER", () => {
+    vi.stubEnv("GOAD_SSH_USER", "ludusadmin")
+    expect(buildConnectConfig().username).toBe("ludusadmin")
+    expect(buildConnectConfig().password).toBeUndefined()
+
+    vi.stubEnv("GOAD_SSH_USER", "root")
+    expect(buildConnectConfig()).toMatchObject({ username: "root", password: "env-password" })
+  })
 })
 
 describe("test runs", () => {

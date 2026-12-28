@@ -244,12 +244,13 @@ function saveOverridesToDb(patch: Partial<RuntimeSettings>): void {
   }
 }
 
+// Everything that opens host SSH reads a blank account as root.
+const sshAccountName = (name: string) => name.trim() || "root"
+
 /** The password in the environment belongs to the account in the environment, and to no other. */
 function sshPasswordFor(env: RuntimeSettings, user: string, saved: string | undefined): string {
   if (saved?.trim()) return saved
-  // Everything that opens host SSH reads a blank account as root.
-  const account = (name: string) => name.trim() || "root"
-  return account(user) === account(env.proxmoxSshUser) ? env.proxmoxSshPassword : ""
+  return sshAccountName(user) === sshAccountName(env.proxmoxSshUser) ? env.proxmoxSshPassword : ""
 }
 
 function legacySshAccount(
@@ -260,7 +261,8 @@ function legacySshAccount(
   const user = (process.env.GOAD_SSH_USER ?? "").trim()
   const password = (process.env.GOAD_SSH_PASSWORD ?? "").trim()
   if (!user && !password) return undefined
-  return { user: user || effective.proxmoxSshUser, password: password || effective.proxmoxSshPassword }
+  const account = user || effective.proxmoxSshUser
+  return { user: account, password: password || sshPasswordFor(effective, account, undefined) }
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────

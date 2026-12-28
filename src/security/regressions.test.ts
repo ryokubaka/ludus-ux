@@ -129,7 +129,7 @@ const FINDINGS: Record<string, Finding> = {
         "rejects a cross-site origin and an origin header that lies about a cross-site fetch",
       ],
       "src/security/origin-gate.test.ts": [
-        "the proxy rejects a mutating cross-site request before the session gate",
+        "the proxy rejects a mutating cross-site request before reading the session",
       ],
     },
   },
@@ -269,7 +269,10 @@ const FINDINGS: Record<string, Finding> = {
   "a signed upgrade accepts only the configured key": {
     source: "review",
     tests: {
-      "src/security/upgrade-tag-pin.test.ts": ["verifies a tag only in a keyring that holds the trusted key"],
+      "src/security/upgrade-tag-pin.test.ts": [
+        "accepts a tag signed by the trusted key and returns the commit inside it",
+        "rejects a tag signed by another key that the caller's keyring already trusts",
+      ],
     },
   },
   "source cache keys are partitions, not password hashes": {

@@ -7,6 +7,11 @@ import { buildConnectConfig } from "@/lib/goad/goad-ssh-transport"
 import { savedRootApiKeyOverridesEnv } from "@/lib/users/resolve-root-api-key"
 import { getSettings, sshPasswordForUser, updateSettings } from "@/lib/settings/settings-store"
 
+vi.mock("@/lib/ssh/root-ssh-auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ssh/root-ssh-auth")>()),
+  readPrivateKey: () => null,
+}))
+
 const OLD = "old-secret-old-secret-old-secret-1"
 const NEW = "new-secret-new-secret-new-secret-2"
 let dir = ""

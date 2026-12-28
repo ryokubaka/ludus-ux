@@ -25,6 +25,8 @@ export interface VncSession {
   /** Node/vmid used to refresh websocket ticket when needed */
   node?: string
   vmid?: string
+  /** When true, the WS proxy drops all keyboard/pointer/clipboard/resize frames server-side. */
+  viewOnly?: boolean
 }
 
 interface StoredSession extends VncSession {

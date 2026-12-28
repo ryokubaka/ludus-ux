@@ -251,16 +251,24 @@
 
       activeRfb = rfb
       rfb.scaleViewport = true
-      rfb.resizeSession = true
-      if (info.viewOnly) rfb.viewOnly = true
+      rfb.resizeSession = !info.viewOnly
+      if (info.viewOnly) {
+        rfb.viewOnly = true
+        const cadBtn = document.getElementById('btn-cad')
+        if (cadBtn) cadBtn.style.display = 'none'
+      }
 
       rfb.addEventListener('connect', () => {
         if (rfb !== activeRfb) return  // stale instance
         autoReconnectCount = 0  // reset counter on a successful connection
         overlay.classList.add('hidden')
         badge.style.display = 'flex'
-        document.getElementById('badge-label').textContent = `${vmName} · Connected`
-        setTimeout(() => { badge.style.opacity = '0' }, 5000)
+        document.getElementById('badge-label').textContent = info.viewOnly
+          ? `${vmName} · View-only`
+          : `${vmName} · Connected`
+        if (!info.viewOnly) {
+          setTimeout(() => { badge.style.opacity = '0' }, 5000)
+        }
       })
 
       rfb.addEventListener('disconnect', async (e) => {
@@ -335,8 +343,10 @@
     })
 
     document.getElementById('btn-cad').addEventListener('click', () => {
-      if (activeRfb) activeRfb.sendCtrlAltDel()
-      flashToast('Ctrl+Alt+Del sent')
+      if (activeRfb && !activeRfb.viewOnly) {
+        activeRfb.sendCtrlAltDel()
+        flashToast('Ctrl+Alt+Del sent')
+      }
     })
 
     document.getElementById('btn-fullscreen').addEventListener('click', () => {

@@ -1,0 +1,133 @@
+import { NextRequest, NextResponse } from "next/server"
+import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
+import { parseJsonBody } from "@/lib/session/require-session"
+import {
+  deleteExerciseSlot,
+  getExerciseSlot,
+  updateExerciseSlot,
+} from "@/lib/exercise/store"
+import {
+  provisionExerciseSlotRange,
+  resetExerciseSlotToClean,
+  snapshotExerciseSlotClean,
+  syncSlotVmsFromLudus,
+} from "@/lib/exercise/slot-lifecycle"
+import { isExerciseCalderaTransport, isExerciseSlotStatus } from "@/lib/exercise/types"
+import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
+
+export async function PATCH(
+  request: NextRequest,
+  context: { params: Promise<{ id: string; slotId: string }> },
+) {
+  const admin = await requireAdmin(request)
+  if (!admin.ok) return admin.response
+  const { id, slotId } = await context.params
+  const slot = getExerciseSlot(slotId)
+  if (!slot || slot.exerciseId !== id) {
+    return finishAdminResponse(NextResponse.json({ error: "Slot not found" }, { status: 404 }), admin)
+  }
+
+  const body = await parseJsonBody<{
+    name?: unknown
+    blueprintId?: unknown
+    cleanSnapshotName?: unknown
+    calderaUrl?: unknown
+    calderaApiKey?: unknown
+    calderaTransport?: unknown
+    calderaVmProxmoxId?: unknown
+    status?: unknown
+  }>(request)
+
+  try {
+    const updated = updateExerciseSlot(slotId, {
+      name: typeof body.name === "string" ? body.name : undefined,
+      blueprintId: typeof body.blueprintId === "string" ? body.blueprintId : undefined,
+      cleanSnapshotName: typeof body.cleanSnapshotName === "string" ? body.cleanSnapshotName : undefined,
+      calderaUrl:
+        body.calderaUrl === null ? null : typeof body.calderaUrl === "string" ? body.calderaUrl : undefined,
+      calderaApiKey:
+        body.calderaApiKey === null
+          ? null
+          : typeof body.calderaApiKey === "string" && body.calderaApiKey.trim() !== ""
+            ? body.calderaApiKey
+            : undefined,
+      calderaTransport: isExerciseCalderaTransport(body.calderaTransport) ? body.calderaTransport : undefined,
+      calderaVmProxmoxId:
+        body.calderaVmProxmoxId === null
+          ? null
+          : body.calderaVmProxmoxId != null && body.calderaVmProxmoxId !== ""
+            ? Number(body.calderaVmProxmoxId)
+            : undefined,
+      status: isExerciseSlotStatus(body.status) ? body.status : undefined,
+    })
+    logLuxRouteAction(request, admin.session, { detail: `exercise=${id} slot=${slotId} updated` })
+    return finishAdminResponse(NextResponse.json({ slot: updated }), admin)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Could not update slot."
+    return finishAdminResponse(NextResponse.json({ error: message }, { status: 400 }), admin)
+  }
+}
+
+export async function POST(
+  request: NextRequest,
+  context: { params: Promise<{ id: string; slotId: string }> },
+) {
+  const admin = await requireAdmin(request)
+  if (!admin.ok) return admin.response
+  const { id, slotId } = await context.params
+  const slot = getExerciseSlot(slotId)
+  if (!slot || slot.exerciseId !== id) {
+    return finishAdminResponse(NextResponse.json({ error: "Slot not found" }, { status: 404 }), admin)
+  }
+
+  const body = await parseJsonBody<{ action?: unknown }>(request)
+  const action = typeof body.action === "string" ? body.action : ""
+  const fallbackKey = admin.session.apiKey
+
+  try {
+    if (action === "sync_vms") {
+      const result = await syncSlotVmsFromLudus(slot, fallbackKey)
+      logLuxRouteAction(request, admin.session, { detail: `slot=${slotId} sync_vms count=${result.synced.length}` })
+      return finishAdminResponse(NextResponse.json(result), admin)
+    }
+    if (action === "provision") {
+      const result = await provisionExerciseSlotRange(slot, fallbackKey)
+      logLuxRouteAction(request, admin.session, { detail: `slot=${slotId} provision` })
+      return finishAdminResponse(NextResponse.json(result), admin)
+    }
+    if (action === "clean_snapshot") {
+      const result = await snapshotExerciseSlotClean(slot, fallbackKey)
+      logLuxRouteAction(request, admin.session, { detail: `slot=${slotId} clean_snapshot` })
+      return finishAdminResponse(NextResponse.json(result), admin)
+    }
+    if (action === "reset") {
+      const result = await resetExerciseSlotToClean(slot, fallbackKey)
+      logLuxRouteAction(request, admin.session, { detail: `slot=${slotId} reset` })
+      return finishAdminResponse(NextResponse.json(result), admin)
+    }
+    return finishAdminResponse(
+      NextResponse.json({ error: "Action must be sync_vms, provision, clean_snapshot, or reset." }, { status: 400 }),
+      admin,
+    )
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Slot operation failed."
+    logLuxRouteAction(request, admin.session, { outcome: "failure", detail: `slot=${slotId} ${action}: ${message}` })
+    return finishAdminResponse(NextResponse.json({ error: message }, { status: 500 }), admin)
+  }
+}
+
+export async function DELETE(
+  request: NextRequest,
+  context: { params: Promise<{ id: string; slotId: string }> },
+) {
+  const admin = await requireAdmin(request)
+  if (!admin.ok) return admin.response
+  const { id, slotId } = await context.params
+  const slot = getExerciseSlot(slotId)
+  if (!slot || slot.exerciseId !== id) {
+    return finishAdminResponse(NextResponse.json({ error: "Slot not found" }, { status: 404 }), admin)
+  }
+  deleteExerciseSlot(slotId)
+  logLuxRouteAction(request, admin.session, { detail: `exercise=${id} slot=${slotId} deleted` })
+  return finishAdminResponse(NextResponse.json({ ok: true }), admin)
+}

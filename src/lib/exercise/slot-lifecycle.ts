@@ -1,0 +1,337 @@
+import "server-only"
+
+import type { RangeObject, VMObject } from "@/lib/core/types"
+import { isLudusRangeRouterVmName } from "@/lib/ludus/ludus-range-router-vm"
+import { ludusRequest } from "@/lib/ludus/ludus-client"
+import { getRange, rangeExists } from "@/lib/hotclone/ludus-range"
+import { resolveExerciseLudusApiKey, resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
+import { calderaKillAllOperations } from "@/lib/exercise/caldera-client"
+import {
+  listExerciseVms,
+  updateExerciseSlot,
+  upsertExerciseVm,
+} from "@/lib/exercise/store"
+import type { ExerciseSlot, ExerciseVm, ExerciseVmCell, ExerciseVmOs, ExerciseVmZone } from "@/lib/exercise/types"
+import { proxmoxVmPowerAction } from "@/lib/proxmox/proxmox-guest-agent"
+
+export interface ClassifiedVm {
+  cell: ExerciseVmCell
+  zone: ExerciseVmZone
+  os: ExerciseVmOs
+  roleTag: string | null
+  vlan: number | null
+}
+
+/**
+ * Classify a Ludus VM into cell (`blue` | `red`), zone (`red` | `it` | `soc` | `ot`),
+ * OS, and role tag using VLAN octet (10.X.<vlan>.<host>) and naming conventions from
+ * `ludus-source-meow/training-range`.
+ */
+export function classifyLudusVmForExercise(vm: {
+  name?: string
+  ip?: string
+  os?: string
+}): ClassifiedVm {
+  const name = (vm.name || "").toLowerCase()
+  const ip = (vm.ip || "").trim()
+  let vlan: number | null = null
+  const ipParts = ip.split(".")
+  if (ipParts.length === 4) {
+    const oct = Number(ipParts[2])
+    if (Number.isInteger(oct) && oct >= 0 && oct <= 255) vlan = oct
+  }
+
+  const isRedByName = /\b(kali|caldera|red|adaptix|sliver|c2)\b/.test(name) || /-(kali|caldera|red)\d*/.test(name)
+  const cell: ExerciseVmCell = vlan === 99 || isRedByName ? "red" : "blue"
+
+  let zone: ExerciseVmZone = "it"
+  if (cell === "red" || vlan === 99) zone = "red"
+  else if (vlan === 20 || /(-so\b|-so\d|securityonion)/.test(name)) zone = "soc"
+  else if (vlan === 40 || /-(hmi|plc|sim|scada|ot)\b/.test(name)) zone = "ot"
+  else zone = "it"
+
+  const rawOs = (vm.os || "").toLowerCase()
+  let os: ExerciseVmOs = "unknown"
+  if (rawOs.includes("win") || /-(dc\d*|ws\d*|win\d*|analyst\d*)\b/.test(name)) os = "windows"
+  else if (
+    rawOs.includes("linux") ||
+    rawOs.includes("debian") ||
+    rawOs.includes("ubuntu") ||
+    rawOs.includes("kali") ||
+    /-(kali\d*|caldera|so\d*|velo|openvas|hmi|plc|sim)\b/.test(name)
+  ) {
+    os = "linux"
+  }
+
+  let roleTag: string | null = null
+  if (/caldera/.test(name)) roleTag = "caldera"
+  else if (/kali/.test(name)) roleTag = "kali"
+  else if (/-dc\d*/.test(name)) roleTag = "dc"
+  else if (/-analyst\d*/.test(name)) roleTag = "analyst"
+  else if (/-ws\d*/.test(name)) roleTag = "workstation"
+  else if (/-so\d*\b|securityonion/.test(name)) roleTag = "so"
+  else if (/velo/.test(name)) roleTag = "velociraptor"
+  else if (/openvas/.test(name)) roleTag = "openvas"
+  else if (/-hmi\b/.test(name)) roleTag = "hmi"
+  else if (/-plc\b/.test(name)) roleTag = "plc"
+  else if (/-sim\b/.test(name)) roleTag = "sim"
+
+  return { cell, zone, os, roleTag, vlan }
+}
+
+/**
+ * Sync all non-router VMs from Ludus for a slot into `exercise_vms`.
+ * Automatically discovers the slot's Caldera VM and populates `calderaUrl` +
+ * `calderaVmProxmoxId` when not already manually overridden.
+ */
+export async function syncSlotVmsFromLudus(
+  slot: ExerciseSlot,
+  fallbackAdminKey?: string,
+): Promise<{ synced: ExerciseVm[]; rangeNumber: number | null; calderaDetected: boolean }> {
+  const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
+  if (!apiKey) {
+    throw new Error("No service or admin Ludus API key is configured to read exercise ranges.")
+  }
+
+  const range: RangeObject = await getRange(apiKey, slot.rangeId)
+  const rawVms: VMObject[] = Array.isArray(range.VMs)
+    ? range.VMs
+    : Array.isArray(range.vms)
+      ? range.vms
+      : []
+
+  const synced: ExerciseVm[] = []
+  let calderaVm: ExerciseVm | null = null
+
+  for (const raw of rawVms) {
+    const ext = raw as VMObject & { vmid?: number; os?: string }
+    const name = (raw.name || raw.vmName || "").trim()
+    if (!name || isLudusRangeRouterVmName(name)) continue
+    const proxmoxId = Number(raw.proxmoxID ?? ext.vmid)
+    if (!Number.isInteger(proxmoxId) || proxmoxId <= 0) continue
+
+    const info = classifyLudusVmForExercise({ name, ip: raw.ip, os: ext.os })
+    const saved = upsertExerciseVm({
+      exerciseId: slot.exerciseId,
+      slotId: slot.id,
+      proxmoxId,
+      ludusId: typeof raw.ID === "number" ? raw.ID : null,
+      name,
+      ip: raw.ip || null,
+      vlan: info.vlan,
+      os: info.os,
+      zone: info.zone,
+      roleTag: info.roleTag,
+      cell: info.cell,
+    })
+    synced.push(saved)
+    if (info.roleTag === "caldera") calderaVm = saved
+  }
+
+  const rangeNumber =
+    typeof range.rangeNumber === "number" && range.rangeNumber > 0 ? range.rangeNumber : slot.rangeNumber
+
+  const patch: Parameters<typeof updateExerciseSlot>[1] = {
+    rangeNumber,
+    lastError: null,
+  }
+  if (calderaVm) {
+    if (!slot.calderaVmProxmoxId) patch.calderaVmProxmoxId = calderaVm.proxmoxId
+    if (!slot.calderaUrl && calderaVm.ip) patch.calderaUrl = `http://${calderaVm.ip}:8888`
+  }
+  updateExerciseSlot(slot.id, patch)
+
+  return { synced, rangeNumber, calderaDetected: !!calderaVm }
+}
+
+/**
+ * Provision or redeploy a slot's Ludus range using the service/admin account
+ * (never owned by cell users) from `slot.blueprintId`.
+ */
+export async function provisionExerciseSlotRange(
+  slot: ExerciseSlot,
+  fallbackAdminKey?: string,
+): Promise<{ slot: ExerciseSlot; created: boolean; blueprintApplied: boolean; deployStarted: boolean }> {
+  const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
+  if (!apiKey) {
+    throw new Error("No service or admin Ludus API key is configured.")
+  }
+
+  updateExerciseSlot(slot.id, { status: "provisioning", lastError: null })
+  let created = false
+  let blueprintApplied = false
+  let deployStarted = false
+
+  try {
+    const exists = await rangeExists(apiKey, slot.rangeId)
+    if (!exists) {
+      const res = await ludusRequest("/ranges/create", {
+        method: "POST",
+        apiKey,
+        useAdminEndpoint: true,
+        body: {
+          rangeID: slot.rangeId,
+          name: `Exercise Slot: ${slot.name}`,
+          description: `LUX brokered cyber exercise slot (${slot.exerciseId})`,
+        },
+      })
+      if (res.error && res.status !== 409) {
+        throw new Error(`Could not create Ludus range ${slot.rangeId}: ${res.error}`)
+      }
+      created = true
+    }
+
+    if (slot.blueprintId) {
+      const apply = await ludusRequest("/blueprints/apply", {
+        method: "POST",
+        apiKey,
+        body: {
+          blueprintID: slot.blueprintId,
+          rangeID: slot.rangeId,
+        },
+        timeout: 60_000,
+      })
+      if (apply.error) {
+        throw new Error(`Could not apply blueprint ${slot.blueprintId}: ${apply.error}`)
+      }
+      blueprintApplied = true
+    }
+
+    const deploy = await ludusRequest(`/range/deploy?rangeID=${encodeURIComponent(slot.rangeId)}`, {
+      method: "POST",
+      apiKey,
+      body: { tags: "all", force: false },
+      timeout: 60_000,
+    })
+    if (deploy.error) {
+      throw new Error(`Could not start deploy for ${slot.rangeId}: ${deploy.error}`)
+    }
+    deployStarted = true
+
+    const updated = updateExerciseSlot(slot.id, { status: "provisioning", lastError: null })
+    return { slot: updated, created, blueprintApplied, deployStarted }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    updateExerciseSlot(slot.id, { status: "error", lastError: msg.slice(0, 500) })
+    throw err
+  }
+}
+
+/**
+ * Take a clean baseline snapshot of all mapped VMs in a slot.
+ */
+export async function snapshotExerciseSlotClean(
+  slot: ExerciseSlot,
+  fallbackAdminKey?: string,
+): Promise<{ slot: ExerciseSlot; snapshotName: string; vmids: number[] }> {
+  const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
+  if (!apiKey) throw new Error("No service or admin Ludus API key is configured.")
+
+  const vms = listExerciseVms(slot.exerciseId, slot.id)
+  const vmids = vms.map((v) => v.proxmoxId)
+  if (vmids.length === 0) {
+    throw new Error("Sync or map VMs in this slot before taking a clean snapshot.")
+  }
+
+  const res = await ludusRequest(`/snapshots/create?rangeID=${encodeURIComponent(slot.rangeId)}`, {
+    method: "POST",
+    apiKey,
+    body: {
+      name: slot.cleanSnapshotName,
+      description: `LUX exercise clean baseline (${slot.name})`,
+      vmids,
+      includeRAM: false,
+    },
+    timeout: 120_000,
+  })
+  if (res.error) {
+    updateExerciseSlot(slot.id, { lastError: res.error.slice(0, 500) })
+    throw new Error(`Clean snapshot failed for ${slot.rangeId}: ${res.error}`)
+  }
+
+  const updated = updateExerciseSlot(slot.id, { status: "ready", lastError: null })
+  return { slot: updated, snapshotName: slot.cleanSnapshotName, vmids }
+}
+
+/**
+ * Reset a slot back to its clean baseline snapshot (and stop active Caldera ops).
+ */
+export async function resetExerciseSlotToClean(
+  slot: ExerciseSlot,
+  fallbackAdminKey?: string,
+): Promise<{ slot: ExerciseSlot; snapshotName: string; vmids: number[]; calderaKilled: string[] }> {
+  const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
+  if (!apiKey) throw new Error("No service or admin Ludus API key is configured.")
+
+  const vms = listExerciseVms(slot.exerciseId, slot.id)
+  const vmids = vms.map((v) => v.proxmoxId)
+  if (vmids.length === 0) {
+    throw new Error("No VMs are mapped in this slot to reset.")
+  }
+
+  updateExerciseSlot(slot.id, { status: "resetting", lastError: null })
+
+  let calderaKilled: string[] = []
+  if (slot.calderaUrl && slot.calderaHasApiKey) {
+    const killed = await calderaKillAllOperations(slot).catch(() => ({ ok: false, killed: [], errors: [] }))
+    calderaKilled = killed.killed
+  }
+
+  const res = await ludusRequest(`/snapshots/rollback?rangeID=${encodeURIComponent(slot.rangeId)}`, {
+    method: "POST",
+    apiKey,
+    body: {
+      name: slot.cleanSnapshotName,
+      vmids,
+    },
+    timeout: 120_000,
+  })
+  if (res.error) {
+    updateExerciseSlot(slot.id, { status: "error", lastError: res.error.slice(0, 500) })
+    throw new Error(`Reset rollback failed for ${slot.rangeId}: ${res.error}`)
+  }
+
+  const updated = updateExerciseSlot(slot.id, { status: "ready", lastError: null })
+  return { slot: updated, snapshotName: slot.cleanSnapshotName, vmids, calderaKilled }
+}
+
+/**
+ * Brokered single-VM power control for an allowed cell user (blue on own slot's
+ * blue VMs; red on red VMs; admin on any VM; white cell strictly denied).
+ */
+export async function brokerExerciseVmPower(
+  slot: ExerciseSlot,
+  vm: ExerciseVm,
+  action: "start" | "stop" | "shutdown" | "reset",
+  fallbackAdminKey?: string,
+): Promise<{ ok: boolean; error?: string }> {
+  // Prefer Proxmox HTTP API with service credentials (supports start/stop/shutdown/reset directly)
+  try {
+    const creds = resolveExerciseProxmoxCredentials()
+    const res = await proxmoxVmPowerAction(creds, vm.proxmoxId, action)
+    if (res.ok) return { ok: true }
+    // If start/stop fails via Proxmox, fall back to Ludus API for start/stop
+    if (action === "reset" || action === "shutdown") return res
+  } catch (err) {
+    if (action === "reset" || action === "shutdown") {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
+  if (!apiKey) {
+    return { ok: false, error: "Neither Proxmox service credentials nor Ludus service API key are configured." }
+  }
+  const path =
+    action === "start"
+      ? `/range/poweron?rangeID=${encodeURIComponent(slot.rangeId)}`
+      : `/range/poweroff?rangeID=${encodeURIComponent(slot.rangeId)}`
+  const res = await ludusRequest(path, {
+    method: "PUT",
+    apiKey,
+    body: { machines: [vm.name] },
+    timeout: 45_000,
+  })
+  if (res.error) return { ok: false, error: res.error }
+  return { ok: true }
+}

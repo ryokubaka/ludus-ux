@@ -1,0 +1,335 @@
+import "server-only"
+
+import { buildGuestAgentCheckCommand, interpretGuestCheckResult } from "@/lib/exercise/checks"
+import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
+import {
+  getExerciseRecord,
+  getExerciseVmByProxmoxId,
+  insertExerciseCheckRun,
+  listExerciseCheckRuns,
+  listExerciseEffects,
+  listExerciseGrades,
+  listExerciseInjects,
+  listExerciseRecords,
+  listExerciseSlots,
+  recordExerciseGrade,
+  updateExerciseInjectStatus,
+} from "@/lib/exercise/store"
+import {
+  computeExerciseElapsedMs,
+  type ExerciseCheckRun,
+  type ExerciseEffect,
+  type ExerciseGrade,
+  type ExerciseRecord,
+  type ExerciseSlot,
+  type SlotScoreSummary,
+} from "@/lib/exercise/types"
+import { proxmoxGuestExec } from "@/lib/proxmox/proxmox-guest-agent"
+import { proxmoxLogin } from "@/lib/proxmox/proxmox-http"
+
+/**
+ * Pure, deterministic per-slot score calculator.
+ *
+ * Uses ONLY red ground truth (`sent` effects) and out-of-band / white-cell
+ * grading records. Blue tools and candidate alerts never feed this score.
+ */
+export function computeSlotScore(
+  exercise: Pick<ExerciseRecord, "startingScore">,
+  slot: Pick<ExerciseSlot, "id" | "name" | "rangeId">,
+  effects: readonly ExerciseEffect[],
+  grades: readonly ExerciseGrade[],
+): SlotScoreSummary {
+  const sentEffects = effects
+    .filter((fx) => fx.status === "sent" && fx.slotId === slot.id)
+    .sort((a, b) => (a.sentAt ?? a.chosenAt) - (b.sentAt ?? b.chosenAt))
+
+  const gradeByEffect = new Map(grades.map((g) => [g.effectId, g]))
+
+  let currentScore = exercise.startingScore
+  let effectsInEffect = 0
+  let effectsBlocked = 0
+  let effectsUnknown = 0
+  const remediationDurations: number[] = []
+
+  type TimelineEvent = {
+    timestamp: number
+    delta: number
+    event: string
+    effectId?: string
+    status?: "in_effect" | "blocked" | "unknown"
+  }
+  const events: TimelineEvent[] = []
+
+  for (const fx of sentEffects) {
+    const grade = gradeByEffect.get(fx.id)
+    const status = grade?.status ?? "in_effect"
+    const sentTs = fx.sentAt ?? fx.chosenAt
+
+    // Red action landed on slot -> apply impact penalty
+    events.push({
+      timestamp: sentTs,
+      delta: -fx.pointsPenalty,
+      event: `Red effect sent: ${fx.label}`,
+      effectId: fx.id,
+      status: "in_effect",
+    })
+
+    if (status === "blocked") {
+      effectsBlocked++
+      const blockedTs = grade?.blockedAt ?? grade?.recordedAt ?? sentTs
+      const startTs = grade?.firstInEffectAt ?? sentTs
+      if (blockedTs >= startTs) {
+        remediationDurations.push(blockedTs - startTs)
+      }
+      events.push({
+        timestamp: blockedTs,
+        delta: +fx.pointsRecovery,
+        event: `Blocked / remediated: ${fx.label}`,
+        effectId: fx.id,
+        status: "blocked",
+      })
+    } else if (status === "unknown") {
+      effectsUnknown++
+    } else {
+      effectsInEffect++
+    }
+  }
+
+  events.sort((a, b) => a.timestamp - b.timestamp)
+  const timeline: SlotScoreSummary["timeline"] = []
+  let running = exercise.startingScore
+  for (const ev of events) {
+    running = Math.max(0, running + ev.delta)
+    timeline.push({
+      timestamp: ev.timestamp,
+      score: running,
+      event: ev.event,
+      effectId: ev.effectId,
+      status: ev.status,
+    })
+  }
+  currentScore = running
+
+  const meanTimeToRemediateMs =
+    remediationDurations.length > 0
+      ? Math.round(remediationDurations.reduce((sum, v) => sum + v, 0) / remediationDurations.length)
+      : null
+
+  return {
+    slotId: slot.id,
+    slotName: slot.name,
+    rangeId: slot.rangeId,
+    startingScore: exercise.startingScore,
+    currentScore,
+    effectsSent: sentEffects.length,
+    effectsInEffect,
+    effectsBlocked,
+    effectsUnknown,
+    meanTimeToRemediateMs,
+    timeline,
+  }
+}
+
+export function computeExerciseScoreboard(exerciseId: string): SlotScoreSummary[] {
+  const exercise = getExerciseRecord(exerciseId)
+  if (!exercise) return []
+  const slots = listExerciseSlots(exerciseId)
+  const effects = listExerciseEffects(exerciseId)
+  const grades = listExerciseGrades(exerciseId)
+  return slots.map((slot) => computeSlotScore(exercise, slot, effects, grades))
+}
+
+export interface CheckSweepResult {
+  exerciseId: string
+  checked: number
+  inEffect: number
+  blocked: number
+  errors: number
+  runs: ExerciseCheckRun[]
+}
+
+/**
+ * Run out-of-band QEMU guest-agent checks for all `sent` effects in an exercise
+ * (or a single slot) that have a target VM and check specification.
+ */
+export async function runExerciseCheckSweep(
+  exerciseId: string,
+  options?: {
+    slotId?: string
+    triggeredBy?: string
+    source?: "auto" | "manual"
+    execOverride?: typeof proxmoxGuestExec
+  },
+): Promise<CheckSweepResult> {
+  const exercise = getExerciseRecord(exerciseId)
+  if (!exercise) throw new Error("Exercise not found.")
+  const effects = listExerciseEffects(exerciseId, options?.slotId).filter(
+    (fx) => fx.status === "sent" && fx.targetProxmoxId != null && fx.checkSpec != null && fx.slotId != null,
+  )
+
+  const summary: CheckSweepResult = {
+    exerciseId,
+    checked: 0,
+    inEffect: 0,
+    blocked: 0,
+    errors: 0,
+    runs: [],
+  }
+  if (effects.length === 0) return summary
+
+  const execFn = options?.execOverride ?? proxmoxGuestExec
+  const creds = options?.execOverride
+    ? { host: "mock", user: "mock", password: "mock" }
+    : resolveExerciseProxmoxCredentials()
+  const auth = options?.execOverride ? undefined : await proxmoxLogin(creds.host, creds.user, creds.password)
+  const source = options?.source ?? "auto"
+  const actorName = options?.triggeredBy || "grading-engine"
+
+  // Bounded concurrency (4 VMs in parallel)
+  const concurrency = 4
+  let idx = 0
+  async function worker() {
+    while (idx < effects.length) {
+      const fx = effects[idx++]!
+      const vm = getExerciseVmByProxmoxId(fx.targetProxmoxId!)
+      if (!vm || !fx.checkSpec || !fx.slotId) continue
+      let argv: string[]
+      let inEffectExitCode: number
+      try {
+        const built = buildGuestAgentCheckCommand(fx.checkSpec)
+        argv = built.argv
+        inEffectExitCode = built.inEffectExitCode
+      } catch (err) {
+        const run = insertExerciseCheckRun({
+          exerciseId,
+          slotId: fx.slotId,
+          effectId: fx.id,
+          targetProxmoxId: vm.proxmoxId,
+          status: "error",
+          exitCode: null,
+          outputSnippet: err instanceof Error ? err.message : String(err),
+          durationMs: 0,
+          source,
+        })
+        summary.checked++
+        summary.errors++
+        summary.runs.push(run)
+        continue
+      }
+
+      const res = await execFn(creds, vm.proxmoxId, argv, { auth })
+      const interpreted = interpretGuestCheckResult(res, inEffectExitCode)
+      const run = insertExerciseCheckRun({
+        exerciseId,
+        slotId: fx.slotId,
+        effectId: fx.id,
+        targetProxmoxId: vm.proxmoxId,
+        status: interpreted.status,
+        exitCode: res.exitCode,
+        outputSnippet: interpreted.snippet,
+        durationMs: res.durationMs,
+        source,
+      })
+      summary.checked++
+      summary.runs.push(run)
+
+      if (interpreted.status === "in_effect" || interpreted.status === "blocked") {
+        if (interpreted.status === "in_effect") summary.inEffect++
+        else summary.blocked++
+        recordExerciseGrade({
+          exerciseId,
+          slotId: fx.slotId,
+          effectId: fx.id,
+          status: interpreted.status,
+          recordedBy: actorName,
+          source,
+          output: interpreted.snippet,
+        })
+      } else {
+        summary.errors++
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, effects.length) }, () => worker()))
+  return summary
+}
+
+// ── Background Check & Inject Scheduler ───────────────────────────────────────
+
+type SchedulerState = {
+  timer: ReturnType<typeof setInterval> | null
+  lastSweepByExercise: Map<string, number>
+  inflight: Set<string>
+}
+
+const g = globalThis as typeof globalThis & { __luxExerciseScheduler?: SchedulerState }
+
+function schedulerState(): SchedulerState {
+  if (!g.__luxExerciseScheduler) {
+    g.__luxExerciseScheduler = {
+      timer: null,
+      lastSweepByExercise: new Map(),
+      inflight: new Set(),
+    }
+  }
+  return g.__luxExerciseScheduler
+}
+
+async function schedulerTick(): Promise<void> {
+  const state = schedulerState()
+  const now = Date.now()
+  let exercises: ExerciseRecord[]
+  try {
+    exercises = listExerciseRecords().filter((ex) => ex.status === "running")
+  } catch {
+    return
+  }
+
+  for (const ex of exercises) {
+    // 1. Auto-deliver scheduled injects whose offset_minutes has been reached on the exercise clock.
+    try {
+      const elapsedMin = computeExerciseElapsedMs(ex, now) / 60_000
+      const dueInjects = listExerciseInjects(ex.id).filter(
+        (inj) => inj.status === "scheduled" && inj.offsetMinutes != null && inj.offsetMinutes <= elapsedMin,
+      )
+      for (const inj of dueInjects) {
+        updateExerciseInjectStatus(inj.id, "deliver", "exercise-clock")
+      }
+    } catch {
+      // non-fatal
+    }
+
+    // 2. Run out-of-band grading sweep when interval has elapsed.
+    const last = state.lastSweepByExercise.get(ex.id) ?? 0
+    if (now - last < ex.checkIntervalSeconds * 1000) continue
+    if (state.inflight.has(ex.id)) continue
+    state.inflight.add(ex.id)
+    state.lastSweepByExercise.set(ex.id, now)
+    void runExerciseCheckSweep(ex.id, { source: "auto", triggeredBy: "grading-scheduler" })
+      .catch((err) => {
+        console.warn(`[exercise-scheduler] sweep failed for ${ex.id}:`, err instanceof Error ? err.message : err)
+      })
+      .finally(() => {
+        state.inflight.delete(ex.id)
+      })
+  }
+}
+
+/**
+ * Start the background check/inject scheduler once per server process.
+ * Safe to call repeatedly from exercise routes.
+ */
+export function ensureExerciseCheckScheduler(): void {
+  if (process.env.NODE_ENV === "test") return
+  const state = schedulerState()
+  if (state.timer) return
+  state.timer = setInterval(() => {
+    void schedulerTick()
+  }, 15_000)
+  if (typeof state.timer.unref === "function") state.timer.unref()
+}
+
+export function listRecentCheckRunsForExercise(exerciseId: string, limit = 100): ExerciseCheckRun[] {
+  return listExerciseCheckRuns(exerciseId, limit)
+}

@@ -5,20 +5,18 @@ import type { NextRequest } from "next/server"
 import {
   canAccessExerciseRange,
   canMutateExerciseRange,
-  canUseRangeTools,
   decideExerciseVmAccess,
   type ExerciseVmAction,
 } from "@/lib/exercise/access"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import {
-  getExerciseRecordByRangeId,
-  getExerciseMemberCell,
-  getExerciseVmByName,
+  getExerciseMember,
+  getExerciseSlotByRangeId,
   getExerciseVmByProxmoxId,
   listExerciseMembershipsForUser,
   listExerciseVms,
 } from "@/lib/exercise/store"
-import type { ExerciseActor, ExerciseCell, ExerciseVm } from "@/lib/exercise/types"
+import type { ExerciseActor, ExerciseMember, ExerciseVm } from "@/lib/exercise/types"
 import type { ResolvedSession } from "@/lib/session/session"
 
 export type ExerciseGuardDenied = { allowed: false; status: 403; error: string }
@@ -31,67 +29,77 @@ function deny(error: string): ExerciseGuardDenied {
   return { allowed: false, status: 403, error }
 }
 
-function memberCell(actor: ExerciseActor, exerciseId: string): ExerciseCell | null {
+function membershipFor(actor: ExerciseActor, exerciseId: string): ExerciseMember | null {
   if (actor.isAdmin) return null
-  return getExerciseMemberCell(exerciseId, actor.username)
+  return getExerciseMember(exerciseId, actor.username)
 }
 
 export function exerciseRangeGuard(actor: ExerciseActor, rangeId: string, mutate: boolean): ExerciseGuardResult {
-  const exercise = getExerciseRecordByRangeId(rangeId)
-  if (!exercise) return ALLOWED
-  const cell = memberCell(actor, exercise.id)
-  if (!canAccessExerciseRange({ isAdmin: actor.isAdmin, cell, rangeIsExercise: true })) {
-    return deny("This range is part of an exercise you are not assigned to.")
+  const slot = getExerciseSlotByRangeId(rangeId)
+  if (!slot) return ALLOWED
+  if (actor.isAdmin) return ALLOWED
+  const member = membershipFor(actor, slot.exerciseId)
+  if (
+    !canAccessExerciseRange({
+      isAdmin: false,
+      cell: member?.cell ?? null,
+      rangeIsExercise: true,
+      memberSlotId: member?.slotId ?? null,
+      rangeSlotId: slot.id,
+    })
+  ) {
+    return deny("This range is part of an exercise slot you are not assigned to.")
   }
-  if (mutate && !canMutateExerciseRange({ isAdmin: actor.isAdmin, cell, rangeIsExercise: true })) {
+  if (mutate && !canMutateExerciseRange({ isAdmin: false, cell: member?.cell ?? null, rangeIsExercise: true })) {
     return deny("This exercise range cannot be changed from range-wide tools.")
   }
   return ALLOWED
 }
 
 export function exerciseRangeWideReadGuard(actor: ExerciseActor, rangeId: string): ExerciseGuardResult {
-  const range = exerciseRangeGuard(actor, rangeId, false)
-  if (!range.allowed) return range
-  const exercise = getExerciseRecordByRangeId(rangeId)
-  if (!exercise || actor.isAdmin) return ALLOWED
-  const cell = memberCell(actor, exercise.id)
-  if (cell && !canUseRangeTools(actor.isAdmin, cell)) {
-    return deny("Range-wide exercise data is limited to LUX admins.")
-  }
-  return ALLOWED
+  const slot = getExerciseSlotByRangeId(rangeId)
+  if (!slot) return ALLOWED
+  if (actor.isAdmin) return ALLOWED
+  return deny("Range-wide exercise data is limited to LUX admins.")
 }
 
 export function exerciseVmGuard(
   actor: ExerciseActor,
   vm: ExerciseVm | null,
   action: ExerciseVmAction,
-): ExerciseGuardResult & { viewOnly?: boolean } {
+): ExerciseGuardResult & { viewOnly?: boolean; isExerciseVm: boolean } {
   if (!vm) {
-    if (actor.isAdmin) return { allowed: true, viewOnly: false }
-    if (listExerciseMembershipsForUser(actor.username).length > 0) {
-      return deny("That VM is not assigned to your cell.")
-    }
-    return { allowed: true, viewOnly: false }
+    // Non-exercise VM: leave personal/non-exercise ranges untouched.
+    // Exercise ranges are owned by the service account, so unmapped VMs in an
+    // exercise range are never brokered with service credentials.
+    return { allowed: true, viewOnly: false, isExerciseVm: false }
   }
-  const cell = memberCell(actor, vm.exerciseId)
+  if (actor.isAdmin) {
+    return { allowed: true, viewOnly: false, isExerciseVm: true }
+  }
+  const member = membershipFor(actor, vm.exerciseId)
   const decision = decideExerciseVmAccess({
-    isAdmin: actor.isAdmin,
-    cell,
+    isAdmin: false,
+    cell: member?.cell ?? null,
     vmCell: vm.cell,
     action,
+    memberSlotId: member?.slotId ?? null,
+    vmSlotId: vm.slotId,
   })
-  if (!decision.allowed) return deny("That VM is not available to your cell.")
-  return { allowed: true, viewOnly: decision.viewOnly }
+  if (!decision.allowed) {
+    return { ...deny("That VM is not available to your cell."), isExerciseVm: true }
+  }
+  return { allowed: true, viewOnly: decision.viewOnly, isExerciseVm: true }
 }
 
 export function filterExerciseRangePayload(actor: ExerciseActor, rangeId: string, data: unknown): unknown {
-  const exercise = getExerciseRecordByRangeId(rangeId)
-  if (!exercise || actor.isAdmin) return data
-  const cell = memberCell(actor, exercise.id)
+  const slot = getExerciseSlotByRangeId(rangeId)
+  if (!slot || actor.isAdmin) return data
+  const member = membershipFor(actor, slot.exerciseId)
   if (!data || typeof data !== "object") return data
   const range = data as { VMs?: unknown; rangeID?: unknown }
   if (!Array.isArray(range.VMs)) return data
-  const mapped = listExerciseVms(exercise.id)
+  const mapped = listExerciseVms(slot.exerciseId, slot.id)
   const byProxmox = new Map(mapped.map((vm) => [vm.proxmoxId, vm]))
   const byName = new Map(mapped.map((vm) => [vm.name.toLowerCase(), vm]))
   const vms = range.VMs.filter((entry) => {
@@ -102,9 +110,11 @@ export function filterExerciseRangePayload(actor: ExerciseActor, rangeId: string
     const mappedVm = (Number.isFinite(proxmoxId) ? byProxmox.get(proxmoxId) : undefined) || byName.get(name) || null
     return decideExerciseVmAccess({
       isAdmin: false,
-      cell,
+      cell: member?.cell ?? null,
       vmCell: mappedVm?.cell ?? null,
       action: "list",
+      memberSlotId: member?.slotId ?? null,
+      vmSlotId: mappedVm?.slotId ?? slot.id,
     }).allowed
   })
   return { ...range, VMs: vms }
@@ -113,11 +123,18 @@ export function filterExerciseRangePayload(actor: ExerciseActor, rangeId: string
 export function filterExerciseAccessibleRanges(actor: ExerciseActor, data: unknown): unknown {
   if (actor.isAdmin) return data
   const memberships = listExerciseMembershipsForUser(actor.username)
-  const memberExerciseIds = new Set(memberships.map((row) => row.exerciseId))
+  const membershipByExercise = new Map(memberships.map((row) => [row.exerciseId, row]))
   const keep = (rangeId: string) => {
-    const exercise = getExerciseRecordByRangeId(rangeId)
-    if (!exercise) return true
-    return memberExerciseIds.has(exercise.id)
+    const slot = getExerciseSlotByRangeId(rangeId)
+    if (!slot) return true
+    const member = membershipByExercise.get(slot.exerciseId)
+    return canAccessExerciseRange({
+      isAdmin: false,
+      cell: member?.cell ?? null,
+      rangeIsExercise: true,
+      memberSlotId: member?.slotId ?? null,
+      rangeSlotId: slot.id,
+    })
   }
   if (Array.isArray(data)) {
     return data.filter((entry) => {
@@ -150,13 +167,6 @@ function rangeIdFromProxy(query: URLSearchParams, body: unknown): string {
   return ""
 }
 
-function machineNames(body: unknown): string[] {
-  if (!body || typeof body !== "object" || Array.isArray(body)) return []
-  const machines = (body as { machines?: unknown }).machines
-  if (!Array.isArray(machines)) return []
-  return machines.map((name) => String(name).trim()).filter(Boolean)
-}
-
 function snapshotVmIds(body: unknown): number[] {
   if (!body || typeof body !== "object" || Array.isArray(body)) return []
   const vmids = (body as { vmids?: unknown }).vmids
@@ -164,14 +174,21 @@ function snapshotVmIds(body: unknown): number[] {
   return vmids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
 }
 
-const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"])
-
-const RANGE_WIDE_READ = new Set([
-  "/range/config",
-  "/range/ansibleinventory",
-  "/testing",
-])
-
+/**
+ * Strict allowlist proxy guard for exercise ranges.
+ *
+ * - Admins bypass freely.
+ * - Non-exercise ranges and non-exercise VMs are left alone so exercise
+ *   participants can still use their own personal Ludus ranges.
+ * - For any range belonging to an exercise slot, non-admins are DENIED by
+ *   default for every endpoint (including `/range/rdpconfigs`, `/range/etchosts`,
+ *   `/range/sshconfig`, `/range/config`, `/range/ansibleinventory`, `/testing*`,
+ *   `/snapshots*`, `/range/power*`, `/range/deploy*`, `/range/logs*`, `/vm/*`).
+ *   Only `GET /range` (filtered to the caller's cell & slot VMs) and
+ *   `GET /ranges/accessible` (filtered) are permitted. All allowed exercise
+ *   VM operations (power, consoles, effects) run through `/api/exercise/**`
+ *   brokered routes.
+ */
 export function exerciseGuardForLudusProxy(
   actor: ExerciseActor,
   method: string,
@@ -180,92 +197,38 @@ export function exerciseGuardForLudusProxy(
   body: unknown,
 ): ExerciseGuardResult {
   if (actor.isAdmin) return ALLOWED
+  const upperMethod = method.toUpperCase()
   const path = `/${basePath.split("?")[0]!.replace(/^\/+/, "").replace(/\/+$/, "")}`
   const rangeId = rangeIdFromProxy(query, body)
-  const mutating = MUTATING.has(method.toUpperCase())
-  const memberships = listExerciseMembershipsForUser(actor.username)
 
-  if (path === "/ranges/accessible" || path === "/range/all") return ALLOWED
-
-  if (path === "/range" && method.toUpperCase() === "GET") {
-    if (!rangeId) return ALLOWED
-    return exerciseRangeGuard(actor, rangeId, false)
-  }
-
-  if (RANGE_WIDE_READ.has(path) || path.startsWith("/range/logs") || path.startsWith("/testing")) {
-    if (rangeId) {
-      if (path.startsWith("/testing") || mutating) {
-        const range = exerciseRangeGuard(actor, rangeId, true)
-        if (!range.allowed) return range
-      }
-      const wide = exerciseRangeWideReadGuard(actor, rangeId)
-      if (!wide.allowed) return wide
-    } else if (memberships.length > 0) {
-      return deny("Range-wide exercise data is limited to LUX admins.")
-    }
+  if (upperMethod === "GET" && (path === "/ranges/accessible" || path === "/range/all")) {
     return ALLOWED
   }
 
-  if (path === "/range/poweron" || path === "/range/poweroff") {
-    if (!rangeId && memberships.length > 0) return deny("Name the exercise range before changing VM power.")
-    if (rangeId) {
-      const range = exerciseRangeGuard(actor, rangeId, false)
-      if (!range.allowed) return range
-    }
-    const names = machineNames(body)
-    if (names.length === 0) {
-      if (rangeId && getExerciseRecordByRangeId(rangeId)) {
-        return deny("Power each allowed VM by name. Range-wide power is limited to LUX admins.")
-      }
-      return ALLOWED
-    }
-    for (const name of names) {
-      const vm = rangeId ? getExerciseVmByName(rangeId, name) : null
-      const decision = exerciseVmGuard(actor, vm, "power")
-      if (!decision.allowed) return decision
-    }
-    return ALLOWED
-  }
-
+  // Block VM deletion on any mapped exercise VM even if rangeID wasn't sent.
   const destroyVm = path.match(/^\/vm\/([^/]+)$/)
-  if (method.toUpperCase() === "DELETE" && destroyVm) {
+  if (destroyVm) {
     const id = Number(decodeURIComponent(destroyVm[1]!))
-    const vm = Number.isInteger(id) ? getExerciseVmByProxmoxId(id) : null
-    return exerciseVmGuard(actor, vm, "mutate")
-  }
-
-  if (path.startsWith("/snapshots/")) {
-    if (rangeId) {
-      const range = exerciseRangeGuard(actor, rangeId, mutating)
-      if (!range.allowed) return range
-      const exercise = getExerciseRecordByRangeId(rangeId)
-      if (exercise) {
-        const cell = memberCell(actor, exercise.id)
-        if (cell === "white") return deny("White cell can view blue VMs and cannot change snapshots.")
-        const ids = snapshotVmIds(body)
-        if (mutating && ids.length === 0) {
-          return deny("Name the VMs for this snapshot. Range-wide snapshots are limited to LUX admins.")
-        }
-        for (const id of ids) {
-          const decision = exerciseVmGuard(actor, getExerciseVmByProxmoxId(id), mutating ? "mutate" : "list")
-          if (!decision.allowed) return decision
-        }
-        if (!mutating) return ALLOWED
-      }
-    } else if (memberships.length > 0) {
-      return deny("Name the exercise range before using snapshots.")
+    if (Number.isInteger(id) && getExerciseVmByProxmoxId(id)) {
+      return deny("Exercise VMs cannot be destroyed or modified directly through the Ludus proxy.")
     }
-    return ALLOWED
   }
 
-  if (rangeId) {
-    const exercise = getExerciseRecordByRangeId(rangeId)
-    if (exercise) {
-      if (mutating) return exerciseRangeGuard(actor, rangeId, true)
+  // Block snapshot endpoints targeting any mapped exercise VM even without rangeID.
+  if (path.startsWith("/snapshots/")) {
+    for (const id of snapshotVmIds(body)) {
+      if (getExerciseVmByProxmoxId(id)) {
+        return deny("Exercise snapshots are managed by LUX admins.")
+      }
+    }
+  }
+
+  // If the target range belongs to an exercise slot, enforce strict allowlist.
+  if (rangeId && getExerciseSlotByRangeId(rangeId)) {
+    if (upperMethod === "GET" && path === "/range") {
       return exerciseRangeGuard(actor, rangeId, false)
     }
-  } else if (mutating && memberships.length > 0 && path.startsWith("/range")) {
-    return deny("Name the exercise range before changing it.")
+    return deny("Direct Ludus range operations on an exercise slot are limited to LUX admins. Use the Exercise page.")
   }
 
   return ALLOWED
@@ -277,14 +240,11 @@ export async function denyExerciseRangeIfNeeded(
   rangeId: string,
   mutate: boolean,
 ): Promise<NextResponse | null> {
+  const id = rangeId.trim()
+  if (!id) return null
+  if (!getExerciseSlotByRangeId(id)) return null
   const actor = await resolveExerciseActor(session, request)
-  if (!rangeId.trim()) {
-    if (!actor.isAdmin && listExerciseMembershipsForUser(actor.username).length > 0) {
-      return NextResponse.json({ error: "Range-wide exercise data is limited to LUX admins." }, { status: 403 })
-    }
-    return null
-  }
-  const result = mutate ? exerciseRangeGuard(actor, rangeId, true) : exerciseRangeWideReadGuard(actor, rangeId)
+  const result = mutate ? exerciseRangeGuard(actor, id, true) : exerciseRangeWideReadGuard(actor, id)
   if (result.allowed) return null
   return NextResponse.json({ error: result.error }, { status: result.status })
 }
@@ -294,7 +254,7 @@ export async function denyExerciseConsoleIfNeeded(
   request: NextRequest,
   proxmoxId: number,
   action: "console" | "mutate",
-): Promise<{ response: NextResponse | null; viewOnly: boolean }> {
+): Promise<{ response: NextResponse | null; viewOnly: boolean; isExerciseVm: boolean; vm: ExerciseVm | null }> {
   const actor = await resolveExerciseActor(session, request)
   const vm = getExerciseVmByProxmoxId(proxmoxId)
   const decision = exerciseVmGuard(actor, vm, action === "console" ? "console" : "mutate")
@@ -302,13 +262,17 @@ export async function denyExerciseConsoleIfNeeded(
     return {
       response: NextResponse.json({ error: decision.error }, { status: decision.status }),
       viewOnly: false,
+      isExerciseVm: decision.isExerciseVm,
+      vm,
     }
   }
   if (action === "mutate" && decision.viewOnly) {
     return {
-      response: NextResponse.json({ error: "White cell consoles are view-only." }, { status: 403 }),
+      response: NextResponse.json({ error: "White cell consoles are strictly view-only." }, { status: 403 }),
       viewOnly: true,
+      isExerciseVm: decision.isExerciseVm,
+      vm,
     }
   }
-  return { response: null, viewOnly: !!decision.viewOnly }
+  return { response: null, viewOnly: !!decision.viewOnly, isExerciseVm: decision.isExerciseVm, vm }
 }

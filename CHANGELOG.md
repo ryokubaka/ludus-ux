@@ -19,7 +19,7 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 
 ## Unreleased
 
-- [Add] **Cyber training exercise** — Blue, red, and white cells get separate VM access on an exercise range. Red effects stay pending until white or an admin approves them, and grading of whether a sent effect is still in effect is visible to white and admins only.
+- [Add] **Cyber training exercise** — Run multi-team red/blue/white cyber training exercises in LUX with brokered per-cell VM access, server-enforced view-only white-cell consoles, per-slot Caldera manual-approval orchestration and kill switch, out-of-band Proxmox QEMU guest-agent automatic grading and scoring, versioned YAML scenarios, session clock, white-cell injects, after-action reports, and a token/cap/unplug gateway inbox.
 
 ## [1.8.0] - 2026-12-27
 

@@ -9,8 +9,14 @@ export type ExerciseVmDecision = {
 
 const DENY: ExerciseVmDecision = { allowed: false, viewOnly: false }
 
+/** Global LUX admins can create/delete exercises, manage slots, and configure gateways. */
 export function canManageExercise(isAdmin: boolean): boolean {
   return isAdmin
+}
+
+/** Admins and Exercise Control can manage cell members, scenarios, and gateway proposals. */
+export function canControlExercise(isAdmin: boolean, cell: ExerciseCell | null): boolean {
+  return isAdmin || cell === "control"
 }
 
 export function canSeeExercise(isAdmin: boolean, cell: ExerciseCell | null): boolean {
@@ -18,19 +24,23 @@ export function canSeeExercise(isAdmin: boolean, cell: ExerciseCell | null): boo
 }
 
 export function canSeeWhiteViews(isAdmin: boolean, cell: ExerciseCell | null): boolean {
-  return isAdmin || cell === "white"
+  return isAdmin || cell === "white" || cell === "control"
 }
 
 export function canSeeGrading(isAdmin: boolean, cell: ExerciseCell | null): boolean {
-  return isAdmin || cell === "white"
+  return isAdmin || cell === "white" || cell === "control"
 }
 
 export function canRecordGrade(isAdmin: boolean, cell: ExerciseCell | null): boolean {
-  return isAdmin || cell === "white"
+  return isAdmin || cell === "white" || cell === "control"
+}
+
+export function canManageClockAndInjects(isAdmin: boolean, cell: ExerciseCell | null): boolean {
+  return isAdmin || cell === "white" || cell === "control"
 }
 
 export function canSeeEffects(isAdmin: boolean, cell: ExerciseCell | null): boolean {
-  return isAdmin || cell === "red" || cell === "white"
+  return isAdmin || cell === "red" || cell === "white" || cell === "control"
 }
 
 export function canChooseEffect(isAdmin: boolean, cell: ExerciseCell | null): boolean {
@@ -38,7 +48,11 @@ export function canChooseEffect(isAdmin: boolean, cell: ExerciseCell | null): bo
 }
 
 export function canApproveEffect(isAdmin: boolean, cell: ExerciseCell | null): boolean {
-  return isAdmin || cell === "white"
+  return isAdmin || cell === "white" || cell === "control"
+}
+
+export function canKillCaldera(isAdmin: boolean, cell: ExerciseCell | null): boolean {
+  return isAdmin || cell === "white" || cell === "control"
 }
 
 /** An effect may run only after it has been approved. Pending and rejected never send. */
@@ -52,15 +66,40 @@ export function canUseRangeTools(isAdmin: boolean, cell: ExerciseCell | null): b
   return false
 }
 
+/**
+ * Determine whether an actor can see or operate on a specific VM inside an exercise slot.
+ *
+ * Slot scoping rule:
+ * - Blue cell members are strictly scoped to their assigned `memberSlotId` so
+ *   Blue Team 1 can NEVER see or touch Blue Team 2's VMs.
+ * - Red, White, and Control span all slots when `memberSlotId` is null, or are
+ *   scoped to one slot if `memberSlotId` is set.
+ * - White and Control can ONLY list/console blue VMs with `viewOnly: true`.
+ */
 export function decideExerciseVmAccess(input: {
   isAdmin: boolean
   cell: ExerciseCell | null
   vmCell: ExerciseVmCell | null
   action: ExerciseVmAction
+  memberSlotId?: string | null
+  vmSlotId?: string | null
 }): ExerciseVmDecision {
   if (input.isAdmin) return { allowed: true, viewOnly: false }
   if (input.cell === null) return DENY
   if (input.vmCell === null) return DENY
+
+  // Enforce slot isolation when both slot IDs are present, and always require slot match for blue.
+  if (input.cell === "blue") {
+    if (input.memberSlotId && input.vmSlotId && input.memberSlotId !== input.vmSlotId) {
+      return DENY
+    }
+    if (!input.memberSlotId && input.vmSlotId) {
+      // Unassigned blue user cannot access arbitrary team slots
+      return DENY
+    }
+  } else if (input.memberSlotId && input.vmSlotId && input.memberSlotId !== input.vmSlotId) {
+    return DENY
+  }
 
   switch (input.cell) {
     case "blue":
@@ -70,6 +109,7 @@ export function decideExerciseVmAccess(input: {
       if (input.vmCell !== "red") return DENY
       return { allowed: true, viewOnly: false }
     case "white":
+    case "control":
       if (input.vmCell !== "blue") return DENY
       switch (input.action) {
         case "list":
@@ -94,9 +134,20 @@ export function canAccessExerciseRange(input: {
   isAdmin: boolean
   cell: ExerciseCell | null
   rangeIsExercise: boolean
+  memberSlotId?: string | null
+  rangeSlotId?: string | null
 }): boolean {
   if (!input.rangeIsExercise) return true
-  return canSeeExercise(input.isAdmin, input.cell)
+  if (input.isAdmin) return true
+  if (input.cell === null) return false
+  if (input.cell === "blue") {
+    if (!input.memberSlotId || !input.rangeSlotId) return false
+    return input.memberSlotId === input.rangeSlotId
+  }
+  if (input.memberSlotId && input.rangeSlotId && input.memberSlotId !== input.rangeSlotId) {
+    return false
+  }
+  return true
 }
 
 export function canMutateExerciseRange(input: {

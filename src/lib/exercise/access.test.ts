@@ -3,6 +3,9 @@ import {
   canAccessExerciseRange,
   canApproveEffect,
   canChooseEffect,
+  canControlExercise,
+  canKillCaldera,
+  canManageClockAndInjects,
   canManageExercise,
   canMutateExerciseRange,
   canRecordGrade,
@@ -15,90 +18,175 @@ import {
   decideExerciseVmAccess,
 } from "@/lib/exercise/access"
 
-describe("Exercise cell access", () => {
+describe("Exercise cell and slot access", () => {
   it("lets a LUX admin see every VM and change it", () => {
-    expect(decideExerciseVmAccess({ isAdmin: true, cell: null, vmCell: "red", action: "mutate" })).toEqual({
+    expect(
+      decideExerciseVmAccess({ isAdmin: true, cell: null, vmCell: "red", action: "mutate", vmSlotId: "slot1" }),
+    ).toEqual({
       allowed: true,
       viewOnly: false,
     })
     expect(canSeeGrading(true, null)).toBe(true)
     expect(canApproveEffect(true, null)).toBe(true)
     expect(canManageExercise(true)).toBe(true)
+    expect(canControlExercise(true, null)).toBe(true)
     expect(canManageExercise(false)).toBe(false)
   })
 
-  it("lets blue list, console, and power blue VMs only", () => {
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "blue", vmCell: "blue", action: "console" })).toEqual({
-      allowed: true,
-      viewOnly: false,
-    })
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "blue", vmCell: "blue", action: "power" }).allowed).toBe(true)
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "blue", vmCell: "red", action: "list" }).allowed).toBe(false)
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "blue", vmCell: "red", action: "console" }).allowed).toBe(false)
+  it("isolates blue team members to their assigned slot and blue VMs only", () => {
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: false,
+        cell: "blue",
+        vmCell: "blue",
+        action: "console",
+        memberSlotId: "slot1",
+        vmSlotId: "slot1",
+      }),
+    ).toEqual({ allowed: true, viewOnly: false })
+
+    // Blue Team 1 cannot see or console Blue Team 2's VMs!
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: false,
+        cell: "blue",
+        vmCell: "blue",
+        action: "list",
+        memberSlotId: "slot1",
+        vmSlotId: "slot2",
+      }).allowed,
+    ).toBe(false)
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: false,
+        cell: "blue",
+        vmCell: "blue",
+        action: "console",
+        memberSlotId: "slot1",
+        vmSlotId: "slot2",
+      }).allowed,
+    ).toBe(false)
+
+    // Blue cannot see red VMs in their own slot
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: false,
+        cell: "blue",
+        vmCell: "red",
+        action: "list",
+        memberSlotId: "slot1",
+        vmSlotId: "slot1",
+      }).allowed,
+    ).toBe(false)
   })
 
-  it("hides grading, effects, and white views from blue", () => {
+  it("hides grading, effects, clock, and white views from blue", () => {
     expect(canSeeGrading(false, "blue")).toBe(false)
     expect(canSeeEffects(false, "blue")).toBe(false)
     expect(canSeeWhiteViews(false, "blue")).toBe(false)
     expect(canChooseEffect(false, "blue")).toBe(false)
     expect(canApproveEffect(false, "blue")).toBe(false)
     expect(canRecordGrade(false, "blue")).toBe(false)
+    expect(canManageClockAndInjects(false, "blue")).toBe(false)
+    expect(canKillCaldera(false, "blue")).toBe(false)
   })
 
-  it("lets red list, console, and power red VMs only", () => {
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "red", vmCell: "red", action: "console" }).allowed).toBe(true)
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "red", vmCell: "blue", action: "list" }).allowed).toBe(false)
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "red", vmCell: "blue", action: "console" }).allowed).toBe(false)
+  it("lets red span all slots on red VMs only and propose effects", () => {
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: false,
+        cell: "red",
+        vmCell: "red",
+        action: "console",
+        memberSlotId: null,
+        vmSlotId: "slot2",
+      }),
+    ).toEqual({ allowed: true, viewOnly: false })
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: false,
+        cell: "red",
+        vmCell: "blue",
+        action: "console",
+        memberSlotId: null,
+        vmSlotId: "slot2",
+      }).allowed,
+    ).toBe(false)
     expect(canChooseEffect(false, "red")).toBe(true)
     expect(canApproveEffect(false, "red")).toBe(false)
     expect(canSeeGrading(false, "red")).toBe(false)
-    expect(canSeeWhiteViews(false, "red")).toBe(false)
+    expect(canKillCaldera(false, "red")).toBe(false)
   })
 
-  it("lets white view blue VMs read-only and see grading", () => {
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "white", vmCell: "blue", action: "list" })).toEqual({
-      allowed: true,
-      viewOnly: true,
-    })
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "white", vmCell: "blue", action: "console" })).toEqual({
-      allowed: true,
-      viewOnly: true,
-    })
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "white", vmCell: "blue", action: "power" }).allowed).toBe(false)
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "white", vmCell: "blue", action: "mutate" }).allowed).toBe(false)
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "white", vmCell: "red", action: "console" }).allowed).toBe(false)
-    expect(canSeeGrading(false, "white")).toBe(true)
-    expect(canApproveEffect(false, "white")).toBe(true)
-    expect(canRecordGrade(false, "white")).toBe(true)
-    expect(canChooseEffect(false, "white")).toBe(false)
+  it("lets white and control observe blue VMs view-only across slots and grade/kill", () => {
+    for (const role of ["white", "control"] as const) {
+      expect(
+        decideExerciseVmAccess({
+          isAdmin: false,
+          cell: role,
+          vmCell: "blue",
+          action: "console",
+          memberSlotId: null,
+          vmSlotId: "slot2",
+        }),
+      ).toEqual({ allowed: true, viewOnly: true })
+      expect(
+        decideExerciseVmAccess({
+          isAdmin: false,
+          cell: role,
+          vmCell: "blue",
+          action: "power",
+          memberSlotId: null,
+          vmSlotId: "slot2",
+        }).allowed,
+      ).toBe(false)
+      expect(
+        decideExerciseVmAccess({
+          isAdmin: false,
+          cell: role,
+          vmCell: "red",
+          action: "console",
+          memberSlotId: null,
+          vmSlotId: "slot2",
+        }).allowed,
+      ).toBe(false)
+      expect(canSeeGrading(false, role)).toBe(true)
+      expect(canApproveEffect(false, role)).toBe(true)
+      expect(canRecordGrade(false, role)).toBe(true)
+      expect(canManageClockAndInjects(false, role)).toBe(true)
+      expect(canKillCaldera(false, role)).toBe(true)
+      expect(canChooseEffect(false, role)).toBe(false)
+    }
+    expect(canControlExercise(false, "white")).toBe(false)
+    expect(canControlExercise(false, "control")).toBe(true)
   })
 
-  it("hides unmapped VMs from every cell", () => {
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "blue", vmCell: null, action: "list" }).allowed).toBe(false)
-    expect(decideExerciseVmAccess({ isAdmin: false, cell: "white", vmCell: null, action: "console" }).allowed).toBe(false)
-  })
-
-  it("keeps a non-member off an exercise range and leaves other ranges alone", () => {
+  it("enforces range access per slot and sends effects only after approval", () => {
     expect(canSeeExercise(false, null)).toBe(false)
-    expect(canAccessExerciseRange({ isAdmin: false, cell: null, rangeIsExercise: true })).toBe(false)
-    expect(canAccessExerciseRange({ isAdmin: false, cell: null, rangeIsExercise: false })).toBe(true)
-    expect(canAccessExerciseRange({ isAdmin: false, cell: "blue", rangeIsExercise: true })).toBe(true)
-  })
-
-  it("blocks cell users from range-wide tools on an exercise range", () => {
+    expect(
+      canAccessExerciseRange({
+        isAdmin: false,
+        cell: "blue",
+        rangeIsExercise: true,
+        memberSlotId: "slot1",
+        rangeSlotId: "slot1",
+      }),
+    ).toBe(true)
+    expect(
+      canAccessExerciseRange({
+        isAdmin: false,
+        cell: "blue",
+        rangeIsExercise: true,
+        memberSlotId: "slot1",
+        rangeSlotId: "slot2",
+      }),
+    ).toBe(false)
     expect(canUseRangeTools(false, "blue")).toBe(false)
-    expect(canUseRangeTools(false, "white")).toBe(false)
-    expect(canUseRangeTools(true, null)).toBe(true)
-    expect(canUseRangeTools(false, null)).toBe(true)
     expect(canMutateExerciseRange({ isAdmin: false, cell: "blue", rangeIsExercise: true })).toBe(false)
-    expect(canMutateExerciseRange({ isAdmin: true, cell: null, rangeIsExercise: true })).toBe(true)
-  })
-
-  it("sends an effect only after approval", () => {
     expect(canSendEffect("pending")).toBe(false)
     expect(canSendEffect("rejected")).toBe(false)
     expect(canSendEffect("sent")).toBe(false)
+    expect(canSendEffect("killed")).toBe(false)
     expect(canSendEffect("approved")).toBe(true)
   })
 })

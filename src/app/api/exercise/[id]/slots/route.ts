@@ -1,0 +1,51 @@
+import { NextRequest, NextResponse } from "next/server"
+import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
+import { parseJsonBody } from "@/lib/session/require-session"
+import { createExerciseSlot, getExerciseRecord } from "@/lib/exercise/store"
+import { isExerciseCalderaTransport } from "@/lib/exercise/types"
+import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
+
+export async function POST(
+  request: NextRequest,
+  context: { params: Promise<{ id: string }> },
+) {
+  const admin = await requireAdmin(request)
+  if (!admin.ok) return admin.response
+  const { id } = await context.params
+  if (!getExerciseRecord(id)) {
+    return finishAdminResponse(NextResponse.json({ error: "Exercise not found" }, { status: 404 }), admin)
+  }
+
+  const body = await parseJsonBody<{
+    name?: unknown
+    rangeId?: unknown
+    blueprintId?: unknown
+    cleanSnapshotName?: unknown
+    calderaUrl?: unknown
+    calderaApiKey?: unknown
+    calderaTransport?: unknown
+    calderaVmProxmoxId?: unknown
+  }>(request)
+
+  try {
+    const slot = createExerciseSlot({
+      exerciseId: id,
+      name: typeof body.name === "string" ? body.name : "",
+      rangeId: typeof body.rangeId === "string" ? body.rangeId : "",
+      blueprintId: typeof body.blueprintId === "string" ? body.blueprintId : undefined,
+      cleanSnapshotName: typeof body.cleanSnapshotName === "string" ? body.cleanSnapshotName : undefined,
+      calderaUrl: typeof body.calderaUrl === "string" ? body.calderaUrl : null,
+      calderaApiKey: typeof body.calderaApiKey === "string" ? body.calderaApiKey : null,
+      calderaTransport: isExerciseCalderaTransport(body.calderaTransport) ? body.calderaTransport : "direct",
+      calderaVmProxmoxId:
+        body.calderaVmProxmoxId != null && body.calderaVmProxmoxId !== ""
+          ? Number(body.calderaVmProxmoxId)
+          : null,
+    })
+    logLuxRouteAction(request, admin.session, { detail: `exercise=${id} slot=${slot.id} range=${slot.rangeId}` })
+    return finishAdminResponse(NextResponse.json({ slot }), admin)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Could not create slot."
+    return finishAdminResponse(NextResponse.json({ error: message }, { status: 400 }), admin)
+  }
+}

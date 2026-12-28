@@ -4,16 +4,36 @@ import path from "path"
 import { afterAll, beforeEach, describe, expect, it } from "vitest"
 import { resetDbForTests } from "@/lib/core/db"
 import {
+  authenticateGatewayToken,
+  createExerciseGateway,
+  createExerciseScenarioVersion,
+  decideGatewayProposal,
+  enqueueGatewayWork,
+  pullGatewayWork,
+  reviewExerciseScenario,
+  setExerciseGatewayPlugState,
+  submitGatewayProposal,
+} from "@/lib/exercise/gateway-store"
+import { DEFAULT_TRAINING_SCENARIO_YAML } from "@/lib/exercise/scenario"
+import {
   approveAndSendExerciseEffect,
   chooseExerciseEffect,
+  createExerciseInject,
   createExerciseRecord,
+  createExerciseSlot,
   decideExerciseEffect,
+  getExerciseSlotCalderaApiKey,
   listExerciseGrades,
+  listExerciseInjects,
+  listExerciseSlots,
   recordExerciseGrade,
   sendExerciseEffect,
   setExerciseMember,
+  updateExerciseInjectStatus,
+  updateExerciseLifecycle,
   upsertExerciseVm,
 } from "@/lib/exercise/store"
+import { computeExerciseElapsedMs } from "@/lib/exercise/types"
 
 const prevData = process.env.DATA_DIR
 const dirs: string[] = []
@@ -34,19 +54,21 @@ afterAll(() => {
 
 function seed() {
   const exercise = createExerciseRecord({ name: "Exercise 1", rangeId: "EX1", createdBy: "admin" })
-  setExerciseMember(exercise.id, "blue1", "blue")
+  const slot = listExerciseSlots(exercise.id)[0]!
+  setExerciseMember(exercise.id, "blue1", "blue", slot.id)
   setExerciseMember(exercise.id, "red1", "red")
   setExerciseMember(exercise.id, "white1", "white")
-  upsertExerciseVm({ exerciseId: exercise.id, proxmoxId: 101, name: "blue-dc", cell: "blue" })
-  upsertExerciseVm({ exerciseId: exercise.id, proxmoxId: 201, name: "red-kali", cell: "red" })
-  return exercise
+  upsertExerciseVm({ exerciseId: exercise.id, slotId: slot.id, proxmoxId: 101, name: "blue-dc", cell: "blue" })
+  upsertExerciseVm({ exerciseId: exercise.id, slotId: slot.id, proxmoxId: 201, name: "red-kali", cell: "red" })
+  return { exercise, slot }
 }
 
-describe("Exercise effect hold and grading records", () => {
+describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway inbox", () => {
   it("keeps a chosen effect pending and refuses to send it", () => {
-    const exercise = seed()
+    const { exercise, slot } = seed()
     const effect = chooseExerciseEffect({
       exerciseId: exercise.id,
+      slotId: slot.id,
       catalogId: "disable-blue-service",
       chosenBy: "red1",
       targetProxmoxId: 101,
@@ -57,9 +79,10 @@ describe("Exercise effect hold and grading records", () => {
   })
 
   it("does not send a rejected effect", () => {
-    const exercise = seed()
+    const { exercise, slot } = seed()
     const effect = chooseExerciseEffect({
       exerciseId: exercise.id,
+      slotId: slot.id,
       catalogId: "drop-blue-file",
       chosenBy: "red1",
       targetProxmoxId: 101,
@@ -69,10 +92,11 @@ describe("Exercise effect hold and grading records", () => {
     expect(listExerciseGrades(exercise.id)).toEqual([])
   })
 
-  it("records a grade as in effect when an approved effect is sent", () => {
-    const exercise = seed()
+  it("records a grade as in effect when an approved effect is sent and allows blocking", () => {
+    const { exercise, slot } = seed()
     const effect = chooseExerciseEffect({
       exerciseId: exercise.id,
+      slotId: slot.id,
       catalogId: "create-blue-account",
       chosenBy: "red1",
       targetProxmoxId: 101,
@@ -90,5 +114,115 @@ describe("Exercise effect hold and grading records", () => {
       note: "Blue restored the account.",
     })
     expect(blocked.status).toBe("blocked")
+  })
+
+  it("encrypts per-slot Caldera API keys at rest and enforces unique proxmoxId across slots", () => {
+    const { exercise } = seed()
+    const slot2 = createExerciseSlot({
+      exerciseId: exercise.id,
+      name: "Blue Team 2",
+      rangeId: "EX2",
+      calderaUrl: "http://10.2.99.10:8888",
+      calderaApiKey: "SUPER-SECRET-CALDERA-KEY",
+      calderaTransport: "guest_agent",
+    })
+    expect(slot2.calderaHasApiKey).toBe(true)
+    expect(getExerciseSlotCalderaApiKey(slot2.id)).toBe("SUPER-SECRET-CALDERA-KEY")
+    expect(() =>
+      upsertExerciseVm({
+        exerciseId: exercise.id,
+        slotId: slot2.id,
+        proxmoxId: 101, // already mapped in slot 1
+        name: "dup-vm",
+        cell: "blue",
+      }),
+    ).toThrow(/already mapped/)
+  })
+
+  it("versions YAML scenarios, runs clock lifecycle, and manages injects", () => {
+    const sc1 = createExerciseScenarioVersion({
+      yamlContent: DEFAULT_TRAINING_SCENARIO_YAML,
+      createdBy: "admin",
+    })
+    const sc2 = createExerciseScenarioVersion({
+      slug: sc1.slug,
+      yamlContent: DEFAULT_TRAINING_SCENARIO_YAML,
+      createdBy: "admin",
+    })
+    expect(sc1.version).toBe(1)
+    expect(sc2.version).toBe(2)
+    const approved = reviewExerciseScenario({ scenarioId: sc2.id, status: "approved", reviewedBy: "white1" })
+    expect(approved.status).toBe("approved")
+
+    const ex = createExerciseRecord({ name: "Scenario Run", rangeId: "SC1", scenarioId: approved.id, createdBy: "admin" })
+    expect(listExerciseInjects(ex.id).length).toBeGreaterThanOrEqual(3)
+
+    const started = updateExerciseLifecycle(ex.id, "start")
+    expect(started.status).toBe("running")
+    expect(started.clockRunning).toBe(true)
+    expect(computeExerciseElapsedMs(started, (started.clockStartedAt ?? Date.now()) + 5000)).toBe(5000)
+    const paused = updateExerciseLifecycle(ex.id, "pause")
+    expect(paused.status).toBe("paused")
+    expect(paused.clockRunning).toBe(false)
+
+    const customInj = createExerciseInject({
+      exerciseId: ex.id,
+      title: "Ad-hoc inject",
+      body: "Check DC01 logs",
+      audience: "blue",
+      createdBy: "white1",
+      deliverImmediately: true,
+    })
+    const acked = updateExerciseInjectStatus(customInj.id, "acknowledge", "blue1")
+    expect(acked.acknowledgedBy).toBe("blue1")
+  })
+
+  it("enforces Gateway Inbox token auth, caps, unplug switch, and proposal review", () => {
+    const { gateway, token } = createExerciseGateway({
+      name: "mini-pc-gw",
+      maxProposalsPerHour: 2,
+      maxPayloadBytes: 10_000,
+      createdBy: "admin",
+    })
+
+    const okAuth = authenticateGatewayToken(token)
+    expect(okAuth.ok).toBe(true)
+
+    enqueueGatewayWork({ gatewayId: gateway.id, kind: "scenario_fetch", title: "Pull OT scenario", createdBy: "admin" })
+    const pulled = pullGatewayWork(gateway.id)
+    expect(pulled).toHaveLength(1)
+    expect(pulled[0]?.status).toBe("pulled")
+
+    const p1 = submitGatewayProposal({
+      gateway,
+      kind: "scenario",
+      title: "Proposed scenario",
+      payloadText: DEFAULT_TRAINING_SCENARIO_YAML,
+    })
+    submitGatewayProposal({
+      gateway,
+      kind: "inject",
+      title: "Inject 2",
+      payloadText: "Check firewall logs",
+    })
+    // 3rd proposal exceeds hourly rate cap (2/hour)
+    expect(() =>
+      submitGatewayProposal({
+        gateway,
+        kind: "inject",
+        title: "Over cap",
+        payloadText: "Too many",
+      }),
+    ).toThrow(/rate cap/)
+
+    const accepted = decideGatewayProposal({ proposalId: p1.id, decision: "accept", decidedBy: "white1" })
+    expect(accepted.proposal.status).toBe("accepted")
+    expect(accepted.createdScenarioId).toBeTruthy()
+
+    // Unplug immediately blocks authentication
+    setExerciseGatewayPlugState(gateway.id, true, "admin")
+    const blockedAuth = authenticateGatewayToken(token)
+    expect(blockedAuth.ok).toBe(false)
+    if (!blockedAuth.ok) expect(blockedAuth.status).toBe(403)
   })
 })

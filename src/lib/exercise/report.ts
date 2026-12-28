@@ -1,0 +1,195 @@
+import "server-only"
+
+import { computeExerciseScoreboard } from "@/lib/exercise/grading-engine"
+import {
+  getExerciseRecord,
+  listExerciseCandidateAlerts,
+  listExerciseCheckRuns,
+  listExerciseEffects,
+  listExerciseGrades,
+  listExerciseInjects,
+  listExerciseSlots,
+  listExerciseVms,
+} from "@/lib/exercise/store"
+import { computeExerciseElapsedMs } from "@/lib/exercise/types"
+
+function formatDuration(ms: number | null): string {
+  if (ms == null) return "—"
+  const sec = Math.round(ms / 1000)
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  const s = sec % 60
+  if (h > 0) return `${h}h ${m}m ${s}s`
+  if (m > 0) return `${m}m ${s}s`
+  return `${s}s`
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+}
+
+export function buildExerciseReportData(exerciseId: string) {
+  const exercise = getExerciseRecord(exerciseId)
+  if (!exercise) return null
+  const slots = listExerciseSlots(exerciseId)
+  const vms = listExerciseVms(exerciseId)
+  const effects = listExerciseEffects(exerciseId)
+  const grades = listExerciseGrades(exerciseId)
+  const checkRuns = listExerciseCheckRuns(exerciseId, 250)
+  const injects = listExerciseInjects(exerciseId)
+  const candidateAlerts = listExerciseCandidateAlerts(exerciseId, undefined, 250)
+  const scoreboard = computeExerciseScoreboard(exerciseId)
+  const elapsedMs = computeExerciseElapsedMs(exercise)
+
+  return {
+    generatedAt: new Date().toISOString(),
+    exercise: {
+      id: exercise.id,
+      name: exercise.name,
+      description: exercise.description,
+      status: exercise.status,
+      elapsedMs,
+      elapsedFormatted: formatDuration(elapsedMs),
+      startingScore: exercise.startingScore,
+      checkIntervalSeconds: exercise.checkIntervalSeconds,
+    },
+    scoreboard,
+    slots: slots.map((s) => ({
+      id: s.id,
+      name: s.name,
+      rangeId: s.rangeId,
+      status: s.status,
+      vmCount: vms.filter((v) => v.slotId === s.id).length,
+    })),
+    effects,
+    grades,
+    checkRuns,
+    injects,
+    candidateAlerts,
+  }
+}
+
+export function renderExerciseReportMarkdown(exerciseId: string): string | null {
+  const data = buildExerciseReportData(exerciseId)
+  if (!data) return null
+  const vmById = new Map(listExerciseVms(exerciseId).map((v) => [v.proxmoxId, v]))
+  const slotById = new Map(data.slots.map((s) => [s.id, s]))
+  const gradeByEffect = new Map(data.grades.map((g) => [g.effectId, g]))
+
+  const lines: string[] = [
+    `# After-Action Report: ${data.exercise.name}`,
+    "",
+    `- **Generated:** ${data.generatedAt}`,
+    `- **Status:** ${data.exercise.status}`,
+    `- **Elapsed Exercise Clock:** ${data.exercise.elapsedFormatted}`,
+    `- **Starting Score:** ${data.exercise.startingScore}`,
+    "",
+    "## Blue Team Scoreboard",
+    "",
+    "| Blue Team | Range | Score | Sent | In Effect | Blocked | MTTR |",
+    "|---|---|---:|---:|---:|---:|---|",
+  ]
+  for (const s of data.scoreboard) {
+    lines.push(
+      `| ${s.slotName} | \`${s.rangeId}\` | **${s.currentScore}** / ${s.startingScore} | ${s.effectsSent} | ${s.effectsInEffect} | ${s.effectsBlocked} | ${formatDuration(s.meanTimeToRemediateMs)} |`,
+    )
+  }
+
+  lines.push("", "## Red Ground Truth & Remediation", "")
+  const sent = data.effects.filter((fx) => fx.status === "sent")
+  if (sent.length === 0) {
+    lines.push("_No approved red effects were sent during this exercise._")
+  } else {
+    lines.push("| Team | Effect | MITRE | Target VM | Status | Source | Sent At | Blocked At |")
+    lines.push("|---|---|---|---|---|---|---|---|")
+    for (const fx of sent) {
+      const slot = fx.slotId ? slotById.get(fx.slotId) : undefined
+      const vm = fx.targetProxmoxId ? vmById.get(fx.targetProxmoxId) : undefined
+      const grade = gradeByEffect.get(fx.id)
+      lines.push(
+        `| ${slot?.name ?? "—"} | ${fx.label} | ${fx.mitreTechnique ?? "—"} | ${vm?.name ?? (fx.targetProxmoxId ? `VM ${fx.targetProxmoxId}` : "—")} | ${grade?.status ?? "in_effect"} | ${grade?.lastCheckSource ?? "manual"} | ${fx.sentAt ? new Date(fx.sentAt).toISOString() : "—"} | ${grade?.blockedAt ? new Date(grade.blockedAt).toISOString() : "—"} |`,
+      )
+    }
+  }
+
+  lines.push("", "## Delivered Injects", "")
+  const delivered = data.injects.filter((inj) => inj.status === "delivered")
+  if (delivered.length === 0) {
+    lines.push("_No injects delivered._")
+  } else {
+    for (const inj of delivered) {
+      lines.push(
+        `- **${inj.title}** (${inj.audience}, delivered ${inj.deliveredAt ? new Date(inj.deliveredAt).toISOString() : "—"}): ${inj.body}`,
+      )
+    }
+  }
+
+  lines.push("", "## Blue Candidate Alerts (Informational — Not Used for Red Ground Truth)", "")
+  if (data.candidateAlerts.length === 0) {
+    lines.push("_No candidate alerts recorded._")
+  } else {
+    for (const alert of data.candidateAlerts.slice(0, 50)) {
+      lines.push(`- [${alert.severity.toUpperCase()}] **${alert.title}** (${alert.source}${alert.host ? ` / ${alert.host}` : ""})`)
+    }
+  }
+
+  return lines.join("\n") + "\n"
+}
+
+export function renderExerciseReportHtml(exerciseId: string): string | null {
+  const data = buildExerciseReportData(exerciseId)
+  if (!data) return null
+  const gradeByEffect = new Map(data.grades.map((g) => [g.effectId, g]))
+  const slotById = new Map(data.slots.map((s) => [s.id, s]))
+
+  const scoreRows = data.scoreboard
+    .map(
+      (s) =>
+        `<tr><td>${escapeHtml(s.slotName)}</td><td><code>${escapeHtml(s.rangeId)}</code></td><td><strong>${s.currentScore}</strong> / ${s.startingScore}</td><td>${s.effectsSent}</td><td>${s.effectsInEffect}</td><td>${s.effectsBlocked}</td><td>${escapeHtml(formatDuration(s.meanTimeToRemediateMs))}</td></tr>`,
+    )
+    .join("")
+
+  const effectRows = data.effects
+    .filter((fx) => fx.status === "sent")
+    .map((fx) => {
+      const grade = gradeByEffect.get(fx.id)
+      const slot = fx.slotId ? slotById.get(fx.slotId) : undefined
+      return `<tr><td>${escapeHtml(slot?.name ?? "—")}</td><td>${escapeHtml(fx.label)}</td><td>${escapeHtml(fx.mitreTechnique ?? "—")}</td><td>${escapeHtml(grade?.status ?? "in_effect")}</td><td>${escapeHtml(grade?.lastCheckSource ?? "manual")}</td><td>${escapeHtml(fx.sentAt ? new Date(fx.sentAt).toISOString() : "—")}</td></tr>`
+    })
+    .join("")
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>After-Action Report — ${escapeHtml(data.exercise.name)}</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; color: #18181b; }
+  h1, h2 { border-bottom: 1px solid #e4e4e7; padding-bottom: 0.35rem; }
+  table { width: 100%; border-collapse: collapse; margin: 1rem 0 2rem; font-size: 0.9rem; }
+  th, td { border: 1px solid #e4e4e7; padding: 0.5rem 0.65rem; text-align: left; }
+  th { background: #f4f4f5; }
+  .meta { color: #52525b; font-size: 0.9rem; }
+</style>
+</head>
+<body>
+  <h1>After-Action Report: ${escapeHtml(data.exercise.name)}</h1>
+  <p class="meta">Generated ${escapeHtml(data.generatedAt)} · Status: ${escapeHtml(data.exercise.status)} · Elapsed: ${escapeHtml(data.exercise.elapsedFormatted)}</p>
+  <h2>Blue Team Scoreboard</h2>
+  <table>
+    <thead><tr><th>Team</th><th>Range</th><th>Score</th><th>Sent</th><th>In Effect</th><th>Blocked</th><th>MTTR</th></tr></thead>
+    <tbody>${scoreRows || '<tr><td colspan="7">No slots configured.</td></tr>'}</tbody>
+  </table>
+  <h2>Red Ground Truth &amp; Grading</h2>
+  <table>
+    <thead><tr><th>Team</th><th>Effect</th><th>MITRE</th><th>Status</th><th>Source</th><th>Sent At</th></tr></thead>
+    <tbody>${effectRows || '<tr><td colspan="6">No approved effects sent.</td></tr>'}</tbody>
+  </table>
+</body>
+</html>`
+}

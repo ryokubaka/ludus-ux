@@ -16,6 +16,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { resolveSession } from "@/lib/session/session"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import {
   enrichRangesWithPbRecords,
   fetchPbRangeStatus,
@@ -97,6 +98,10 @@ export async function GET(request: NextRequest) {
   if (!session) return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
 
   const rangeId = request.nextUrl.searchParams.get("rangeId")
+  if (rangeId) {
+    const exerciseDenied = await denyExerciseRangeIfNeeded(session, request, rangeId, false)
+    if (exerciseDenied) return exerciseDenied
+  }
   const { effectiveApiKey, effectiveUserId } = await getEffectiveKeys(request, session)
   const allowedIds = await accessibleRangeIds(effectiveApiKey)
   if (!allowedIds) return rangeAccessDenied()

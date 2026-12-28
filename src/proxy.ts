@@ -10,6 +10,7 @@ const PUBLIC_PREFIXES = [
   "/api/health",
   "/api/metrics",
   "/api/logo",
+  "/api/exercise/gateway/",
   "/_next",
   "/favicon",
 ]

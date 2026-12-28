@@ -880,6 +880,438 @@ function runMigrations(db: BetterSqlite3.Database): void {
           ON exercise_effects(exercise_id, chosen_at DESC);
       `)
     },
+
+    // v28 — Full cyber training exercise architecture: multi-team slots, versioned
+    // YAML scenarios, per-slot Caldera integration, out-of-band guest-agent check
+    // runs & scoring, session clock, white-cell injects, gateway inbox, and
+    // separated blue candidate alerts.
+    (db) => {
+      // 1. Scenarios table (versioned YAML with review status)
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS exercise_scenarios (
+          id           TEXT    PRIMARY KEY,
+          slug         TEXT    NOT NULL,
+          name         TEXT    NOT NULL,
+          version      INTEGER NOT NULL DEFAULT 1,
+          status       TEXT    NOT NULL DEFAULT 'draft',
+          description  TEXT    NOT NULL DEFAULT '',
+          yaml_content TEXT    NOT NULL,
+          created_by   TEXT    NOT NULL,
+          reviewed_by  TEXT,
+          reviewed_at  INTEGER,
+          created_at   INTEGER NOT NULL,
+          updated_at   INTEGER NOT NULL,
+          UNIQUE(slug, version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_scenarios_slug
+          ON exercise_scenarios(slug, version DESC);
+      `)
+
+      // 2. Rebuild exercises so range_id is optional (slots hold range_ids) and add
+      // lifecycle, clock, scenario link, and scoring config.
+      db.pragma("foreign_keys = OFF")
+      try {
+        const existingExercises = db
+          .prepare("SELECT id, name, range_id, created_by, created_at FROM exercises")
+          .all() as Array<{ id: string; name: string; range_id: string; created_by: string; created_at: number }>
+
+        db.exec(`
+          CREATE TABLE exercises_v26 (
+            id               TEXT    PRIMARY KEY,
+            name             TEXT    NOT NULL,
+            description      TEXT    NOT NULL DEFAULT '',
+            range_id         TEXT,
+            status           TEXT    NOT NULL DEFAULT 'draft',
+            scenario_id      TEXT,
+            starting_score   INTEGER NOT NULL DEFAULT 100,
+            check_interval_s INTEGER NOT NULL DEFAULT 60,
+            clock_running    INTEGER NOT NULL DEFAULT 0,
+            clock_started_at INTEGER,
+            clock_elapsed_ms INTEGER NOT NULL DEFAULT 0,
+            created_by       TEXT    NOT NULL,
+            created_at       INTEGER NOT NULL,
+            updated_at       INTEGER NOT NULL,
+            FOREIGN KEY (scenario_id) REFERENCES exercise_scenarios(id) ON DELETE SET NULL
+          );
+          INSERT INTO exercises_v26 (id, name, range_id, created_by, created_at, updated_at)
+            SELECT id, name, range_id, created_by, created_at, created_at FROM exercises;
+          DROP TABLE exercises;
+          ALTER TABLE exercises_v26 RENAME TO exercises;
+        `)
+
+        // 3. Slots (one Ludus range per blue team)
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS exercise_slots (
+            id                    TEXT    PRIMARY KEY,
+            exercise_id           TEXT    NOT NULL,
+            name                  TEXT    NOT NULL,
+            range_id              TEXT    NOT NULL UNIQUE,
+            range_number          INTEGER,
+            blueprint_id          TEXT    NOT NULL DEFAULT 'ryokubaka-ludus-source-meow/training-range',
+            clean_snapshot_name   TEXT    NOT NULL DEFAULT 'exercise_clean_snapshot',
+            caldera_url           TEXT,
+            caldera_api_key_enc   TEXT,
+            caldera_transport     TEXT    NOT NULL DEFAULT 'direct',
+            caldera_vm_proxmox_id INTEGER,
+            status                TEXT    NOT NULL DEFAULT 'ready',
+            last_error            TEXT,
+            created_at            INTEGER NOT NULL,
+            updated_at            INTEGER NOT NULL,
+            UNIQUE(exercise_id, name),
+            FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE
+          );
+          CREATE INDEX IF NOT EXISTS idx_exercise_slots_exercise
+            ON exercise_slots(exercise_id);
+        `)
+
+        const slotByExercise = new Map<string, string>()
+        const insertSlot = db.prepare(
+          `INSERT INTO exercise_slots (id, exercise_id, name, range_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        for (const ex of existingExercises) {
+          if (ex.range_id && ex.range_id.trim()) {
+            const slotId = `exsl_migr_${ex.id}`
+            insertSlot.run(slotId, ex.id, "Blue Team 1", ex.range_id.trim(), ex.created_at, ex.created_at)
+            slotByExercise.set(ex.id, slotId)
+          }
+        }
+
+        // 4. Rebuild exercise_members with optional slot_id (scoped for blue team)
+        const existingMembers = db
+          .prepare("SELECT exercise_id, username, cell FROM exercise_members")
+          .all() as Array<{ exercise_id: string; username: string; cell: string }>
+        db.exec(`
+          CREATE TABLE exercise_members_v26 (
+            exercise_id TEXT NOT NULL,
+            username    TEXT NOT NULL,
+            cell        TEXT NOT NULL,
+            slot_id     TEXT,
+            PRIMARY KEY (exercise_id, username),
+            FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+            FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE SET NULL
+          );
+          DROP TABLE exercise_members;
+          ALTER TABLE exercise_members_v26 RENAME TO exercise_members;
+          CREATE INDEX IF NOT EXISTS idx_exercise_members_user
+            ON exercise_members(username);
+          CREATE INDEX IF NOT EXISTS idx_exercise_members_slot
+            ON exercise_members(slot_id);
+        `)
+        const insertMember = db.prepare(
+          "INSERT INTO exercise_members (exercise_id, username, cell, slot_id) VALUES (?, ?, ?, ?)",
+        )
+        for (const m of existingMembers) {
+          const slotId = m.cell === "blue" ? (slotByExercise.get(m.exercise_id) ?? null) : null
+          insertMember.run(m.exercise_id, m.username, m.cell, slotId)
+        }
+
+        // 5. Rebuild exercise_vms with slot_id, UNIQUE(proxmox_id), IP, VLAN, OS, zone, role_tag
+        const existingVms = db
+          .prepare("SELECT exercise_id, range_id, proxmox_id, ludus_id, name, cell FROM exercise_vms")
+          .all() as Array<{
+            exercise_id: string
+            range_id: string
+            proxmox_id: number
+            ludus_id: number | null
+            name: string
+            cell: string
+          }>
+        db.exec(`
+          CREATE TABLE exercise_vms_v26 (
+            exercise_id TEXT    NOT NULL,
+            slot_id     TEXT    NOT NULL,
+            range_id    TEXT    NOT NULL,
+            proxmox_id  INTEGER NOT NULL UNIQUE,
+            ludus_id    INTEGER,
+            name        TEXT    NOT NULL,
+            ip          TEXT,
+            vlan        INTEGER,
+            os          TEXT    NOT NULL DEFAULT 'unknown',
+            zone        TEXT    NOT NULL DEFAULT 'it',
+            role_tag    TEXT,
+            cell        TEXT    NOT NULL,
+            PRIMARY KEY (slot_id, proxmox_id),
+            FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+            FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+          );
+          DROP TABLE exercise_vms;
+          ALTER TABLE exercise_vms_v26 RENAME TO exercise_vms;
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_exercise_vms_proxmox
+            ON exercise_vms(proxmox_id);
+          CREATE INDEX IF NOT EXISTS idx_exercise_vms_range_name
+            ON exercise_vms(range_id, name);
+          CREATE INDEX IF NOT EXISTS idx_exercise_vms_exercise
+            ON exercise_vms(exercise_id);
+        `)
+        const insertVm = db.prepare(
+          `INSERT OR IGNORE INTO exercise_vms
+             (exercise_id, slot_id, range_id, proxmox_id, ludus_id, name, zone, cell)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        for (const vm of existingVms) {
+          const slotId = slotByExercise.get(vm.exercise_id)
+          if (!slotId) continue
+          const zone = vm.cell === "red" ? "red" : "it"
+          insertVm.run(vm.exercise_id, slotId, vm.range_id, vm.proxmox_id, vm.ludus_id, vm.name, zone, vm.cell)
+        }
+
+        // 6. Rebuild exercise_effects with slot_id, Caldera link fields, MITRE metadata,
+        // typed check spec, scoring weights, and error details
+        const existingEffects = db
+          .prepare("SELECT * FROM exercise_effects")
+          .all() as Array<{
+            id: string
+            exercise_id: string
+            catalog_id: string
+            label: string
+            target_proxmox_id: number | null
+            chosen_by: string
+            chosen_at: number
+            status: string
+            decided_by: string | null
+            decided_at: number | null
+            sent_at: number | null
+          }>
+        db.exec(`
+          CREATE TABLE exercise_effects_v26 (
+            id                   TEXT    PRIMARY KEY,
+            exercise_id          TEXT    NOT NULL,
+            slot_id              TEXT,
+            catalog_id           TEXT    NOT NULL,
+            label                TEXT    NOT NULL,
+            mitre_tactic         TEXT,
+            mitre_technique      TEXT,
+            target_proxmox_id    INTEGER,
+            params_json          TEXT,
+            check_spec_json      TEXT,
+            caldera_operation_id TEXT,
+            caldera_link_id      TEXT,
+            caldera_adversary_id TEXT,
+            caldera_ability_id   TEXT,
+            caldera_agent_paw    TEXT,
+            points_penalty       INTEGER NOT NULL DEFAULT 10,
+            points_recovery      INTEGER NOT NULL DEFAULT 5,
+            chosen_by            TEXT    NOT NULL,
+            chosen_at            INTEGER NOT NULL,
+            status               TEXT    NOT NULL,
+            decided_by           TEXT,
+            decided_at           INTEGER,
+            sent_at              INTEGER,
+            error_message        TEXT,
+            FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+            FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+          );
+          DROP TABLE exercise_effects;
+          ALTER TABLE exercise_effects_v26 RENAME TO exercise_effects;
+          CREATE INDEX IF NOT EXISTS idx_exercise_effects_exercise
+            ON exercise_effects(exercise_id, chosen_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_exercise_effects_slot
+            ON exercise_effects(slot_id, chosen_at DESC);
+        `)
+        const insertEffect = db.prepare(
+          `INSERT INTO exercise_effects
+             (id, exercise_id, slot_id, catalog_id, label, target_proxmox_id, chosen_by, chosen_at, status, decided_by, decided_at, sent_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        for (const fx of existingEffects) {
+          insertEffect.run(
+            fx.id,
+            fx.exercise_id,
+            slotByExercise.get(fx.exercise_id) ?? null,
+            fx.catalog_id,
+            fx.label,
+            fx.target_proxmox_id,
+            fx.chosen_by,
+            fx.chosen_at,
+            fx.status,
+            fx.decided_by,
+            fx.decided_at,
+            fx.sent_at,
+          )
+        }
+
+        // 7. Rebuild exercise_grades with slot_id, timestamps for MTTR, and check source
+        const existingGrades = db
+          .prepare("SELECT * FROM exercise_grades")
+          .all() as Array<{
+            id: string
+            exercise_id: string
+            effect_id: string
+            status: string
+            recorded_by: string
+            recorded_at: number
+            note: string | null
+          }>
+        db.exec(`
+          CREATE TABLE exercise_grades_v26 (
+            id                TEXT    PRIMARY KEY,
+            exercise_id       TEXT    NOT NULL,
+            slot_id           TEXT,
+            effect_id         TEXT    NOT NULL UNIQUE,
+            status            TEXT    NOT NULL,
+            first_in_effect_at INTEGER,
+            blocked_at        INTEGER,
+            last_checked_at   INTEGER,
+            last_check_source TEXT    NOT NULL DEFAULT 'manual',
+            last_output       TEXT,
+            recorded_by       TEXT    NOT NULL,
+            recorded_at       INTEGER NOT NULL,
+            note              TEXT,
+            FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+            FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE,
+            FOREIGN KEY (effect_id) REFERENCES exercise_effects(id) ON DELETE CASCADE
+          );
+          DROP TABLE exercise_grades;
+          ALTER TABLE exercise_grades_v26 RENAME TO exercise_grades;
+          CREATE INDEX IF NOT EXISTS idx_exercise_grades_slot
+            ON exercise_grades(slot_id);
+        `)
+        const insertGrade = db.prepare(
+          `INSERT INTO exercise_grades
+             (id, exercise_id, slot_id, effect_id, status, first_in_effect_at, blocked_at, last_checked_at, last_check_source, recorded_by, recorded_at, note)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?)`,
+        )
+        for (const gr of existingGrades) {
+          insertGrade.run(
+            gr.id,
+            gr.exercise_id,
+            slotByExercise.get(gr.exercise_id) ?? null,
+            gr.effect_id,
+            gr.status,
+            gr.status === "in_effect" ? gr.recorded_at : null,
+            gr.status === "blocked" ? gr.recorded_at : null,
+            gr.recorded_at,
+            gr.recorded_by,
+            gr.recorded_at,
+            gr.note,
+          )
+        }
+
+        // 8. Check runs (historical timeline of out-of-band QEMU guest-agent checks)
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS exercise_check_runs (
+            id                TEXT    PRIMARY KEY,
+            exercise_id       TEXT    NOT NULL,
+            slot_id           TEXT    NOT NULL,
+            effect_id         TEXT    NOT NULL,
+            target_proxmox_id INTEGER,
+            checked_at        INTEGER NOT NULL,
+            status            TEXT    NOT NULL,
+            exit_code         INTEGER,
+            output_snippet    TEXT,
+            duration_ms       INTEGER NOT NULL DEFAULT 0,
+            source            TEXT    NOT NULL DEFAULT 'auto',
+            FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+            FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE,
+            FOREIGN KEY (effect_id) REFERENCES exercise_effects(id) ON DELETE CASCADE
+          );
+          CREATE INDEX IF NOT EXISTS idx_exercise_check_runs_effect
+            ON exercise_check_runs(effect_id, checked_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_exercise_check_runs_exercise
+            ON exercise_check_runs(exercise_id, checked_at DESC);
+        `)
+
+        // 9. White-cell injects
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS exercise_injects (
+            id              TEXT    PRIMARY KEY,
+            exercise_id     TEXT    NOT NULL,
+            slot_id         TEXT,
+            title           TEXT    NOT NULL,
+            body            TEXT    NOT NULL,
+            audience        TEXT    NOT NULL DEFAULT 'blue',
+            offset_minutes  INTEGER,
+            status          TEXT    NOT NULL DEFAULT 'scheduled',
+            delivered_at    INTEGER,
+            delivered_by    TEXT,
+            acknowledged_by TEXT,
+            acknowledged_at INTEGER,
+            created_by      TEXT    NOT NULL,
+            created_at      INTEGER NOT NULL,
+            FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+            FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+          );
+          CREATE INDEX IF NOT EXISTS idx_exercise_injects_exercise
+            ON exercise_injects(exercise_id, created_at DESC);
+        `)
+
+        // 10. Gateway inbox (token-authenticated pull work & proposals with caps & unplug)
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS exercise_gateways (
+            id                     TEXT    PRIMARY KEY,
+            name                   TEXT    NOT NULL UNIQUE,
+            token_hash             TEXT    NOT NULL UNIQUE,
+            status                 TEXT    NOT NULL DEFAULT 'active',
+            max_proposals_per_hour INTEGER NOT NULL DEFAULT 30,
+            max_payload_bytes      INTEGER NOT NULL DEFAULT 262144,
+            allowed_kinds          TEXT    NOT NULL DEFAULT 'scenario,inject,ability',
+            last_seen_at           INTEGER,
+            created_by             TEXT    NOT NULL,
+            created_at             INTEGER NOT NULL,
+            unplugged_at           INTEGER,
+            unplugged_by           TEXT
+          );
+          CREATE TABLE IF NOT EXISTS exercise_gateway_work (
+            id           TEXT    PRIMARY KEY,
+            gateway_id   TEXT    NOT NULL,
+            exercise_id  TEXT,
+            kind         TEXT    NOT NULL,
+            title        TEXT    NOT NULL,
+            payload_json TEXT    NOT NULL DEFAULT '{}',
+            status       TEXT    NOT NULL DEFAULT 'queued',
+            created_by   TEXT    NOT NULL,
+            created_at   INTEGER NOT NULL,
+            pulled_at    INTEGER,
+            completed_at INTEGER,
+            FOREIGN KEY (gateway_id) REFERENCES exercise_gateways(id) ON DELETE CASCADE,
+            FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE SET NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_exercise_gateway_work_gw
+            ON exercise_gateway_work(gateway_id, status, created_at ASC);
+          CREATE TABLE IF NOT EXISTS exercise_gateway_proposals (
+            id            TEXT    PRIMARY KEY,
+            gateway_id    TEXT    NOT NULL,
+            exercise_id   TEXT,
+            kind          TEXT    NOT NULL,
+            title         TEXT    NOT NULL,
+            summary       TEXT    NOT NULL DEFAULT '',
+            payload_text  TEXT    NOT NULL,
+            status        TEXT    NOT NULL DEFAULT 'pending',
+            submitted_at  INTEGER NOT NULL,
+            decided_by    TEXT,
+            decided_at    INTEGER,
+            decision_note TEXT,
+            FOREIGN KEY (gateway_id) REFERENCES exercise_gateways(id) ON DELETE CASCADE,
+            FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE SET NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_exercise_gateway_proposals_status
+            ON exercise_gateway_proposals(status, submitted_at DESC);
+        `)
+
+        // 11. Blue candidate alerts — strictly separated from red ground truth / grading
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS exercise_candidate_alerts (
+            id           TEXT    PRIMARY KEY,
+            exercise_id  TEXT    NOT NULL,
+            slot_id      TEXT    NOT NULL,
+            source       TEXT    NOT NULL,
+            severity     TEXT    NOT NULL DEFAULT 'medium',
+            title        TEXT    NOT NULL,
+            host         TEXT,
+            details_json TEXT,
+            observed_at  INTEGER NOT NULL,
+            created_at   INTEGER NOT NULL,
+            FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+            FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+          );
+          CREATE INDEX IF NOT EXISTS idx_exercise_candidate_alerts_slot
+            ON exercise_candidate_alerts(slot_id, observed_at DESC);
+        `)
+      } finally {
+        db.pragma("foreign_keys = ON")
+      }
+    },
   ]
 
   for (let v = current; v < migrations.length; v++) {

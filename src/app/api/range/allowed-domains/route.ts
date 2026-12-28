@@ -15,6 +15,7 @@
 
 import { NextRequest, NextResponse } from "next/server"
 import { resolveSession } from "@/lib/session/session"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { liveSessionIsAdmin, refreshRevokedAdminCookie } from "@/lib/session/session-admin-check"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
@@ -109,6 +110,8 @@ export async function GET(request: NextRequest) {
   if (!rangeId) {
     return NextResponse.json({ error: "rangeId required" }, { status: 400 })
   }
+  const exerciseDenied = await denyExerciseRangeIfNeeded(session, request, rangeId, false)
+  if (exerciseDenied) return exerciseDenied
 
   const isAdmin = await liveSessionIsAdmin(session)
   const { effectiveApiKey } = await getEffective(request, session)

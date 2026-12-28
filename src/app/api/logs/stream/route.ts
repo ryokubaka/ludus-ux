@@ -73,8 +73,7 @@ export async function GET(request: NextRequest) {
   }
 
   const earlyRangeId = request.nextUrl.searchParams.get("rangeId") || ""
-  const adminScopeEarly = request.nextUrl.searchParams.get("adminScope") === "1"
-  if (earlyRangeId && !adminScopeEarly) {
+  if (earlyRangeId) {
     const denied = await denyExerciseRangeIfNeeded(session, request, earlyRangeId, false)
     if (denied) {
       const body = await denied.json().catch(() => ({ error: "Range logs are limited to LUX admins." })) as { error?: string }

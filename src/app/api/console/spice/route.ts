@@ -13,6 +13,7 @@ import { CONSOLE_PAM_PASSWORD_REQUIRED, resolveSessionProxmoxUser } from "@/lib/
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { isNumericId } from "@/lib/core/validate-id"
 import { denyExerciseConsoleIfNeeded } from "@/lib/exercise/guard"
+import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 
 /** Strip CR, LF, NUL, and ASCII control characters to prevent INI line/section injection in `.vv` files. */
 function sanitizeVvValue(value: string): string {
@@ -113,20 +114,27 @@ export async function GET(request: NextRequest) {
   const spiceConsole = await denyExerciseConsoleIfNeeded(session, request, Number(vmId), "mutate")
   if (spiceConsole.response) return spiceConsole.response
   if (spiceConsole.viewOnly) {
-    return NextResponse.json({ error: "White cell consoles are view-only." }, { status: 403 })
+    return NextResponse.json({ error: "White cell consoles are strictly view-only." }, { status: 403 })
   }
-
-  const password = (session.sshPassword || "").trim()
-  if (!password) {
-    return NextResponse.json({ error: CONSOLE_PAM_PASSWORD_REQUIRED }, { status: 503 })
-  }
-
-  const { sshHost } = getSettings()
 
   try {
-    // Same PAM identity as in-browser noVNC. Host SSH is not used: pvesh via lux-host
-    // runs as root and would hand out a ticket for every VM that account can see.
-    const user = await resolveSessionProxmoxUser(session)
+    let sshHost: string
+    let user: string
+    let password: string
+    if (spiceConsole.isExerciseVm) {
+      const creds = resolveExerciseProxmoxCredentials()
+      sshHost = creds.host
+      user = creds.user
+      password = creds.password
+    } else {
+      password = (session.sshPassword || "").trim()
+      if (!password) {
+        return NextResponse.json({ error: CONSOLE_PAM_PASSWORD_REQUIRED }, { status: 503 })
+      }
+      sshHost = getSettings().sshHost
+      user = await resolveSessionProxmoxUser(session)
+    }
+
     const auth = await proxmoxLogin(sshHost, user, password)
     const node = await proxmoxGetNodeForVmid(sshHost, auth, vmId)
     if (!/^[a-zA-Z0-9._-]+$/.test(node)) throw new Error("Invalid Proxmox node name")

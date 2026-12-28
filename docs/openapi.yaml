@@ -2526,17 +2526,176 @@ paths:
   /api/exercise/{id}:
     get:
       tags: [Range]
-      summary: Exercise view filtered by cell
+      summary: Exercise view filtered by cell and slot
       operationId: getExerciseRecord
+      security:
+        - sessionCookie: []
+    patch:
+      tags: [Range]
+      summary: Update exercise settings or control session clock
+      operationId: updateExerciseRecord
+      security:
+        - sessionCookie: []
+    delete:
+      tags: [Range]
+      summary: Delete an exercise (admin)
+      operationId: deleteExerciseRecord
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/slots:
+    post:
+      tags: [Range]
+      summary: Add a blue-team slot range (admin)
+      operationId: createExerciseSlot
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/slots/{slotId}:
+    patch:
+      tags: [Range]
+      summary: Update slot blueprint, snapshot, or Caldera settings (admin)
+      operationId: updateExerciseSlot
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Run slot lifecycle action (sync_vms, provision, clean_snapshot, reset)
+      operationId: runExerciseSlotAction
+      security:
+        - sessionCookie: []
+    delete:
+      tags: [Range]
+      summary: Remove a slot (admin)
+      operationId: deleteExerciseSlot
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/slots/{slotId}/caldera:
+    get:
+      tags: [Range]
+      summary: Inspect slot Caldera agents, adversaries, abilities, and operations
+      operationId: getSlotCalderaState
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Start manual Caldera operation, sync paused links, or kill operations
+      operationId: runSlotCalderaAction
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/vms/{proxmoxId}/power:
+    post:
+      tags: [Range]
+      summary: Brokered single-VM power control for allowed cell users
+      operationId: powerExerciseVm
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/effects:
+    get:
+      tags: [Range]
+      summary: List red effects (red, white, control, admin)
+      operationId: listExerciseEffects
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Propose a pending red effect (red or admin)
+      operationId: chooseExerciseEffect
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/effects/{effectId}:
+    post:
+      tags: [Range]
+      summary: Approve/dispatch, reject, send, or kill a red effect (white, control, admin)
+      operationId: decideExerciseEffect
       security:
         - sessionCookie: []
   /api/exercise/{id}/grades:
     get:
       tags: [Range]
-      summary: Grading records (white cell or admin)
+      summary: Grading records, per-team scoreboard, and QEMU check runs (white, control, admin)
       operationId: listExerciseGrades
       security:
         - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Record a manual grade or run out-of-band QEMU guest-agent checks
+      operationId: recordOrRunExerciseGrades
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/injects:
+    get:
+      tags: [Range]
+      summary: List injects visible to the caller's cell and slot
+      operationId: listExerciseInjects
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Create or immediately deliver an inject (white, control, admin)
+      operationId: createExerciseInject
+      security:
+        - sessionCookie: []
+    patch:
+      tags: [Range]
+      summary: Deliver, cancel, or acknowledge an inject
+      operationId: updateExerciseInject
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/report:
+    get:
+      tags: [Range]
+      summary: Export After-Action Report (json, markdown, html) for white, control, and admin
+      operationId: exportExerciseReport
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/alerts:
+    get:
+      tags: [Range]
+      summary: List separated blue candidate alerts (white, control, admin)
+      operationId: listExerciseCandidateAlerts
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Record a blue candidate alert (never feeds red ground truth)
+      operationId: createExerciseCandidateAlert
+      security:
+        - sessionCookie: []
+  /api/exercise/scenarios:
+    get:
+      tags: [Range]
+      summary: List versioned YAML scenarios
+      operationId: listExerciseScenarios
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Create a new scenario YAML version, seed default, or review status
+      operationId: manageExerciseScenarios
+      security:
+        - sessionCookie: []
+  /api/exercise/gateways:
+    get:
+      tags: [Range]
+      summary: List gateways, queued work, and proposals inbox
+      operationId: listExerciseGateways
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Register gateway, unplug/replug, enqueue work, or decide proposal
+      operationId: manageExerciseGateways
+      security:
+        - sessionCookie: []
+  /api/exercise/gateway/pull:
+    post:
+      tags: [Range]
+      summary: Token-authenticated gateway work pull (403 when unplugged)
+      operationId: pullExerciseGatewayWork
+  /api/exercise/gateway/proposals:
+    post:
+      tags: [Range]
+      summary: Token-authenticated gateway proposal submission (rate/size capped, 403 when unplugged)
+      operationId: submitExerciseGatewayProposal
 
   # --------------------------------------------------------------------------
   # Logs

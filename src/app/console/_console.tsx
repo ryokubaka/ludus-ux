@@ -87,9 +87,13 @@ function ConsolePageInner() {
   const { toast } = useToast()
   const { pendingAction: pendingConfirm, confirm, cancelConfirm, commitConfirm } = useConfirm()
 
-  // VMs visible in the picker — filtered to the selected range, deduplicated by proxmoxID
+  // VMs visible in the picker — filtered to the selected range, deduplicated by proxmoxID.
+  // Brokered exercise VMs are always kept visible when the user has no personal range selected
+  // or when the selected range matches their exercise slot.
   const vms = useMemo<FlatVM[]>(() => {
-    const list = selectedRangeId ? allVms.filter((v) => v.rangeID === selectedRangeId) : allVms
+    const list = selectedRangeId
+      ? allVms.filter((v) => v.rangeID === selectedRangeId || v.rangeID.startsWith("exercise:"))
+      : allVms
     const seen = new Set<number | string>()
     const deduped = list.filter((v) => {
       const key = v.proxmoxID ?? v.ID
@@ -162,6 +166,35 @@ function ConsolePageInner() {
     if (!selectedRangeId) return
     fetchVms(selectedRangeId)
   }, [fetchVms, selectedRangeId])
+
+  // Also load brokered exercise VMs visible to the signed-in cell so cell users
+  // who have no direct Ludus range permissions can still open consoles from /console.
+  useEffect(() => {
+    let cancelled = false
+    fetch("/api/exercise/console")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { vms?: Array<{ proxmoxId: number; name: string; ip?: string | null; rangeId: string; slotName: string }> } | null) => {
+        if (cancelled || !data?.vms?.length) return
+        const exerciseFlat: FlatVM[] = data.vms.map((vm) => ({
+          ID: vm.proxmoxId,
+          proxmoxID: vm.proxmoxId,
+          rangeNumber: 0,
+          name: `${vm.name} (${vm.slotName})`,
+          ip: vm.ip || "",
+          poweredOn: true,
+          rangeID: `exercise:${vm.rangeId}`,
+        }))
+        setAllVms((prev) => {
+          const existingIds = new Set(prev.map((v) => v.proxmoxID))
+          const added = exerciseFlat.filter((v) => !existingIds.has(v.proxmoxID))
+          return added.length > 0 ? [...prev, ...added] : prev
+        })
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [scopeTag])
 
   // A URL-opened console can start from a stub VM. Replace it once the range list has power state.
   useEffect(() => {

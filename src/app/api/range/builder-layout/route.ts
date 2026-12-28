@@ -9,6 +9,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { requireSession } from "@/lib/session/require-session"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import type { ResolvedSession } from "@/lib/session/session"
 import {
   getRangeBuilderLayout,
@@ -28,6 +29,8 @@ export async function GET(request: NextRequest) {
 
   const rangeId = request.nextUrl.searchParams.get("rangeId")?.trim()
   if (!rangeId) return NextResponse.json({ error: "rangeId query parameter required" }, { status: 400 })
+  const exerciseDenied = await denyExerciseRangeIfNeeded(gate.session, request, rangeId, false)
+  if (exerciseDenied) return exerciseDenied
 
   const layout = getRangeBuilderLayout(rangeId, await effectiveUsername(request, gate.session))
   return NextResponse.json({ layout })
@@ -46,6 +49,8 @@ export async function PUT(request: NextRequest) {
 
   const rangeId = typeof body.rangeId === "string" ? body.rangeId.trim() : ""
   if (!rangeId) return NextResponse.json({ error: "rangeId required" }, { status: 400 })
+  const exerciseDenied = await denyExerciseRangeIfNeeded(gate.session, request, rangeId, true)
+  if (exerciseDenied) return exerciseDenied
 
   const layout = (body.layout && typeof body.layout === "object" ? body.layout : {}) as RangeBuilderLayout
   saveRangeBuilderLayout(rangeId, await effectiveUsername(request, gate.session), layout)

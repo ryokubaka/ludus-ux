@@ -41,9 +41,6 @@ export async function GET(request: NextRequest) {
   if (rangeId) {
     const denied = await denyExerciseRangeIfNeeded(session, request, rangeId, false)
     if (denied) return denied
-  } else {
-    const denied = await denyExerciseRangeIfNeeded(session, request, "", false)
-    if (denied) return denied
   }
   const ludusPath = rangeId ? `/range/config?rangeID=${encodeURIComponent(rangeId)}` : "/range/config"
 

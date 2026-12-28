@@ -1,0 +1,115 @@
+import { NextRequest, NextResponse } from "next/server"
+import { parseJsonBody, requireSession } from "@/lib/session/require-session"
+import { resolveExerciseActor } from "@/lib/exercise/actor"
+import { canManageClockAndInjects } from "@/lib/exercise/access"
+import {
+  createExerciseInject,
+  getExerciseMember,
+  getExerciseRecord,
+  listExerciseInjects,
+  updateExerciseInjectStatus,
+} from "@/lib/exercise/store"
+import { isExerciseInjectAudience } from "@/lib/exercise/types"
+import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
+
+export async function GET(
+  request: NextRequest,
+  context: { params: Promise<{ id: string }> },
+) {
+  const gate = await requireSession(request)
+  if (!gate.ok) return gate.response
+  const { id } = await context.params
+  if (!getExerciseRecord(id)) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
+  const actor = await resolveExerciseActor(gate.session, request)
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  if (!actor.isAdmin && !member) {
+    return NextResponse.json({ error: "Not assigned to this exercise." }, { status: 403 })
+  }
+  const all = listExerciseInjects(id)
+  if (canManageClockAndInjects(actor.isAdmin, member?.cell ?? null)) {
+    return NextResponse.json({ injects: all })
+  }
+  const visible = all.filter((inj) => {
+    if (inj.status !== "delivered") return false
+    if (inj.slotId && member?.slotId && inj.slotId !== member.slotId) return false
+    return inj.audience === "all" || inj.audience === member?.cell
+  })
+  return NextResponse.json({ injects: visible })
+}
+
+export async function POST(
+  request: NextRequest,
+  context: { params: Promise<{ id: string }> },
+) {
+  const gate = await requireSession(request)
+  if (!gate.ok) return gate.response
+  const { id } = await context.params
+  if (!getExerciseRecord(id)) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
+  const actor = await resolveExerciseActor(gate.session, request)
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  if (!canManageClockAndInjects(actor.isAdmin, member?.cell ?? null)) {
+    return NextResponse.json({ error: "Only white cell, exercise control, or admins can create injects." }, { status: 403 })
+  }
+  const body = await parseJsonBody<{
+    slotId?: unknown
+    title?: unknown
+    body?: unknown
+    audience?: unknown
+    offsetMinutes?: unknown
+    deliverImmediately?: unknown
+  }>(request)
+
+  const audience = isExerciseInjectAudience(body.audience) ? body.audience : "blue"
+  try {
+    const inject = createExerciseInject({
+      exerciseId: id,
+      slotId: typeof body.slotId === "string" && body.slotId.trim() ? body.slotId.trim() : null,
+      title: typeof body.title === "string" ? body.title : "",
+      body: typeof body.body === "string" ? body.body : "",
+      audience,
+      offsetMinutes: body.offsetMinutes == null || body.offsetMinutes === "" ? null : Number(body.offsetMinutes),
+      createdBy: actor.username,
+      deliverImmediately: body.deliverImmediately === true,
+    })
+    logLuxRouteAction(request, gate.session, { detail: `exercise=${id} create_inject=${inject.id}` })
+    return NextResponse.json({ inject })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Could not create inject."
+    return NextResponse.json({ error: message }, { status: 400 })
+  }
+}
+
+export async function PATCH(
+  request: NextRequest,
+  context: { params: Promise<{ id: string }> },
+) {
+  const gate = await requireSession(request)
+  if (!gate.ok) return gate.response
+  const { id } = await context.params
+  if (!getExerciseRecord(id)) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
+  const actor = await resolveExerciseActor(gate.session, request)
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  if (!actor.isAdmin && !member) {
+    return NextResponse.json({ error: "Not assigned to this exercise." }, { status: 403 })
+  }
+
+  const body = await parseJsonBody<{ injectId?: unknown; action?: unknown }>(request)
+  const injectId = typeof body.injectId === "string" ? body.injectId : ""
+  const action = body.action
+  if (!injectId || (action !== "deliver" && action !== "cancel" && action !== "acknowledge")) {
+    return NextResponse.json({ error: "injectId and action (deliver, cancel, acknowledge) are required." }, { status: 400 })
+  }
+
+  if ((action === "deliver" || action === "cancel") && !canManageClockAndInjects(actor.isAdmin, member?.cell ?? null)) {
+    return NextResponse.json({ error: "Only white cell, exercise control, or admins can deliver or cancel injects." }, { status: 403 })
+  }
+
+  try {
+    const inject = updateExerciseInjectStatus(injectId, action, actor.username)
+    logLuxRouteAction(request, gate.session, { detail: `exercise=${id} inject=${injectId} action=${action}` })
+    return NextResponse.json({ inject })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Could not update inject."
+    return NextResponse.json({ error: message }, { status: 400 })
+  }
+}

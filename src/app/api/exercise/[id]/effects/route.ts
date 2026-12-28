@@ -2,7 +2,13 @@ import { NextRequest, NextResponse } from "next/server"
 import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { canChooseEffect, canSeeEffects } from "@/lib/exercise/access"
-import { chooseExerciseEffect, getExerciseRecord, getExerciseMemberCell, listExerciseEffects } from "@/lib/exercise/store"
+import {
+  chooseExerciseEffect,
+  getExerciseMemberCell,
+  getExerciseRecord,
+  listExerciseEffects,
+} from "@/lib/exercise/store"
+import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function GET(
   request: NextRequest,
@@ -17,7 +23,8 @@ export async function GET(
   if (!canSeeEffects(actor.isAdmin, cell)) {
     return NextResponse.json({ error: "Effects are not available to this cell." }, { status: 403 })
   }
-  return NextResponse.json({ effects: listExerciseEffects(id) })
+  const slotId = request.nextUrl.searchParams.get("slotId") || undefined
+  return NextResponse.json({ effects: listExerciseEffects(id, slotId) })
 }
 
 export async function POST(
@@ -31,18 +38,51 @@ export async function POST(
   const actor = await resolveExerciseActor(gate.session, request)
   const cell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
   if (!canChooseEffect(actor.isAdmin, cell)) {
-    return NextResponse.json({ error: "Only red cell can choose an effect." }, { status: 403 })
+    return NextResponse.json({ error: "Only red cell or LUX admins can choose an effect." }, { status: 403 })
   }
-  const body = await parseJsonBody<{ catalogId?: unknown; targetProxmoxId?: unknown }>(request)
+
+  const body = await parseJsonBody<{
+    slotId?: unknown
+    catalogId?: unknown
+    label?: unknown
+    targetProxmoxId?: unknown
+    params?: unknown
+    calderaOperationId?: unknown
+    calderaLinkId?: unknown
+    calderaAdversaryId?: unknown
+    calderaAbilityId?: unknown
+    calderaAgentPaw?: unknown
+  }>(request)
+
+  const params =
+    body.params && typeof body.params === "object" && !Array.isArray(body.params)
+      ? Object.fromEntries(
+          Object.entries(body.params as Record<string, unknown>)
+            .map(([k, v]) => [k, String(v ?? "").trim()])
+            .filter(([k, v]) => Boolean(k) && Boolean(v)),
+        )
+      : null
+
   try {
     const effect = chooseExerciseEffect({
       exerciseId: id,
+      slotId: typeof body.slotId === "string" && body.slotId.trim() ? body.slotId.trim() : null,
       catalogId: typeof body.catalogId === "string" ? body.catalogId : "",
+      label: typeof body.label === "string" ? body.label : undefined,
       chosenBy: actor.username,
       targetProxmoxId:
         body.targetProxmoxId == null || body.targetProxmoxId === ""
           ? null
           : Number(body.targetProxmoxId),
+      params,
+      calderaOperationId: typeof body.calderaOperationId === "string" ? body.calderaOperationId.trim() || null : null,
+      calderaLinkId: typeof body.calderaLinkId === "string" ? body.calderaLinkId.trim() || null : null,
+      calderaAdversaryId: typeof body.calderaAdversaryId === "string" ? body.calderaAdversaryId.trim() || null : null,
+      calderaAbilityId: typeof body.calderaAbilityId === "string" ? body.calderaAbilityId.trim() || null : null,
+      calderaAgentPaw: typeof body.calderaAgentPaw === "string" ? body.calderaAgentPaw.trim() || null : null,
+    })
+    logLuxRouteAction(request, gate.session, {
+      detail: `exercise=${id} choose_effect=${effect.id} catalog=${effect.catalogId}`,
     })
     return NextResponse.json({ effect })
   } catch (err) {

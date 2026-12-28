@@ -8,6 +8,7 @@ import { logAndSafeError } from "@/lib/ui/safe-client-error"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { isNumericId } from "@/lib/core/validate-id"
 import { denyExerciseConsoleIfNeeded } from "@/lib/exercise/guard"
+import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 
 export async function GET(request: NextRequest) {
   const session = await resolveSession(request)
@@ -15,46 +16,59 @@ export async function GET(request: NextRequest) {
 
   const vmId = request.nextUrl.searchParams.get("vmId")
   const vmName = request.nextUrl.searchParams.get("vmName") || `vm-${vmId}`
-  if (!vmId || !isNumericId(vmId)) return NextResponse.json({ error: "vmId must be a numeric VM identifier" }, { status: 400 })
+  if (!vmId || !isNumericId(vmId)) {
+    return NextResponse.json({ error: "vmId must be a numeric VM identifier" }, { status: 400 })
+  }
 
   const exerciseConsole = await denyExerciseConsoleIfNeeded(session, request, Number(vmId), "console")
   if (exerciseConsole.response) return exerciseConsole.response
 
-  const settings = getSettings()
-  const password = (session.sshPassword || "").trim()
-  if (!password) {
-    return NextResponse.json({ error: CONSOLE_PAM_PASSWORD_REQUIRED }, { status: 503 })
-  }
-
-  const { sshHost } = settings
-
   try {
-    const user = await resolveSessionProxmoxUser(session)
+    let pveHost: string
+    let pveUser: string
+    let pvePassword: string
 
-    // Authenticate to Proxmox API as the logged-in user's PAM account.
-    // The PVEAuthCookie is needed so the WebSocket proxy can authenticate the
-    // upstream connection on the browser's behalf — the browser never sees it.
-    const auth = await proxmoxLogin(sshHost, user, password)
-    const node = await proxmoxGetNodeForVmid(sshHost, auth, vmId)
-    const vnc = await proxmoxCreateVncProxy(sshHost, auth, node, vmId)
+    if (exerciseConsole.isExerciseVm) {
+      // Broker exercise VMs using LUX's service Proxmox credential so cell users
+      // never need direct Proxmox or Ludus permissions on exercise ranges.
+      const creds = resolveExerciseProxmoxCredentials()
+      pveHost = creds.host
+      pveUser = creds.user
+      pvePassword = creds.password
+    } else {
+      const settings = getSettings()
+      const password = (session.sshPassword || "").trim()
+      if (!password) {
+        return NextResponse.json({ error: CONSOLE_PAM_PASSWORD_REQUIRED }, { status: 503 })
+      }
+      pveHost = settings.sshHost
+      pveUser = await resolveSessionProxmoxUser(session)
+      pvePassword = password
+    }
 
-    // Store all connection data under a short-lived token.
-    // The browser gets the token + the vncticket (needed as VNC password inside
-    // the RFB protocol). The PVEAuthCookie stays server-side only.
+    const auth = await proxmoxLogin(pveHost, pveUser, pvePassword)
+    const node = await proxmoxGetNodeForVmid(pveHost, auth, vmId)
+    const vnc = await proxmoxCreateVncProxy(pveHost, auth, node, vmId)
+
+    // Store connection data under a short-lived one-time token.
+    // `viewOnly` is enforced server-side in server/ws-server.ts via RfbViewOnlyFilter.
     const token = storeVncSession({
       username: session.username,
-      pveHost: sshHost,
+      pveHost,
       wsPath: vnc.wsPath,
       port: vnc.port,
       vncticket: vnc.ticket,
       pveAuthCookie: auth.cookie,
-      pveUser: user,
-      pvePassword: password,
+      pveUser,
+      pvePassword,
       node,
       vmid: vmId,
+      viewOnly: exerciseConsole.viewOnly,
     })
 
-    logLuxRouteAction(request, session, { detail: `vmId=${vmId} vmName=${vmName}` })
+    logLuxRouteAction(request, session, {
+      detail: `vmId=${vmId} vmName=${vmName}${exerciseConsole.isExerciseVm ? ` exercise=1 viewOnly=${exerciseConsole.viewOnly}` : ""}`,
+    })
     return NextResponse.json({ token, ticket: vnc.ticket, vmName, viewOnly: exerciseConsole.viewOnly })
   } catch (err) {
     logLuxRouteAction(request, session, { outcome: "failure", detail: "Console connection failed" })

@@ -7,6 +7,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { resolveSession } from "@/lib/session/session"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import { filterLudusDeployTags } from "@/lib/ludus/ludus-deploy-tags"
 import { insertLuxDeployTagRun, updateLuxDeployTagRunLudusLogId } from "@/lib/logs/range-log-markers-store"
 import { correlateLudusLogIdAfterRangeAction } from "@/lib/range/range-ludus-log-correlate"
@@ -48,6 +49,8 @@ export async function POST(request: NextRequest) {
 
   const rangeId = typeof body.rangeId === "string" ? body.rangeId.trim() : ""
   if (!rangeId) return NextResponse.json({ error: "rangeId required" }, { status: 400 })
+  const exerciseDenied = await denyExerciseRangeIfNeeded(session, request, rangeId, true)
+  if (exerciseDenied) return exerciseDenied
 
   const rawTags = Array.isArray(body.tags) ? body.tags.filter((t): t is string => typeof t === "string") : []
   const tags = filterLudusDeployTags(rawTags)

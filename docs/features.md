@@ -35,9 +35,10 @@
 
 ### Cyber training exercise
 
-- **Exercise** — `/exercise` lists the exercise range VMs for the signed-in cell. Blue sees blue-team VMs, red sees red-team VMs, and white sees blue-team VMs read-only. LUX admins create the exercise, assign users to a cell, and map each VM. Range-wide Configuration, logs, testing, and deploy stay with admins on that range. Console tickets, power, snapshots, and VM lists are checked on the server.
-- **Red effects** — Red chooses a named effect. It stays pending and is not sent until white cell or a LUX admin approves it. Reject leaves the range unchanged. This slice records the send; it does not install Caldera or run a guest command.
-- **Grading** — `/exercise/grading` records whether a sent red effect is still in effect or blocked. White cell and LUX admins can open it. Blue and red cannot see the score.
+- **Multi-team Exercise Console** — `/exercise` supports 1 to N blue-team slots (one Ludus range per team, built from `ludus-source-meow/training-range`). LUX brokers VM listing, consoles, and power with server-side service credentials so cell users need no direct Ludus or Proxmox permissions on exercise ranges. Blue members see only their assigned blue team's VMs; red sees red VMs across slots; white and exercise control see blue VMs across slots strictly **view-only** (enforced at the RFB protocol layer in `server/ws-server.ts`, blocking keyboard, pointer, clipboard, and resize frames).
+- **Red effects & per-slot Caldera** — Red proposes scenario effects or starts manual-mode Caldera operations (`autonomous: 0`) on a slot's VLAN 99 Caldera server (direct HTTP, SSH tunnel, or out-of-band QEMU guest-agent relay). Every step stays pending until white cell, exercise control, or a LUX admin approves it. White cell can reject steps or trigger a Caldera kill switch.
+- **Out-of-band Grading, Scoring & AAR** — `/exercise/grading` runs automatic out-of-band checks via the Proxmox QEMU guest-agent API (service credentials) on a schedule or on demand, calculates per-team scores and MTTR from red ground truth (blue tools and candidate alerts never feed red ground truth), and exports After-Action Reports (Markdown, HTML, JSON). Visible only to white cell, exercise control, and LUX admins.
+- **Scenarios, Clock, Injects & Gateway Inbox** — Author and review versioned YAML scenarios, control the shared exercise clock (`T+HH:MM:SS`), schedule or deliver white-cell injects, and manage a token-authenticated Gateway Inbox with rate/size caps and an instant unplug switch.
 
 ### VM access
 

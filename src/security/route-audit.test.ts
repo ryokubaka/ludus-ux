@@ -10,8 +10,8 @@ import { describe, expect, it } from "vitest"
 
 const API_ROOT = path.join(process.cwd(), "src", "app", "api")
 
-/** Calls that resolve the server-side session (cookie plus credential vault). */
-const GATE_CALL = /\b(requireSession|requireAdmin|requireSourceAdmin|resolveSession|requireSourcesSession|resolveLudushoundSession|requireLudushoundSession)\s*\(/
+/** Calls that resolve the server-side session (cookie plus credential vault) or gateway bearer token. */
+const GATE_CALL = /\b(requireSession|requireAdmin|requireSourceAdmin|resolveSession|requireSourcesSession|resolveLudushoundSession|requireLudushoundSession|authenticateGatewayToken)\s*\(/
 /** A path that refuses the caller: 401/403, or the gate helper's prepared response. */
 const DENY_EXIT = /status:\s*40[13]\b|\b\w+\.response\b/
 

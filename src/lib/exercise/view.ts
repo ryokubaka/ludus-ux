@@ -3,74 +3,217 @@ import "server-only"
 import {
   canApproveEffect,
   canChooseEffect,
+  canControlExercise,
+  canKillCaldera,
+  canManageClockAndInjects,
   canManageExercise,
   canSeeEffects,
   canSeeGrading,
   decideExerciseVmAccess,
 } from "@/lib/exercise/access"
 import { EXERCISE_EFFECT_CATALOG } from "@/lib/exercise/catalog"
+import { computeExerciseScoreboard, ensureExerciseCheckScheduler } from "@/lib/exercise/grading-engine"
 import {
+  getCatalogForExercise,
+  getExerciseMember,
   getExerciseRecord,
-  getExerciseMemberCell,
+  listExerciseCandidateAlerts,
+  listExerciseCheckRuns,
   listExerciseEffects,
-  listExerciseRecords,
   listExerciseGrades,
+  listExerciseInjects,
   listExerciseMembers,
   listExerciseMembershipsForUser,
+  listExerciseRecords,
+  listExerciseSlots,
   listExerciseVms,
 } from "@/lib/exercise/store"
-import type { ExerciseActor, ExerciseCell, ExerciseRecord } from "@/lib/exercise/types"
+import {
+  computeExerciseElapsedMs,
+  type ExerciseActor,
+  type ExerciseCell,
+  type ExerciseRecord,
+  type ExerciseVm,
+} from "@/lib/exercise/types"
 
 export function exercisesForActor(actor: ExerciseActor): ExerciseRecord[] {
+  ensureExerciseCheckScheduler()
   if (actor.isAdmin) return listExerciseRecords()
   const ids = new Set(listExerciseMembershipsForUser(actor.username).map((row) => row.exerciseId))
   return listExerciseRecords().filter((exercise) => ids.has(exercise.id))
 }
 
+/**
+ * List all brokered exercise VMs the actor is permitted to open consoles for,
+ * across all exercises they belong to (used by `/console` and `/api/exercise/console`).
+ */
+export function listConsoleVmsForActor(actor: ExerciseActor): Array<
+  ExerciseVm & {
+    exerciseName: string
+    slotName: string
+    viewOnly: boolean
+    canPower: boolean
+  }
+> {
+  const exercises = exercisesForActor(actor)
+  const out: Array<
+    ExerciseVm & {
+      exerciseName: string
+      slotName: string
+      viewOnly: boolean
+      canPower: boolean
+    }
+  > = []
+
+  for (const ex of exercises) {
+    const member = actor.isAdmin ? null : getExerciseMember(ex.id, actor.username)
+    const cell: ExerciseCell | null = member?.cell ?? null
+    const slotById = new Map(listExerciseSlots(ex.id).map((s) => [s.id, s]))
+    for (const vm of listExerciseVms(ex.id)) {
+      const listDec = decideExerciseVmAccess({
+        isAdmin: actor.isAdmin,
+        cell,
+        vmCell: vm.cell,
+        action: "list",
+        memberSlotId: member?.slotId ?? null,
+        vmSlotId: vm.slotId,
+      })
+      if (!listDec.allowed) continue
+      const consoleDec = decideExerciseVmAccess({
+        isAdmin: actor.isAdmin,
+        cell,
+        vmCell: vm.cell,
+        action: "console",
+        memberSlotId: member?.slotId ?? null,
+        vmSlotId: vm.slotId,
+      })
+      const powerDec = decideExerciseVmAccess({
+        isAdmin: actor.isAdmin,
+        cell,
+        vmCell: vm.cell,
+        action: "power",
+        memberSlotId: member?.slotId ?? null,
+        vmSlotId: vm.slotId,
+      })
+      out.push({
+        ...vm,
+        exerciseName: ex.name,
+        slotName: slotById.get(vm.slotId)?.name ?? vm.rangeId,
+        viewOnly: consoleDec.viewOnly,
+        canPower: powerDec.allowed,
+      })
+    }
+  }
+  return out
+}
+
 export function exerciseView(actor: ExerciseActor, exerciseId: string) {
+  ensureExerciseCheckScheduler()
   const exercise = getExerciseRecord(exerciseId)
   if (!exercise) return null
-  const cell: ExerciseCell | null = actor.isAdmin ? null : getExerciseMemberCell(exercise.id, actor.username)
+  const member = actor.isAdmin ? null : getExerciseMember(exercise.id, actor.username)
+  const cell: ExerciseCell | null = member?.cell ?? null
   if (!actor.isAdmin && !cell) return null
 
-  const vms = listExerciseVms(exercise.id).filter((vm) =>
-    decideExerciseVmAccess({
-      isAdmin: actor.isAdmin,
-      cell,
-      vmCell: vm.cell,
-      action: "list",
-    }).allowed,
-  ).map((vm) => ({
-    ...vm,
-    viewOnly: decideExerciseVmAccess({
-      isAdmin: actor.isAdmin,
-      cell,
-      vmCell: vm.cell,
-      action: "console",
-    }).viewOnly,
-    canPower: decideExerciseVmAccess({
-      isAdmin: actor.isAdmin,
-      cell,
-      vmCell: vm.cell,
-      action: "power",
-    }).allowed,
-  }))
+  const allSlots = listExerciseSlots(exercise.id)
+  const visibleSlots =
+    actor.isAdmin || !member?.slotId
+      ? allSlots
+      : allSlots.filter((s) => s.id === member.slotId)
+  const visibleSlotIds = new Set(visibleSlots.map((s) => s.id))
+
+  const allVms = listExerciseVms(exercise.id)
+  const vms = allVms
+    .filter(
+      (vm) =>
+        decideExerciseVmAccess({
+          isAdmin: actor.isAdmin,
+          cell,
+          vmCell: vm.cell,
+          action: "list",
+          memberSlotId: member?.slotId ?? null,
+          vmSlotId: vm.slotId,
+        }).allowed,
+    )
+    .map((vm) => ({
+      ...vm,
+      viewOnly: decideExerciseVmAccess({
+        isAdmin: actor.isAdmin,
+        cell,
+        vmCell: vm.cell,
+        action: "console",
+        memberSlotId: member?.slotId ?? null,
+        vmSlotId: vm.slotId,
+      }).viewOnly,
+      canPower: decideExerciseVmAccess({
+        isAdmin: actor.isAdmin,
+        cell,
+        vmCell: vm.cell,
+        action: "power",
+        memberSlotId: member?.slotId ?? null,
+        vmSlotId: vm.slotId,
+      }).allowed,
+    }))
+
+  const showEffects = canSeeEffects(actor.isAdmin, cell)
+  const showGrading = canSeeGrading(actor.isAdmin, cell)
+  const showManage = canManageExercise(actor.isAdmin)
+  const showControl = canControlExercise(actor.isAdmin, cell)
+  const showChoose = canChooseEffect(actor.isAdmin, cell)
+  const showApprove = canApproveEffect(actor.isAdmin, cell)
+
+  const scenarioCatalog = getCatalogForExercise(exercise.id)
+  const activeCatalog = scenarioCatalog.length > 0 ? scenarioCatalog : EXERCISE_EFFECT_CATALOG
+
+  const allInjects = listExerciseInjects(exercise.id)
+  const visibleInjects =
+    actor.isAdmin || cell === "white" || cell === "control"
+      ? allInjects
+      : allInjects.filter((inj) => {
+          if (inj.status !== "delivered") return false
+          if (inj.slotId && !visibleSlotIds.has(inj.slotId)) return false
+          return inj.audience === "all" || inj.audience === cell
+        })
+
+  const effects = showEffects
+    ? listExerciseEffects(exercise.id).filter((fx) => !member?.slotId || !fx.slotId || fx.slotId === member.slotId)
+    : []
 
   return {
-    exercise,
-    cell: actor.isAdmin ? "admin" : cell,
-    canManage: canManageExercise(actor.isAdmin),
-    canChooseEffect: canChooseEffect(actor.isAdmin, cell),
-    canApproveEffect: canApproveEffect(actor.isAdmin, cell),
-    canSeeEffects: canSeeEffects(actor.isAdmin, cell),
-    canSeeGrading: canSeeGrading(actor.isAdmin, cell),
-    members: actor.isAdmin ? listExerciseMembers(exercise.id) : [],
+    exercise: {
+      ...exercise,
+      elapsedMs: computeExerciseElapsedMs(exercise),
+    },
+    cell: actor.isAdmin ? ("admin" as const) : cell,
+    memberSlotId: member?.slotId ?? null,
+    canManage: showManage,
+    canControl: showControl,
+    canChooseEffect: showChoose,
+    canApproveEffect: showApprove,
+    canKillCaldera: canKillCaldera(actor.isAdmin, cell),
+    canSeeEffects: showEffects,
+    canSeeGrading: showGrading,
+    canManageClockAndInjects: canManageClockAndInjects(actor.isAdmin, cell),
+    slots: visibleSlots,
+    members: showControl ? listExerciseMembers(exercise.id) : [],
     vms,
-    catalog: canChooseEffect(actor.isAdmin, cell) || canApproveEffect(actor.isAdmin, cell) ? EXERCISE_EFFECT_CATALOG : [],
-    effectTargets: canChooseEffect(actor.isAdmin, cell)
-      ? listExerciseVms(exercise.id).filter((vm) => vm.cell === "blue").map((vm) => ({ proxmoxId: vm.proxmoxId, name: vm.name }))
+    catalog: showChoose || showApprove ? activeCatalog : [],
+    effectTargets: showChoose
+      ? allVms
+          .filter((vm) => vm.cell === "blue" && visibleSlotIds.has(vm.slotId))
+          .map((vm) => ({
+            proxmoxId: vm.proxmoxId,
+            slotId: vm.slotId,
+            name: vm.name,
+            zone: vm.zone,
+            roleTag: vm.roleTag,
+          }))
       : [],
-    effects: canSeeEffects(actor.isAdmin, cell) ? listExerciseEffects(exercise.id) : [],
-    grades: canSeeGrading(actor.isAdmin, cell) ? listExerciseGrades(exercise.id) : [],
+    effects,
+    grades: showGrading ? listExerciseGrades(exercise.id) : [],
+    scoreboard: showGrading ? computeExerciseScoreboard(exercise.id) : [],
+    checkRuns: showGrading ? listExerciseCheckRuns(exercise.id, 60) : [],
+    injects: visibleInjects,
+    candidateAlerts: showGrading ? listExerciseCandidateAlerts(exercise.id, undefined, 50) : [],
   }
 }

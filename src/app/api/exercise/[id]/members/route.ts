@@ -1,30 +1,47 @@
 import { NextRequest, NextResponse } from "next/server"
-import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
-import { parseJsonBody } from "@/lib/session/require-session"
+import { parseJsonBody, requireSession } from "@/lib/session/require-session"
+import { resolveExerciseActor } from "@/lib/exercise/actor"
+import { canControlExercise } from "@/lib/exercise/access"
 import { isExerciseCell } from "@/lib/exercise/types"
-import { getExerciseRecord, removeExerciseMember, setExerciseMember } from "@/lib/exercise/store"
+import {
+  getExerciseMemberCell,
+  getExerciseRecord,
+  removeExerciseMember,
+  setExerciseMember,
+} from "@/lib/exercise/store"
+import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function POST(
   request: NextRequest,
   context: { params: Promise<{ id: string }> },
 ) {
-  const admin = await requireAdmin(request)
-  if (!admin.ok) return admin.response
+  const gate = await requireSession(request)
+  if (!gate.ok) return gate.response
   const { id } = await context.params
   if (!getExerciseRecord(id)) {
-    return finishAdminResponse(NextResponse.json({ error: "Exercise not found" }, { status: 404 }), admin)
+    return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   }
-  const body = await parseJsonBody<{ username?: unknown; cell?: unknown }>(request)
+  const actor = await resolveExerciseActor(gate.session, request)
+  const actorCell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
+  if (!canControlExercise(actor.isAdmin, actorCell)) {
+    return NextResponse.json({ error: "Only exercise control or LUX admins can assign users." }, { status: 403 })
+  }
+
+  const body = await parseJsonBody<{ username?: unknown; cell?: unknown; slotId?: unknown }>(request)
   const username = typeof body.username === "string" ? body.username : ""
   if (!isExerciseCell(body.cell)) {
-    return finishAdminResponse(NextResponse.json({ error: "Cell must be blue, red, or white." }, { status: 400 }), admin)
+    return NextResponse.json({ error: "Cell must be blue, red, white, or control." }, { status: 400 })
   }
+  const slotId = typeof body.slotId === "string" && body.slotId.trim() ? body.slotId.trim() : null
   try {
-    const member = setExerciseMember(id, username, body.cell)
-    return finishAdminResponse(NextResponse.json({ member }), admin)
+    const member = setExerciseMember(id, username, body.cell, slotId)
+    logLuxRouteAction(request, gate.session, {
+      detail: `exercise=${id} member=${member.username} cell=${member.cell} slot=${member.slotId ?? "all"}`,
+    })
+    return NextResponse.json({ member })
   } catch (err) {
     const message = err instanceof Error ? err.message : "Could not assign that user."
-    return finishAdminResponse(NextResponse.json({ error: message }, { status: 400 }), admin)
+    return NextResponse.json({ error: message }, { status: 400 })
   }
 }
 
@@ -32,10 +49,16 @@ export async function DELETE(
   request: NextRequest,
   context: { params: Promise<{ id: string }> },
 ) {
-  const admin = await requireAdmin(request)
-  if (!admin.ok) return admin.response
+  const gate = await requireSession(request)
+  if (!gate.ok) return gate.response
   const { id } = await context.params
+  const actor = await resolveExerciseActor(gate.session, request)
+  const actorCell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
+  if (!canControlExercise(actor.isAdmin, actorCell)) {
+    return NextResponse.json({ error: "Only exercise control or LUX admins can remove users." }, { status: 403 })
+  }
   const username = request.nextUrl.searchParams.get("username") || ""
   removeExerciseMember(id, username)
-  return finishAdminResponse(NextResponse.json({ ok: true }), admin)
+  logLuxRouteAction(request, gate.session, { detail: `exercise=${id} remove_member=${username}` })
+  return NextResponse.json({ ok: true })
 }

@@ -8,6 +8,7 @@
 
 import { NextRequest, NextResponse } from "next/server"
 import { requireSession, parseJsonBody } from "@/lib/session/require-session"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { liveSessionIsAdmin, refreshRevokedAdminCookie } from "@/lib/session/session-admin-check"
 import { reconcilePbAfterFollowOnLudusDeploy } from "@/lib/goad/goad-ludus-reconcile"
@@ -23,6 +24,8 @@ export async function POST(request: NextRequest) {
 
   const rangeId = typeof body.rangeId === "string" ? body.rangeId.trim() : ""
   if (!rangeId) return NextResponse.json({ error: "rangeId required" }, { status: 400 })
+  const exerciseDenied = await denyExerciseRangeIfNeeded(auth.session, request, rangeId, true)
+  if (exerciseDenied) return exerciseDenied
 
   const isAdmin = await liveSessionIsAdmin(session)
   const imp = await resolveAdminImpersonationFromRequest(session, request)

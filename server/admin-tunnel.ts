@@ -19,6 +19,7 @@
 import net from "net"
 import { Client as SSHClient } from "ssh2"
 import { attachSshHostVerifier, explainSshHostKeyError } from "@/lib/ssh/ssh-host-key"
+import { getSettings } from "@/lib/settings/settings-store"
 import { readPrivateKey, getSshKeyPassphrase } from "@/lib/ssh/root-ssh-auth"
 
 export const ADMIN_TUNNEL_PORT = 18081
@@ -150,16 +151,45 @@ export function recheckAdminUrl(
   setTimeout(() => void check(), everyMs).unref()
 }
 
+/** Where the tunnel connects. A value saved in Settings wins over `.env`, as everywhere else. */
+export function adminTunnelTarget(): { host: string; port: number; username: string; password: string } {
+  const settings = getSettings()
+  const clean = (value: string) => value.replace(/\r/g, "").trim()
+  return {
+    host: clean(settings.sshHost),
+    port: settings.sshPort || 22,
+    username: clean(settings.proxmoxSshUser) || "root",
+    password: clean(settings.proxmoxSshPassword),
+  }
+}
+
+/** Forward one local connection. Settings are read here, so a saved change needs no restart. */
+export function openAdminTunnel(socket: net.Socket): void {
+  const { password, ...target } = adminTunnelTarget()
+  const conn = new SSHClient()
+  bridgeAdminSocket(socket, conn, (message) => explainSshHostKeyError(message, target.host, target.port))
+  try {
+    const privateKey = password ? null : readPrivateKey()
+    if (!password && !privateKey) throw new Error("SSH is not configured")
+    const passphrase = getSshKeyPassphrase()
+    conn.connect(attachSshHostVerifier({
+      ...target,
+      readyTimeout: 10_000,
+      ...(privateKey ? { privateKey, ...(passphrase ? { passphrase } : {}) } : { password }),
+    }))
+  } catch (err) {
+    // A malformed key or port throws here instead of raising an event.
+    console.error("[admin-tunnel] Could not connect:", err instanceof Error ? err.message : err)
+    socket.destroy()
+  }
+}
+
 export async function startAdminTunnel(): Promise<void> {
-  const sshHost     = (process.env.LUDUS_SSH_HOST       || "").replace(/\r/g, "")
-  const sshPort     = parseInt(process.env.LUDUS_SSH_PORT || "22", 10)
-  const sshUser     = (process.env.PROXMOX_SSH_USER      || "root").replace(/\r/g, "")
-  const sshPassword = (process.env.PROXMOX_SSH_PASSWORD  || "").replace(/\r/g, "").trim()
-  const sshKey      = !sshPassword ? readPrivateKey() : null
+  const { host: sshHost, port: sshPort, password } = adminTunnelTarget()
   let adminUrlAtBoot = (process.env.LUDUS_ADMIN_URL || "").trim()
 
-  if (!sshHost || (!sshPassword && !sshKey)) {
-    console.log("[admin-tunnel] SSH not configured (set PROXMOX_SSH_PASSWORD or mount a key at PROXMOX_SSH_KEY_PATH / ./ssh) — skipping tunnel")
+  if (!sshHost || (!password && !readPrivateKey())) {
+    console.log("[admin-tunnel] SSH not configured (set the SSH account in Settings or .env, or mount a key in ./ssh, then restart LUX). Skipping the tunnel.")
     // Without SSH there is no tunnel to fall back to.
     if (sshHost && !adminUrlAtBoot) process.env.LUDUS_ADMIN_URL = `https://${sshHost}:8081`
     return
@@ -173,24 +203,7 @@ export async function startAdminTunnel(): Promise<void> {
   const shouldPointEnvAtTunnel = meansTunnel(adminUrlAtBoot)
 
   return new Promise<void>((resolve) => {
-    const server = net.createServer((socket) => {
-      const conn = new SSHClient()
-      bridgeAdminSocket(socket, conn, (message) => explainSshHostKeyError(message, sshHost, sshPort))
-
-      const passphrase = getSshKeyPassphrase()
-      conn.connect(attachSshHostVerifier({
-        host: sshHost,
-        port: sshPort,
-        username: sshUser,
-        readyTimeout: 10_000,
-        ...(sshPassword
-          ? { password: sshPassword }
-          : {
-              privateKey: sshKey!,
-              ...(passphrase ? { passphrase } : {}),
-            }),
-      }))
-    })
+    const server = net.createServer(openAdminTunnel)
 
     server.on("error", (err) => {
       console.error("[admin-tunnel] Server error:", err.message)

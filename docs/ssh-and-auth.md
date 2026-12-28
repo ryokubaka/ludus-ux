@@ -28,7 +28,7 @@ If a console fails with `Proxmox login failed (HTTP 401)`:
 ## Admin API URL (`LUDUS_ADMIN_URL`)
 
 - **Unset (recommended):** at startup LUX tries `https://<LUDUS_SSH_HOST>:8081` from the container. If that port accepts a connection, LUX uses it. If it does not, LUX uses its SSH tunnel. If the port did not answer at startup, LUX keeps checking until the host has been up for about 5 minutes.
-- **SSH tunnel:** a default Ludus install listens on `127.0.0.1:8081` only. LUX forwards `127.0.0.1:18081` in the container to that port over host SSH, so the admin URL is `https://127.0.0.1:18081`. `https://127.0.0.1:8081` and `https://localhost:8081` mean the same tunnel. Host SSH (`PROXMOX_SSH_USER`) must be configured in `.env` at container startup. The tunnel does not need root.
+- **SSH tunnel:** a default Ludus install listens on `127.0.0.1:8081` only. LUX forwards `127.0.0.1:18081` in the container to that port over host SSH, so the admin URL is `https://127.0.0.1:18081`. `https://127.0.0.1:8081` and `https://localhost:8081` mean the same tunnel. It signs in with the host SSH account from **Settings**, or `PROXMOX_SSH_USER` in `.env` when none is saved, and uses a changed account at once. If no host SSH was configured when LUX started, restart LUX after you add it. The tunnel does not need root.
 - **Set to any other URL:** it is used as written. `https://<host>:8081` works only when that port accepts connections from the container.
 - **Settings → Admin API URL** is persisted in SQLite and overrides the value from the environment until you change it again.
 

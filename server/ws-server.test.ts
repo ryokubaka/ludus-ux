@@ -1,8 +1,8 @@
 import { EventEmitter } from "node:events"
 import http from "node:http"
 import type { AddressInfo } from "node:net"
-import type net from "node:net"
-import type { Client as SSHClient } from "ssh2"
+import net from "node:net"
+import ssh2, { type Client as SSHClient } from "ssh2"
 import { WebSocket } from "ws"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -19,7 +19,9 @@ vi.mock("@/lib/ssh/root-ssh-auth", async (importOriginal) => ({
 }))
 
 import { storeVncSession } from "@/lib/proxmox/vnc-token-store"
-import { acceptsTcp, bridgeAdminSocket, defaultAdminUrl, meansTunnel, recheckAdminUrl, startAdminTunnel } from "./admin-tunnel"
+import { acceptsTcp, bridgeAdminSocket, defaultAdminUrl, meansTunnel, openAdminTunnel, recheckAdminUrl, startAdminTunnel } from "./admin-tunnel"
+import { resetDbForTests } from "@/lib/core/db"
+import { updateSettings } from "@/lib/settings/settings-store"
 import { attachVncUpgrade, keepAlive, safeCloseCode, vncUpgradeOriginAllowed } from "./vnc-proxy"
 
 describe("console WebSocket origin", () => {
@@ -276,6 +278,51 @@ describe("default admin API URL", () => {
       expect(process.env.LUDUS_ADMIN_URL).toBe("https://127.0.0.1:18081")
     } finally {
       vi.useRealTimers()
+    }
+  })
+})
+
+describe("admin tunnel account", () => {
+  it("signs in with the account saved in Settings, not the one in .env, and follows a change", async () => {
+    const logins: string[] = []
+    const sshd = new ssh2.Server({ hostKeys: [ssh2.utils.generateKeyPairSync("ed25519").private] }, (client) => {
+      client.on("error", () => {})
+      client.on("authentication", (ctx) => {
+        if (ctx.method !== "password") return ctx.reject(["password"])
+        logins.push(`${ctx.username}:${ctx.password}`)
+        ctx.accept()
+      })
+      client.on("ready", () => {
+        client.on("tcpip", (accept, _reject, info) => accept().end(`${info.destIP}:${info.destPort}`))
+      })
+    })
+    await new Promise<void>((r) => sshd.listen(0, "127.0.0.1", r))
+    const tunnel = net.createServer(openAdminTunnel)
+    await new Promise<void>((r) => tunnel.listen(0, "127.0.0.1", r))
+    const fetchOnce = () =>
+      new Promise<string>((resolve) => {
+        let text = ""
+        net.connect((tunnel.address() as AddressInfo).port, "127.0.0.1")
+          .on("data", (d) => (text += d))
+          .on("error", () => {})
+          .on("close", () => resolve(text))
+      })
+    vi.stubEnv("LUDUS_SSH_HOST", "127.0.0.1")
+    vi.stubEnv("LUDUS_SSH_PORT", String((sshd.address() as AddressInfo).port))
+    vi.stubEnv("PROXMOX_SSH_USER", "root")
+    vi.stubEnv("PROXMOX_SSH_PASSWORD", "env-password")
+    try {
+      expect(await fetchOnce()).toBe("127.0.0.1:8081")
+      updateSettings({ proxmoxSshUser: "ludusadmin", proxmoxSshPassword: "saved-password" })
+      expect(await fetchOnce()).toBe("127.0.0.1:8081")
+      expect(logins).toEqual(["root:env-password", "ludusadmin:saved-password"])
+      // Closes the caller instead of taking the server down.
+      updateSettings({ sshPort: 70_000 })
+      expect(await fetchOnce()).toBe("")
+    } finally {
+      resetDbForTests()
+      await new Promise((r) => tunnel.close(r))
+      await new Promise<void>((r) => sshd.close(() => r()))
     }
   })
 })

@@ -1,5 +1,8 @@
 import { EventEmitter } from "node:events"
+import { mkdtempSync, rmSync } from "node:fs"
 import http from "node:http"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type { AddressInfo } from "node:net"
 import net from "node:net"
 import ssh2, { type Client as SSHClient } from "ssh2"
@@ -247,11 +250,13 @@ describe("default admin API URL", () => {
   it("goes back to the direct address when a host that was down at startup returns", async () => {
     vi.useFakeTimers()
     try {
+      vi.stubEnv("LUDUS_SSH_HOST", "ludus.example")
+      vi.stubEnv("LUDUS_SSH_PORT", "22")
       let up = false
       let direct = false
       const reachable = async (_host: string, port: number) => (port === 8081 ? direct : up)
       vi.stubEnv("LUDUS_ADMIN_URL", "https://127.0.0.1:18081")
-      recheckAdminUrl("ludus.example", 22, { everyMs: 10, checksWhileUp: 3, reachable })
+      recheckAdminUrl({ everyMs: 10, checksWhileUp: 3, reachable })
       await vi.advanceTimersByTimeAsync(200)
       expect(process.env.LUDUS_ADMIN_URL).toBe("https://127.0.0.1:18081")
       up = true
@@ -263,7 +268,7 @@ describe("default admin API URL", () => {
       // sshd was up at startup and Ludus opens 8081 a little later.
       direct = false
       vi.stubEnv("LUDUS_ADMIN_URL", "https://127.0.0.1:18081")
-      recheckAdminUrl("ludus.example", 22, { everyMs: 10, checksWhileUp: 3, reachable })
+      recheckAdminUrl({ everyMs: 10, checksWhileUp: 3, reachable })
       await vi.advanceTimersByTimeAsync(20)
       direct = true
       await vi.advanceTimersByTimeAsync(10)
@@ -272,7 +277,7 @@ describe("default admin API URL", () => {
       // sshd is up and 8081 stays closed: settle on the tunnel.
       direct = false
       vi.stubEnv("LUDUS_ADMIN_URL", "https://127.0.0.1:18081")
-      recheckAdminUrl("ludus.example", 22, { everyMs: 10, checksWhileUp: 3, reachable })
+      recheckAdminUrl({ everyMs: 10, checksWhileUp: 3, reachable })
       await vi.advanceTimersByTimeAsync(100)
       expect(vi.getTimerCount()).toBe(0)
       expect(process.env.LUDUS_ADMIN_URL).toBe("https://127.0.0.1:18081")
@@ -323,6 +328,35 @@ describe("admin tunnel account", () => {
       resetDbForTests()
       await new Promise((r) => tunnel.close(r))
       await new Promise<void>((r) => sshd.close(() => r()))
+    }
+  })
+
+  it("discards a direct probe when Settings changes host and checks the new host", async () => {
+    vi.useFakeTimers()
+    const dir = mkdtempSync(join(tmpdir(), "lux-admin-recheck-"))
+    resetDbForTests()
+    vi.stubEnv("DATA_DIR", dir)
+    vi.stubEnv("LUDUS_SSH_HOST", "old.example")
+    vi.stubEnv("LUDUS_ADMIN_URL", "https://127.0.0.1:18081")
+    try {
+      const probes: string[] = []
+      recheckAdminUrl({
+        everyMs: 10,
+        reachable: async (host, port) => {
+          probes.push(`${host}:${port}`)
+          if (probes.length === 1) updateSettings({ sshHost: "new.example" })
+          return true
+        },
+      })
+      await vi.advanceTimersByTimeAsync(10)
+      expect(process.env.LUDUS_ADMIN_URL).toBe("https://127.0.0.1:18081")
+      await vi.advanceTimersByTimeAsync(10)
+      expect(probes).toEqual(["old.example:8081", "new.example:8081"])
+      expect(process.env.LUDUS_ADMIN_URL).toBe("https://new.example:8081")
+    } finally {
+      vi.useRealTimers()
+      resetDbForTests()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

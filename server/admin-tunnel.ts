@@ -131,21 +131,28 @@ export function meansTunnel(adminUrl: string): boolean {
  * host has been up for a few minutes, then settle on the tunnel.
  */
 export function recheckAdminUrl(
-  sshHost: string,
-  sshPort: number,
   opts: { everyMs?: number; checksWhileUp?: number; reachable?: typeof acceptsTcp } = {},
 ): void {
   const { everyMs = 30_000, checksWhileUp = 10, reachable = acceptsTcp } = opts
   let left = checksWhileUp
   const check = async () => {
-    // Something else set the URL since.
     if (process.env.LUDUS_ADMIN_URL !== TUNNEL_URL) return
-    if (await reachable(sshHost, 8081)) {
-      process.env.LUDUS_ADMIN_URL = `https://${sshHost}:8081`
-      console.log(`[admin-tunnel] ${sshHost}:8081 answers now. LUDUS_ADMIN_URL → https://${sshHost}:8081`)
-      return
+    const { host, port } = adminTunnelTarget()
+    if (!host) return
+    const direct = await reachable(host, 8081)
+    if (process.env.LUDUS_ADMIN_URL !== TUNNEL_URL) return
+    const current = adminTunnelTarget()
+    if (current.host === host) {
+      if (direct) {
+        process.env.LUDUS_ADMIN_URL = `https://${host}:8081`
+        console.log(`[admin-tunnel] ${host}:8081 answers now. LUDUS_ADMIN_URL → https://${host}:8081`)
+        return
+      }
+      if (current.port === port && await reachable(host, port)) {
+        const latest = adminTunnelTarget()
+        if (latest.host === host && latest.port === port) left--
+      }
     }
-    if (await reachable(sshHost, sshPort)) left--
     if (left > 0) setTimeout(() => void check(), everyMs).unref()
   }
   setTimeout(() => void check(), everyMs).unref()
@@ -185,7 +192,7 @@ export function openAdminTunnel(socket: net.Socket): void {
 }
 
 export async function startAdminTunnel(): Promise<void> {
-  const { host: sshHost, port: sshPort, password } = adminTunnelTarget()
+  const { host: sshHost, password } = adminTunnelTarget()
   let adminUrlAtBoot = (process.env.LUDUS_ADMIN_URL || "").trim()
 
   if (!sshHost || (!password && !readPrivateKey())) {
@@ -196,9 +203,13 @@ export async function startAdminTunnel(): Promise<void> {
   }
 
   if (!adminUrlAtBoot) {
-    adminUrlAtBoot = await defaultAdminUrl(sshHost)
-    process.env.LUDUS_ADMIN_URL = adminUrlAtBoot
-    if (adminUrlAtBoot === TUNNEL_URL) recheckAdminUrl(sshHost, sshPort)
+    const probed = await defaultAdminUrl(sshHost)
+    adminUrlAtBoot = process.env.LUDUS_ADMIN_URL?.trim() || ""
+    if (!adminUrlAtBoot) {
+      adminUrlAtBoot = adminTunnelTarget().host === sshHost ? probed : TUNNEL_URL
+      process.env.LUDUS_ADMIN_URL = adminUrlAtBoot
+      if (adminUrlAtBoot === TUNNEL_URL) recheckAdminUrl()
+    }
   }
   const shouldPointEnvAtTunnel = meansTunnel(adminUrlAtBoot)
 
@@ -211,7 +222,7 @@ export async function startAdminTunnel(): Promise<void> {
     })
 
     server.listen(ADMIN_TUNNEL_PORT, "127.0.0.1", () => {
-      if (shouldPointEnvAtTunnel) {
+      if (shouldPointEnvAtTunnel && process.env.LUDUS_ADMIN_URL?.trim() === adminUrlAtBoot) {
         process.env.LUDUS_ADMIN_URL = TUNNEL_URL
         console.log(`[admin-tunnel] LUDUS_ADMIN_URL → ${TUNNEL_URL} (forward to ${sshHost}:8081)`)
       } else {

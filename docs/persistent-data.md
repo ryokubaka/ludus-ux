@@ -4,7 +4,7 @@ All persistent state lives in the `data/` directory (Docker volume):
 
 | Path | Contents |
 |---|---|
-| `data/ludus-ux.db` | SQLite: settings, GOAD tasks, range ownership, pending ops, instance→range mappings, Range Builder canvas positions (`range_builder_layouts`, per range and user), `vm_operation_log` (VM/extension deletion audit), LUXAI settings, chats, and change proposals (`luxai_settings`, `luxai_sessions`, `luxai_messages`, `luxai_changes`), and Hot Clone sources, jobs, and clone records (`hotclone_sources`, `hotclone_jobs`, `hotclone_clones`) |
+| `data/ludus-ux.db` | SQLite: settings, GOAD tasks, range ownership, pending ops, instance→range mappings, Range Builder canvas positions (`range_builder_layouts`, per range and user), `vm_operation_log` (VM/extension deletion audit), LUXAI settings, chats, and change proposals (`luxai_settings`, `luxai_sessions`, `luxai_messages`, `luxai_changes`), and Hot Clone sources, jobs, and clone records (`hotclone_sources`, `hotclone_jobs`, `hotclone_clones`). Without this file, source ranges still on the Ludus server can be added back from **Administration → Hot Clones** |
 | `data/tasks/` | GOAD task log files |
 | `data/hotclone/jobs/` | Per-job Hot Clone deployment and source-lifecycle log files (replayed over SSE) |
 | `data/uploads/` | Custom logo |

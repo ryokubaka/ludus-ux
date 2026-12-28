@@ -154,7 +154,8 @@ function encodeSettingForDb(key: string, value: unknown): string {
     : text
 }
 
-function decodeSettingFromDb(key: string, value: string): { value: string; needsRewrite: boolean } {
+/** `value` is null for a secret this APP_SECRET cannot decrypt. The stored row stays as it is. */
+function decodeSettingFromDb(key: string, value: string): { value: string | null; needsRewrite: boolean } {
   if (!SETTINGS_SECRET_KEYS.includes(key as keyof RuntimeSettings)) {
     return { value, needsRewrite: false }
   }
@@ -170,10 +171,10 @@ function decodeSettingFromDb(key: string, value: string): { value: string; needs
     if (!undecryptableSettings.has(key)) {
       undecryptableSettings.add(key)
       console.error(
-        `[settings-store] Could not decrypt ${key}. APP_SECRET does not match this database, so that stored value was cleared.`,
+        `[settings-store] Could not decrypt ${key}. APP_SECRET does not match this database. The stored value is kept but not used. Restore the old APP_SECRET, or enter the value again in Settings.`,
       )
     }
-    return { value: "", needsRewrite: true }
+    return { value: null, needsRewrite: false }
   }
 }
 
@@ -189,6 +190,10 @@ function loadOverridesFromDb(): Partial<RuntimeSettings> {
       if (!SETTINGS_KEYS.includes(key as keyof RuntimeSettings)) continue
       const k = key as keyof RuntimeSettings
       const decoded = decodeSettingFromDb(key, value)
+      if (decoded.value === null) {
+        if (k === "proxmoxSshPassword") result.proxmoxSshPassword = ""
+        continue
+      }
       // Coerce stored strings back to the right type
       if (k === "goadEnabled" || k === "ludushoundEnabled" || k === "ludusAnsibleVerbose" || k === "ludusAnsibleSpeedups" || k === "useLudusHostDns" || k === "ignoreChocolateyChecksums") {
         (result as Record<string, unknown>)[k] = decoded.value === "true"
@@ -232,7 +237,20 @@ function saveOverridesToDb(patch: Partial<RuntimeSettings>): void {
   }
 }
 
+/** The password in the environment belongs to the account in the environment, and to no other. */
+function sshPasswordFor(env: RuntimeSettings, user: string, saved: string | undefined): string {
+  if (saved?.trim()) return saved
+  // Everything that opens host SSH reads a blank account as root.
+  const account = (name: string) => name.trim() || "root"
+  return account(user) === account(env.proxmoxSshUser) ? env.proxmoxSshPassword : ""
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
+
+/** The SSH password LUX would use if `user` were saved as the SSH account without a new password. */
+export function sshPasswordForUser(user: string): string {
+  return sshPasswordFor(defaults(), user, loadOverridesFromDb().proxmoxSshPassword)
+}
 
 export function getSettings(): RuntimeSettings {
   const overrides = loadOverridesFromDb()
@@ -247,7 +265,12 @@ export function getSettings(): RuntimeSettings {
   if ((overrides.rootApiKey ?? "").trim() === "") {
     delete overrides.rootApiKey
   }
-  const effective = { ...defaults(), ...overrides }
+  if ((overrides.blueprintOperatorApiKey ?? "").trim() === "") {
+    delete overrides.blueprintOperatorApiKey
+  }
+  const env = defaults()
+  const effective = { ...env, ...overrides }
+  effective.proxmoxSshPassword = sshPasswordFor(env, effective.proxmoxSshUser, overrides.proxmoxSshPassword)
   effective.rootApiKey = resolveRootApiKey(process.env.LUDUS_ROOT_API_KEY, effective.rootApiKey)
   effective.ludusUrl = effective.ludusUrl.trim()
   effective.ludusAdminUrl = effective.ludusAdminUrl.trim()

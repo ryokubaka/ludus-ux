@@ -105,8 +105,8 @@ describe("ludushound-wizard-args", () => {
       filesMapJson: "/opt/LudusHound/workspaces/a/filesMap.json",
       aliveComputers: ["a.b.local", "c.d.local"],
       output: "/opt/LudusHound/workspaces/a/out.yml",
-    })
-    expect(cmd).toContain("cd '/opt/LudusHound'")
+    }, "/opt/LudusHound/workspaces/a")
+    expect(cmd).toContain("cd '/opt/LudusHound/workspaces/a' && ")
     expect(cmd).toContain("'/opt/LudusHound/LudusHound'")
     expect(cmd).toContain("-FilesMapJson")
     expect(cmd).toContain("a.b.local,c.d.local")

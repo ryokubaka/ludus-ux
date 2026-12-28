@@ -62,7 +62,9 @@ export async function GET(request: NextRequest) {
     collectionTarballPresent: probe.collectionTarballPresent,
     collectionTarballPath: probe.collectionTarballPath,
     error: probe.error,
-    message: !probe.repoPresent
+    message: probe.error
+      ? `Could not check the Ludus host: ${probe.error}`
+      : !probe.repoPresent
       ? `LudusHound not found at ${probe.ludushoundPath}. Use “Clone repo” below (needs host SSH for PROXMOX_SSH_USER and git on the Ludus host), or clone manually.`
       : undefined,
   }

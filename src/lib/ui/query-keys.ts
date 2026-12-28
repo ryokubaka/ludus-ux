@@ -137,6 +137,7 @@ export const queryKeys = {
   /** With `invalidateQueries(..., { exact: false })`, also invalidates every `hotcloneSource` key under this scope. */
   hotcloneSources: (scopeTag: string) => sc(scopeTag, ["hotclone", "sources"]),
   hotcloneSource: (scopeTag: string, id: string) => sc(scopeTag, ["hotclone", "sources", id]),
+  hotcloneDiscoveredSources: (scopeTag: string) => sc(scopeTag, ["hotclone", "sources", "discovered"]),
   hotcloneConversionCandidates: (scopeTag: string, kind: string, lab = "") =>
     sc(scopeTag, ["hotclone", "sources", "candidates", kind, lab]),
   hotcloneConversionPreflight: (scopeTag: string, kind: string, rangeId: string, ref = "") =>

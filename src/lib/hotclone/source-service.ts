@@ -34,7 +34,7 @@ import {
 } from "@/lib/hotclone/compat"
 import { HOTCLONE_SOURCE_RANGE_ID, HOTCLONE_STATUS_TTL_MS } from "@/lib/hotclone/constants"
 import { ensureHotcloneOperator, HOTCLONE_USERNAME } from "@/lib/hotclone/hotclone-operator"
-import { hotcloneSourceRangeId } from "@/lib/hotclone/source-range-id"
+import { hotcloneSourceRangeId, sourceKindFromRangeId } from "@/lib/hotclone/source-range-id"
 import { assertClaimedRange, deleteClaimedRange, inspectClaimedRange, type RangeClaim } from "@/lib/hotclone/destroy-gate"
 import { unregisterGoadClone } from "@/lib/hotclone/goad-workspace"
 import { settleRollback } from "@/lib/hotclone/rollback-settle"
@@ -239,7 +239,7 @@ async function newSourceRangeId(apiKey: string, kind: "blueprint" | "goad", lab?
   throw new HotcloneError("target_exists", "Could not find a free range ID for the source. Try again.")
 }
 
-async function readBlueprintConfig(apiKey: string, blueprintId: string): Promise<string> {
+export async function readBlueprintConfig(apiKey: string, blueprintId: string): Promise<string> {
   const res = await ludusRequest<unknown>(ludusBlueprintPath(blueprintId, "config"), { apiKey })
   if (res.error || res.status >= 400) {
     throw new HotcloneError("ludus_error", `Ludus could not read the blueprint config: ${(res.error || `HTTP ${res.status}`).slice(0, 200)}`)
@@ -372,6 +372,10 @@ async function createGoadSource(
   if (!HOTCLONE_SOURCE_RANGE_ID.test(rangeId)) {
     throw new HotcloneError("target_invalid", "A Hot Clone source range ID is HC followed by six letters or digits.")
   }
+  if (sourceKindFromRangeId(rangeId) === "blueprint") {
+    // Another LUX that finds this range reads HCBP as "built from a blueprint".
+    throw new HotcloneError("target_invalid", "Range IDs that start with HCBP are for blueprint sources. Use another ID for a GOAD source.")
+  }
   const label = cleanLabel(req.label, extensions.length ? `${lab} + ${extensions.join(", ")}` : lab)
   const pred = predecessorFor(req.replacesSourceId, (p) => p.kind === "goad" && p.goadLab === lab)
 
@@ -421,11 +425,34 @@ export async function runReadiness(
   const inflight = readinessInflight()
   const existing = inflight.get(sourceId)
   if (existing) return existing
-  const promise = runReadinessInner(sourceId, apiKey, opts).finally(() => {
-    if (inflight.get(sourceId) === promise) inflight.delete(sourceId)
-  })
+  const promise = runReadinessInner(sourceId, apiKey, opts)
+    .then(async (checked) => {
+      await markStartOnBoot(sourceId)
+      return checked
+    })
+    .finally(() => {
+      if (inflight.get(sourceId) === promise) inflight.delete(sourceId)
+    })
   inflight.set(sourceId, promise)
   return promise
+}
+
+/**
+ * Called right after a check read the source's VMs from the host. Older stored VMIDs may belong
+ * to other VMs by now. An added source is another LUX's to manage.
+ */
+async function markStartOnBoot(sourceId: string): Promise<void> {
+  const source = getSourceInternal(sourceId)
+  if (!source || source.imported || source.status === "error" || source.status === "deleting") return
+  const done = onbootDone()
+  const vmids = sourceVmids(source).filter((vmid) => !done.has(`${sourceId}:${vmid}`))
+  if (vmids.length === 0) return
+  try {
+    await hostOps.setOnboot(vmids)
+    for (const vmid of vmids) done.add(`${sourceId}:${vmid}`)
+  } catch (err) {
+    logAndSafeError("hotclone/onboot", err)
+  }
 }
 
 async function runReadinessInner(
@@ -623,14 +650,15 @@ const RECHECK_STATUSES: ReadonlySet<HotcloneSourceStatus> = new Set(["ready", "s
 const gs = globalThis as typeof globalThis & {
   __luxHotcloneDepScan?: Map<string, number>
   __luxHotcloneGoadSub?: boolean
-  __luxHotcloneOnbootDone?: Set<number>
+  /** `sourceId:vmid` pairs. */
+  __luxHotcloneOnbootDone?: Set<string>
   __luxHotcloneReadiness?: Map<string, Promise<HotcloneSource>>
 }
 function depScans(): Map<string, number> {
   if (!gs.__luxHotcloneDepScan) gs.__luxHotcloneDepScan = new Map()
   return gs.__luxHotcloneDepScan
 }
-function onbootDone(): Set<number> {
+function onbootDone(): Set<string> {
   if (!gs.__luxHotcloneOnbootDone) gs.__luxHotcloneOnbootDone = new Set()
   return gs.__luxHotcloneOnbootDone
 }
@@ -660,11 +688,18 @@ async function refreshDependents(source: HotcloneSourceInternal): Promise<void> 
   }
 }
 
+/** The same scan for one source, by ID. */
+export async function refreshSourceDependents(id: string): Promise<void> {
+  await refreshDependents(requireSource(id))
+}
+
 export async function reconcileSources(apiKey: string, opts?: { force?: boolean }): Promise<HotcloneSource[]> {
   const now = Date.now()
   const stale = (at: number | null | undefined) => opts?.force || at == null || now - at >= HOTCLONE_STATUS_TTL_MS
   const sources = listSourcesInternal()
 
+  // Refresh sets start on boot again, in case someone turned it off.
+  if (opts?.force) onbootDone().clear()
   const goadDeploying = sources.filter((s) => s.kind === "goad" && s.status === "deploying")
   await mapWithConcurrency(goadDeploying, 3, async (source) => {
     try {
@@ -691,18 +726,6 @@ export async function reconcileSources(apiKey: string, opts?: { force?: boolean 
     scans.set(source.id, now)
     await refreshDependents(source)
   })
-
-  const doneBoot = onbootDone()
-  const allBootIds = [...new Set(listSourcesInternal().flatMap((source) => sourceVmids(source)))]
-  const bootIds = opts?.force ? allBootIds : allBootIds.filter((id) => !doneBoot.has(id))
-  if (bootIds.length > 0) {
-    try {
-      await hostOps.setOnboot(bootIds)
-      for (const id of bootIds) doneBoot.add(id)
-    } catch (err) {
-      logAndSafeError("hotclone/onboot", err)
-    }
-  }
 
   return listSourcesInternal().map(publicSource)
 }

@@ -10,7 +10,7 @@ All configuration is in `.env`. See [`.env.example`](../.env.example) for the fu
 | `LUDUS_SSH_PORT` | SSH port | `22` |
 | `LUDUS_SERVER_IP` | Optional IP when `LUDUS_SSH_HOST` is not resolvable inside the container | — |
 | `LUDUS_URL` | Ludus API URL (port **8080**) | Compose default: `https://` + `LUDUS_SSH_HOST` + `:8080`; override in `.env` if needed |
-| `APP_SECRET` | Session encryption key (32+ chars). Also encrypts sensitive Settings values stored in SQLite, including `proxmoxSshPassword`; changing it invalidates those encrypted values. | — |
+| `APP_SECRET` | Session encryption key (32+ chars). Also encrypts sensitive Settings values stored in SQLite, including `proxmoxSshPassword`; after a change LUX cannot read those values. It keeps them, so putting the old secret back restores them. Otherwise enter them again in Settings. | — |
 | `SESSION_MAX_AGE_HOURS` | Session cookie lifetime in hours, capped at 8. A non-numeric or non-positive value falls back to the cap. | `8` |
 
 ## Docker Compose (host → container)
@@ -31,10 +31,10 @@ All configuration is in `.env`. See [`.env.example`](../.env.example) for the fu
 
 | Variable | Description |
 |---|---|
-| `LUDUS_ADMIN_URL` | Admin API base URL. Compose defaults to `https://` + `LUDUS_SSH_HOST` + `:8081`. A default Ludus install binds 8081 to 127.0.0.1, so that address is refused from the container. Set this to `https://127.0.0.1:18081` to use the SSH tunnel LUX opens at startup (`127.0.0.1:18081` → the server's `127.0.0.1:8081`). Host SSH must work. Use `https://<ludus-host>:8081` only after the server listens on that address. A non-localhost URL is not replaced by the tunnel. |
+| `LUDUS_ADMIN_URL` | Admin API base URL. Leave it unset for most installs. At startup LUX uses `https://` + `LUDUS_SSH_HOST` + `:8081` when that port answers from the container. Otherwise it uses `https://127.0.0.1:18081`, the SSH tunnel it opens to the server's `127.0.0.1:8081`, because a default Ludus install binds 8081 to 127.0.0.1. The tunnel needs working host SSH in `.env`. A URL you set here is used as written, except `https://127.0.0.1:8081` and `https://localhost:8081`, which also mean the tunnel. If 8081 did not answer at startup, LUX keeps checking until the host has been up for about 5 minutes. |
 | `LUDUS_ROOT_API_KEY` | Root API key (from `<LUDUS_INSTALL_PATH>/install/root-api-key` on the server) |
 | `PROXMOX_SSH_USER` | SSH account for server-side host commands. Root (runs `/usr/local/sbin/lux-host` directly), or any other user who can run `sudo -n /usr/local/sbin/lux-host`. That helper is the only passwordless sudo command. Quickstart, Settings → Auth, or Settings → Host Tools can install and maintain it. Not the LUX login user unless that account can elevate. See [lux-host](ssh-and-auth.md#lux-host). |
-| `PROXMOX_SSH_PASSWORD` | Optional for server-side host SSH if using key auth. In-browser noVNC and SPICE / VNC `.vv` downloads use the logged-in user's PAM password from the LUX session, not this key. |
+| `PROXMOX_SSH_PASSWORD` | Optional for server-side host SSH if using key auth. It belongs to `PROXMOX_SSH_USER`: when **Settings** names another account, enter that account's password there too. The admin API tunnel always uses the account and password from `.env`. In-browser noVNC and SPICE / VNC `.vv` downloads use the logged-in user's PAM password from the LUX session, not this key. |
 | `PROXMOX_SSH_KEY_PATH` | Private key path **inside** the container; must match the file under `SSH_KEY_PATH` on the host (default `/app/ssh/id_rsa`) |
 | `PROXMOX_SSH_KEY_PASSPHRASE` | Optional passphrase for the key |
 | `LUX_LUDUS_BLUEPRINT_OPERATOR_API_KEY` | Fallback for the blueprint operator API key when Settings has none. Used for global blueprint installs that run as the operator. |
@@ -52,7 +52,7 @@ All configuration is in `.env`. See [`.env.example`](../.env.example) for the fu
 | `LUX_RANGE_VNET_INTERVAL_MS` | How often a Security Onion range is returned to hub mode on the bridge that is up, while one of its VMs is on. `0` or a negative number turns the pass off. A positive value below `15000` is raised to `15000`. | `60000` |
 | `LUX_IGNORE_CHOCOLATEY_CHECKSUMS` | Write `ignore_chocolatey_checksums: true` into the Ludus range playbook group vars (`true` to enable). Also toggleable in Settings. Every range deploy, including the CLI, then skips Chocolatey package checksums on the additional-tools list. Off removes that variable. A Ludus update that deletes the group vars file loses it until the next LUX deploy or Settings save. | `false` |
 | `GOAD_SSH_KEY_PATH` | Optional override for key discovery (usually same as `PROXMOX_SSH_KEY_PATH`) | — |
-| `GOAD_SSH_HOST`, `GOAD_SSH_PORT`, `GOAD_SSH_USER`, `GOAD_SSH_PASSWORD`, `GOAD_SSH_KEY_PASSPHRASE` | Legacy aliases. Each is read only when the matching `LUDUS_SSH_*` or `PROXMOX_SSH_*` value and the saved Settings value are empty. | unset |
+| `GOAD_SSH_HOST`, `GOAD_SSH_PORT`, `GOAD_SSH_USER`, `GOAD_SSH_PASSWORD`, `GOAD_SSH_KEY_PASSPHRASE` | Legacy aliases. `GOAD_SSH_USER` and `GOAD_SSH_PASSWORD` win over the Settings and `PROXMOX_SSH_*` account for GOAD, LudusHound, and Hot Clone host commands, so set both or neither. The others are read only when the matching `LUDUS_SSH_*` or `PROXMOX_SSH_*` value and the saved Settings value are empty. | unset |
 
 ## LudusHound
 
@@ -61,7 +61,7 @@ All configuration is in `.env`. See [`.env.example`](../.env.example) for the fu
 | `ENABLE_LUDUSHOUND` | Show LudusHound in the UI (`false` to hide) | `true` |
 | `SOURCE_AUTO_SYNC_ENABLED` | Periodically re-pull registered git Ludus sources (`false` to disable). Also syncs a source when its catalog is opened and last sync is older than the interval. | `true` |
 | `SOURCE_AUTO_SYNC_INTERVAL_MS` | Auto-sync interval / staleness threshold in milliseconds (minimum `60000`) | `300000` (5 min) |
-| `LUDUSHOUND_PATH` | Path to the cloned [LudusHound](https://github.com/bagelByt3s/LudusHound) repo on the Ludus server | `/opt/LudusHound` |
+| `LUDUSHOUND_PATH` | Path to the cloned [LudusHound](https://github.com/bagelByt3s/LudusHound) repo on the Ludus server. Must be under `/opt`, outside `/opt/ludus` | `/opt/LudusHound` |
 
 Operator clones the repo on the Ludus host (or use LUX Clone); LUX installs Go when missing, builds the binary, and installs the local Ansible collection tarball. SSH uses the same `LUDUS_SSH_*` settings as GOAD.
 

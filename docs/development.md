@@ -8,6 +8,10 @@ npm run dev
 
 Local dev does **not** use Compose nginx; unset **`TRUST_PROXY_TLS`** / **`DISABLE_HTTPS`** or set **`DISABLE_HTTPS=false`** so cookies match plain HTTP. The **Docker Compose** stack uses **`DISABLE_HTTPS=true`** + **`TRUST_PROXY_TLS=true`** with nginx on **:443** instead.
 
+## Unit tests
+
+`npm run test:unit` gives every test file its own temporary `DATA_DIR`, so the suite never opens `./data`. In a container, still leave `./data`, `./ssh`, and `.env` out of the mount when LUX runs from the same checkout.
+
 ## E2E (Playwright)
 
 With the stack up and HTTPS (e.g. `docker compose up`, `https://localhost`), install browsers once: `npx playwright install` (Linux/WSL: `npx playwright install-deps chromium` if the runner errors on missing `.so` libraries).

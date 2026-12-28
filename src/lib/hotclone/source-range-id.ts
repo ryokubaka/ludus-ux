@@ -40,3 +40,12 @@ export function hotcloneSourceRangeId(kind: "blueprint" | "goad", lab?: string |
   const suffix = (raw + "0000").slice(0, 4)
   return `HC${sourceRangeTypeCode(kind, lab)}${suffix}`
 }
+
+const GOAD_CODES: ReadonlySet<string> = new Set([...Object.values(LAB_CODES), "GX"])
+
+/** What the type code in a source range ID says. Null for an ID typed by hand, which may be either. */
+export function sourceKindFromRangeId(rangeId: string): "blueprint" | "goad" | null {
+  const code = rangeId.slice(2, 4)
+  if (code === "BP") return "blueprint"
+  return GOAD_CODES.has(code) ? "goad" : null
+}

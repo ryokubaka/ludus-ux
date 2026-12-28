@@ -11,7 +11,7 @@
 import path from "path"
 import { NextRequest, NextResponse } from "next/server"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
-import { getSettings, type RuntimeSettings } from "@/lib/settings/settings-store"
+import { getSettings, sshPasswordForUser, type RuntimeSettings } from "@/lib/settings/settings-store"
 import { secretsMatch } from "@/lib/settings/settings-public"
 import { sshExec } from "@/lib/ssh/proxmox-ssh"
 import { resolveLudusAdminApiBase } from "@/lib/ludus/ludus-client"
@@ -75,7 +75,10 @@ function mergeTestSettings(base: RuntimeSettings, body: Body): RuntimeSettings {
     const n = typeof body.sshPort === "number" ? body.sshPort : parseInt(String(body.sshPort), 10)
     if (!Number.isNaN(n)) next.sshPort = n
   }
-  if (body.proxmoxSshUser !== undefined) next.proxmoxSshUser = body.proxmoxSshUser
+  if (body.proxmoxSshUser !== undefined && body.proxmoxSshUser !== base.proxmoxSshUser) {
+    next.proxmoxSshUser = body.proxmoxSshUser
+    next.proxmoxSshPassword = sshPasswordForUser(body.proxmoxSshUser)
+  }
   if (body.proxmoxSshPassword !== undefined) next.proxmoxSshPassword = body.proxmoxSshPassword
   if (body.proxmoxSshKeyPath !== undefined) next.proxmoxSshKeyPath = body.proxmoxSshKeyPath.trim()
   return next
@@ -294,7 +297,7 @@ export async function POST(request: NextRequest) {
       adminApi.detail =
         err instanceof Error && err.name === "AbortError" ? "Request timed out (12s)." : msg
       const isConn =
-        /ECONNREFUSED|fetch failed|network|ENOTFOUND|ETIMEDOUT|aborted/i.test(msg) ||
+        /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|fetch failed|network|ENOTFOUND|ETIMEDOUT|aborted/i.test(msg) ||
         err instanceof Error && err.name === "AbortError"
       const causeMsg = err instanceof Error && err.cause instanceof Error ? err.cause.message : ""
       if (isCertificateError(`${msg} ${causeMsg}`)) {
@@ -305,7 +308,7 @@ export async function POST(request: NextRequest) {
             "This URL points at the container itself. It only works when the admin SSH tunnel is up: host SSH must succeed at container start (see Test host SSH & admin API above). Restart the container after fixing SSH, or set LUDUS_ADMIN_URL to a URL the container can reach (e.g. https://<ludus-ip>:8081 if bound on all interfaces)."
         } else {
           adminApi.hint =
-            `${adminBase} refused the connection. A default Ludus install listens on 127.0.0.1:8081 only, so this container cannot open that address. LUX already forwards the server's 127.0.0.1:8081 over host SSH to https://127.0.0.1:18081. Set Admin API URL to https://127.0.0.1:18081, save, and run this test again. The host SSH test above must succeed first. To use port 8081 on the LAN instead, bind the Ludus admin API to all interfaces on the server and set this URL back to https://<ludus-host>:8081.`
+            `This container cannot reach ${adminBase}. A default Ludus install listens on 127.0.0.1:8081 only. LUX already forwards the server's 127.0.0.1:8081 over host SSH to https://127.0.0.1:18081. Set Admin API URL to https://127.0.0.1:18081, save, and run this test again. The host SSH test above must succeed first. To use port 8081 on the LAN instead, bind the Ludus admin API to all interfaces on the server and set this URL back to https://<ludus-host>:8081.`
         }
       }
     }

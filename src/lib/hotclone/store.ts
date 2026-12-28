@@ -123,6 +123,7 @@ interface SourceRow {
   facts_json: string | null
   dns_plan_json: string | null
   creation_json: string | null
+  imported: number
   compat_json: string | null
   vm_count: number
   ram_mb: number
@@ -205,6 +206,7 @@ function rowToSourceInternal(row: SourceRow): HotcloneSourceInternal {
     facts: parseJson<HotcloneHostFacts | null>(row.facts_json, null),
     dnsPlan: parseJson<HotcloneDnsPlan | null>(row.dns_plan_json, null),
     creation: parseJson<HotcloneSourceCreation | null>(row.creation_json, null),
+    imported: row.imported === 1,
   }
 }
 
@@ -220,11 +222,11 @@ export function insertSource(row: NewSourceRow): HotcloneSource {
       `INSERT INTO hotclone_sources (
          id, kind, blueprint_id, goad_lab, goad_extensions, match_key, label, range_id, range_number,
          goad_instance_id, owner_username, owner_user_id, status, status_detail, published,
-         replaces_source_id, generation, config_yaml, content_hash, plugin_version, created_at, updated_at
+         replaces_source_id, generation, config_yaml, content_hash, plugin_version, imported, created_at, updated_at
        ) VALUES (
          @id, @kind, @blueprint_id, @goad_lab, @goad_extensions, @match_key, @label, @range_id, @range_number,
          @goad_instance_id, @owner_username, @owner_user_id, @status, @status_detail, @published,
-         @replaces_source_id, @generation, @config_yaml, @content_hash, @plugin_version, @now, @now
+         @replaces_source_id, @generation, @config_yaml, @content_hash, @plugin_version, @imported, @now, @now
        )`,
     )
     .run({
@@ -248,6 +250,7 @@ export function insertSource(row: NewSourceRow): HotcloneSource {
       config_yaml: row.configYaml ?? null,
       content_hash: row.contentHash ?? null,
       plugin_version: row.pluginVersion ?? null,
+      imported: row.imported ? 1 : 0,
       now,
     })
   return getSource(id)!

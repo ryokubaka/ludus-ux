@@ -96,4 +96,13 @@ describe("POST /api/ludushound/generate security guards", () => {
     expect(res.status).toBe(403)
     expect(mocks.buildLudushoundBinary).not.toHaveBeenCalled()
   })
+
+  it("returns the reason when the workspace cannot be created", async () => {
+    const probe = await mocks.probeLudushoundHost()
+    mocks.probeLudushoundHost.mockResolvedValue({ ...probe, binaryPresent: true })
+    mocks.ensureLudushoundWorkspace.mockRejectedValue(new Error("mkdir: Permission denied"))
+    const res = await POST(post({ mode: "full", workspaceId: "lh-1234" }))
+    expect(res.status).toBe(500)
+    expect(await res.json()).toEqual({ error: "mkdir: Permission denied" })
+  })
 })

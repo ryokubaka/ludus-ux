@@ -136,7 +136,7 @@ export async function POST(request: NextRequest) {
   }
 
   if (safeWorkspaceId) {
-    await writeLudushoundRangeId(safeWorkspaceId, rangeId, ctx.creds).catch(() => {})
+    await writeLudushoundRangeId(safeWorkspaceId, rangeId, ctx).catch(() => {})
   }
 
   const tagList = filterLudusDeployTags(

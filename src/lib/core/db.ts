@@ -772,6 +772,11 @@ function runMigrations(db: BetterSqlite3.Database): void {
     (db) => {
       db.exec(`ALTER TABLE hotclone_sources ADD COLUMN creation_json TEXT`)
     },
+
+    // v25 — Hot Clone: sources found on the server. LUX never changes their VMs on its own.
+    (db) => {
+      db.exec(`ALTER TABLE hotclone_sources ADD COLUMN imported INTEGER NOT NULL DEFAULT 0`)
+    },
   ]
 
   for (let v = current; v < migrations.length; v++) {

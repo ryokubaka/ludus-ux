@@ -182,6 +182,8 @@ interface LuxaiProviderProfile {
   baseUrl: string
   model: string
   apiKey: string
+  /** The stored key when this APP_SECRET cannot decrypt it. Written back as it is. */
+  unreadableKey?: string
   effort: string
   contextWindow: number
   modelParams: Array<{ id: string; value: string }>
@@ -269,18 +271,29 @@ function emptyProfile(provider: LuxaiProvider): LuxaiProviderProfile {
   }
 }
 
-function readStoredKey(storageKey: string): string {
+/** Keys already reported as unreadable, by storage key. */
+const reportedUnreadable = new Set<string>()
+
+type StoredKey = Pick<LuxaiProviderProfile, "apiKey" | "unreadableKey">
+
+function readStoredKey(storageKey: string): StoredKey {
   const stored = readSetting(storageKey) ?? ""
-  if (!stored) return ""
+  if (!stored) return { apiKey: "" }
   try {
-    return decryptSettingsValueAtRest(stored, appSecret())
+    return { apiKey: decryptSettingsValueAtRest(stored, appSecret()) }
   } catch {
-    return ""
+    if (!reportedUnreadable.has(storageKey)) {
+      reportedUnreadable.add(storageKey)
+      console.error(
+        `[luxai] Could not decrypt ${storageKey}. APP_SECRET does not match this database. The stored key is kept but not used. Restore the old APP_SECRET, or enter the key again on the LUXAI page.`,
+      )
+    }
+    return { apiKey: "", unreadableKey: stored }
   }
 }
 
-function writeStoredKey(storageKey: string, apiKey: string): void {
-  writeSetting(storageKey, apiKey ? encryptSettingsValueAtRest(apiKey, appSecret()) : "")
+function writeStoredKey(storageKey: string, key: StoredKey): void {
+  writeSetting(storageKey, key.apiKey ? encryptSettingsValueAtRest(key.apiKey, appSecret()) : (key.unreadableKey ?? ""))
 }
 
 function parseStoredProfile(provider: LuxaiProvider, raw: string): LuxaiProviderProfile {
@@ -308,7 +321,7 @@ function legacyProfile(provider: LuxaiProvider): LuxaiProviderProfile {
   if (provider === "cursor") return {
     ...profile,
     model: readSetting("model") ?? "",
-    apiKey: readStoredKey("apiKey"),
+    ...readStoredKey("apiKey"),
     effort: readEffort(readSetting("effort")),
     contextWindow: readContext(readSetting("contextWindow")),
     modelParams: readJson("modelParams", cleanModelParams, []),
@@ -319,7 +332,7 @@ function legacyProfile(provider: LuxaiProvider): LuxaiProviderProfile {
     egress: readSetting("egress") === "cloud" ? "cloud" : "local",
     baseUrl: readSetting("baseUrl") ?? "",
     model: readSetting("model") ?? "",
-    apiKey: readStoredKey("apiKey"),
+    ...readStoredKey("apiKey"),
     effort: readEffort(readSetting("effort")),
     contextWindow: readContext(readSetting("contextWindow")),
     modelParams: readJson("modelParams", cleanModelParams, []),
@@ -334,9 +347,11 @@ export function loadLuxaiProfiles(): Record<LuxaiProvider, LuxaiProviderProfile>
   for (const provider of LUXAI_PROVIDERS) {
     const raw = readSetting(`profile.${provider}`)
     const profile = raw ? parseStoredProfile(provider, raw) : (provider === active ? legacyProfile(provider) : emptyProfile(provider))
-    const storedKey = readSetting(`apiKey.${provider}`)
-    profile.apiKey = storedKey != null ? readStoredKey(`apiKey.${provider}`) : (provider === active && !raw ? profile.apiKey : "")
-    profiles[provider] = profile
+    // Without a key of its own, only a legacy profile still holds one.
+    const hasOwnKey = readSetting(`apiKey.${provider}`) != null
+    profiles[provider] = hasOwnKey
+      ? { ...profile, unreadableKey: undefined, ...readStoredKey(`apiKey.${provider}`) }
+      : profile
   }
   return profiles
 }
@@ -453,9 +468,11 @@ function applyProfile(provider: LuxaiProvider, prior: LuxaiProviderProfile, patc
   else if (endpointChanged) next.modelCatalog = []
   if (patch.modelParams) next.modelParams = cleanModelParams(patch.modelParams)
   else if (endpointChanged) next.modelParams = []
-  if (patch.clearKey) next.apiKey = ""
-  else if (typeof patch.apiKey === "string" && patch.apiKey.trim()) next.apiKey = patch.apiKey.trim()
-  else if (endpointChanged) next.apiKey = ""
+  const typedKey = typeof patch.apiKey === "string" ? patch.apiKey.trim() : ""
+  if (patch.clearKey || typedKey || endpointChanged) {
+    next.apiKey = patch.clearKey ? "" : typedKey
+    next.unreadableKey = undefined
+  }
   return next
 }
 
@@ -469,7 +486,7 @@ function writeProfile(provider: LuxaiProvider, profile: LuxaiProviderProfile): v
     modelParams: profile.modelParams,
     modelCatalog: profile.modelCatalog,
   }))
-  writeStoredKey(`apiKey.${provider}`, profile.apiKey)
+  writeStoredKey(`apiKey.${provider}`, profile)
 }
 
 export function saveLuxaiSettings(current: LuxaiSettings, patch: LuxaiSettingsPatch): LuxaiSettings {
@@ -521,7 +538,7 @@ export function saveLuxaiSettings(current: LuxaiSettings, patch: LuxaiSettingsPa
     writeSetting("maxToolCalls", String(next.maxToolCalls))
     writeSetting("timeoutSec", String(next.timeoutSec))
     writeSetting("systemPrompt", next.systemPrompt)
-    writeStoredKey("apiKey", next.apiKey)
+    writeStoredKey("apiKey", active)
     return next
   })()
 }

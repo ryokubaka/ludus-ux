@@ -295,7 +295,7 @@ async function handler(
         useAdmin && isConnectionError
           // Returned as JSON, never rendered as HTML.
           // nosemgrep: javascript.express.security.injection.raw-html-format.raw-html-format
-          ? `${result.error} — admin API refused the connection. A default Ludus install listens on 127.0.0.1:8081 only. Set Settings → Admin API URL to https://127.0.0.1:18081 (LUX forwards that to the server over host SSH). Host SSH must succeed. Use https://<ludus-host>:8081 only after the server accepts connections on that address from this container.`
+          ? `${result.error} — LUX could not reach the admin API. A default Ludus install listens on 127.0.0.1:8081 only. Set Settings → Admin API URL to https://127.0.0.1:18081 (LUX forwards that to the server over host SSH). Host SSH must succeed. Use https://<ludus-host>:8081 only after the server accepts connections on that address from this container.`
           : result.error
       if (MUTATING_METHODS.has(request.method)) {
         const username = effectiveUsernameFromRequest(request, session)

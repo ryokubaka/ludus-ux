@@ -7,10 +7,10 @@
  * container forwards each connection through an SSH channel to the remote
  * host's 127.0.0.1:8081.
  *
- * When LUDUS_ADMIN_URL at boot already targets a non-localhost host (direct
- * :8081), it stays unchanged so docker-compose defaults like
- * https://ludus.example:8081 work. Otherwise LUDUS_ADMIN_URL points at the
- * local tunnel port for settings-store defaults.
+ * When LUDUS_ADMIN_URL is blank, LUX uses the host's own :8081 if that port
+ * accepts a connection, and the tunnel if it does not. A set URL is used as
+ * written, except a loopback :8081, which inside the container can only mean
+ * the tunnel. The result is the settings-store default.
  *
  * A new SSH connection is opened for each TCP connection. Admin operations are
  * infrequent, so that overhead is acceptable and there is no persistent
@@ -76,29 +76,101 @@ export function bridgeAdminSocket(
   conn.on("close", close)
 }
 
-export function startAdminTunnel(): Promise<void> {
+/** True when `host:port` accepts a TCP connection within `timeoutMs`. Never throws. */
+export function acceptsTcp(host: string, port: number, timeoutMs = 3_000): Promise<boolean> {
+  return new Promise((resolve) => {
+    let socket: net.Socket
+    try {
+      socket = net.connect({ host, port })
+    } catch {
+      // A port outside 0-65535 throws at once.
+      resolve(false)
+      return
+    }
+    const done = (ok: boolean) => {
+      clearTimeout(timer)
+      socket.destroy()
+      resolve(ok)
+    }
+    // Covers the DNS lookup too, which a socket timeout does not.
+    const timer = setTimeout(() => done(false), timeoutMs)
+    socket.once("connect", () => done(true))
+    socket.once("error", () => done(false))
+  })
+}
+
+/**
+ * The admin URL to use when the environment names none. An install that opened
+ * 8081 keeps its direct address, and with it the name its certificate covers.
+ */
+export async function defaultAdminUrl(
+  sshHost: string,
+  reachable: (host: string, port: number) => Promise<boolean> = acceptsTcp,
+): Promise<string> {
+  return (await reachable(sshHost, 8081))
+    ? `https://${sshHost}:8081`
+    : TUNNEL_URL
+}
+
+const TUNNEL_URL = `https://127.0.0.1:${ADMIN_TUNNEL_PORT}`
+
+/** `https://127.0.0.1:8081` and `https://localhost:8081` name the Ludus host's loopback, not the container's. */
+export function meansTunnel(adminUrl: string): boolean {
+  try {
+    const { hostname, port } = new URL(adminUrl)
+    return ["127.0.0.1", "localhost"].includes(hostname.toLowerCase()) && ["8081", String(ADMIN_TUNNEL_PORT)].includes(port)
+  } catch {
+    return true
+  }
+}
+
+/**
+ * The tunnel was chosen because 8081 did not answer at startup. The Ludus host may
+ * have been down, or still starting: Ludus starts after sshd. Look again until the
+ * host has been up for a few minutes, then settle on the tunnel.
+ */
+export function recheckAdminUrl(
+  sshHost: string,
+  sshPort: number,
+  opts: { everyMs?: number; checksWhileUp?: number; reachable?: typeof acceptsTcp } = {},
+): void {
+  const { everyMs = 30_000, checksWhileUp = 10, reachable = acceptsTcp } = opts
+  let left = checksWhileUp
+  const check = async () => {
+    // Something else set the URL since.
+    if (process.env.LUDUS_ADMIN_URL !== TUNNEL_URL) return
+    if (await reachable(sshHost, 8081)) {
+      process.env.LUDUS_ADMIN_URL = `https://${sshHost}:8081`
+      console.log(`[admin-tunnel] ${sshHost}:8081 answers now. LUDUS_ADMIN_URL → https://${sshHost}:8081`)
+      return
+    }
+    if (await reachable(sshHost, sshPort)) left--
+    if (left > 0) setTimeout(() => void check(), everyMs).unref()
+  }
+  setTimeout(() => void check(), everyMs).unref()
+}
+
+export async function startAdminTunnel(): Promise<void> {
   const sshHost     = (process.env.LUDUS_SSH_HOST       || "").replace(/\r/g, "")
   const sshPort     = parseInt(process.env.LUDUS_SSH_PORT || "22", 10)
   const sshUser     = (process.env.PROXMOX_SSH_USER      || "root").replace(/\r/g, "")
   const sshPassword = (process.env.PROXMOX_SSH_PASSWORD  || "").replace(/\r/g, "").trim()
   const sshKey      = !sshPassword ? readPrivateKey() : null
-  /** If LUDUS_ADMIN_URL already targets a non-loopback host (e.g. https://ludus.example:8081), keep it — do not replace with the tunnel. */
-  const adminUrlAtBoot = (process.env.LUDUS_ADMIN_URL || "").trim()
-  const shouldPointEnvAtTunnel = (() => {
-    if (!adminUrlAtBoot) return true
-    try {
-      const { hostname } = new URL(adminUrlAtBoot)
-      const h = hostname.toLowerCase()
-      return h === "127.0.0.1" || h === "localhost"
-    } catch {
-      return true
-    }
-  })()
+  let adminUrlAtBoot = (process.env.LUDUS_ADMIN_URL || "").trim()
 
   if (!sshHost || (!sshPassword && !sshKey)) {
     console.log("[admin-tunnel] SSH not configured (set PROXMOX_SSH_PASSWORD or mount a key at PROXMOX_SSH_KEY_PATH / ./ssh) — skipping tunnel")
-    return Promise.resolve()
+    // Without SSH there is no tunnel to fall back to.
+    if (sshHost && !adminUrlAtBoot) process.env.LUDUS_ADMIN_URL = `https://${sshHost}:8081`
+    return
   }
+
+  if (!adminUrlAtBoot) {
+    adminUrlAtBoot = await defaultAdminUrl(sshHost)
+    process.env.LUDUS_ADMIN_URL = adminUrlAtBoot
+    if (adminUrlAtBoot === TUNNEL_URL) recheckAdminUrl(sshHost, sshPort)
+  }
+  const shouldPointEnvAtTunnel = meansTunnel(adminUrlAtBoot)
 
   return new Promise<void>((resolve) => {
     const server = net.createServer((socket) => {
@@ -127,8 +199,8 @@ export function startAdminTunnel(): Promise<void> {
 
     server.listen(ADMIN_TUNNEL_PORT, "127.0.0.1", () => {
       if (shouldPointEnvAtTunnel) {
-        process.env.LUDUS_ADMIN_URL = `https://127.0.0.1:${ADMIN_TUNNEL_PORT}`
-        console.log(`[admin-tunnel] LUDUS_ADMIN_URL → https://127.0.0.1:${ADMIN_TUNNEL_PORT} (forward to ${sshHost}:8081)`)
+        process.env.LUDUS_ADMIN_URL = TUNNEL_URL
+        console.log(`[admin-tunnel] LUDUS_ADMIN_URL → ${TUNNEL_URL} (forward to ${sshHost}:8081)`)
       } else {
         console.log(
           `[admin-tunnel] Listening on 127.0.0.1:${ADMIN_TUNNEL_PORT} → ${sshHost}:8081; LUDUS_ADMIN_URL unchanged (${adminUrlAtBoot})`,

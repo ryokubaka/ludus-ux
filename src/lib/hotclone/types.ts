@@ -542,6 +542,20 @@ export type HotcloneAvailabilityQuery =
   | { kind: "blueprint"; blueprintId: string }
   | { kind: "goad"; lab: string; extensions: string[] }
 export interface HotcloneSourcesResponse { sources: HotcloneSource[]; pluginReady: boolean }
+/** An `HC*` range of the `hotclone` user that this LUX has no source row for. */
+export interface HotcloneDiscoveredSource {
+  rangeId: string
+  label: string
+  kind: HotcloneSourceKind
+  goadLab: string | null
+  goadExtensions: string[]
+  goadInstanceId: string | null
+  vmCount: number
+  runningVmCount: number
+  /** Why it cannot be added. One sentence, or null when it can. */
+  reason: string | null
+}
+export interface HotcloneDiscoveredSourcesResponse { sources: HotcloneDiscoveredSource[] }
 export interface HotcloneSourceDetailResponse {
   source: HotcloneSource; clones: HotcloneClone[]; jobs: HotcloneJob[]; facts: HotcloneHostFacts | null
 }
@@ -570,9 +584,12 @@ export interface HotcloneSourceInternal extends HotcloneSource {
   dnsPlan: HotcloneDnsPlan | null
   /** Null for a source that no LUX job created, or that an older LUX created. */
   creation?: HotcloneSourceCreation | null
+  /** Found on the server and added, not built here. LUX does not change its VMs on its own. */
+  imported?: boolean
 }
 /** `insertSource` input. The store generates `id` (`hcs_…`), `createdAt`, and `updatedAt`. */
 export interface NewSourceRow {
+  imported?: boolean
   kind: HotcloneSourceKind
   blueprintId?: string | null
   goadLab?: string | null

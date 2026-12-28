@@ -38,6 +38,7 @@ import { HostToolsCard } from "@/components/hotclone/host-tools-card"
 import { useResolvedSession } from "@/hooks/use-resolved-session"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { queryKeys } from "@/lib/ui/query-keys"
+import { changedSettings } from "@/lib/settings/settings-form"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
 import { STALE } from "@/lib/ui/query-client"
 import { canSubmitLuxHostInstall } from "@/lib/ssh/root-ssh-preflight"
@@ -265,12 +266,10 @@ function SettingsContent() {
   )
 
   const handleSave = async () => {
-    if (!draft) return
+    if (!draft || !settings) return
     setSaving(true)
     try {
-      const payload: Settings & { confirmPassword?: string } = { ...draft }
-      if (!payload.rootApiKey?.trim()) delete payload.rootApiKey
-      if (!payload.proxmoxSshPassword?.trim()) delete payload.proxmoxSshPassword
+      const payload: Partial<Settings> & { confirmPassword?: string } = changedSettings(draft, settings)
       if (endpointChanged) payload.confirmPassword = confirmPassword
       const res = await fetch("/api/settings", {
         method: "POST",
@@ -530,7 +529,7 @@ function SettingsContent() {
                 </Label>
                 <Input id="admin-url" value={draft?.ludusAdminUrl || ""} onChange={(e) => setDraft((d) => d ? { ...d, ludusAdminUrl: e.target.value } : d)} disabled={!session?.isAdmin} className="font-mono text-xs" placeholder="https://127.0.0.1:18081" />
                 <p className="text-xs text-muted-foreground">
-                  A new Ludus server listens on 127.0.0.1:8081 only. Leave this as https://127.0.0.1:18081 so LUX uses the SSH tunnel it opens at startup. Use https://&lt;ludus-host&gt;:8081 only after that port accepts connections from this container.
+                  A new Ludus server listens on 127.0.0.1:8081 only. Use https://127.0.0.1:18081 so LUX goes through the SSH tunnel it opens at startup. Use https://&lt;ludus-host&gt;:8081 only after that port accepts connections from this container.
                 </p>
               </div>
               <div className="space-y-1.5">

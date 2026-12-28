@@ -51,4 +51,22 @@ describe("POST /api/ludushound/install-collection", () => {
     expect(mocks.buildLudushoundBinary).not.toHaveBeenCalled()
     expect(mocks.installLudushoundCollectionFromTarball).not.toHaveBeenCalled()
   })
+
+  it("returns the build error text", async () => {
+    mocks.requireAdmin.mockResolvedValue({ ok: true, session: { username: "admin", apiKey: "k" } })
+    mocks.probeLudushoundHost.mockResolvedValue({ repoPresent: true, binaryPresent: false, ludushoundPath: "/opt/LudusHound" })
+    mocks.buildLudushoundBinary.mockResolvedValue({ ok: false, error: "lux-host: go build failed" })
+    const res = await POST(new NextRequest("http://localhost/api/ludushound/install-collection", { method: "POST" }))
+    expect(res.status).toBe(500)
+    expect(await res.json()).toEqual({ error: "lux-host: go build failed" })
+    expect(mocks.installLudushoundCollectionFromTarball).not.toHaveBeenCalled()
+  })
+
+  it("does not call an unreachable host a missing repository", async () => {
+    mocks.requireAdmin.mockResolvedValue({ ok: true, session: { username: "admin", apiKey: "k" } })
+    mocks.probeLudushoundHost.mockResolvedValue({ repoPresent: false, binaryPresent: false, error: "SSH refused" })
+    const res = await POST(new NextRequest("http://localhost/api/ludushound/install-collection", { method: "POST" }))
+    expect(res.status).toBe(502)
+    expect((await res.json()).error).toContain("SSH refused")
+  })
 })

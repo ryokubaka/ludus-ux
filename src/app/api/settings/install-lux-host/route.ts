@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto"
 import { NextRequest, NextResponse } from "next/server"
 import { invalidatePluginStatus } from "@/lib/hotclone/plugin-service"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
-import { getLuxHostUpdateKey, getSettings, setLuxHostUpdateKey, type RuntimeSettings } from "@/lib/settings/settings-store"
+import { getLuxHostUpdateKey, getSettings, setLuxHostUpdateKey, sshPasswordForUser, type RuntimeSettings } from "@/lib/settings/settings-store"
 import { secretsMatch } from "@/lib/settings/settings-public"
 import { sshExec } from "@/lib/ssh/proxmox-ssh"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
@@ -34,7 +34,10 @@ function merge(base: RuntimeSettings, body: Body): RuntimeSettings {
     const n = typeof body.sshPort === "number" ? body.sshPort : parseInt(String(body.sshPort), 10)
     if (!Number.isNaN(n)) next.sshPort = n
   }
-  if (body.proxmoxSshUser !== undefined) next.proxmoxSshUser = body.proxmoxSshUser
+  if (body.proxmoxSshUser !== undefined && body.proxmoxSshUser !== base.proxmoxSshUser) {
+    next.proxmoxSshUser = body.proxmoxSshUser
+    next.proxmoxSshPassword = sshPasswordForUser(body.proxmoxSshUser)
+  }
   if (body.proxmoxSshPassword !== undefined) next.proxmoxSshPassword = body.proxmoxSshPassword
   return next
 }

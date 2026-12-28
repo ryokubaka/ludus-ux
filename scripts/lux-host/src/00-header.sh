@@ -47,6 +47,9 @@
 #   mkdir-goad-workspace <goadPath>
 #   prepare-goad-submodule <goadPath> <user>
 #   chown-goad <user> <goadPath> <instanceId>
+#   install-go <version>
+#   ludushound-repo <path>           (clone the LudusHound repository, or fast-forward it)
+#   ludushound-build <path>          (build the LudusHound binary in that clone)
 #   wizard-reap
 #   wizard-yaml <uuid>                (YAML on stdin)
 #   proxmox-token

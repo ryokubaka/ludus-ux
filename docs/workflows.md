@@ -153,7 +153,7 @@ LUX runs post-deploy coordination (range linkage, firewall rule application) on 
 git clone https://github.com/bagelByt3s/LudusHound /opt/LudusHound
 ```
 
-LUX builds the binary and installs `bagelByt3s.ludushound` from the local collection tarball. Packer templates named in the generated YAML (plus the Ludus router template) must be built before deploy.
+LUX builds the binary and asks Ludus to install `bagelByt3s.ludushound` from the collection tarball in that clone. The clone must be under `/opt`, outside `/opt/ludus`. If you cloned it by hand, choose **Update repo** once: it creates the shared `workspaces` folder that users generate into. Packer templates named in the generated YAML (plus the Ludus router template) must be built before deploy.
 
 ## Deploying with LudusHound (step by step)
 

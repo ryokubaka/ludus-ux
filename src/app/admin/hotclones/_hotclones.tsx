@@ -13,6 +13,7 @@ import {
   isBusySourceStatus,
   jobStatusView,
 } from "@/components/hotclone/hotclone-status"
+import { DiscoveredSources } from "@/components/hotclone/discovered-sources"
 import { JobLogPanel } from "@/components/hotclone/job-log-panel"
 import { PluginStatusCallout } from "@/components/hotclone/plugin-status-callout"
 import { SourceCreateDialog } from "@/components/hotclone/source-create-dialog"
@@ -20,14 +21,16 @@ import { SourceDetailDialog } from "@/components/hotclone/source-detail-dialog"
 import { SourceTable } from "@/components/hotclone/source-table"
 import { useToast } from "@/hooks/use-toast"
 import {
+  addDiscoveredSource,
   deleteSource,
   getPluginStatus,
   listDeploys,
+  listDiscoveredSources,
   listSources,
   patchSource,
   runSourceAction,
 } from "@/lib/hotclone/client"
-import type { HotcloneJob, HotcloneSource, HotcloneSourceAction } from "@/lib/hotclone/types"
+import type { HotcloneDiscoveredSource, HotcloneJob, HotcloneSource, HotcloneSourceAction } from "@/lib/hotclone/types"
 import { cn, timeAgo } from "@/lib/core/utils"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
 import { useImpersonation } from "@/lib/session/impersonation-context"
@@ -95,6 +98,17 @@ export function HotClonesPageClient() {
     enabled: sourcesQuery.data?.pluginReady === false,
     staleTime: 30_000,
   })
+
+  // Reads Ludus and the GOAD workspaces, so it loads after the stored list and never blocks it.
+  const discoveredQuery = useQuery({
+    queryKey: queryKeys.hotcloneDiscoveredSources(scopeTag),
+    queryFn: () => listDiscoveredSources(),
+    staleTime: 60_000,
+  })
+  const discovered = useMemo(() => {
+    const listed = new Set(sources.map((s) => s.rangeId))
+    return (discoveredQuery.data?.sources ?? []).filter((s) => !listed.has(s.rangeId))
+  }, [discoveredQuery.data, sources])
 
   const deploysQuery = useQuery({
     queryKey: queryKeys.hotcloneDeploys(scopeTag),
@@ -171,12 +185,33 @@ export function HotClonesPageClient() {
     },
   })
 
+  const addMutation = useMutation({
+    mutationFn: (found: HotcloneDiscoveredSource) => addDiscoveredSource(found.rangeId),
+    onMutate: (found) => markPending(found.rangeId, true),
+    onSuccess: ({ source }) =>
+      toast({
+        title: "Source added",
+        description:
+          source.status === "ready"
+            ? `${source.label} is ready. Publish it to offer it to other users.`
+            : source.status === "stopped"
+              ? `${source.label} is stopped. Start it before you deploy from it.`
+              : `${source.label}: ${source.statusDetail ?? "open its details to see its status."}`,
+      }),
+    onError: (err) => toast({ variant: "destructive", title: "Could not add the source", description: errorText(err) }),
+    onSettled: (_d, _e, found) => {
+      markPending(found.rangeId, false)
+      invalidateSources()
+    },
+  })
+
   const refresh = () => {
     void queryClient.fetchQuery({ queryKey: sourcesKey, queryFn: () => listSources(true) })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.hotcloneDiscoveredSources(scopeTag) })
     void queryClient.invalidateQueries({ queryKey: queryKeys.hotcloneDeploys(scopeTag) })
     if (!pluginReady) void queryClient.invalidateQueries({ queryKey: queryKeys.hotclonePlugin(scopeTag) })
   }
-  const refreshing = sourcesQuery.isFetching || deploysQuery.isFetching
+  const refreshing = sourcesQuery.isFetching || deploysQuery.isFetching || discoveredQuery.isFetching
 
   return (
     <div className="space-y-4">
@@ -214,7 +249,7 @@ export function HotClonesPageClient() {
             </Button>
           </div>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-4">
           {sourcesQuery.isLoading ? (
             <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
@@ -222,7 +257,7 @@ export function HotClonesPageClient() {
             </div>
           ) : sourcesQuery.error && !sourcesQuery.data ? (
             <p className="text-sm text-destructive">{errorText(sourcesQuery.error)}</p>
-          ) : (
+          ) : sources.length === 0 && discovered.length > 0 ? null : (
             <SourceTable
               sources={sources}
               readOnly={impersonating}
@@ -233,6 +268,17 @@ export function HotClonesPageClient() {
               onDelete={(source) => deleteMutation.mutate(source)}
             />
           )}
+          <DiscoveredSources
+            sources={discovered}
+            readOnly={impersonating}
+            addingRangeIds={pendingIds}
+            onAdd={(found) => addMutation.mutate(found)}
+          />
+          {discoveredQuery.error ? (
+            <p className="text-xs text-muted-foreground">
+              Could not check the Ludus server for other Hot Clone sources: {errorText(discoveredQuery.error)}
+            </p>
+          ) : null}
         </CardContent>
       </Card>
 

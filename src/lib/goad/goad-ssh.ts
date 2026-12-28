@@ -58,6 +58,7 @@ export {
   isGoadConfigured,
   sshExec,
   sshExecAccount,
+  sshExecAccountOrUser,
   type SSHCreds,
   type SshExecOptions,
   type SshExecResult,

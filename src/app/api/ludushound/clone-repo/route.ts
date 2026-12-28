@@ -15,8 +15,7 @@ export async function POST(request: NextRequest) {
     )
   }
 
-  // Root SSH required for typical /opt/LudusHound install path.
-  const result = await cloneLudushoundRepo({ asRoot: true })
+  const result = await cloneLudushoundRepo()
   if (!result.ok) {
     logLuxRouteAction(request, admin.session, { outcome: "failure", detail: result.detail })
     return finishAdminResponse(

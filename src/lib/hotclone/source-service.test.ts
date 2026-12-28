@@ -187,6 +187,7 @@ vi.mock("@/lib/session/session-admin-check", () => ({ liveSessionIsAdmin: vi.fn(
 
 import { getDb, resetDbForTests } from "@/lib/core/db"
 import type { HotcloneCaller } from "@/lib/hotclone/access"
+import { hostOps } from "@/lib/hotclone/host-ops"
 import { resetJobLogStateForTests } from "@/lib/hotclone/job-log"
 import { kickJobs, resetJobRunnerForTests, resumeActiveJobs, waitForRunningJobs } from "@/lib/hotclone/job-runner"
 import {
@@ -195,6 +196,7 @@ import {
   getReadyCatalog,
   patchSource,
   reconcileGoadSource,
+  reconcileSources,
   registerSourceJobHandlers,
   runReadiness,
   runSourceAction,
@@ -456,6 +458,34 @@ describe("source_create (GOAD)", () => {
     expect(getSource(pred.id)?.retiredAt).not.toBeNull()
   })
 
+  it("sets start on boot only on VMs of its own sources that this check read from the host", async () => {
+    const withVms = (over: Parameters<typeof readySource>[0], vmid: number) => {
+      const source = readySource(over)
+      const f = facts({ rangeId: source.rangeId, pool: source.rangeId })
+      updateSource(source.id, { facts: { ...f, vms: f.vms.slice(0, 1).map((vm) => ({ ...vm, vmid })) }, lastCheckedAt: 1 })
+      return source
+    }
+    withVms({ rangeId: "HCBP1111" }, 501)
+    withVms({ rangeId: "HCBP2222", imported: true }, 502)
+    updateSource(withVms({ rangeId: "HCBP3333" }, 503).id, { status: "error" })
+    // Its VMs may be gone and VMID 504 reused. The check fails, so the old facts prove nothing.
+    const unread = withVms({ rangeId: "HCBP4444" }, 504)
+    const read = vi.mocked(hostOps.facts).getMockImplementation()!
+    vi.mocked(hostOps.facts).mockImplementation(async (rangeId) => {
+      if (rangeId === "HCBP4444") throw new Error("timeout")
+      const f = await read(rangeId)
+      return { ...f, vms: f.vms.slice(0, 1).map((vm) => ({ ...vm, vmid: 601 })) }
+    })
+    vi.mocked(hostOps.setOnboot).mockClear()
+    try {
+      await reconcileSources("admin-key-123456", { force: true })
+    } finally {
+      vi.mocked(hostOps.facts).mockImplementation(read)
+    }
+    expect(getSource(unread.id)?.status).toBe("ready")
+    expect(vi.mocked(hostOps.setOnboot).mock.calls).toEqual([[[601]]])
+  })
+
   it("reconciles a finished GOAD install to ready with a key, or verifying without one", async () => {
     const { source } = await createSource(admin, { kind: "goad", lab: "GOAD-Mini", extensions: [], rangeId: "HCABC124" })
     getDb().prepare("INSERT INTO goad_instance_ranges (instance_id, range_id, updated_at) VALUES (?, ?, 1)").run("abc123-goad-mini", "HCABC124")
@@ -465,6 +495,24 @@ describe("source_create (GOAD)", () => {
     m.goadTask = { status: "completed", exitCode: 0 }
     expect((await reconcileGoadSource(source.id, null))!.status).toBe("verifying")
     expect((await reconcileGoadSource(source.id, "admin-key-123456"))!.status).toBe("ready")
+  })
+
+  it("sets start on boot when the instance page finds a GOAD install finished", async () => {
+    const { source } = await createSource(admin, { kind: "goad", lab: "GOAD-Mini", extensions: [], rangeId: "HCGM0124" })
+    getDb().prepare("INSERT INTO goad_instance_ranges (instance_id, range_id, updated_at) VALUES (?, ?, 1)").run("abc124-goad-mini", "HCGM0124")
+    m.goadTask = { status: "completed", exitCode: 0 }
+    vi.mocked(hostOps.setOnboot).mockClear()
+    await reconcileGoadSource(source.id, "admin-key-123456")
+    expect(getSource(source.id)!.status).toBe("ready")
+    expect(hostOps.setOnboot).toHaveBeenCalledTimes(1)
+    await reconcileSources("admin-key-123456")
+    expect(hostOps.setOnboot).toHaveBeenCalledTimes(1)
+    await reconcileSources("admin-key-123456", { force: true })
+    expect(hostOps.setOnboot).toHaveBeenCalledTimes(2)
+  })
+
+  it("refuses a blueprint range ID for a GOAD source", async () => {
+    await expect(createSource(admin, { kind: "goad", lab: "GOAD-Mini", extensions: [], rangeId: "HCBP1234" })).rejects.toMatchObject({ code: "target_invalid" })
   })
 
   it("does not mark a converting GOAD source Failed while the conversion job is still running", async () => {

@@ -22,6 +22,13 @@ export async function POST(request: NextRequest) {
 
   const body = (await request.json().catch(() => ({}))) as { buildBinary?: boolean }
   const probe = await probeLudushoundHost(creds)
+  if (probe.error) {
+    logLuxRouteAction(request, session, { outcome: "failure", detail: "host probe failed" })
+    return finishAdminResponse(
+      NextResponse.json({ error: `Could not check the Ludus host: ${probe.error}` }, { status: 502 }),
+      admin,
+    )
+  }
   if (!probe.repoPresent) {
     logLuxRouteAction(request, session, { outcome: "failure", detail: "repo missing" })
     return finishAdminResponse(
@@ -37,7 +44,7 @@ export async function POST(request: NextRequest) {
 
   if (!probe.binaryPresent || body.buildBinary === true) {
     // buildLudushoundBinary installs Go on the Ludus host when missing.
-    const built = await buildLudushoundBinary(undefined)
+    const built = await buildLudushoundBinary()
     if (!built.ok) {
       logLuxRouteAction(request, session, { outcome: "failure", detail: "build failed" })
       return finishAdminResponse(
@@ -50,7 +57,6 @@ export async function POST(request: NextRequest) {
   const result = await installLudushoundCollectionFromTarball({
     apiKey,
     linuxUser,
-    creds,
   })
 
   if (!result.ok) {

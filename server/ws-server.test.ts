@@ -12,8 +12,14 @@ vi.mock("@/lib/proxmox/proxmox-http", () => ({
   proxmoxCreateVncProxy: proxmox.create,
 }))
 
+// Key discovery also looks in ~/.ssh, so a developer's own key would open a real tunnel.
+vi.mock("@/lib/ssh/root-ssh-auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ssh/root-ssh-auth")>()),
+  readPrivateKey: () => null,
+}))
+
 import { storeVncSession } from "@/lib/proxmox/vnc-token-store"
-import { bridgeAdminSocket } from "./admin-tunnel"
+import { acceptsTcp, bridgeAdminSocket, defaultAdminUrl, meansTunnel, recheckAdminUrl, startAdminTunnel } from "./admin-tunnel"
 import { attachVncUpgrade, keepAlive, safeCloseCode, vncUpgradeOriginAllowed } from "./vnc-proxy"
 
 describe("console WebSocket origin", () => {
@@ -189,5 +195,87 @@ describe("admin API tunnel", () => {
     const dropped = pair()
     dropped.conn.emit("close")
     expect(dropped.socket.destroy).toHaveBeenCalled()
+  })
+})
+
+describe("default admin API URL", () => {
+  afterEach(() => vi.unstubAllEnvs())
+
+  it("keeps a direct address that answers and uses the tunnel for one that does not", async () => {
+    const asked: string[] = []
+    const answers = (ok: boolean) => async (host: string, port: number) => {
+      asked.push(`${host}:${port}`)
+      return ok
+    }
+    expect(await defaultAdminUrl("ludus.example", answers(true))).toBe("https://ludus.example:8081")
+    expect(await defaultAdminUrl("ludus.example", answers(false))).toBe("https://127.0.0.1:18081")
+    expect(asked).toEqual(["ludus.example:8081", "ludus.example:8081"])
+  })
+
+  it("tells a listening port from a closed one", async () => {
+    const server = http.createServer()
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r))
+    const port = (server.address() as AddressInfo).port
+    expect(await acceptsTcp("127.0.0.1", port)).toBe(true)
+    await new Promise((r) => server.close(r))
+    expect(await acceptsTcp("127.0.0.1", port)).toBe(false)
+    expect(await acceptsTcp("127.0.0.1", 65_536)).toBe(false)
+  })
+
+  it("names the direct address when SSH is not configured, and never replaces a set URL", async () => {
+    vi.stubEnv("LUDUS_SSH_HOST", "ludus.example")
+    vi.stubEnv("PROXMOX_SSH_PASSWORD", "")
+    vi.stubEnv("LUDUS_ADMIN_URL", "")
+    await startAdminTunnel()
+    expect(process.env.LUDUS_ADMIN_URL).toBe("https://ludus.example:8081")
+    vi.stubEnv("LUDUS_ADMIN_URL", "https://other.example:9443")
+    await startAdminTunnel()
+    expect(process.env.LUDUS_ADMIN_URL).toBe("https://other.example:9443")
+  })
+
+  it("treats only a loopback 8081 or the tunnel port as the tunnel", () => {
+    for (const url of ["https://127.0.0.1:8081", "https://localhost:8081", "https://127.0.0.1:18081", "not a url"]) {
+      expect(meansTunnel(url), url).toBe(true)
+    }
+    for (const url of ["https://localhost:9443", "https://ludus.example:8081", "https://10.0.0.5:18081"]) {
+      expect(meansTunnel(url), url).toBe(false)
+    }
+  })
+
+  it("goes back to the direct address when a host that was down at startup returns", async () => {
+    vi.useFakeTimers()
+    try {
+      let up = false
+      let direct = false
+      const reachable = async (_host: string, port: number) => (port === 8081 ? direct : up)
+      vi.stubEnv("LUDUS_ADMIN_URL", "https://127.0.0.1:18081")
+      recheckAdminUrl("ludus.example", 22, { everyMs: 10, checksWhileUp: 3, reachable })
+      await vi.advanceTimersByTimeAsync(200)
+      expect(process.env.LUDUS_ADMIN_URL).toBe("https://127.0.0.1:18081")
+      up = true
+      await vi.advanceTimersByTimeAsync(10)
+      direct = true
+      await vi.advanceTimersByTimeAsync(10)
+      expect(process.env.LUDUS_ADMIN_URL).toBe("https://ludus.example:8081")
+
+      // sshd was up at startup and Ludus opens 8081 a little later.
+      direct = false
+      vi.stubEnv("LUDUS_ADMIN_URL", "https://127.0.0.1:18081")
+      recheckAdminUrl("ludus.example", 22, { everyMs: 10, checksWhileUp: 3, reachable })
+      await vi.advanceTimersByTimeAsync(20)
+      direct = true
+      await vi.advanceTimersByTimeAsync(10)
+      expect(process.env.LUDUS_ADMIN_URL).toBe("https://ludus.example:8081")
+
+      // sshd is up and 8081 stays closed: settle on the tunnel.
+      direct = false
+      vi.stubEnv("LUDUS_ADMIN_URL", "https://127.0.0.1:18081")
+      recheckAdminUrl("ludus.example", 22, { everyMs: 10, checksWhileUp: 3, reachable })
+      await vi.advanceTimersByTimeAsync(100)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(process.env.LUDUS_ADMIN_URL).toBe("https://127.0.0.1:18081")
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

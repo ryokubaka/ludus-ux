@@ -66,9 +66,9 @@ function insertJob(over: Record<string, unknown> = {}): void {
 }
 
 describe("migration v21–v22 (Hot Clone)", () => {
-  it("brings a fresh database to schema version 24", () => {
+  it("brings a fresh database to schema version 25", () => {
     const row = getDb().prepare("SELECT version FROM schema_version WHERE id = 1").get() as { version: number }
-    expect(row.version).toBe(24)
+    expect(row.version).toBe(25)
   })
 
   it("creates the three tables and their indexes", () => {
@@ -210,7 +210,7 @@ describe("migration v21–v22 (Hot Clone)", () => {
     insertSource()
     resetDbForTests()
     const db = getDb()
-    expect((db.prepare("SELECT version FROM schema_version WHERE id = 1").get() as { version: number }).version).toBe(24)
+    expect((db.prepare("SELECT version FROM schema_version WHERE id = 1").get() as { version: number }).version).toBe(25)
     expect((db.prepare("SELECT COUNT(*) AS n FROM hotclone_sources").get() as { n: number }).n).toBe(1)
   })
 })

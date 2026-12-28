@@ -939,6 +939,14 @@ LUX_TOKEN_PY
     [[ $# -eq 0 ]] || die "read-ludus-requirements"
     cat /opt/ludus/ansible/requirements.yml
     ;;
+  ludushound-repo)
+    [[ $# -eq 1 ]] || die "ludushound-repo"
+    cmd_ludushound_repo "$1"
+    ;;
+  ludushound-build)
+    [[ $# -eq 1 ]] || die "ludushound-build"
+    cmd_ludushound_build "$1"
+    ;;
   install-go)
     [[ $# -eq 1 ]] || die "version"
     [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version"

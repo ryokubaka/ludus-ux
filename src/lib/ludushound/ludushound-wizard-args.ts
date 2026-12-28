@@ -217,18 +217,19 @@ export function buildLudushoundArgv(args: LudushoundGenerateArgs): string[] {
   ]
 }
 
-/** Full remote command: `cd <root> && ./LudusHound …` */
-export function buildLudushoundCommand(binaryDir: string, args: LudushoundGenerateArgs): string {
+/**
+ * Full remote command. LudusHound writes `./Tmp`, so it runs in the caller's
+ * workspace: the clone itself is not writable by other users.
+ */
+export function buildLudushoundCommand(binaryDir: string, args: LudushoundGenerateArgs, workDir: string): string {
   const argv = buildLudushoundArgv(args)
   const bin = `${binaryDir.replace(/\/+$/, "")}/LudusHound`
   const parts = [shellQuote(bin), ...argv.map(shellQuote)]
-  return `cd ${shellQuote(binaryDir)} && ${parts.join(" ")}`
+  return `cd ${shellQuote(workDir)} && ${parts.join(" ")}`
 }
 
 export const LUDUSHOUND_COLLECTION_NAME = "bagelByt3s.ludushound"
 export const LUDUSHOUND_COLLECTION_TARBALL = "bagelByt3s-ludushound-1.0.0.tar.gz"
-/** Upstream clone URL (official bagelByt3s repo). */
-export const LUDUSHOUND_GIT_URL = "https://github.com/bagelByt3s/LudusHound.git"
 /** Official Go toolchain version installed on Ludus host when missing (linux). */
 export const LUDUSHOUND_GO_VERSION = "1.24.5"
 export const DEFAULT_NEO4J_USER = "neo4j"

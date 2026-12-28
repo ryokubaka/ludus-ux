@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("@/lib/goad/goad-ssh", () => ({
   sshExec: vi.fn(),
+  sshExecAccountOrUser: vi.fn(),
   isGoadConfigured: vi.fn(() => true),
 }))
 
@@ -17,7 +18,7 @@ vi.mock("@/lib/session/session-admin-check", () => ({
   liveSessionIsAdmin: async (session: { isAdmin?: boolean }) => session.isAdmin === true,
 }))
 
-import { sshExec } from "@/lib/goad/goad-ssh"
+import { sshExecAccountOrUser } from "@/lib/goad/goad-ssh"
 import { assertSafeInstanceId } from "@/lib/goad/goad-pending-network-fs"
 import { canAccessGoadTask } from "@/lib/goad/goad-task-api"
 import { goadTargetInstanceIds } from "@/lib/goad/goad-instance-access"
@@ -170,7 +171,7 @@ const FINDINGS: Record<string, Finding> = {
     tests: {
       "src/lib/goad/goad-ssh-secrets.test.ts": ["REPL run as the user's own SSH login", "non-REPL run"],
       "src/lib/ssh/auth-ssh.test.ts": ["appends the key from stdin, not from the command string"],
-      "src/lib/ludushound/ludushound-ansible-requirements.test.ts": ["reads the key from stdin into LUDUS_API_KEY"],
+      "src/lib/ludushound/ludushound-ansible-requirements.test.ts": ["gives the key to the Ludus API only, never to a host command"],
       "src/security/argv-secrets.test.ts": [
         "builds no shell command that interpolates a secret",
         "passes no secret as a shell argument in the bundled scripts",
@@ -332,7 +333,7 @@ describe.each(Object.entries(FINDINGS))("%s", (_name, finding) => {
 
 describe("direct checks", () => {
   beforeEach(() => {
-    vi.mocked(sshExec).mockReset()
+    vi.mocked(sshExecAccountOrUser).mockReset()
   })
 
   it("pending network ids are one path segment", () => {
@@ -370,9 +371,9 @@ describe("direct checks", () => {
   })
 
   it("the Neo4j probe sends its credentials on stdin, not in curl's argv", async () => {
-    vi.mocked(sshExec).mockResolvedValue({ stdout: "200", stderr: "", code: 0 })
+    vi.mocked(sshExecAccountOrUser).mockResolvedValue({ stdout: "200", stderr: "", code: 0 })
     await probeNeo4jFromHost("10.0.0.5", "neo4j", "s3cret-pass", { username: "u", password: "p" })
-    const [command, , opts] = vi.mocked(sshExec).mock.calls[0]
+    const [command, , opts] = vi.mocked(sshExecAccountOrUser).mock.calls[0]
     const auth = Buffer.from("neo4j:s3cret-pass").toString("base64")
     expect(String(command)).not.toContain(auth)
     expect(String(command)).not.toContain("s3cret-pass")

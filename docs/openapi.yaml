@@ -5585,7 +5585,7 @@ paths:
     post:
       tags: [LudusHound]
       summary: Clone or git-pull LudusHound on the Ludus host (LUDUSHOUND_PATH)
-      description: Runs on the Ludus host as root. Admin required.
+      description: Runs the lux-host operation `ludushound-repo`. The path must be under `/opt`, outside `/opt/ludus`. Admin required.
       operationId: cloneLudushoundRepo
       security:
         - sessionCookie: []
@@ -5612,7 +5612,7 @@ paths:
     post:
       tags: [LudusHound]
       summary: Install bagelByt3s.ludushound from local tarball (auto-installs Go + builds binary if needed)
-      description: Runs on the Ludus host as root. Admin required.
+      description: Builds with the lux-host operation `ludushound-build` and installs the collection through the Ludus API. An installed collection is replaced. Admin required.
       operationId: installLudushoundCollection
       security:
         - sessionCookie: []
@@ -5640,7 +5640,13 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '500':
-          description: The build or the install failed.
+          description: The build or the install failed. `error` says why.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: LUX could not check the Ludus host over SSH.
           content:
             application/json:
               schema:
@@ -5690,7 +5696,7 @@ paths:
     post:
       tags: [LudusHound]
       summary: Run LudusHound CLI and return generated YAML + template audit
-      description: The session needs an SSH password. A host without the LudusHound binary returns 403 for a non-admin, because building it runs as root.
+      description: The session needs an SSH password. A host without the LudusHound binary returns 403 for a non-admin, because building it writes under `/opt` on the host.
       operationId: generateLudushoundYaml
       security:
         - sessionCookie: []
@@ -5762,8 +5768,15 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: LUX could not reach the Ludus host over SSH.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '503':
-          description: The session has no SSH password. Sign in again.
+          description: The session has no SSH password. Sign in again. An admin who is
+            impersonating a user does not need one, because the host account is used.
           content:
             application/json:
               schema:
@@ -7604,6 +7617,56 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           description: Admin privileges required (blocked while impersonating).
+
+  /api/hotclone/sources/discovered:
+    get:
+      tags: [Hot Clones]
+      summary: List Hot Clone source ranges on the Ludus server that this LUX does not list
+      description: Reads `HC*` ranges of the `hotclone` user and the GOAD workspaces on the host. Another LUX, or an earlier install, built them.
+      operationId: listDiscoveredHotcloneSources
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: "`sources`, each with range ID, label, kind, GOAD lab and extensions, VM counts, and `reason` (why it cannot be added, or null). Null is provisional: POST also compares the config with the blueprints and checks the VMs."
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required.
+        '502':
+          description: Ludus could not list ranges or users.
+    post:
+      tags: [Hot Clones]
+      summary: Add one of those ranges as a Hot Clone source
+      description: Adds an unpublished source and runs the readiness check. The range itself is not changed, and a later Delete removes only the LUX entry.
+      operationId: addDiscoveredHotcloneSource
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rangeId:
+                  type: string
+              required: [rangeId]
+      responses:
+        '201':
+          description: The added `source`.
+        '400':
+          description: Not a Hot Clone source range ID.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required (blocked while impersonating).
+        '404':
+          description: Ludus lists no such range for the `hotclone` user.
+        '409':
+          description: Already a source here, or the range cannot be added. `error` says why.
+        '502':
+          description: Ludus could not list ranges or users.
 
   /api/hotclone/sources/candidates:
     get:

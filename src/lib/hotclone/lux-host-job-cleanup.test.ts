@@ -112,7 +112,6 @@ describe("hotclone-job-cleanup", () => {
 
   it("rejects bad arguments in the dispatcher", () => {
     const helper = path.join(process.cwd(), "scripts/lux-host/lux-host")
-    expect(readFileSync(helper, "utf8")).toContain("  hotclone-job-cleanup)\n")
     for (const args of [[], ["not-a-uuid", "TGT1"], ["0f8e2b9c-1d2a-4b3c-8d4e-5f6a7b8c9d0e", "../x"]]) {
       expect(spawnSync("bash", [helper, "hotclone-job-cleanup", ...args], { encoding: "utf8" }).status).not.toBe(0)
     }

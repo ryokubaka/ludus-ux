@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { lacks } from "../../test-support/host-capabilities"
 
 const UPDATE_KEY = "ab".repeat(32)
 
@@ -115,17 +116,34 @@ describe("lux upgrade host transport", () => {
     )
   })
 
-  it("sends a body that passes the helper's own shebang check", async () => {
+  it.skipIf(lacks("userns"))("sends a body the real helper's upgrade-probe accepts", async () => {
     vi.mocked(dockerSocketAvailable).mockReturnValue(false)
     vi.mocked(sshExec).mockResolvedValue(PROBE)
     await probeLuxUpgradeHost()
     const stdin = vi.mocked(sshExec).mock.calls[0][5]?.stdin ?? ""
-    const body = stdin.slice(stdin.indexOf("\n") + 1)
-    const helper = readFileSync(path.join(process.cwd(), "scripts", "lux-host", "lux-host"), "utf8")
-    const check = helper.match(/head -n 1 "\$body" \| (grep -Eq '[^']+')/)?.[1]
-    expect(check).toBeTruthy()
-    const res = spawnSync("bash", ["-c", `head -n 1 | ${check}`], { input: body })
-    expect(res.status).toBe(0)
+    const repo = mkdtempSync(path.join(tmpdir(), "lux-probe-body-"))
+    const bin = path.join(repo, "bin")
+    mkdirSync(bin)
+    // The tmpfs over /etc has no passwd, so the helper's chown to root:root cannot resolve names.
+    writeFileSync(path.join(bin, "chown"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    const helper = path.join(process.cwd(), "scripts", "lux-host", "lux-host")
+    const probe = (input: string) => spawnSync(
+      "unshare",
+      ["--user", "--map-root-user", "--mount", "bash", "-c",
+        'set -e; mount -t tmpfs tmpfs /etc; printf %s "$1" > /etc/lux-host.update-key; exec bash "$2" upgrade-probe "$3"',
+        "bash", UPDATE_KEY, helper, repo],
+      { input, encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SUDO_USER: "" } },
+    )
+    try {
+      const sent = probe(stdin)
+      expect(sent.status, sent.stderr).toBe(0)
+      expect(sent.stdout).toContain(`repo=${repo}\n`)
+      const shBody = probe(luxHostSelfUpdateStdin("#!/bin/sh\nexit 0\n", UPDATE_KEY))
+      expect(shBody.status).toBe(2)
+      expect(shBody.stderr).toMatch(/shebang/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
   })
 
   it("does not offer the SSH fallback without the stored update key", async () => {

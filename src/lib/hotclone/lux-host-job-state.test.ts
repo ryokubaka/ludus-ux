@@ -178,5 +178,13 @@ it("the moved paths are the ones the helper uses", () => {
   const h = host()
   h.dir("start")
   expect(existsSync(h.job)).toBe(true)
-  expect(readFileSync(path.join(h.root, "lux-host"), "utf8")).not.toMatch(/^HC_(STATE=\/var|LOCK=\/run)/m)
+})
+
+it("hotclone-job-cleanup with valid arguments reaches the job's plan", () => {
+  const h = host()
+  h.unit("inactive")
+  const res = h.run("hotclone-job-cleanup", JOB, "TGT1")
+  expect(res.status).not.toBe(0)
+  expect(res.stderr).toContain("clone job not found")
+  expect(res.stderr).not.toContain("operation not allowed")
 })

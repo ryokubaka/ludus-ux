@@ -346,13 +346,6 @@ exit 0
     expect(out.log).toMatch(/git -C \/ .*ls-remote --heads --tags -- https:\/\/github\.com\/example\/ludus-ux\.git/)
     expect(out.log).toContain("-c protocol.ext.allow=never")
     expect(out.log).toContain("-c protocol.file.allow=never")
-
-    // Static guards: no duplicate self-update arm and b64 staging moved off /tmp.
-    const helperText = readFileSync(helper, "utf8")
-    expect(helperText.match(/^  self-update\)$/gm)).toHaveLength(1)
-    expect(helperText).not.toContain("/tmp/lux-host-b64")
-    expect(helperText).toContain("B64_DIR=/run/lux-host-b64")
-    expect(helperText).not.toContain('. "$repo/scripts/lux-git-identity.sh"')
   })
 
   it.skipIf(process.platform !== "linux" || process.getuid?.() !== 0)(

@@ -36,6 +36,8 @@ import { ConfirmBar } from "@/components/ui/confirm-bar"
 
 interface FlatVM extends VMObject {
   rangeID: string
+  exerciseId?: string
+  canPower?: boolean
 }
 
 function vmDisplayName(vm: VMObject) {
@@ -173,7 +175,17 @@ function ConsolePageInner() {
     let cancelled = false
     fetch("/api/exercise/console")
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { vms?: Array<{ proxmoxId: number; name: string; ip?: string | null; rangeId: string; slotName: string }> } | null) => {
+      .then((data: {
+        vms?: Array<{
+          proxmoxId: number
+          name: string
+          ip?: string | null
+          rangeId: string
+          slotName: string
+          exerciseId: string
+          canPower: boolean
+        }>
+      } | null) => {
         if (cancelled || !data?.vms?.length) return
         const exerciseFlat: FlatVM[] = data.vms.map((vm) => ({
           ID: vm.proxmoxId,
@@ -181,8 +193,10 @@ function ConsolePageInner() {
           rangeNumber: 0,
           name: `${vm.name} (${vm.slotName})`,
           ip: vm.ip || "",
-          poweredOn: true,
+          poweredOn: false,
           rangeID: `exercise:${vm.rangeId}`,
+          exerciseId: vm.exerciseId,
+          canPower: vm.canPower,
         }))
         setAllVms((prev) => {
           const existingIds = new Set(prev.map((v) => v.proxmoxID))
@@ -276,6 +290,7 @@ function ConsolePageInner() {
   }
 
   const vmRunning = activeVm ? vmIsRunning(activeVm) : false
+  const powerKnown = activeVm ? !activeVm.exerciseId || activeVm.powerState !== undefined : false
 
   function rememberPower(proxmoxID: number, on: boolean) {
     const powerState = on ? "running" : "stopped"
@@ -288,6 +303,33 @@ function ConsolePageInner() {
     const name = powerVmName(activeVm)
     const rangeId = activeVm.rangeID || selectedRangeId || undefined
     const proxmoxID = activeVm.proxmoxID
+    if (activeVm.exerciseId) {
+      setPowerPending(action)
+      try {
+        const res = await fetch(
+          `/api/exercise/${encodeURIComponent(activeVm.exerciseId)}/vms/${proxmoxID}/power`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: action === "on" ? "start" : action === "off" ? "stop" : "reset" }),
+          },
+        )
+        const data = (await res.json().catch(() => ({}))) as { error?: string }
+        if (!res.ok) {
+          toast({ variant: "destructive", title: "Power action failed", description: data.error || name })
+          return
+        }
+        rememberPower(proxmoxID, action !== "off")
+        toast({
+          title: action === "on" ? "Powered on" : action === "off" ? "Powered off" : "Restarted",
+          description: name,
+        })
+        if (action !== "off") reloadConsole()
+      } finally {
+        setPowerPending(null)
+      }
+      return
+    }
     if (!rangeId) {
       toast({ variant: "destructive", title: "No range", description: "Select a range before changing power." })
       return
@@ -564,13 +606,13 @@ function ConsolePageInner() {
 
         <div className="flex-1" />
 
-        {activeVm && !consoleViewOnly && (
+        {activeVm && !consoleViewOnly && activeVm.canPower !== false && (
           <div className="flex items-center gap-1.5" role="group" aria-label="Power">
             <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Power</span>
             <button
               type="button"
               onClick={() => askPower("on")}
-              disabled={!!powerPending || !!pendingConfirm || vmRunning}
+              disabled={!!powerPending || !!pendingConfirm || (powerKnown && vmRunning)}
               title="Power on this VM"
               className="flex items-center gap-1 rounded-md border border-status-success/40 bg-zinc-900 px-2 py-1 text-xs text-status-success hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -582,7 +624,7 @@ function ConsolePageInner() {
             <button
               type="button"
               onClick={() => askPower("restart")}
-              disabled={!!powerPending || !!pendingConfirm || !vmRunning}
+              disabled={!!powerPending || !!pendingConfirm || (powerKnown && !vmRunning)}
               title="Restart this VM. It powers off, then back on."
               className="flex items-center gap-1 rounded-md border border-status-info/40 bg-zinc-900 px-2 py-1 text-xs text-status-info hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -594,7 +636,7 @@ function ConsolePageInner() {
             <button
               type="button"
               onClick={() => askPower("off")}
-              disabled={!!powerPending || !!pendingConfirm || !vmRunning}
+              disabled={!!powerPending || !!pendingConfirm || (powerKnown && !vmRunning)}
               title="Power off this VM"
               className="flex items-center gap-1 rounded-md border border-status-error/40 bg-status-error/15 px-2 py-1 text-xs text-status-error hover:bg-status-error/25 disabled:cursor-not-allowed disabled:opacity-40"
             >

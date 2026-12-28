@@ -11,6 +11,7 @@ import {
   enqueueGatewayWork,
   pullGatewayWork,
   reviewExerciseScenario,
+  scenarioReviewDenial,
   setExerciseGatewayPlugState,
   submitGatewayProposal,
 } from "@/lib/exercise/gateway-store"
@@ -151,6 +152,47 @@ describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway in
     const after = computeExerciseScoreboard(exercise.id)[0]!
     expect(after.effectsInEffect).toBe(1)
     expect(after.currentScore).toBe(before.currentScore)
+  })
+
+  it("limits non-admin scenario review to unattached or self-controlled scenarios without custom scripts", () => {
+    const exA = createExerciseRecord({ name: "A", createdBy: "admin" })
+    const exB = createExerciseRecord({ name: "B", createdBy: "admin" })
+    setExerciseMember(exA.id, "ctl-a", "control")
+    const usedByB = createExerciseScenarioVersion({
+      yamlContent: DEFAULT_TRAINING_SCENARIO_YAML,
+      createdBy: "admin",
+      status: "approved",
+    })
+    updateExerciseSettings(exB.id, { scenarioId: usedByB.id })
+    expect(
+      scenarioReviewDenial({ isAdmin: false, username: "ctl-a", scenarioId: usedByB.id, status: "archived" }),
+    ).toMatch(/do not control/)
+    expect(scenarioReviewDenial({ isAdmin: true, username: "admin", scenarioId: usedByB.id, status: "archived" })).toBeNull()
+
+    const unattached = createExerciseScenarioVersion({ yamlContent: DEFAULT_TRAINING_SCENARIO_YAML, createdBy: "ctl-a" })
+    expect(
+      scenarioReviewDenial({ isAdmin: false, username: "ctl-a", scenarioId: unattached.id, status: "approved" }),
+    ).toBeNull()
+
+    const scripted = createExerciseScenarioVersion({
+      yamlContent: [
+        'name: "Scripted"',
+        "effects:",
+        '  - id: "run-script"',
+        '    label: "Run script"',
+        "    check:",
+        '      kind: "custom_sh"',
+        '      command: "id"',
+      ].join("\n"),
+      createdBy: "ctl-a",
+    })
+    expect(
+      scenarioReviewDenial({ isAdmin: false, username: "ctl-a", scenarioId: scripted.id, status: "approved" }),
+    ).toMatch(/LUX admin/)
+    expect(
+      scenarioReviewDenial({ isAdmin: false, username: "ctl-a", scenarioId: scripted.id, status: "archived" }),
+    ).toBeNull()
+    expect(scenarioReviewDenial({ isAdmin: true, username: "admin", scenarioId: scripted.id, status: "approved" })).toBeNull()
   })
 
   it("encrypts per-slot Caldera API keys at rest and enforces unique proxmoxId across slots", () => {

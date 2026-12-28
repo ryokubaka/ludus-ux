@@ -8,6 +8,7 @@ import {
   canManageClockAndInjects,
   canManageExercise,
   canSeeInject,
+  memberCanActOnSlot,
   canMutateExerciseRange,
   canRecordGrade,
   canSeeEffects,
@@ -203,5 +204,18 @@ describe("Exercise cell and slot access", () => {
     expect(canSeeInject(false, null, null, delivered)).toBe(false)
     expect(canSeeInject(false, "white", null, { ...delivered, status: "scheduled" })).toBe(true)
     expect(canSeeInject(true, null, null, { ...delivered, status: "cancelled" })).toBe(true)
+  })
+
+  it("limits slot-scoped red, white, and control members to their own slot", () => {
+    expect(memberCanActOnSlot(true, null, "slotB")).toBe(true)
+    expect(memberCanActOnSlot(false, null, "slotA")).toBe(false)
+    for (const cell of ["red", "white", "control"] as const) {
+      expect(memberCanActOnSlot(false, { cell, slotId: null }, "slotB")).toBe(true)
+      expect(memberCanActOnSlot(false, { cell, slotId: "slotA" }, "slotA")).toBe(true)
+      expect(memberCanActOnSlot(false, { cell, slotId: "slotA" }, "slotB")).toBe(false)
+      expect(memberCanActOnSlot(false, { cell, slotId: "slotA" }, null)).toBe(false)
+    }
+    expect(memberCanActOnSlot(false, { cell: "blue", slotId: null }, "slotA")).toBe(false)
+    expect(memberCanActOnSlot(false, { cell: "blue", slotId: "slotA" }, "slotA")).toBe(true)
   })
 })

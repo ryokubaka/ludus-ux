@@ -7,7 +7,7 @@ import {
   parseScenarioYaml,
   slugifyScenarioName,
 } from "@/lib/exercise/scenario"
-import { createExerciseInject } from "@/lib/exercise/store"
+import { createExerciseInject, listExerciseMembershipsForUser } from "@/lib/exercise/store"
 import {
   isExerciseGatewayKind,
   isExerciseScenarioStatus,
@@ -242,6 +242,40 @@ export function reviewExerciseScenario(input: {
     )
     .run(input.status, reviewer, now, now, input.scenarioId)
   return getExerciseScenario(input.scenarioId)!
+}
+
+/**
+ * Why a non-admin may not set this scenario status, or null when allowed.
+ * Exercise Control may only change scenarios that no other exercise uses, and
+ * only LUX admins approve scenarios with custom guest-agent scripts.
+ */
+export function scenarioReviewDenial(input: {
+  isAdmin: boolean
+  username: string
+  scenarioId: string
+  status: ExerciseScenarioStatus
+}): string | null {
+  if (input.isAdmin) return null
+  const scenario = getExerciseScenario(input.scenarioId)
+  if (!scenario) return null
+  const controlled = new Set(
+    listExerciseMembershipsForUser(input.username)
+      .filter((m) => m.cell === "control")
+      .map((m) => m.exerciseId),
+  )
+  const attached = getDb()
+    .prepare("SELECT id FROM exercises WHERE scenario_id = ?")
+    .all(input.scenarioId) as Array<{ id: string }>
+  if (attached.some((row) => !controlled.has(row.id))) {
+    return "That scenario is attached to an exercise you do not control."
+  }
+  if (input.status === "approved") {
+    const usesCustomScript = parseScenarioYaml(scenario.yamlContent).effects.some(
+      (fx) => fx.check?.kind === "custom_sh" || fx.check?.kind === "custom_powershell",
+    )
+    if (usesCustomScript) return "Only a LUX admin can approve a scenario with custom_sh or custom_powershell checks."
+  }
+  return null
 }
 
 export function seedDefaultTrainingScenario(createdBy: string): ExerciseScenarioRecord {

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { canSeeGrading } from "@/lib/exercise/access"
-import { getExerciseMemberCell, getExerciseRecord } from "@/lib/exercise/store"
+import { getExerciseMember, getExerciseRecord } from "@/lib/exercise/store"
 import {
   buildExerciseReportData,
   renderExerciseReportHtml,
@@ -20,9 +20,12 @@ export async function GET(
   const exercise = getExerciseRecord(id)
   if (!exercise) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   const actor = await resolveExerciseActor(gate.session, request)
-  const cell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
-  if (!canSeeGrading(actor.isAdmin, cell)) {
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  if (!canSeeGrading(actor.isAdmin, member?.cell ?? null)) {
     return NextResponse.json({ error: "Reports are restricted to white cell, exercise control, and admins." }, { status: 403 })
+  }
+  if (member?.slotId) {
+    return NextResponse.json({ error: "The cross-team report is not available to slot-scoped members." }, { status: 403 })
   }
 
   const format = (request.nextUrl.searchParams.get("format") || "json").toLowerCase()

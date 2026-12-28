@@ -6,6 +6,7 @@ import {
   createExerciseScenarioVersion,
   listExerciseScenarios,
   reviewExerciseScenario,
+  scenarioReviewDenial,
   seedDefaultTrainingScenario,
 } from "@/lib/exercise/gateway-store"
 import { DEFAULT_TRAINING_SCENARIO_YAML } from "@/lib/exercise/scenario"
@@ -61,6 +62,13 @@ export async function POST(request: NextRequest) {
       if (!scenarioId || !isExerciseScenarioStatus(body.status)) {
         return NextResponse.json({ error: "scenarioId and valid status (draft, in_review, approved, archived) required." }, { status: 400 })
       }
+      const denial = scenarioReviewDenial({
+        isAdmin: actor.isAdmin,
+        username: actor.username,
+        scenarioId,
+        status: body.status,
+      })
+      if (denial) return NextResponse.json({ error: denial }, { status: 403 })
       const scenario = reviewExerciseScenario({
         scenarioId,
         status: body.status,
@@ -73,12 +81,16 @@ export async function POST(request: NextRequest) {
     if (!actorCanEditScenarios(actor.isAdmin, actor.username)) {
       return NextResponse.json({ error: "Only exercise control or LUX admins can author scenario versions." }, { status: 403 })
     }
+    const status = isExerciseScenarioStatus(body.status) ? body.status : "draft"
+    if (!actor.isAdmin && status !== "draft" && status !== "in_review") {
+      return NextResponse.json({ error: "New scenario versions start as draft or in_review; review approves them." }, { status: 403 })
+    }
     const yamlContent = typeof body.yamlContent === "string" ? body.yamlContent : ""
     const scenario = createExerciseScenarioVersion({
       yamlContent,
       slug: typeof body.slug === "string" ? body.slug : undefined,
       createdBy: actor.username,
-      status: isExerciseScenarioStatus(body.status) ? body.status : "draft",
+      status,
     })
     logLuxRouteAction(request, gate.session, { detail: `create_scenario=${scenario.id} v${scenario.version}` })
     return NextResponse.json({ scenario })

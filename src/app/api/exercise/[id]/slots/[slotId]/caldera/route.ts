@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { canChooseEffect, canKillCaldera, canSeeEffects } from "@/lib/exercise/access"
+import { canChooseEffect, canKillCaldera, canSeeEffects, memberCanActOnSlot } from "@/lib/exercise/access"
 import {
   calderaCreateManualOperation,
   calderaKillAllOperations,
@@ -13,7 +13,7 @@ import {
 } from "@/lib/exercise/caldera-client"
 import {
   chooseExerciseEffect,
-  getExerciseMemberCell,
+  getExerciseMember,
   getExerciseSlot,
   killExerciseEffect,
   listExerciseEffects,
@@ -32,8 +32,9 @@ export async function GET(
     return NextResponse.json({ error: "Slot not found" }, { status: 404 })
   }
   const actor = await resolveExerciseActor(gate.session, request)
-  const cell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
-  if (!canSeeEffects(actor.isAdmin, cell)) {
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  const cell = member?.cell ?? null
+  if (!canSeeEffects(actor.isAdmin, cell) || !memberCanActOnSlot(actor.isAdmin, member, slotId)) {
     return NextResponse.json({ error: "Caldera is not available to this cell." }, { status: 403 })
   }
   if (!slot.calderaUrl || !slot.calderaHasApiKey) {
@@ -82,7 +83,11 @@ export async function POST(
     return NextResponse.json({ error: "Slot not found" }, { status: 404 })
   }
   const actor = await resolveExerciseActor(gate.session, request)
-  const cell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  const cell = member?.cell ?? null
+  if (!memberCanActOnSlot(actor.isAdmin, member, slotId)) {
+    return NextResponse.json({ error: "That slot is outside your exercise assignment." }, { status: 403 })
+  }
   const body = await parseJsonBody<{
     action?: unknown
     operationId?: unknown

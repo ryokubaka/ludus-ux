@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { canSeeGrading } from "@/lib/exercise/access"
+import { canSeeGrading, memberCanActOnSlot } from "@/lib/exercise/access"
 import {
-  getExerciseMemberCell,
+  getExerciseMember,
   getExerciseRecord,
   insertExerciseCandidateAlert,
   listExerciseCandidateAlerts,
@@ -23,12 +23,13 @@ export async function GET(
   const { id } = await context.params
   if (!getExerciseRecord(id)) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   const actor = await resolveExerciseActor(gate.session, request)
-  const cell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
-  if (!canSeeGrading(actor.isAdmin, cell)) {
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  if (!canSeeGrading(actor.isAdmin, member?.cell ?? null)) {
     return NextResponse.json({ error: "Candidate alerts view is restricted to white cell, control, and admins." }, { status: 403 })
   }
   const slotId = request.nextUrl.searchParams.get("slotId") || undefined
-  return NextResponse.json({ alerts: listExerciseCandidateAlerts(id, slotId) })
+  const alerts = listExerciseCandidateAlerts(id, slotId).filter((a) => memberCanActOnSlot(actor.isAdmin, member, a.slotId))
+  return NextResponse.json({ alerts })
 }
 
 export async function POST(
@@ -40,8 +41,8 @@ export async function POST(
   const { id } = await context.params
   if (!getExerciseRecord(id)) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   const actor = await resolveExerciseActor(gate.session, request)
-  const cell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
-  if (!canSeeGrading(actor.isAdmin, cell)) {
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  if (!canSeeGrading(actor.isAdmin, member?.cell ?? null)) {
     return NextResponse.json({ error: "Only white cell, exercise control, or admins can ingest candidate alerts." }, { status: 403 })
   }
   const body = await parseJsonBody<{
@@ -57,10 +58,14 @@ export async function POST(
     body.severity === "low" || body.severity === "high" || body.severity === "critical"
       ? body.severity
       : "medium"
+  const slotId = typeof body.slotId === "string" ? body.slotId : ""
+  if (!memberCanActOnSlot(actor.isAdmin, member, slotId)) {
+    return NextResponse.json({ error: "That slot is outside your exercise assignment." }, { status: 403 })
+  }
   try {
     const alert = insertExerciseCandidateAlert({
       exerciseId: id,
-      slotId: typeof body.slotId === "string" ? body.slotId : "",
+      slotId,
       source: typeof body.source === "string" ? body.source : "manual",
       severity: sev,
       title: typeof body.title === "string" ? body.title : "",

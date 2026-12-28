@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from "next/server"
 import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { canChooseEffect, canSeeEffects } from "@/lib/exercise/access"
+import { canChooseEffect, canSeeEffects, memberCanActOnSlot } from "@/lib/exercise/access"
 import {
   chooseExerciseEffect,
-  getExerciseMemberCell,
+  getExerciseMember,
   getExerciseRecord,
   listExerciseEffects,
 } from "@/lib/exercise/store"
@@ -19,12 +19,13 @@ export async function GET(
   const { id } = await context.params
   if (!getExerciseRecord(id)) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   const actor = await resolveExerciseActor(gate.session, request)
-  const cell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
-  if (!canSeeEffects(actor.isAdmin, cell)) {
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  if (!canSeeEffects(actor.isAdmin, member?.cell ?? null)) {
     return NextResponse.json({ error: "Effects are not available to this cell." }, { status: 403 })
   }
   const slotId = request.nextUrl.searchParams.get("slotId") || undefined
-  return NextResponse.json({ effects: listExerciseEffects(id, slotId) })
+  const effects = listExerciseEffects(id, slotId).filter((fx) => memberCanActOnSlot(actor.isAdmin, member, fx.slotId))
+  return NextResponse.json({ effects })
 }
 
 export async function POST(
@@ -36,8 +37,8 @@ export async function POST(
   const { id } = await context.params
   if (!getExerciseRecord(id)) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   const actor = await resolveExerciseActor(gate.session, request)
-  const cell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
-  if (!canChooseEffect(actor.isAdmin, cell)) {
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  if (!canChooseEffect(actor.isAdmin, member?.cell ?? null)) {
     return NextResponse.json({ error: "Only red cell or LUX admins can choose an effect." }, { status: 403 })
   }
 
@@ -63,10 +64,15 @@ export async function POST(
         )
       : null
 
+  const requestedSlotId = typeof body.slotId === "string" && body.slotId.trim() ? body.slotId.trim() : null
+  if (member?.slotId && requestedSlotId && requestedSlotId !== member.slotId) {
+    return NextResponse.json({ error: "That slot is outside your exercise assignment." }, { status: 403 })
+  }
+
   try {
     const effect = chooseExerciseEffect({
       exerciseId: id,
-      slotId: typeof body.slotId === "string" && body.slotId.trim() ? body.slotId.trim() : null,
+      slotId: member?.slotId ?? requestedSlotId,
       catalogId: typeof body.catalogId === "string" ? body.catalogId : "",
       label: typeof body.label === "string" ? body.label : undefined,
       chosenBy: actor.username,

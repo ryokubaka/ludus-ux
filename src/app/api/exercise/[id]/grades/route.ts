@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from "next/server"
 import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { canRecordGrade, canSeeGrading } from "@/lib/exercise/access"
+import { canRecordGrade, canSeeGrading, memberCanActOnSlot } from "@/lib/exercise/access"
 import { computeExerciseScoreboard, runExerciseCheckSweep } from "@/lib/exercise/grading-engine"
 import {
-  getExerciseMemberCell,
+  getExerciseEffect,
+  getExerciseMember,
   getExerciseRecord,
   listExerciseCheckRuns,
   listExerciseGrades,
@@ -22,14 +23,15 @@ export async function GET(
   const { id } = await context.params
   if (!getExerciseRecord(id)) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   const actor = await resolveExerciseActor(gate.session, request)
-  const cell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
-  if (!canSeeGrading(actor.isAdmin, cell)) {
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  if (!canSeeGrading(actor.isAdmin, member?.cell ?? null)) {
     return NextResponse.json({ error: "Grading is not available to this cell." }, { status: 403 })
   }
+  const inScope = (row: { slotId: string | null }) => memberCanActOnSlot(actor.isAdmin, member, row.slotId)
   return NextResponse.json({
-    grades: listExerciseGrades(id),
-    scoreboard: computeExerciseScoreboard(id),
-    checkRuns: listExerciseCheckRuns(id, 100),
+    grades: listExerciseGrades(id).filter(inScope),
+    scoreboard: computeExerciseScoreboard(id).filter(inScope),
+    checkRuns: listExerciseCheckRuns(id, 100).filter(inScope),
   })
 }
 
@@ -42,10 +44,12 @@ export async function POST(
   const { id } = await context.params
   if (!getExerciseRecord(id)) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   const actor = await resolveExerciseActor(gate.session, request)
-  const cell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
-  if (!canRecordGrade(actor.isAdmin, cell)) {
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  if (!canRecordGrade(actor.isAdmin, member?.cell ?? null)) {
     return NextResponse.json({ error: "Only white cell, exercise control, or LUX admins can record grades." }, { status: 403 })
   }
+  const inScope = (row: { slotId: string | null }) => memberCanActOnSlot(actor.isAdmin, member, row.slotId)
+  const outOfScope = NextResponse.json({ error: "That slot is outside your exercise assignment." }, { status: 403 })
 
   const body = await parseJsonBody<{
     action?: unknown
@@ -57,7 +61,9 @@ export async function POST(
 
   if (body.action === "run_checks") {
     try {
-      const slotId = typeof body.slotId === "string" && body.slotId.trim() ? body.slotId.trim() : undefined
+      const requestedSlotId = typeof body.slotId === "string" && body.slotId.trim() ? body.slotId.trim() : undefined
+      if (member?.slotId && requestedSlotId && requestedSlotId !== member.slotId) return outOfScope
+      const slotId = member?.slotId ?? requestedSlotId
       const sweep = await runExerciseCheckSweep(id, {
         slotId,
         triggeredBy: actor.username,
@@ -68,7 +74,7 @@ export async function POST(
       })
       return NextResponse.json({
         sweep,
-        scoreboard: computeExerciseScoreboard(id),
+        scoreboard: computeExerciseScoreboard(id).filter(inScope),
       })
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not run guest-agent checks."
@@ -83,6 +89,8 @@ export async function POST(
       { status: 400 },
     )
   }
+  const effect = getExerciseEffect(body.effectId)
+  if (effect && effect.exerciseId === id && !inScope(effect)) return outOfScope
   try {
     const grade = recordExerciseGrade({
       exerciseId: id,
@@ -95,7 +103,7 @@ export async function POST(
     logLuxRouteAction(request, gate.session, {
       detail: `exercise=${id} grade effect=${body.effectId} status=${body.status}`,
     })
-    return NextResponse.json({ grade, scoreboard: computeExerciseScoreboard(id) })
+    return NextResponse.json({ grade, scoreboard: computeExerciseScoreboard(id).filter(inScope) })
   } catch (err) {
     const message = err instanceof Error ? err.message : "Could not record that grade."
     return NextResponse.json({ error: message }, { status: 400 })

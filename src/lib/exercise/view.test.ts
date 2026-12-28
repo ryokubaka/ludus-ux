@@ -3,7 +3,7 @@ import os from "os"
 import path from "path"
 import { afterAll, beforeEach, describe, expect, it } from "vitest"
 import { resetDbForTests } from "@/lib/core/db"
-import { createExerciseRecord, createExerciseSlot, setExerciseMember } from "@/lib/exercise/store"
+import { chooseExerciseEffect, createExerciseRecord, createExerciseSlot, setExerciseMember } from "@/lib/exercise/store"
 import { exerciseView } from "@/lib/exercise/view"
 
 const prevData = process.env.DATA_DIR
@@ -67,5 +67,18 @@ describe("exerciseView slot visibility", () => {
       "http://10.1.99.10:8888",
       "http://10.2.99.10:8888",
     ])
+  })
+
+  it("shows a slot-scoped red member only effects in their own slot", () => {
+    const ex = createExerciseRecord({ name: "Scoped", createdBy: "admin" })
+    const slotA = createExerciseSlot({ exerciseId: ex.id, name: "Blue Team 1", rangeId: "SCA" })
+    const slotB = createExerciseSlot({ exerciseId: ex.id, name: "Blue Team 2", rangeId: "SCB" })
+    setExerciseMember(ex.id, "red-a", "red", slotA.id)
+    setExerciseMember(ex.id, "red-all", "red")
+    const fxA = chooseExerciseEffect({ exerciseId: ex.id, slotId: slotA.id, catalogId: "disable-blue-service", chosenBy: "red-all" })
+    chooseExerciseEffect({ exerciseId: ex.id, slotId: slotB.id, catalogId: "disable-blue-service", chosenBy: "red-all" })
+
+    expect(exerciseView(actor("red-a"), ex.id)!.effects.map((fx) => fx.id)).toEqual([fxA.id])
+    expect(exerciseView(actor("red-all"), ex.id)!.effects).toHaveLength(2)
   })
 })

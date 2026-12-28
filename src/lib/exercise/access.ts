@@ -1,4 +1,4 @@
-import type { ExerciseCell, ExerciseEffectStatus, ExerciseInject, ExerciseVmCell } from "@/lib/exercise/types"
+import type { ExerciseCell, ExerciseEffectStatus, ExerciseInject, ExerciseMember, ExerciseVmCell } from "@/lib/exercise/types"
 
 export type ExerciseVmAction = "list" | "console" | "power" | "mutate"
 
@@ -52,6 +52,21 @@ export function canSeeInject(
   const spansAllSlots = cell !== "blue" && !memberSlotId
   if (inject.slotId && !spansAllSlots && inject.slotId !== memberSlotId) return false
   return inject.audience === "all" || inject.audience === cell
+}
+
+/**
+ * Whether an actor may see or act on records of one slot. Admins and non-blue
+ * members without a slot span every slot; a slot-scoped member only their own.
+ */
+export function memberCanActOnSlot(
+  isAdmin: boolean,
+  member: Pick<ExerciseMember, "cell" | "slotId"> | null,
+  slotId: string | null,
+): boolean {
+  if (isAdmin) return true
+  if (!member) return false
+  if (!member.slotId) return member.cell !== "blue"
+  return slotId === member.slotId
 }
 
 export function canSeeEffects(isAdmin: boolean, cell: ExerciseCell | null): boolean {

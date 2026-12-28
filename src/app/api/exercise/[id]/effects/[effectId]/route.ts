@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { canApproveEffect, canKillCaldera, canSendEffect } from "@/lib/exercise/access"
+import { canApproveEffect, canKillCaldera, canSendEffect, memberCanActOnSlot } from "@/lib/exercise/access"
 import {
   calderaDecideLink,
   calderaKillOperation,
@@ -10,7 +10,7 @@ import {
 import {
   decideExerciseEffect,
   getExerciseEffect,
-  getExerciseMemberCell,
+  getExerciseMember,
   getExerciseSlot,
   killExerciseEffect,
   markExerciseEffectFailed,
@@ -30,7 +30,11 @@ export async function POST(
     return NextResponse.json({ error: "Effect not found" }, { status: 404 })
   }
   const actor = await resolveExerciseActor(gate.session, request)
-  const cell = actor.isAdmin ? null : getExerciseMemberCell(id, actor.username)
+  const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  const cell = member?.cell ?? null
+  if (!memberCanActOnSlot(actor.isAdmin, member, effect.slotId)) {
+    return NextResponse.json({ error: "That effect is outside your exercise assignment." }, { status: 403 })
+  }
   const body = await parseJsonBody<{ action?: unknown }>(request)
   const action = typeof body.action === "string" ? body.action : ""
   const slot = effect.slotId ? getExerciseSlot(effect.slotId) : null

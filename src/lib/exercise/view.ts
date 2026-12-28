@@ -11,6 +11,7 @@ import {
   canSeeGrading,
   canSeeInject,
   decideExerciseVmAccess,
+  memberCanActOnSlot,
 } from "@/lib/exercise/access"
 import { EXERCISE_EFFECT_CATALOG } from "@/lib/exercise/catalog"
 import { computeExerciseScoreboard, ensureExerciseCheckScheduler } from "@/lib/exercise/grading-engine"
@@ -178,9 +179,8 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
     canSeeInject(actor.isAdmin, cell, member?.slotId ?? null, inj),
   )
 
-  const effects = showEffects
-    ? listExerciseEffects(exercise.id).filter((fx) => !member?.slotId || !fx.slotId || fx.slotId === member.slotId)
-    : []
+  const inScope = (row: { slotId: string | null }) => memberCanActOnSlot(actor.isAdmin, member, row.slotId)
+  const effects = showEffects ? listExerciseEffects(exercise.id).filter(inScope) : []
 
   return {
     exercise: {
@@ -213,10 +213,10 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
           }))
       : [],
     effects,
-    grades: showGrading ? listExerciseGrades(exercise.id) : [],
-    scoreboard: showGrading ? computeExerciseScoreboard(exercise.id) : [],
-    checkRuns: showGrading ? listExerciseCheckRuns(exercise.id, 60) : [],
+    grades: showGrading ? listExerciseGrades(exercise.id).filter(inScope) : [],
+    scoreboard: showGrading ? computeExerciseScoreboard(exercise.id).filter(inScope) : [],
+    checkRuns: showGrading ? listExerciseCheckRuns(exercise.id, 60).filter(inScope) : [],
     injects: visibleInjects,
-    candidateAlerts: showGrading ? listExerciseCandidateAlerts(exercise.id, undefined, 50) : [],
+    candidateAlerts: showGrading ? listExerciseCandidateAlerts(exercise.id, undefined, 50).filter(inScope) : [],
   }
 }

@@ -78,8 +78,11 @@ esac
 `
 }
 
+const storageRoot = posixPath(path.join(fixture, "vz"))
+mkdirSync(path.join(fixture, "vz", "images"), { recursive: true })
+
 const HOST = {
-  "/storage": [{ storage: "local", type: "dir", path: "/var/lib/vz", content: "images,iso" }],
+  "/storage": [{ storage: "local", type: "dir", path: storageRoot, content: "images,iso" }],
   "/pools/SRC1": { poolid: "SRC1", members: [{ id: "qemu/212", type: "qemu", vmid: 212 }] },
   "/pools/TGT1": { poolid: "TGT1", members: [{ id: "qemu/800002", type: "qemu", vmid: 800002 }] },
   "/nodes/ludus/qemu/212/config": { name: "SRC1-elk" },
@@ -456,17 +459,32 @@ exit 0
   })
 
   it("lets source conversion ignore snapshots and still refuses EFI conversion when snapshots exist", () => {
-    const helperText = readFileSync(helper, "utf8")
-    const validateStart = helperText.indexOf("def cmd_validate_source_draft")
-    const validateEnd = helperText.indexOf("def used_vmids")
-    const convertStart = helperText.indexOf("def cmd_convert_efi")
-    const convertEnd = helperText.indexOf("def cmd_unpatch_nodes")
-    expect(validateStart).toBeGreaterThan(-1)
-    expect(validateEnd).toBeGreaterThan(validateStart)
-    expect(convertStart).toBeGreaterThan(-1)
-    expect(convertEnd).toBeGreaterThan(convertStart)
-    expect(helperText.slice(validateStart, validateEnd)).not.toContain("has snapshots")
-    expect(helperText.slice(convertStart, convertEnd)).toContain('fail("VM %d has snapshots" % vmid)')
+    const bin = fakeRootBin(hostStubs({
+      pvesh: pveshStub({
+        ...HOST,
+        "/pools/HCBP1234": { poolid: "HCBP1234", members: [] },
+        "/pools/HCGLFSTL": { poolid: "HCGLFSTL", members: [{ type: "qemu", vmid: 212 }] },
+        "/cluster/resources": [{ type: "qemu", vmid: 212 }],
+        "/nodes/ludus/storage": [{ storage: "local", active: 1 }],
+        "/nodes/ludus/qemu/212/config": { agent: "1", efidisk0: "local:212/vm-212-disk-1.raw,efitype=4m" },
+        "/nodes/ludus/qemu/212/snapshot": [{ name: "clean" }, { name: "current" }],
+      }),
+    }))
+    mkdirSync(path.join(bin, "sys/class/net/vmbr1005/bridge"), { recursive: true })
+    const plan = path.join(bin, "draft.json")
+    writeFileSync(plan, draft({ target: { name: "HCBP1234-elk" } }))
+    const log = path.join(bin, "calls")
+    const program = readFileSync(hotcloneHelper(bin), "utf8").split("<<'LUX_HC_PY' || true\n")[1]!.split("\nLUX_HC_PY\n")[0]!
+    const invoke = (...args: string[]) => spawnSync("python3", ["-c", program, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: bashPath(bin), LUX_HOST_STUB_LOG: log },
+    })
+    const source = invoke("validate-source-draft", plan, "SRC1", "HCBP1234", "ludus")
+    expect(source.status, source.stderr).toBe(0)
+    const efi = invoke("convert-efi", "HCGLFSTL", "212", "local")
+    expect(efi.status, efi.stderr).toBe(2)
+    expect(efi.stderr).toContain("VM 212 has snapshots")
+    expect(readFileSync(log, "utf8")).not.toContain("move-disk")
   })
 
   it("waits up to 15 minutes for a slow conversion guest agent and still fails if it never answers", { timeout: 20_000 }, () => {
@@ -650,13 +668,13 @@ exit 0
       "/nodes/ludus/qemu/212/snapshot": [{ name: "clean" }, { name: "current" }],
     })
     const qemuImg = `#!/bin/sh
-printf '%s' '[{"filename":"/var/lib/vz/images/212/vm-212-disk-0.qcow2","virtual-size":34359738368},{"filename":"/var/lib/vz/images/212/b1.qcow2"},{"filename":"/var/lib/vz/images/212/b0.qcow2"}]'
+printf '%s' '[{"filename":"${storageRoot}/images/212/vm-212-disk-0.qcow2","virtual-size":34359738368},{"filename":"${storageRoot}/images/212/b1.qcow2"},{"filename":"${storageRoot}/images/212/b0.qcow2"}]'
 `
     const out = run(["hotclone-facts", "SRC1"], "", hostStubs({ pvesh, "qemu-img": qemuImg }))
     expect(out.status, out.stderr).toBe(0)
     const facts = parseHostFacts(out.stdout)
     expect(facts).toMatchObject({ node: "ludus", rangeId: "SRC1", pool: "SRC1" })
-    expect(facts.storage).toEqual([{ name: "local", type: "dir", path: "/var/lib/vz", active: true, snapshotCapable: true, supported: true }])
+    expect(facts.storage).toEqual([{ name: "local", type: "dir", path: storageRoot, active: true, snapshotCapable: true, supported: true }])
     const vm = facts.vms[0]
     expect(vm).toMatchObject({ vmid: 212, name: "SRC1-elk", status: "running", template: false, lock: null, ostype: "l26", agentEnabled: true, memoryMb: 4096, description, snapshots: ["clean"] })
     expect(vm.nics).toEqual([{ index: 0, model: "virtio", bridge: "vmbr1026", tag: 10, mac: "BC:24:11:8B:D2:A4", extraOptions: ["firewall"] }])
@@ -1090,10 +1108,10 @@ print(json.dumps({
     const probe = `${moduleCode}
 import io, contextlib
 storage_rows = lambda: [
-    {"storage": "local", "type": "dir", "path": "/var/lib/vz", "content": "images,iso"},
+    {"storage": "local", "type": "dir", "path": ${JSON.stringify(storageRoot)}, "content": "images,iso"},
     {"storage": "local-lvm", "type": "lvmthin", "content": "images"},
 ]
-scan_dependents = lambda vmids: ({v: [] for v in vmids}, {"local": "/var/lib/vz/images"})
+scan_dependents = lambda vmids: ({v: [] for v in vmids}, {"local": ${JSON.stringify(storageRoot + "/images")}})
 node_name = lambda: "ludus"
 
 # Case 1: already qcow2 -> no-op

@@ -22,7 +22,7 @@ export function hotcloneHelper(root: string): string {
     if (!moved.includes(from + "\n")) throw new Error(`Missing helper assignment ${from}`)
     moved = moved.replaceAll(from, () => `${from.split("=")[0]}=${JSON.stringify(posixPath(path.join(root, to)))}`)
   }
-  for (const from of ["/opt/", "/sys/class/net/", "/run/qemu-server/"]) {
+  for (const from of ["/opt/", "/sys/class/net/", "/run/qemu-server/", "/var/lib/hotclone/normalize"]) {
     if (!moved.includes(from)) throw new Error(`Missing helper path ${from}`)
     moved = moved.replaceAll(from, () => posixPath(root) + from)
   }

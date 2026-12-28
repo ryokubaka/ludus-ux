@@ -17,10 +17,6 @@ vi.mock("@/lib/settings/settings-store", () => ({
   updateSettings: vi.fn(),
 }))
 
-vi.mock("@/lib/users/resolve-root-api-key", () => ({
-  isLudusRootApiKeyEnvOverrideActive: vi.fn(() => false),
-}))
-
 vi.mock("@/lib/goad/goad-ssh", () => ({
   invalidateCatalogCache: vi.fn(),
 }))

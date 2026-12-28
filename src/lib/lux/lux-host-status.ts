@@ -24,7 +24,7 @@ import { ensureLuxHostCurrent, resetLuxHostSyncState } from "@/lib/lux/lux-host-
 import type { LuxHostActionResponse, LuxHostStatus } from "@/lib/lux/lux-host-types"
 import { getLuxHostUpdateKey, getSettings, setLuxHostUpdateKey } from "@/lib/settings/settings-store"
 import { sshExec as proxmoxSshExec } from "@/lib/ssh/proxmox-ssh"
-import { LUX_HOST_SUDO_BIN, effectivePrivilegedSshUser } from "@/lib/ssh/root-ssh-preflight"
+import { LUX_HOST_SUDO_BIN, privilegedSshAccount } from "@/lib/ssh/root-ssh-preflight"
 
 export interface LuxHostProbe {
   uid: number | null
@@ -197,7 +197,7 @@ export async function getLuxHostStatus(): Promise<LuxHostStatus> {
   const settings = getSettings()
   const sshHost = settings.sshHost.trim()
   const sshPort = settings.sshPort || 22
-  const sshUser = effectivePrivilegedSshUser(settings.proxmoxSshUser)
+  const sshUser = privilegedSshAccount(settings).user
   const bundledRevision = bundledLuxHostSha256()
   const bundledVersion = bundledLuxHostVersion()
   const updateKeyStored = Boolean(getLuxHostUpdateKey())
@@ -371,7 +371,7 @@ export async function installLuxHostFromSavedSettings(rootPasswordInput?: string
   const settings = getSettings()
   const host = settings.sshHost.trim()
   const port = settings.sshPort || 22
-  const user = effectivePrivilegedSshUser(settings.proxmoxSshUser)
+  const { user, password: savedPassword } = privilegedSshAccount(settings)
   const rootPassword = (rootPasswordInput || "").trim()
 
   if (!host) {
@@ -402,7 +402,6 @@ export async function installLuxHostFromSavedSettings(rootPasswordInput?: string
     }
   }
 
-  const savedPassword = (settings.proxmoxSshPassword || "").trim()
   for (const secret of [savedPassword, rootPassword]) {
     if (secret.includes("\n") || secret.includes("\r")) {
       return {

@@ -19,29 +19,26 @@ export interface RootSshProbe {
   packerWritable: boolean | null
 }
 
-export interface ConfiguredSshUserAssessment {
-  /** Account template copies and other host writes will use. */
-  user: string
-  isRoot: boolean
-  /** Set when GOAD_SSH_USER overrides the Settings field. */
-  fromEnv: boolean
-  message: string | null
-}
-
 function cleanUser(value: string | null | undefined): string {
   return (value || "").replace(/\r/g, "").trim()
 }
 
-/** Same account `sshExec` uses for template install: GOAD_SSH_USER, else Settings, else root. */
-export function effectivePrivilegedSshUser(settingsUser: string | null | undefined): string {
-  return cleanUser(process.env.GOAD_SSH_USER) || cleanUser(settingsUser) || "root"
+type HostSshSettings = {
+  proxmoxSshUser?: string
+  proxmoxSshPassword?: string
+  legacySsh?: { user: string; password: string }
 }
 
-export function assessConfiguredSshUser(settingsUser: string | null | undefined): ConfiguredSshUserAssessment {
-  const fromEnv = cleanUser(process.env.GOAD_SSH_USER)
-  const configured = cleanUser(settingsUser) || "root"
-  const user = fromEnv || configured
-  return { user, isRoot: user === "root", fromEnv: !!fromEnv, message: null }
+/**
+ * The account for GOAD, LudusHound, Hot Clone, and template commands on the
+ * host. Pass the whole settings object: it knows whether the legacy
+ * `GOAD_SSH_*` account applies.
+ */
+export function privilegedSshAccount(settings: HostSshSettings): { user: string; password: string } {
+  return {
+    user: cleanUser(settings.legacySsh?.user ?? settings.proxmoxSshUser) || "root",
+    password: (settings.legacySsh?.password ?? settings.proxmoxSshPassword ?? "").trim(),
+  }
 }
 
 /** Passwordless sudo target. Quickstart installs this; sudoers allows only this path. */

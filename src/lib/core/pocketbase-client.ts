@@ -9,7 +9,7 @@
  *   email:    root@ludus.internal  (hardcoded by Ludus)
  *   password: the root API key as it was when Ludus first created that superuser
  *
- * LUDUS_ROOT_API_KEY is the current Ludus ROOT API key. Ludus does not update
+ * The saved ROOT API key (Settings, else LUDUS_ROOT_API_KEY) is the current one. Ludus does not update
  * the superuser password when that key changes, so a valid key can still be
  * rejected here.
  *
@@ -515,7 +515,7 @@ export async function setPbUserAdmin(
     searchUrl.searchParams.set("perPage", "1")
 
     const searchFetched = await pbAuthedFetch(searchUrl.toString())
-    if (!searchFetched) return "PocketBase authentication failed — check LUDUS_ROOT_API_KEY"
+    if (!searchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
     if (!searchFetched.res.ok) {
       return `PocketBase user lookup failed: HTTP ${searchFetched.res.status}`
     }
@@ -534,7 +534,7 @@ export async function setPbUserAdmin(
       },
       searchFetched.token,
     )
-    if (!patchFetched) return "PocketBase authentication failed — check LUDUS_ROOT_API_KEY"
+    if (!patchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
 
     if (!patchFetched.res.ok) {
       const errBody = await patchFetched.res.json().catch(() => ({})) as { message?: string }
@@ -569,7 +569,7 @@ export async function setPbRangeOwner(
     searchUrl.searchParams.set("perPage", "1")
 
     const searchFetched = await pbAuthedFetch(searchUrl.toString())
-    if (!searchFetched) return "PocketBase authentication failed — check LUDUS_ROOT_API_KEY"
+    if (!searchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
     if (!searchFetched.res.ok) {
       return `PocketBase range lookup failed: HTTP ${searchFetched.res.status}`
     }
@@ -588,7 +588,7 @@ export async function setPbRangeOwner(
       },
       searchFetched.token,
     )
-    if (!patchFetched) return "PocketBase authentication failed — check LUDUS_ROOT_API_KEY"
+    if (!patchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
 
     if (!patchFetched.res.ok) {
       const errBody = await patchFetched.res.json().catch(() => ({})) as { message?: string }
@@ -626,7 +626,7 @@ export async function setPbRangeState(
     searchUrl.searchParams.set("perPage", "1")
 
     const searchFetched = await pbAuthedFetch(searchUrl.toString())
-    if (!searchFetched) return "PocketBase authentication failed — check LUDUS_ROOT_API_KEY"
+    if (!searchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
     if (!searchFetched.res.ok) {
       return `PocketBase range lookup failed: HTTP ${searchFetched.res.status}`
     }
@@ -644,7 +644,7 @@ export async function setPbRangeState(
       },
       searchFetched.token,
     )
-    if (!patchFetched) return "PocketBase authentication failed — check LUDUS_ROOT_API_KEY"
+    if (!patchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
 
     if (!patchFetched.res.ok) {
       const errBody = await patchFetched.res.json().catch(() => ({})) as { message?: string }
@@ -676,7 +676,7 @@ export async function setPbTestingEnabled(
     searchUrl.searchParams.set("perPage", "1")
 
     const searchFetched = await pbAuthedFetch(searchUrl.toString())
-    if (!searchFetched) return "PocketBase authentication failed — check LUDUS_ROOT_API_KEY"
+    if (!searchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
     if (!searchFetched.res.ok) {
       return `PocketBase range lookup failed: HTTP ${searchFetched.res.status}`
     }
@@ -694,7 +694,7 @@ export async function setPbTestingEnabled(
       },
       searchFetched.token,
     )
-    if (!patchFetched) return "PocketBase authentication failed — check LUDUS_ROOT_API_KEY"
+    if (!patchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
 
     if (!patchFetched.res.ok) {
       const errBody = await patchFetched.res.json().catch(() => ({})) as { message?: string }

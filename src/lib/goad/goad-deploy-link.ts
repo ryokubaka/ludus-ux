@@ -15,7 +15,7 @@ import {
 import { chownGoadInstance, listGoadInstances, writeGoadRangeId } from "@/lib/goad/goad-ssh"
 import { getRunningTasksForInstance, getTask, listTasks, updateTaskInstance } from "@/lib/goad/goad-task-store"
 import { rootPasswordCredsIfSet } from "@/lib/ssh/root-ssh-auth"
-import { effectivePrivilegedSshUser } from "@/lib/ssh/root-ssh-preflight"
+import { privilegedSshAccount } from "@/lib/ssh/root-ssh-preflight"
 import { getSettings } from "@/lib/settings/settings-store"
 import { setOwnership } from "@/lib/range/range-ownership-store"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
@@ -175,7 +175,7 @@ function linkInstanceEarly(opts: {
   username: string
   directoryOwner: string
 }): boolean {
-  const hostUser = effectivePrivilegedSshUser(getSettings().proxmoxSshUser)
+  const hostUser = privilegedSshAccount(getSettings()).user
   const gate = workspaceOwnerGate(opts.directoryOwner, opts.username, hostUser)
   if (gate === "foreign") return false
   if (!claimInstanceForRange(opts.instanceId, opts.rangeId)) return false
@@ -274,7 +274,7 @@ export async function finalizeGoadDeployLinkage(opts: {
   const settings = getSettings()
   const rootCreds = rootPasswordCredsIfSet(settings)
   const ownerLinux = username.trim()
-  const hostUser = effectivePrivilegedSshUser(settings.proxmoxSshUser)
+  const hostUser = privilegedSshAccount(settings).user
   const gate = workspaceOwnerGate(directoryOwner, ownerLinux, hostUser)
 
   if (gate === "unresolved") {

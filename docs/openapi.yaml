@@ -3191,7 +3191,7 @@ paths:
       tags:
         - Admin
       summary: Promote or demote a Ludus user
-      description: Writes the PocketBase record, so `LUDUS_ROOT_API_KEY` must be set. Admin required.
+      description: Writes the PocketBase record, so a ROOT API key must be set in Settings or as `LUDUS_ROOT_API_KEY`. Admin required.
       operationId: setUserRole
       security:
         - sessionCookie: []

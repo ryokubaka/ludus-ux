@@ -6,7 +6,7 @@ import { liveSessionIsAdmin } from "@/lib/session/session-admin-check"
 import type { SessionData } from "@/lib/session/session"
 import { getSettings } from "@/lib/settings/settings-store"
 import { isRootProxmoxSshConfigured } from "@/lib/ssh/root-ssh-auth"
-import { effectivePrivilegedSshUser, formatLuxHost, isPrivilegedRoot, wrapLuxHostStdin } from "@/lib/ssh/root-ssh-preflight"
+import { privilegedSshAccount, formatLuxHost, isPrivilegedRoot, wrapLuxHostStdin } from "@/lib/ssh/root-ssh-preflight"
 import { sshExec, type SSHCreds } from "@/lib/goad/goad-ssh-transport"
 
 export type WorkspaceSshPlan =
@@ -226,7 +226,7 @@ export async function workspaceSshExecPlan(
     ownerSshCreds,
     privilegedSshConfigured: isRootProxmoxSshConfigured(settings),
     callerIsAdmin: await liveSessionIsAdmin(session),
-    hostSshUser: effectivePrivilegedSshUser(settings.proxmoxSshUser),
+    hostSshUser: privilegedSshAccount(settings).user,
     workspaceDir,
   })
 }

@@ -63,8 +63,8 @@ interface Settings {
   /** New value typed by the admin. The server never sends the stored key. */
   rootApiKey?: string
   rootApiKeySet?: boolean
-  /** Server: non-empty LUDUS_ROOT_API_KEY env overrides SQLite for the effective key. */
-  rootApiKeyOverriddenByEnv?: boolean
+  /** The saved key is in use and LUDUS_ROOT_API_KEY holds a different one. */
+  rootApiKeyOverridesEnv?: boolean
   proxmoxSshUser?: string
   /** New value typed by the admin. The server never sends the stored password. */
   proxmoxSshPassword?: string
@@ -543,11 +543,11 @@ function SettingsContent() {
                   <code className="text-primary">{draft?.ludusInstallPath || "<LUDUS_INSTALL_PATH>"}/install/root-api-key</code> on the server.
                   LUX also sends this value as the PocketBase password for root@ludus.internal. Ludus sets that password only when it first creates the root user. A valid key can still be rejected there after the key changes, or when that first write did not re-read the key file.
                 </p>
-                {draft?.rootApiKeyOverriddenByEnv ? (
+                {draft?.rootApiKeyOverridesEnv ? (
                   <Alert variant="default" className="mt-2 border-status-warning/40 bg-status-warning/10">
                     <Info className="h-4 w-4 text-status-warning" />
                     <AlertDescription className="text-xs text-amber-100/90">
-                      The environment value overrides this field. A 401 means that value does not match the server key.
+                      The key saved here is used instead of the different one in LUDUS_ROOT_API_KEY. If Ludus rejects it, enter the current key from the server.
                     </AlertDescription>
                   </Alert>
                 ) : null}

@@ -1,8 +1,3 @@
-/**
- * Non-empty `LUDUS_ROOT_API_KEY` wins over SQLite/UI-saved `rootApiKey` so stale DB
- * rows cannot mask a valid container env secret.
- */
-
 /** Strip Docker/.env quirks (CRLF, BOM, wrapping quotes) from stored keys. */
 export function normalizeLudusApiKeyInput(value: string | undefined): string {
   if (value == null) return ""
@@ -17,13 +12,8 @@ export function normalizeLudusApiKeyInput(value: string | undefined): string {
   return t
 }
 
-export function resolveRootApiKey(envValue: string | undefined, dbValue: string | undefined): string {
-  const fromEnv = normalizeLudusApiKeyInput(envValue)
-  if (fromEnv) return fromEnv
-  return normalizeLudusApiKeyInput(dbValue)
-}
-
-/** True when a non-empty `LUDUS_ROOT_API_KEY` env var overrides any SQLite value. */
-export function isLudusRootApiKeyEnvOverrideActive(): boolean {
-  return !!normalizeLudusApiKeyInput(process.env.LUDUS_ROOT_API_KEY)
+/** True when the key in use was saved in Settings and `LUDUS_ROOT_API_KEY` holds a different one. */
+export function savedRootApiKeyOverridesEnv(effectiveKey: string): boolean {
+  const fromEnv = normalizeLudusApiKeyInput(process.env.LUDUS_ROOT_API_KEY)
+  return !!fromEnv && fromEnv !== effectiveKey
 }

@@ -2,7 +2,7 @@
 import { Client as SSHClient, ConnectConfig } from "ssh2"
 import { getSettings } from "@/lib/settings/settings-store"
 import { readPrivateKey, getSshKeyPassphrase } from "@/lib/ssh/root-ssh-auth"
-import { asPrivilegedShell, formatLuxHost, isPrivilegedRoot, wrapLuxHostStdin } from "@/lib/ssh/root-ssh-preflight"
+import { asPrivilegedShell, formatLuxHost, isPrivilegedRoot, privilegedSshAccount, wrapLuxHostStdin } from "@/lib/ssh/root-ssh-preflight"
 import { attachSshHostVerifier, explainSshHostKeyError } from "@/lib/ssh/ssh-host-key"
 
 /**
@@ -81,8 +81,7 @@ export function buildConnectConfig(creds?: SSHCreds): ConnectConfig {
   }
 
   // Fall back to root/admin credentials for admin-level operations
-  const username = process.env.GOAD_SSH_USER || settings.proxmoxSshUser || "root"
-  const password = (process.env.GOAD_SSH_PASSWORD || settings.proxmoxSshPassword || "").trim()
+  const { user: username, password } = privilegedSshAccount(settings)
 
   const config: ConnectConfig = { ...base, username }
 

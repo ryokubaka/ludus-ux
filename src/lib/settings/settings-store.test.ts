@@ -3,6 +3,8 @@ import os from "node:os"
 import path from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { getDb, resetDbForTests } from "@/lib/core/db"
+import { buildConnectConfig } from "@/lib/goad/goad-ssh-transport"
+import { savedRootApiKeyOverridesEnv } from "@/lib/users/resolve-root-api-key"
 import { getSettings, sshPasswordForUser, updateSettings } from "@/lib/settings/settings-store"
 
 const OLD = "old-secret-old-secret-old-secret-1"
@@ -19,6 +21,8 @@ beforeEach(() => {
   vi.stubEnv("APP_SECRET", OLD)
   vi.stubEnv("LUDUS_ROOT_API_KEY", "")
   vi.stubEnv("LUX_LUDUS_BLUEPRINT_OPERATOR_API_KEY", "")
+  vi.stubEnv("GOAD_SSH_USER", "")
+  vi.stubEnv("GOAD_SSH_PASSWORD", "")
   vi.stubEnv("PROXMOX_SSH_USER", "root")
   vi.stubEnv("PROXMOX_SSH_PASSWORD", "env-password")
 })
@@ -79,6 +83,54 @@ describe("saved secrets", () => {
     getDb().prepare("INSERT INTO settings (key, value, updated_at) VALUES ('proxmoxSshPassword', 'plain', 1)").run()
     expect(getSettings().proxmoxSshPassword).toBe("plain")
     expect(stored("proxmoxSshPassword")).toMatch(/^enc:v2:/)
+  })
+})
+
+describe("a value saved in Settings wins over .env", () => {
+  it("for the ROOT API key, and .env fills in when none is saved", () => {
+    vi.stubEnv("LUDUS_ROOT_API_KEY", '"ROOT.env"\r')
+    expect(getSettings().rootApiKey).toBe("ROOT.env")
+    expect(savedRootApiKeyOverridesEnv(getSettings().rootApiKey)).toBe(false)
+
+    updateSettings({ rootApiKey: "ROOT.saved" })
+    expect(getSettings().rootApiKey).toBe("ROOT.saved")
+    expect(savedRootApiKeyOverridesEnv(getSettings().rootApiKey)).toBe(true)
+
+    updateSettings({ rootApiKey: "ROOT.env" })
+    expect(savedRootApiKeyOverridesEnv(getSettings().rootApiKey)).toBe(false)
+    updateSettings({ rootApiKey: "  " })
+    expect(getSettings().rootApiKey).toBe("ROOT.env")
+  })
+
+  it("for the ROOT API key that this APP_SECRET cannot read, .env is used", () => {
+    vi.stubEnv("LUDUS_ROOT_API_KEY", "ROOT.env")
+    updateSettings({ rootApiKey: "ROOT.saved" })
+    vi.stubEnv("APP_SECRET", NEW)
+    expect(getSettings().rootApiKey).toBe("ROOT.env")
+  })
+
+  it("for the account GOAD and Hot Clone commands sign in with", () => {
+    vi.stubEnv("GOAD_SSH_USER", "legacy")
+    vi.stubEnv("GOAD_SSH_PASSWORD", "legacy-password")
+    expect(buildConnectConfig()).toMatchObject({ username: "legacy", password: "legacy-password" })
+    // Other host commands never used the legacy account.
+    expect(getSettings()).toMatchObject({ proxmoxSshUser: "root", proxmoxSshPassword: "env-password" })
+
+    updateSettings({ goadPath: "/opt/other" })
+    expect(buildConnectConfig().username).toBe("legacy")
+
+    updateSettings({ proxmoxSshUser: "ludusadmin", proxmoxSshPassword: "saved-password" })
+    expect(buildConnectConfig()).toMatchObject({ username: "ludusadmin", password: "saved-password" })
+  })
+
+  it("never pairs a saved password with the legacy account, or its password with a saved account", () => {
+    vi.stubEnv("GOAD_SSH_USER", "legacy")
+    vi.stubEnv("GOAD_SSH_PASSWORD", "legacy-password")
+    updateSettings({ proxmoxSshPassword: "saved-password" })
+    expect(buildConnectConfig()).toMatchObject({ username: "root", password: "saved-password" })
+    updateSettings({ proxmoxSshUser: "ludusadmin", proxmoxSshPassword: "" })
+    expect(buildConnectConfig().username).toBe("ludusadmin")
+    expect(buildConnectConfig().password).toBeUndefined()
   })
 })
 

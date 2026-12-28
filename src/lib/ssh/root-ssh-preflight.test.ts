@@ -2,48 +2,25 @@ import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { afterEach, describe, expect, it } from "vitest"
+import { describe, expect, it } from "vitest"
 import { bashPath } from "@/test-support/bash-path"
 import {
   asPrivilegedShell,
   formatLuxHost,
   wrapLuxHostStdin,
-  assessConfiguredSshUser,
   buildLuxHostAuthProbeCommand,
   buildRootSshProbeCommand,
   canSubmitLuxHostInstall,
   parseRootSshProbe,
+  privilegedSshAccount,
   rootSshProbeProblem,
 } from "@/lib/ssh/root-ssh-preflight"
 
-describe("assessConfiguredSshUser", () => {
-  const prev = process.env.GOAD_SSH_USER
-  afterEach(() => {
-    if (prev === undefined) delete process.env.GOAD_SSH_USER
-    else process.env.GOAD_SSH_USER = prev
-  })
-
-  it("accepts root and a blank user", () => {
-    delete process.env.GOAD_SSH_USER
-    expect(assessConfiguredSshUser("root").isRoot).toBe(true)
-    expect(assessConfiguredSshUser("").user).toBe("root")
-    expect(assessConfiguredSshUser("  ").message).toBeNull()
-  })
-
-  it("does not reject a non-root settings user by name", () => {
-    delete process.env.GOAD_SSH_USER
-    const out = assessConfiguredSshUser("master-chief")
-    expect(out.isRoot).toBe(false)
-    expect(out.user).toBe("master-chief")
-    expect(out.message).toBeNull()
-  })
-
-  it("lets GOAD_SSH_USER override a root settings value", () => {
-    process.env.GOAD_SSH_USER = "master-chief"
-    const out = assessConfiguredSshUser("root")
-    expect(out.user).toBe("master-chief")
-    expect(out.fromEnv).toBe(true)
-    expect(out.message).toBeNull()
+describe("privilegedSshAccount", () => {
+  it("reads a blank account as root", () => {
+    expect(privilegedSshAccount({}).user).toBe("root")
+    expect(privilegedSshAccount({ proxmoxSshUser: "  " }).user).toBe("root")
+    expect(privilegedSshAccount({ proxmoxSshUser: "lux", proxmoxSshPassword: "pw" })).toEqual({ user: "lux", password: "pw" })
   })
 })
 

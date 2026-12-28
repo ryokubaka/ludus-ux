@@ -5,7 +5,7 @@
 
 import "server-only"
 
-import { assessConfiguredSshUser, effectivePrivilegedSshUser } from "@/lib/ssh/root-ssh-preflight"
+import { privilegedSshAccount } from "@/lib/ssh/root-ssh-preflight"
 import { sshExec } from "@/lib/ssh/proxmox-ssh"
 import { getSettings } from "@/lib/settings/settings-store"
 import { isRootProxmoxSshConfigured } from "@/lib/ssh/root-ssh-auth"
@@ -82,9 +82,8 @@ function parseActive(text: string): ActiveLog[] {
 async function listActiveLogs(): Promise<ActiveLog[]> {
   const settings = getSettings()
   if (!settings.sshHost?.trim() || !isRootProxmoxSshConfigured(settings)) return []
-  const user = effectivePrivilegedSshUser(settings.proxmoxSshUser)
+  const { user, password } = privilegedSshAccount(settings)
   const port = settings.sshPort ?? 22
-  const password = settings.proxmoxSshPassword || ""
   if (!activeOpMissing) {
     try {
       const out = await sshExec(settings.sshHost, port, user, password, [
@@ -99,7 +98,7 @@ async function listActiveLogs(): Promise<ActiveLog[]> {
       else throw err
     }
   }
-  if (assessConfiguredSshUser(user).isRoot) {
+  if (user === "root") {
     const out = await sshExec(
       settings.sshHost,
       port,
@@ -118,12 +117,13 @@ type ReadResult = { text: string | null; failed: boolean }
 async function readLog(rangeId: string): Promise<ReadResult> {
   const settings = getSettings()
   if (!settings.sshHost?.trim() || !isRootProxmoxSshConfigured(settings)) return { text: null, failed: false }
+  const { user, password } = privilegedSshAccount(settings)
   try {
     const content = await sshExec(
       settings.sshHost,
       settings.sshPort ?? 22,
-      effectivePrivilegedSshUser(settings.proxmoxSshUser),
-      settings.proxmoxSshPassword || "",
+      user,
+      password,
       ["range-log", "read", rangeId],
     )
     if (!content.trim()) return { text: null, failed: false }

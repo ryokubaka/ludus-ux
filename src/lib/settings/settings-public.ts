@@ -27,12 +27,12 @@ export type AdminSettingsView = PublicSettings & {
   proxmoxSshKeyPath: string
   rootApiKeySet: boolean
   proxmoxSshPasswordSet: boolean
-  rootApiKeyOverriddenByEnv: boolean
+  rootApiKeyOverridesEnv: boolean
 }
 
 export function toPublicSettings(
   settings: RuntimeSettings,
-  opts: { isAdmin: boolean; rootApiKeyOverriddenByEnv?: boolean },
+  opts: { isAdmin: boolean; rootApiKeyOverridesEnv?: boolean },
 ): PublicSettings | AdminSettingsView {
   const base: PublicSettings = {
     ludusUrl: settings.ludusUrl,
@@ -56,7 +56,7 @@ export function toPublicSettings(
     proxmoxSshKeyPath: settings.proxmoxSshKeyPath,
     rootApiKeySet: settings.rootApiKey.trim().length > 0,
     proxmoxSshPasswordSet: settings.proxmoxSshPassword.trim().length > 0,
-    rootApiKeyOverriddenByEnv: opts.rootApiKeyOverriddenByEnv === true,
+    rootApiKeyOverridesEnv: opts.rootApiKeyOverridesEnv === true,
   }
 }
 

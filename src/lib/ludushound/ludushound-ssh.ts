@@ -17,7 +17,7 @@ import { resolveLudushoundPath } from "@/lib/core/runtime-paths"
 import { ensureLuxHostCurrent } from "@/lib/lux/lux-host-sync"
 import { getSettings } from "@/lib/settings/settings-store"
 import { isRootProxmoxSshConfigured } from "@/lib/ssh/root-ssh-auth"
-import { effectivePrivilegedSshUser } from "@/lib/ssh/root-ssh-preflight"
+import { privilegedSshAccount } from "@/lib/ssh/root-ssh-preflight"
 import {
   LUDUSHOUND_COLLECTION_TARBALL,
   LUDUSHOUND_GO_VERSION,
@@ -46,7 +46,7 @@ async function execAsActor(command: string, actor: LudushoundActor): Promise<Ssh
     privilegedSshConfigured: isRootProxmoxSshConfigured(settings),
     // The session gate gives a caller without their own credentials an actor only when an admin impersonates.
     callerIsAdmin: !actor.creds,
-    hostSshUser: effectivePrivilegedSshUser(settings.proxmoxSshUser),
+    hostSshUser: privilegedSshAccount(settings).user,
   })
   if (!plan.ok) throw new Error(plan.error)
   return runWorkspaceSshPlan(plan)

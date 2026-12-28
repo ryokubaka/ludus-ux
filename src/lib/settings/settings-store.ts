@@ -6,8 +6,6 @@
  *   2. Environment variables (read lazily at runtime, never at build time)
  *   3. User overrides saved via the Settings UI (persisted to SQLite)
  *
- * Exception: `rootApiKey` — non-empty `LUDUS_ROOT_API_KEY` wins after merge (see
- * `resolveRootApiKey`); SQLite/UI value used only when env unset or whitespace-only.
  * At rest, `rootApiKey` and `proxmoxSshPassword` are AES-256-GCM encrypted (APP_SECRET).
  *
  * Overrides survive container restarts because they are stored in the
@@ -15,7 +13,7 @@
  */
 
 import { getDb } from "@/lib/core/db"
-import { normalizeLudusApiKeyInput, resolveRootApiKey } from "@/lib/users/resolve-root-api-key"
+import { normalizeLudusApiKeyInput } from "@/lib/users/resolve-root-api-key"
 import {
   decryptSettingsValueAtRest,
   encryptSettingsValueAtRest,
@@ -76,6 +74,15 @@ export interface RuntimeSettings {
    * When set, tried before PROXMOX_SSH_KEY_PATH env — survives Next/env oddities and is saved in SQLite.
    */
   proxmoxSshKeyPath: string
+}
+
+export type EffectiveSettings = RuntimeSettings & {
+  /**
+   * Account from the legacy `GOAD_SSH_USER` / `GOAD_SSH_PASSWORD` variables, for
+   * GOAD, LudusHound, and Hot Clone host commands. Absent when Settings holds
+   * an SSH account: a saved value wins over `.env`.
+   */
+  legacySsh?: { user: string; password: string }
 }
 
 // NOTE: Do NOT read process.env here at module-level; Next.js standalone builds
@@ -245,6 +252,17 @@ function sshPasswordFor(env: RuntimeSettings, user: string, saved: string | unde
   return account(user) === account(env.proxmoxSshUser) ? env.proxmoxSshPassword : ""
 }
 
+function legacySshAccount(
+  effective: RuntimeSettings,
+  saved: Partial<RuntimeSettings>,
+): { user: string; password: string } | undefined {
+  if ([saved.proxmoxSshUser, saved.proxmoxSshPassword, saved.proxmoxSshKeyPath].some((v) => v?.trim())) return undefined
+  const user = (process.env.GOAD_SSH_USER ?? "").trim()
+  const password = (process.env.GOAD_SSH_PASSWORD ?? "").trim()
+  if (!user && !password) return undefined
+  return { user: user || effective.proxmoxSshUser, password: password || effective.proxmoxSshPassword }
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /** The SSH password LUX would use if `user` were saved as the SSH account without a new password. */
@@ -252,7 +270,7 @@ export function sshPasswordForUser(user: string): string {
   return sshPasswordFor(defaults(), user, loadOverridesFromDb().proxmoxSshPassword)
 }
 
-export function getSettings(): RuntimeSettings {
+export function getSettings(): EffectiveSettings {
   const overrides = loadOverridesFromDb()
   // SQLite "" for optional URLs must not override env / boot tunnel — Settings POST
   // sends the full form; blank fields serialize as "" and would wipe LUDUS_* defaults.
@@ -269,15 +287,16 @@ export function getSettings(): RuntimeSettings {
     delete overrides.blueprintOperatorApiKey
   }
   const env = defaults()
-  const effective = { ...env, ...overrides }
+  const effective: EffectiveSettings = { ...env, ...overrides }
   effective.proxmoxSshPassword = sshPasswordFor(env, effective.proxmoxSshUser, overrides.proxmoxSshPassword)
-  effective.rootApiKey = resolveRootApiKey(process.env.LUDUS_ROOT_API_KEY, effective.rootApiKey)
+  effective.legacySsh = legacySshAccount(effective, overrides)
+  effective.rootApiKey = normalizeLudusApiKeyInput(overrides.rootApiKey) || env.rootApiKey
   effective.ludusUrl = effective.ludusUrl.trim()
   effective.ludusAdminUrl = effective.ludusAdminUrl.trim()
   return effective
 }
 
-export function updateSettings(patch: Partial<RuntimeSettings>): RuntimeSettings {
+export function updateSettings(patch: Partial<RuntimeSettings>): EffectiveSettings {
   saveOverridesToDb(patch)
   return getSettings()
 }

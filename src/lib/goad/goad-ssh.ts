@@ -18,7 +18,7 @@
 import { randomUUID } from "crypto"
 import { Client as SSHClient, type ClientChannel } from "ssh2"
 import { getSettings } from "@/lib/settings/settings-store"
-import { effectivePrivilegedSshUser } from "@/lib/ssh/root-ssh-preflight"
+import { privilegedSshAccount } from "@/lib/ssh/root-ssh-preflight"
 import { filterLudusDeployTags } from "@/lib/ludus/ludus-deploy-tags"
 import { ensureUserDefinedRolesTag } from "@/lib/ludus/ludus-deploy-only-roles"
 import { stripAnsi } from "@/lib/logs/strip-ansi"
@@ -405,7 +405,7 @@ export async function streamGoadCommand(
     envFileStep = buildGoadEnvFileStep({
       exportLines: pyEnvParts.map((kv) => `export ${kv}`),
       impersonateAs: impersonateAs?.username,
-      hostUser: effectivePrivilegedSshUser(getSettings().proxmoxSshUser),
+      hostUser: privilegedSshAccount(getSettings()).user,
     })
   } catch (err) {
     onError(err instanceof Error ? err : new Error(String(err)))
@@ -429,7 +429,7 @@ export async function streamGoadCommand(
       ? wrapImpersonatedGoadCommand(
           inner,
           impersonateAs.username,
-          effectivePrivilegedSshUser(getSettings().proxmoxSshUser),
+          privilegedSshAccount(getSettings()).user,
         )
       : inner
 

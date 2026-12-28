@@ -27,7 +27,7 @@ import { setInstanceRangeLocal } from "@/lib/goad/goad-instance-range-store"
 import { getSourceByGoadInstance, getSourceByRangeId, updateSource } from "@/lib/hotclone/store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { assertGoadInstanceAccess } from "@/lib/goad/goad-instance-access"
-import { effectivePrivilegedSshUser } from "@/lib/ssh/root-ssh-preflight"
+import { privilegedSshAccount } from "@/lib/ssh/root-ssh-preflight"
 import { getSettings } from "@/lib/settings/settings-store"
 import { callerCanAccessRange } from "@/lib/session/range-access"
 
@@ -91,7 +91,7 @@ export async function POST(request: NextRequest) {
   const runAsOwner = (command: string) =>
     sshExecAsWorkspaceUser(request, session, command, userCreds)
   const owner = await workspaceOwnerLinuxUser(session, request)
-  const hostUser = effectivePrivilegedSshUser(getSettings().proxmoxSshUser)
+  const hostUser = privilegedSshAccount(getSettings()).user
   const owners = new Map<string, string>()
   if (instanceIds.some((id) => setRangeHostProcessActive(id))) {
     try {

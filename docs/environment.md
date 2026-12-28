@@ -39,6 +39,17 @@ All configuration is in `.env`. See [`.env.example`](../.env.example) for the fu
 | `PROXMOX_SSH_KEY_PASSPHRASE` | Optional passphrase for the key |
 | `LUX_LUDUS_BLUEPRINT_OPERATOR_API_KEY` | Fallback for the blueprint operator API key when Settings has none. Used for global blueprint installs that run as the operator. |
 
+## Cyber training exercise
+
+Credentials LUX uses to broker exercise ranges, so cell users need no Ludus or Proxmox rights on them. All are optional.
+
+| Variable | Description | Default |
+|---|---|---|
+| `LUX_EXERCISE_API_KEY` | Ludus API key used to list and power exercise VMs and to create, deploy, snapshot, and reset slot ranges. | Settings blueprint operator key, then the root API key |
+| `LUX_EXERCISE_PROXMOX_HOST` | Proxmox host for brokered exercise consoles, QEMU guest-agent grading checks, and the Caldera guest-agent relay. | `LUDUS_SSH_HOST` |
+| `LUX_EXERCISE_PROXMOX_USER` | PAM user for that Proxmox HTTP API login. | `PROXMOX_SSH_USER` (`root`) |
+| `LUX_EXERCISE_PROXMOX_PASSWORD` | Password for that user. Exercise consoles and grading fail without it. | `PROXMOX_SSH_PASSWORD` |
+
 ## GOAD
 
 | Variable | Description | Default |

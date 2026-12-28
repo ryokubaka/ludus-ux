@@ -20,7 +20,7 @@ const read = (file) => readFileSync(path.join(root, file), "utf8").replace(/\r\n
 
 // --- Allowlists -------------------------------------------------------------
 // Variables read by the app that are not configuration: set by Node, Next,
-// Vitest, the Docker CLI, or the CI runner.
+// Vitest, the Docker CLI, or the CI runner, or by LUX's own server process.
 const ENV_INTERNAL = new Set([
   "NODE_ENV",
   "NODE_TLS_REJECT_UNAUTHORIZED",
@@ -31,6 +31,8 @@ const ENV_INTERNAL = new Set([
   "DOCKER_HOST",
   "LUX_TEST_REQUIRE_CAPS",
   "VITEST",
+  // Set by server/admin-tunnel.ts for getSettings(); never set by a user.
+  "LUX_AUTO_ADMIN_HOST",
 ])
 
 // Paths a page names that are created on the host at install time, not shipped.

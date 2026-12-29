@@ -20,7 +20,8 @@ import {
   resolveTestingStopEfiCache,
   setTestingStopEfiCache,
 } from "@/lib/testing/testing-stop-efi-cache"
-import type { RangeObject, VMObject } from "@/lib/core/types"
+import { extractArray } from "@/lib/core/utils"
+import type { RangeAccessEntry, RangeObject, VMObject } from "@/lib/core/types"
 import { logWarn } from "@/lib/logs/log-safe"
 
 /** Snapshot name Ludus creates on testing start (Ansible `snapshot-management.yml`). */
@@ -203,11 +204,38 @@ async function mapPool<T, R>(
 function proxmoxIdForVm(vm: VMObject): number | null {
   const raw = vm.proxmoxID ?? vm.ID
   const id = typeof raw === "number" ? raw : Number(raw)
-  return Number.isFinite(id) ? id : null
+  return Number.isInteger(id) && id > 0 ? id : null
 }
 
 function vmLabel(vm: VMObject): string {
   return (vm.name || vm.vmName || `VM ${proxmoxIdForVm(vm) ?? "?"}`).trim()
+}
+
+function extractMatchingRange(data: unknown, wantRangeId: string): { range: RangeObject; idMatched: boolean } | null {
+  if (!data || typeof data !== "object") return null
+  const unwrapped =
+    !Array.isArray(data) && "result" in data && (data as { result?: unknown }).result && typeof (data as { result?: unknown }).result === "object"
+      ? (data as { result: unknown }).result
+      : data
+
+  if (Array.isArray(unwrapped)) {
+    const match = unwrapped.find((row) => {
+      if (!row || typeof row !== "object") return false
+      const r = row as Record<string, unknown>
+      return String(r.rangeID ?? r.RangeID ?? "").trim() === wantRangeId
+    })
+    if (!match) return null
+    return { range: match as RangeObject, idMatched: true }
+  }
+
+  const obj = unwrapped as Record<string, unknown>
+  if (typeof obj.error === "string" && obj.error.trim()) return null
+  const returnedId = String(obj.rangeID ?? obj.RangeID ?? "").trim()
+  if (returnedId) {
+    if (returnedId !== wantRangeId) return null
+    return { range: obj as unknown as RangeObject, idMatched: true }
+  }
+  return { range: obj as unknown as RangeObject, idMatched: false }
 }
 
 async function fetchRangeVms(
@@ -215,11 +243,41 @@ async function fetchRangeVms(
   apiKey: string,
   userOverride?: string,
 ): Promise<VMObject[]> {
-  const result = await ludusRequest<RangeObject>(
-    `/range?rangeID=${encodeURIComponent(rangeId)}`,
-    { apiKey, userOverride },
+  const rid = rangeId.trim()
+  const key = apiKey.trim()
+  if (!rid) throw new Error("rangeId is required")
+  if (!key) throw new Error("API key is required")
+
+  const result = await ludusRequest<unknown>(
+    `/range?rangeID=${encodeURIComponent(rid)}`,
+    { apiKey: key, userOverride },
   )
-  return result.data?.VMs ?? result.data?.vms ?? []
+  // Fail closed when Ludus denies or cannot verify access to this range so
+  // callers never fall through to another tenant's SQLite EFI cache or Proxmox VMs.
+  if (result.error || result.status < 200 || result.status >= 300 || result.data == null) {
+    throw new Error(result.error || `Range ${rid} is not accessible (HTTP ${result.status})`)
+  }
+
+  const extracted = extractMatchingRange(result.data, rid)
+  if (!extracted) {
+    throw new Error(`Range ${rid} is not accessible`)
+  }
+  if (!extracted.idMatched) {
+    // If the payload omitted rangeID, verify membership in /ranges/accessible.
+    const accRes = await ludusRequest<unknown>("/ranges/accessible", {
+      apiKey: key,
+      userOverride,
+    })
+    if (accRes.error || accRes.status < 200 || accRes.status >= 300 || accRes.data == null) {
+      throw new Error(`Range ${rid} is not accessible`)
+    }
+    const entries = extractArray<RangeAccessEntry>(accRes.data)
+    if (!entries.some((e) => (e?.rangeID ?? "").trim() === rid)) {
+      throw new Error(`Range ${rid} is not accessible`)
+    }
+  }
+
+  return extracted.range.VMs ?? extracted.range.vms ?? []
 }
 
 async function resolveVmidNodes(

@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdtempSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   writeFileSync,
@@ -13,8 +14,12 @@ import {
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { describe, expect, it } from "vitest"
+
+/** Stands in for the joined upgrade script this build sends to the host. */
+const SCRIPT = "#!/usr/bin/env bash\nexit 0\n"
 import { luxUpgradeFailureFromLog } from "@/lib/lux/lux-version"
 import {
+  LINUX_MAX_ARG_BYTES,
   bindMountRepoRoot,
   buildHostProbeCmd,
   buildHostReleaseRefsCmd,
@@ -159,7 +164,7 @@ describe("lux-upgrade-host", () => {
     chmodSync(path.join(bin, "systemd-run"), 0o755)
     delete process.env.LUX_UPGRADE_TRUSTED_KEY
     delete process.env.LUX_UPGRADE_TRUSTED_FPR
-    const cmd = withStubsFirst(buildStartUpgradeCmd("/opt/ludus-ux", "v1.3.3"))
+    const cmd = withStubsFirst(buildStartUpgradeCmd("/opt/ludus-ux", "v1.3.3", SCRIPT))
     const started = Date.now()
     const out = execFileSync("bash", ["-c", cmd], {
       encoding: "utf8",
@@ -175,7 +180,8 @@ describe("lux-upgrade-host", () => {
     expect(args).toContain("--setenv=TAG=v1.3.3")
     expect(args).toContain("--setenv=LUX_UPGRADE_YES=1")
     expect(args.some((arg) => arg.startsWith("--setenv=LUX_UPGRADE_TRUSTED_"))).toBe(false)
-    expect(args.some((arg) => arg.includes("scripts/upgrade.sh") && arg.includes("LUX_UPGRADE_EXIT:"))).toBe(true)
+    expect(args.some((arg) => arg.includes("LUX_UPGRADE_EXIT:"))).toBe(true)
+    expect(args.some((arg) => arg.includes("scripts/upgrade.sh"))).toBe(false)
     expect(readFileSync(path.join(data, "lux-upgrade.log"), "utf8")).toContain("v1.3.3")
   })
 
@@ -183,7 +189,7 @@ describe("lux-upgrade-host", () => {
     process.env.LUX_UPGRADE_TRUSTED_KEY = "/opt/lux-release.asc"
     process.env.LUX_UPGRADE_TRUSTED_FPR = "ab".repeat(20)
     try {
-      const cmd = buildStartUpgradeCmd("/opt/ludus-ux", "v1.4.6")
+      const cmd = buildStartUpgradeCmd("/opt/ludus-ux", "v1.4.6", SCRIPT)
       const b64 = /printf '%s' '([A-Za-z0-9+/=]+)'/.exec(cmd)?.[1]
       const inner = Buffer.from(b64 ?? "", "base64").toString("utf8")
       expect(inner).toContain("--setenv=LUX_UPGRADE_TRUSTED_KEY=/opt/lux-release.asc")
@@ -220,17 +226,22 @@ describe("lux-upgrade-host", () => {
     }
     const logFile = path.join(data, "lux-upgrade.log")
 
-    writeFileSync(
-      upgradeSh,
-      "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 500 ]; do printf '%s\\n' 'Step 12/40 : RUN npm run build'; i=$((i + 1)); done\nprintf '%s\\n' 'Error: compose build failed'\nexit 1\n",
-      { mode: 0o755 },
-    )
-    chmodSync(upgradeSh, 0o755)
-    const failed = execFileSync("bash", ["-c", withStubsFirst(buildStartUpgradeCmd("/opt/ludus-ux", "v1.3.3"))], {
+    // Root must not run this copy: the checkout's owner can write it.
+    const planted = path.join(dir, "planted")
+    writeFileSync(upgradeSh, `#!/bin/sh\ntouch ${planted}\n`, { mode: 0o755 })
+    const sentTo = path.join(dir, "sent-to")
+    const failing =
+      `#!/usr/bin/env bash\necho "$0" > ${sentTo}; stat -c %a "$0" >> ${sentTo}\ni=0\nwhile [ "$i" -lt 500 ]; do printf '%s\\n' 'Step 12/40 : RUN npm run build'; i=$((i + 1)); done\nprintf '%s\\n' 'Error: compose build failed'\nexit 1\n`
+    const failed = execFileSync("bash", ["-c", withStubsFirst(buildStartUpgradeCmd("/opt/ludus-ux", "v1.3.3", failing))], {
       encoding: "utf8",
       env,
     })
     expect(failed.trim()).toBe("started")
+    const [ranFrom, mode] = readFileSync(sentTo, "utf8").trim().split("\n")
+    expect(ranFrom.startsWith(repo)).toBe(false)
+    expect(mode).toBe("600")
+    expect(existsSync(ranFrom)).toBe(false)
+    expect(existsSync(planted)).toBe(false)
     const failedLog = readFileSync(logFile, "utf8")
     expect(failedLog.length).toBeGreaterThan(8000)
     const failedTail = readLuxUpgradeLogTail(8000, logFile)
@@ -238,9 +249,8 @@ describe("lux-upgrade-host", () => {
     expect(failedLog).toMatch(/^LUX_UPGRADE_EXIT:1$/m)
     expect(failedLog).not.toMatch(/LUX_UPGRADE_EXIT:\/bin\/bash/)
 
-    writeFileSync(upgradeSh, "#!/bin/sh\nprintf '%s\\n' 'Done. Running:'\nexit 0\n", { mode: 0o755 })
-    chmodSync(upgradeSh, 0o755)
-    const ok = execFileSync("bash", ["-c", withStubsFirst(buildStartUpgradeCmd("/opt/ludus-ux", "v1.3.4"))], {
+    const passing = "#!/usr/bin/env bash\nprintf '%s\\n' 'Done. Running:'\n"
+    const ok = execFileSync("bash", ["-c", withStubsFirst(buildStartUpgradeCmd("/opt/ludus-ux", "v1.3.4", passing))], {
       encoding: "utf8",
       env,
     })
@@ -258,7 +268,7 @@ describe("lux-upgrade-host", () => {
       mode: 0o755,
     })
     writeFileSync(path.join(bin, "systemd-run"), "#!/bin/sh\nexit 1\n", { mode: 0o755 })
-    const result = spawnSync("bash", ["-c", withStubsFirst(buildStartUpgradeCmd("/opt/ludus-ux", "v1.3.3"))], {
+    const result = spawnSync("bash", ["-c", withStubsFirst(buildStartUpgradeCmd("/opt/ludus-ux", "v1.3.3", SCRIPT))], {
       encoding: "utf8",
       env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`, NODE_ENV: "test" },
     })
@@ -266,10 +276,35 @@ describe("lux-upgrade-host", () => {
     expect(result.stdout ?? "").not.toMatch(/\bstarted\b/)
   })
 
+  it("leaves no script behind when systemd-run fails", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "lux-upgrade-left-"))
+    const bin = path.join(dir, "bin")
+    const tmp = path.join(dir, "tmp")
+    mkdirSync(bin)
+    mkdirSync(tmp)
+    writeFileSync(path.join(bin, "docker"), `#!/bin/sh\nprintf '%s' ${JSON.stringify(path.join(dir, "data"))}\n`, { mode: 0o755 })
+    writeFileSync(path.join(bin, "systemd-run"), `#!/bin/sh\nls ${tmp} > ${dir}/during\nexit 1\n`, { mode: 0o755 })
+    spawnSync("bash", ["-c", withStubsFirst(buildStartUpgradeCmd("/opt/ludus-ux", "v1.3.3", SCRIPT))], {
+      env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`, TMPDIR: tmp, NODE_ENV: "test" },
+    })
+    expect(readFileSync(path.join(dir, "during"), "utf8").trim()).not.toBe("")
+    expect(readdirSync(tmp)).toEqual([])
+  })
+
+  it("keeps the whole host command below the size of one Linux argument", () => {
+    const real = ["lux-git-identity.sh", "lux-verify-tag.sh", "upgrade.sh"]
+      .map((name) => readFileSync(path.join("scripts", name), "utf8")).join("\n")
+    const cmd = buildStartUpgradeCmd("/opt/ludus-ux", "v1.3.3", real)
+    expect(cmd.length).toBeLessThan(LINUX_MAX_ARG_BYTES)
+    // execve accepts it, as the one-shot container needs.
+    expect(spawnSync("/bin/sh", ["-n", "-c", cmd]).status).toBe(0)
+    expect(() => buildStartUpgradeCmd("/opt/ludus-ux", "v1.3.3", "#".repeat(80_000))).toThrow("size limit")
+  })
+
   it("refuses to start an upgrade with a bad tag or path", () => {
-    expect(() => buildStartUpgradeCmd("/opt/ludus-ux", "v1.3.3;rm")).toThrow("Invalid release tag")
-    expect(() => buildStartUpgradeCmd("/opt/ludus-ux", "main")).toThrow("Invalid release tag")
-    expect(() => buildStartUpgradeCmd("/opt/../tmp", "v1.3.3")).toThrow("Unsafe repository path")
+    expect(() => buildStartUpgradeCmd("/opt/ludus-ux", "v1.3.3;rm", SCRIPT)).toThrow("Invalid release tag")
+    expect(() => buildStartUpgradeCmd("/opt/ludus-ux", "main", SCRIPT)).toThrow("Invalid release tag")
+    expect(() => buildStartUpgradeCmd("/opt/../tmp", "v1.3.3", SCRIPT)).toThrow("Unsafe repository path")
   })
 
   it("trusts only this clone when root git would otherwise refuse it, and reports a dirty tree", () => {
@@ -518,6 +553,10 @@ describe("upgrade.sh dubious ownership", () => {
     copyFileSync(
       path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../scripts/lux-verify-tag.sh"),
       path.join(root, "scripts/lux-verify-tag.sh"),
+    )
+    copyFileSync(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../scripts/lux-git-identity.sh"),
+      path.join(root, "scripts/lux-git-identity.sh"),
     )
     writeFileSync(
       path.join(bin, "git"),

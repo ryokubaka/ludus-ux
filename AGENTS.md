@@ -12,7 +12,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 LUX is the web UI for a Ludus cyber range. The browser talks to this Next.js app. The app talks to the Ludus API and, over SSH, to the Ludus/Proxmox host. VMs, Packer, and Ansible run on that host, not in the LUX container.
 
-`docs/architecture.md` still says Next.js 15. The app is Next.js 16 (`package.json`, `config/next.config.cjs`). Read the Next.js block above before changing framework code.
+The app is Next.js 16 (`package.json`, `config/next.config.cjs`). Read the Next.js block above before changing framework code.
 
 ## Read this, then the one doc you need
 

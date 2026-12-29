@@ -23,12 +23,17 @@ import { assertGoadInstanceAccess } from "@/lib/goad/goad-instance-access"
 import {
   InvalidInstanceIdError,
   assertSafeInstanceId,
+  claimPendingNetworkEnvelope,
   canAccessPendingNetwork,
+  pendingNetworkGeneration,
   pendingNetworkJsonPath,
   readPendingNetworkEnvelope,
-  readUnlinkPendingNetworkSnapshot,
+  returnPendingNetworkSnapshot,
+  startPendingNetworkGeneration,
   writePendingNetworkSnapshot,
 } from "@/lib/goad/goad-pending-network-fs"
+import { attachPendingHandoffToInstance, clearHandoffNetworkRules } from "@/lib/goad/goad-deploy-handoff-store"
+import { getLatestTaskForInstance } from "@/lib/goad/goad-task-store"
 import type { ResolvedSession } from "@/lib/session/session"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
@@ -52,7 +57,13 @@ async function snapshotReadAllows(
   return assertGoadInstanceAccess(session, request, instanceId)
 }
 
-/** POST — store snapshot, or take+delete when body `{ "__luxConsumePendingNetwork": true }` */
+/**
+ * POST — store snapshot, or take+delete when body `{ "__luxConsumePendingNetwork": true }`.
+ * `?handoffId=` names the deploy handoff the snapshot belongs to. A handoff whose rules were
+ * already taken answers 409, so a slow request cannot start a second network deploy.
+ * `?returned=<generation>` puts rules back that were taken but not applied. The value is the one the
+ * take answered with. When newer rules arrived since, waiting or already applied, it answers 409.
+ */
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ instanceId: string }> }
@@ -72,8 +83,14 @@ export async function POST(
     try {
       const denied = await snapshotReadAllows(session, request, instanceId)
       if (denied) return denied
-      const snapshot = readUnlinkPendingNetworkSnapshot(instanceId)
-      return NextResponse.json({ snapshot: snapshot ?? null })
+      // Synchronous on purpose: the server workflow must not run between these steps.
+      const envelope = claimPendingNetworkEnvelope(instanceId)
+      if (envelope?.username) clearHandoffNetworkRules({ instanceId, username: envelope.username })
+      return NextResponse.json({
+        snapshot: envelope?.snapshot ?? null,
+        generation: envelope ? pendingNetworkGeneration(instanceId) : null,
+        deployCoversNetwork: getLatestTaskForInstance(instanceId)?.deployCoversNetwork === true,
+      })
     } catch (err) {
       if (err instanceof InvalidInstanceIdError) return invalidInstanceResponse()
       throw err
@@ -94,12 +111,23 @@ export async function POST(
   const denied = await assertGoadInstanceAccess(session, request, instanceId)
   if (denied) return denied
 
+  const username = await effectiveImpersonatedOperatorUsername(session, request)
+  const handoffId = request.nextUrl.searchParams.get("handoffId")?.trim()
   try {
-    writePendingNetworkSnapshot(
-      instanceId,
-      JSON.stringify(snapshot),
-      await effectiveImpersonatedOperatorUsername(session, request),
-    )
+    // Synchronous with the write on purpose: no consumer may run in between.
+    if (handoffId && !attachPendingHandoffToInstance({ handoffId, instanceId: instanceId.trim(), username })) {
+      logLuxRouteAction(request, session, { outcome: "failure", detail: `instanceId=${instanceId} rules already taken` })
+      return NextResponse.json({ error: "These network rules were already taken" }, { status: 409 })
+    }
+    const returned = request.nextUrl.searchParams.get("returned")
+    if (returned !== null) {
+      if (!returnPendingNetworkSnapshot(instanceId, snapshot as Record<string, unknown>, username, returned)) {
+        logLuxRouteAction(request, session, { outcome: "failure", detail: `instanceId=${instanceId} newer rules exist` })
+        return NextResponse.json({ error: "Newer network rules replaced these" }, { status: 409 })
+      }
+    } else {
+      writePendingNetworkSnapshot(instanceId, JSON.stringify(snapshot), username)
+    }
   } catch (err) {
     if (err instanceof InvalidInstanceIdError) return invalidInstanceResponse()
     console.error("[pending-network] write failed:", err)
@@ -148,8 +176,11 @@ export async function DELETE(
   try {
     const denied = await snapshotReadAllows(session, request, instanceId)
     if (denied) return denied
+    const owner = readPendingNetworkEnvelope(instanceId)?.username
+    if (owner) clearHandoffNetworkRules({ instanceId, username: owner })
     const filePath = pendingNetworkJsonPath(instanceId)
     try { fs.unlinkSync(filePath) } catch { /* file may not exist */ }
+    startPendingNetworkGeneration(instanceId)
   } catch (err) {
     if (err instanceof InvalidInstanceIdError) return invalidInstanceResponse()
     throw err

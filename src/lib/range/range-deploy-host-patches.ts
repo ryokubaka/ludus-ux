@@ -27,6 +27,7 @@ type HostPatchOp =
   | "patch-windows-static-ip"
   | "patch-windows-sysprep-netnative"
   | "patch-windows-sysprep-verify"
+  | "patch-windows-fact-timeout"
   | "patch-router-single-clone"
 
 /** The installed helper predates this LUX build and rejected the operation name. */
@@ -312,6 +313,15 @@ export async function ensureWindowsSysprepVerify(playbookStamp = "unstamped"): P
 }
 
 /**
+ * Ansible waits 10 seconds per group of Windows facts. A clone that has just
+ * booted can take longer, and the play then fails on an undefined
+ * ansible_system. Allow 60 seconds in the plays that follow a boot.
+ */
+export async function ensureWindowsFactTimeout(playbookStamp = "unstamped"): Promise<HostPlaybookPatch> {
+  return applyHostPatch("patch-windows-fact-timeout", "windows-fact-timeout", playbookStamp)
+}
+
+/**
  * A network deploy runs the router clone task again. Proxmox allows a second
  * VM with the same name, and the VLAN lookup then prints every VMID. Skip the
  * clone when one already exists, and keep a single VMID in the lookups.
@@ -342,6 +352,7 @@ export async function ensureRangeDeployHostPatches(
     { id: "windowsStaticIp", run: () => ensureWindowsStaticIp(playbookStamp) },
     { id: "windowsSysprep", run: () => ensureWindowsSysprepNetNative(playbookStamp) },
     { id: "windowsSysprepVerify", run: () => ensureWindowsSysprepVerify(playbookStamp) },
+    { id: "windowsFactTimeout", run: () => ensureWindowsFactTimeout(playbookStamp) },
     { id: "routerClone", run: () => ensureRouterSingleClone(playbookStamp) },
   ]
   if (settings.useLudusHostDns) tasks.push({ id: "dns", run: () => ensureAdguardHostDns(playbookStamp) })
@@ -360,6 +371,7 @@ export async function ensureRangeDeployHostPatches(
   const windowsStaticIp = byId.get("windowsStaticIp")!
   const windowsSysprep = byId.get("windowsSysprep")!
   const windowsSysprepVerify = byId.get("windowsSysprepVerify")!
+  const windowsFactTimeout = byId.get("windowsFactTimeout")!
   const routerClone = byId.get("routerClone")!
   const warnings: string[] = []
   if (!apt.ok && debian11PatchBlocksDeploy(apt, body, opts?.configText)) {
@@ -395,6 +407,9 @@ export async function ensureRangeDeployHostPatches(
   }
   if (!windowsSysprepVerify.ok) {
     warnings.push(`Windows sysprep verification edit skipped (${windowsSysprepVerify.error}). Deploy is continuing.`)
+  }
+  if (!windowsFactTimeout.ok) {
+    warnings.push(`Windows fact timeout edit skipped (${windowsFactTimeout.error}). Deploy is continuing.`)
   }
   if (!routerClone.ok) {
     warnings.push(`Router clone edit skipped (${routerClone.error}). Deploy is continuing.`)
@@ -447,6 +462,7 @@ export async function ensureRangeDeployHostPatches(
       (dnsServer.ok && dnsServer.changed) ||
       (windowsStaticIp.ok && windowsStaticIp.changed) ||
       (windowsSysprep.ok && windowsSysprep.changed) ||
+      (windowsFactTimeout.ok && windowsFactTimeout.changed) ||
       (routerClone.ok && routerClone.changed),
     skipped: null,
     warning: warnings.length > 0 ? warnings.join(" ") : undefined,

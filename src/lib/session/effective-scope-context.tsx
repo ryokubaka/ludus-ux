@@ -5,15 +5,30 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
+  useRef,
   useState,
 } from "react"
-import { fetchClientEffectiveScopeTag, readClientEffectiveScopeTagSync } from "@/lib/session/effective-scope"
-import { AUTH_CHANGED_EVENT } from "@/lib/session/client-auth-state"
+import {
+  fetchClientEffectiveScopeTag,
+  readClientEffectiveScopeTagSync,
+  readImpersonationUsernameSync,
+  readLoginUsernameSync,
+} from "@/lib/session/effective-scope"
+import { AUTH_CHANGED_EVENT, clearLuxClientAuthState } from "@/lib/session/client-auth-state"
+import { fetchCurrentLogin } from "@/lib/session/session-fetch"
+import { loginReplaced, scopeTagWithView, seedScopeStorage, splitScopeTag } from "@/lib/session/client-scope"
 import { IMPERSONATION_CHANGED_EVENT } from "@/lib/session/impersonation-context"
-import { IMPERSONATION_STORAGE_KEY } from "@/lib/session/impersonation-headers"
 
 const EffectiveScopeContext = createContext<string>("_guest|self")
 
+/**
+ * One scope tag for every query key and the persisted cache.
+ *
+ * The first client render uses the server's tag, so prefetched queries match
+ * their keys. Later changes come from login/logout and impersonation events
+ * (including those mirrored from other tabs), then `/api/auth/session` confirms
+ * them. The provider remounts when the server sends a different tag.
+ */
 export function EffectiveScopeProvider({
   initialScopeTag,
   children,
@@ -22,64 +37,69 @@ export function EffectiveScopeProvider({
   children: React.ReactNode
 }) {
   const [tag, setTag] = useState(initialScopeTag)
+  const tagRef = useRef(tag)
+  tagRef.current = tag
 
-  // Three-layer hydration — each layer is more authoritative than the last:
-  //
-  //  1. SSR baseline: `initialScopeTag` from the server (cookie scope at render time).
-  //     This is the starting value of `tag` and is good enough for the first paint.
-  //
-  //  2. sessionStorage fast-path (useLayoutEffect — runs before paint): if the
-  //     browser already has a different impersonation identity in sessionStorage
-  //     (e.g. the user just switched targets), apply it synchronously so query
-  //     keys and RangeProvider see the correct scope before any data fetches fire.
-  //     The SSR cookie often lags by one round-trip on user switch.
-  //
-  //  3. Authoritative async fetch (useEffect): /api/auth/session + /api/auth/impersonate
-  //     give the definitive cookie-side identity. This overwrites the sync value once
-  //     the responses arrive.
-  //
-  // Do NOT reset to `initialScopeTag` on every prop change — that would clobber
-  // a storage-driven impersonation that is already correct.
-
+  // Layout effects run before any query's fetch effect, so the first request
+  // already sends the right impersonation header.
   useLayoutEffect(() => {
-    const sync = readClientEffectiveScopeTagSync()
-    if (sync !== initialScopeTag) setTag(sync)
-  }, [initialScopeTag])
-
-  useEffect(() => {
-    const sync = readClientEffectiveScopeTagSync()
-    setTag((prev) => (sync === initialScopeTag ? initialScopeTag : prev))
-  }, [initialScopeTag])
-
-  useEffect(() => {
-    void fetchClientEffectiveScopeTag().then((next) => {
-      setTag((prev) => (prev === next ? prev : next))
-    })
+    try {
+      seedScopeStorage(initialScopeTag, sessionStorage)
+    } catch {
+      /* private mode */
+    }
   }, [initialScopeTag])
 
   useLayoutEffect(() => {
+    // Bumps on every change so an older session response cannot undo a newer one.
+    let latest = 0
+    const confirm = () => {
+      const generation = ++latest
+      void fetchClientEffectiveScopeTag()
+        .then((next) => {
+          if (latest !== generation) return
+          // The session could not be read. That is not a different user.
+          if (splitScopeTag(next).login === "_unknown") return
+          setTag(next)
+        })
+        .catch(() => {})
+    }
     const onAuth = () => {
-      setTag(readClientEffectiveScopeTagSync())
-      void fetchClientEffectiveScopeTag().then(setTag)
+      setTag(readLoginUsernameSync() ? readClientEffectiveScopeTagSync() : "_guest|self")
+      confirm()
     }
-    const onImp = () => {
-      const sync = readClientEffectiveScopeTagSync()
-      setTag(sync)
-      void fetchClientEffectiveScopeTag().then(setTag)
+    const onImpersonation = () => {
+      const view = readImpersonationUsernameSync()
+      setTag((current) => scopeTagWithView(current, view))
+      confirm()
     }
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === IMPERSONATION_STORAGE_KEY || e.key === "ludus-auth-username") {
-        setTag(readClientEffectiveScopeTagSync())
-        void fetchClientEffectiveScopeTag().then(setTag)
-      }
+    // Another tab can sign out or sign in as someone else, and sends no event
+    // here. This page's data and its server-rendered shell belong to the old
+    // login, so drop them and load the page again.
+    let leaving = false
+    const onVisible = () => {
+      if (document.visibilityState !== "visible" || leaving) return
+      void fetchCurrentLogin().then((login) => {
+        if (leaving || login === undefined || !loginReplaced(tagRef.current, login)) return
+        leaving = true
+        clearLuxClientAuthState()
+        try {
+          sessionStorage.removeItem("lux_selected_range")
+        } catch {
+          /* private mode */
+        }
+        window.location.reload()
+      })
     }
+    confirm()
+    document.addEventListener("visibilitychange", onVisible)
     window.addEventListener(AUTH_CHANGED_EVENT, onAuth)
-    window.addEventListener(IMPERSONATION_CHANGED_EVENT, onImp)
-    window.addEventListener("storage", onStorage)
+    window.addEventListener(IMPERSONATION_CHANGED_EVENT, onImpersonation)
     return () => {
+      latest++
+      document.removeEventListener("visibilitychange", onVisible)
       window.removeEventListener(AUTH_CHANGED_EVENT, onAuth)
-      window.removeEventListener(IMPERSONATION_CHANGED_EVENT, onImp)
-      window.removeEventListener("storage", onStorage)
+      window.removeEventListener(IMPERSONATION_CHANGED_EVENT, onImpersonation)
     }
   }, [])
 

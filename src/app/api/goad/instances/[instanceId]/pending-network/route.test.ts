@@ -27,7 +27,10 @@ vi.mock("@/lib/goad/goad-ssh", () => ({
 
 vi.mock("@/lib/goad/goad-task-store", () => ({
   listTasks: () => gate.tasks,
+  getLatestTaskForInstance: () => null,
 }))
+
+vi.mock("@/lib/goad/goad-deploy-handoff-store", () => ({ clearHandoffNetworkRules: vi.fn() }))
 
 vi.mock("@/lib/settings/settings-store", () => ({
   getSettings: () => ({ proxmoxSshUser: "ludus" }),

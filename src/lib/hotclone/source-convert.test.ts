@@ -46,6 +46,9 @@ const m = vi.hoisted(() => ({
   cloneFail: false,
   readdressFail: false,
   guestIpsAfterReaddress: ["10.44.10.10"],
+  rangeDescription: "",
+  targetExists: false,
+  hostRunning: false,
   calls: [] as string[],
 }))
 
@@ -152,14 +155,17 @@ vi.mock("@/lib/goad/goad-ssh", () => ({
   readGoadDomainSources: vi.fn(async () => ({ hosts: [], domains: [], joins: [], vms: [], plays: [], inventory: [], groups: [] })),
 }))
 vi.mock("@/lib/hotclone/ludus-range", () => ({
-  createRangeForOwner: vi.fn(async (args: { rangeId: string; adminApiKey?: string }) => {
+  createRangeForOwner: vi.fn(async (args: { rangeId: string; adminApiKey?: string; description?: string }) => {
+    m.targetExists = true
+    m.rangeDescription = args.description ?? ""
     m.calls.push(`createRange:${args.rangeId}`)
     if (args.adminApiKey) m.calls.push(`assignKey:${args.adminApiKey}`)
     return { userId: "HCUSER", rangeNumber: m.targetRangeNumber }
   }),
   getRange: vi.fn(async (_k: string, rangeId: string) => ({
     rangeID: rangeId,
-    rangeNumber: m.rangeNumber,
+    rangeNumber: rangeId === "ALICE" ? m.rangeNumber : m.targetRangeNumber,
+    ...(rangeId === "ALICE" ? {} : { description: m.rangeDescription }),
     rangeState: m.rangeState,
     testingEnabled: m.testingEnabled,
     VMs: [],
@@ -181,10 +187,12 @@ vi.mock("@/lib/hotclone/ludus-range", () => ({
     m.calls.push(`readLogs:${rangeId}`)
     return m.logTail
   }),
-  deleteRangeAndWait: vi.fn(async (_k: string, rangeId: string) => {
+  deleteRangeAndWait: vi.fn(async (_k: string, rangeId: string, opts: { confirm: (range: unknown) => Promise<void> }) => {
+    await opts.confirm({ rangeNumber: m.targetRangeNumber, description: m.rangeDescription })
     m.calls.push(`deleteRange:${rangeId}`)
   }),
-  rangeExists: vi.fn(async () => false),
+  rangeExists: vi.fn(async () => m.targetExists),
+  isLudusNotFound: () => false,
 }))
 vi.mock("@/lib/hotclone/host-ops", () => ({
   hostOps: {
@@ -196,20 +204,30 @@ vi.mock("@/lib/hotclone/host-ops", () => ({
       bridgeSdn: false,
       memAvailableMb: 64000,
       node: "pve1",
+      poolRead: "ok",
+      otherMembers: 0,
     })),
     sourceCloneStart: vi.fn(async (_uuid: string, src: string, tgt: string) => {
       m.calls.push(`sourceCloneStart:${src}->${tgt}`)
       return { vmids: [301, 302] }
     }),
-    cloneStatus: vi.fn(async () => ({
-      state: "done" as const,
-      rc: m.cloneFail ? 1 : 0,
-      bytes: 200,
-      chunk: JSON.stringify([
-        { source_vmid: 201, target_vmid: 301, name: "HCBP1234-dc01", ok: !m.cloneFail, elapsed_ms: 1000, error: m.cloneFail ? "disk full" : null },
-        { source_vmid: 202, target_vmid: 302, name: "HCBP1234-kali", ok: !m.cloneFail, elapsed_ms: 1000, error: null },
-      ]),
-    })),
+    cloneStatus: vi.fn(async () => {
+      if (m.hostRunning) return { state: "running" as const, rc: null, bytes: 0, chunk: "" }
+      const chunk = JSON.stringify(
+        [
+          { source_vmid: 201, target_vmid: 301, name: "HCBP1234-dc01", ok: !m.cloneFail, elapsed_ms: 1000, error: m.cloneFail ? "disk full" : null },
+          { source_vmid: 202, target_vmid: 302, name: "HCBP1234-kali", ok: !m.cloneFail, elapsed_ms: 1000, error: null },
+        ],
+        null,
+        2,
+      )
+      return {
+        state: "done" as const,
+        rc: m.cloneFail ? 1 : 0,
+        bytes: Buffer.byteLength(chunk, "utf8"),
+        chunk,
+      }
+    }),
     sourceGuestExec: vi.fn(async (_uuid: string, _tgt: string, vmid: number, shell: string) => {
       m.calls.push(`sourceGuestExec:${vmid}:${shell}`)
       if (m.readdressFail) return { exitCode: 1, output: "failed" }
@@ -218,6 +236,10 @@ vi.mock("@/lib/hotclone/host-ops", () => ({
     sourceGuestAddresses: vi.fn(async (_uuid: string, _tgt: string, vmids: number[]) =>
       vmids.map((vmid) => ({ vmid, agentOk: true, ips: m.guestIpsAfterReaddress })),
     ),
+    jobCleanup: vi.fn(async (_uuid: string, tgt: string) => {
+      m.calls.push(`jobCleanup:${tgt}`)
+      return { removed: [301, 302], kept: [] }
+    }),
     sourceCleanup: vi.fn(async (_uuid: string, tgt: string, vmids: number[]) => {
       m.calls.push(`sourceCleanup:${tgt}:${vmids.join(",")}`)
     }),
@@ -305,6 +327,9 @@ beforeEach(() => {
   process.env.DATA_DIR = dir
   vi.clearAllMocks()
   m.calls = []
+  m.rangeDescription = ""
+  m.targetExists = false
+  m.hostRunning = false
   m.blueprintYaml = BP_YAML
   m.rangeConfigYaml = BP_YAML.replace(/\{\{\s*range_id\s*\}\}/g, "ALICE")
   m.rangeState = "SUCCESS"
@@ -380,7 +405,7 @@ describe("listConversionCandidates", () => {
       },
       ranges: [
         { rangeID: "HCBP0001", rangeNumber: 10, rangeState: "SUCCESS", testingEnabled: false, VMs: [{ name: "HCBP0001-dc01", poweredOn: true }] },
-        { rangeID: "ALICE", rangeNumber: 12, rangeState: "SUCCESS", testingEnabled: false, VMs: [{ name: "ALICE-dc01", poweredOn: true }] },
+        { rangeID: "ALICE", rangeNumber: 12, rangeState: "SUCCESS", testingEnabled: false, vms: [{ vmName: "ALICE-dc01", powerState: "running" }, { vmName: "ALICE-router-debian11-x64", poweredOn: true }] },
         { rangeID: "BOB-CLONE", rangeNumber: 15, rangeState: "SUCCESS", testingEnabled: false, VMs: [{ name: "BOB-CLONE-dc01", poweredOn: true }] },
         { rangeID: "BOB-TEST", rangeNumber: 16, rangeState: "ERROR", testingEnabled: true, VMs: [] },
         { rangeID: "CAROL-GOAD", rangeNumber: 18, rangeState: "SUCCESS", testingEnabled: false, VMs: [{ name: "CAROL-GOAD-dc01", poweredOn: true }] },
@@ -393,7 +418,7 @@ describe("listConversionCandidates", () => {
     expect(existingSource).toMatchObject({ eligible: false })
     expect(existingSource?.reasons.join(" ")).toContain("already a Hot Clone source")
     const alice = bpList.candidates.find((c) => c.rangeId === "ALICE")!
-    expect(alice).toMatchObject({ eligible: true, isDefaultRange: true, isPriorHotclone: false, ownerUsername: "alice" })
+    expect(alice).toMatchObject({ vmCount: 1, runningVmCount: 1, eligible: true, isDefaultRange: true, isPriorHotclone: false, ownerUsername: "alice" })
     const bobClone = bpList.candidates.find((c) => c.rangeId === "BOB-CLONE")!
     expect(bobClone).toMatchObject({ eligible: true, isDefaultRange: false, isPriorHotclone: true, ownerUsername: "bob" })
     const bobTest = bpList.candidates.find((c) => c.rangeId === "BOB-TEST")!
@@ -651,13 +676,16 @@ describe("runSourceConvertJob & rollbackSourceConvert", () => {
     const { ctx } = makeCtx(job.id)
     await runSourceConvertJob(ctx, async () => {})
 
-    expect(m.calls).toContain("sourceCleanup:HCBP5678:301,302")
+    expect(m.calls).toContain("jobCleanup:HCBP5678")
     expect(m.calls).toContain("sourceFinalize:HCBP5678")
     expect(m.calls).toContain("deleteRange:HCBP5678")
     expect(m.calls).toContain("removeOwnership:HCBP5678")
     expect(m.calls).not.toContain("deleteRange:ALICE")
     expect(getJob(job.id)?.status).toBe("rolled_back")
     expect(getSource(source.id)?.status).toBe("error")
+    // The ID is free again, so the failed source must not keep a claim on it.
+    expect(getSource(source.id)?.rangeNumber).toBeNull()
+    expect((getJobInternal(job.id)?.state as { rangeRemovedAt?: number }).rangeRemovedAt).toBeTypeOf("number")
   })
 
   it("blocks Ludus network deploy when a converted VM still holds a source-range IP (H9 gate)", async () => {
@@ -702,7 +730,7 @@ describe("runSourceConvertJob & rollbackSourceConvert", () => {
     await runSourceConvertJob(ctx, async () => {})
 
     expect(m.calls.some((c) => c.startsWith("deploy:HCBP9999:"))).toBe(false)
-    expect(m.calls).toContain("sourceCleanup:HCBP9999:301,302")
+    expect(m.calls).toContain("jobCleanup:HCBP9999")
     expect(m.calls).toContain("deleteRange:HCBP9999")
     expect(getJob(job.id)).toMatchObject({ status: "rolled_back", errorCode: "guest_readdress_failed" })
   })
@@ -891,5 +919,190 @@ describe("runSourceConvertJob & rollbackSourceConvert", () => {
     expect(m.calls).toContain("ensureStorageAcl:hotclone:ludus")
     expect(m.calls.filter((c) => c === "deploy:HCBPIE0L:network")).toHaveLength(2)
     expect(logs.some((l) => l.includes("Proxmox denied Datastore.AllocateSpace on /storage/ludus"))).toBe(true)
+  })
+
+  it("uses assignApiKey (admin key) for assertOriginalRangeNotTesting when PocketBase status is unavailable", async () => {
+    const { fetchPbRangeStatus } = await import("@/lib/core/pocketbase-client")
+    const { getRange } = await import("@/lib/hotclone/ludus-range")
+    vi.mocked(fetchPbRangeStatus).mockResolvedValue(null)
+
+    const source = insertSource({
+      kind: "blueprint",
+      blueprintId: "bp-1",
+      matchKey: "bp:bp-1",
+      label: "BP 1",
+      rangeId: "HCBP4321",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    const payload: HotcloneSourceConvertPayload = {
+      kind: "blueprint",
+      sourceRangeId: "ALICE",
+      sourceRangeNumber: 12,
+      targetRangeId: "HCBP4321",
+      sourceConfigYaml: m.rangeConfigYaml,
+      dnsPlan: [],
+      targetStorage: "local",
+      operatorLinuxUser: "hotclone",
+      blueprintId: "bp-1",
+      goadLab: null,
+      goadExtensions: [],
+      sourceGoadInstanceId: null,
+      publish: false,
+      replacesSourceId: null,
+    }
+    const job = insertJob({
+      kind: "source_convert",
+      sourceId: source.id,
+      username: "hotclone",
+      actorUsername: "admin",
+      targetRangeId: "HCBP4321",
+      payload,
+      apiKey: "hc-key-123456",
+      assignApiKey: "admin-key-999999",
+      stepTotal: 9,
+    })
+
+    const { ctx } = makeCtx(job.id)
+    await runSourceConvertJob(ctx, async (sid) => {
+      updateSource(sid, { status: "ready", readyAt: Date.now() })
+    })
+
+    const aliceCalls = vi.mocked(getRange).mock.calls.filter(([, rid]) => rid === "ALICE")
+    expect(aliceCalls.length).toBeGreaterThanOrEqual(2)
+    expect(aliceCalls.every(([key]) => key === "admin-key-999999")).toBe(true)
+    vi.mocked(fetchPbRangeStatus).mockImplementation(async () => ({ testingEnabled: m.testingEnabled } as never))
+  })
+
+  it("cleans up unrecorded non-band VMIDs when Node restarts mid-clone before targetVmids were saved", async () => {
+    const { saveJobState } = await import("@/lib/hotclone/store")
+    const source = insertSource({
+      kind: "blueprint",
+      blueprintId: "bp-1",
+      matchKey: "bp:bp-1",
+      label: "BP 1",
+      rangeId: "HCBP6543",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    const payload: HotcloneSourceConvertPayload = {
+      kind: "blueprint",
+      sourceRangeId: "ALICE",
+      sourceRangeNumber: 12,
+      targetRangeId: "HCBP6543",
+      sourceConfigYaml: m.rangeConfigYaml,
+      dnsPlan: [],
+      targetStorage: "local",
+      operatorLinuxUser: "hotclone",
+      blueprintId: "bp-1",
+      goadLab: null,
+      goadExtensions: [],
+      sourceGoadInstanceId: null,
+      publish: false,
+      replacesSourceId: null,
+    }
+    const job = insertJob({
+      kind: "source_convert",
+      sourceId: source.id,
+      username: "hotclone",
+      actorUsername: "admin",
+      targetRangeId: "HCBP6543",
+      payload,
+      apiKey: "hc-key-123456",
+      assignApiKey: "admin-key-123456",
+      stepTotal: 9,
+    })
+    saveJobState(job.id, () => ({
+      createdRange: true,
+      targetRangeNumber: 44,
+      hostJobUuid: "11111111-2222-4333-8444-555555555555",
+      hostLogOffset: 0,
+      cloneDone: false,
+      completedSteps: ["create_range", "set_config", "probe_target"],
+    }))
+    m.targetExists = true
+    m.rangeDescription = `[lux-job:${job.id}]`
+
+    const { ctx } = makeCtx(job.id)
+    const done = new Set(["create_range", "set_config", "probe_target"])
+    ctx.step = async <S extends string>(name: S, _idx: number, _total: number, fn: () => Promise<void>) => {
+      if (done.has(name)) return
+      await fn()
+    }
+    await runSourceConvertJob(ctx, async () => {})
+
+    expect(m.calls.some((c) => c.startsWith("sourceCloneStart:"))).toBe(false)
+    expect(m.calls).toContain("jobCleanup:HCBP6543")
+    expect(m.calls).toContain("sourceFinalize:HCBP6543")
+    expect(m.calls).toContain("deleteRange:HCBP6543")
+    expect(getJob(job.id)).toMatchObject({ status: "rolled_back", errorCode: "clone_failed" })
+  })
+
+  it("deletes a half-created HC* range during rollback when createRangeStartedAt is set and Ludus already created it", async () => {
+    const { saveJobState } = await import("@/lib/hotclone/store")
+    const { rollbackSourceConvert } = await import("@/lib/hotclone/source-convert")
+    const { HotcloneError } = await import("@/lib/hotclone/errors")
+
+    const source = insertSource({
+      kind: "blueprint",
+      blueprintId: "bp-1",
+      matchKey: "bp:bp-1",
+      label: "BP 1",
+      rangeId: "HCBPHALF",
+      ownerUsername: "hotclone",
+      status: "deploying",
+    })
+    const payload: HotcloneSourceConvertPayload = {
+      kind: "blueprint",
+      sourceRangeId: "ALICE",
+      sourceRangeNumber: 12,
+      targetRangeId: "HCBPHALF",
+      sourceConfigYaml: m.rangeConfigYaml,
+      dnsPlan: [],
+      targetStorage: "local",
+      operatorLinuxUser: "hotclone",
+      blueprintId: "bp-1",
+      goadLab: null,
+      goadExtensions: [],
+      sourceGoadInstanceId: null,
+      publish: false,
+      replacesSourceId: null,
+    }
+    const job = insertJob({
+      kind: "source_convert",
+      sourceId: source.id,
+      username: "hotclone",
+      actorUsername: "admin",
+      targetRangeId: "HCBPHALF",
+      payload,
+      apiKey: "hc-key-123456",
+      stepTotal: 9,
+    })
+    saveJobState(job.id, () => ({ createRangeStartedAt: 100 }))
+    m.targetExists = true
+    m.rangeDescription = `[lux-job:${job.id}]`
+
+    const { ctx } = makeCtx(job.id)
+    await rollbackSourceConvert(ctx, new HotcloneError("ludus_error", "assign failed"))
+    expect(m.calls).toContain("deleteRange:HCBPHALF")
+    expect(m.calls).toContain("removeOwnership:HCBPHALF")
+    expect(getJob(job.id)?.status).toBe("rolled_back")
+
+    // The same rollback while the host job never ends changes nothing.
+    m.calls = []
+    m.hostRunning = true
+    saveJobState(job.id, () => ({
+      createdRange: true, targetRangeNumber: 44, hostJobUuid: "11111111-2222-4333-8444-555555555555", targetVmids: [301, 302],
+    }))
+    const wait = sourceConvertTiming.hostWaitMaxMs
+    sourceConvertTiming.hostWaitMaxMs = 5
+    try {
+      await rollbackSourceConvert(ctx, new HotcloneError("clone_failed", "boom"))
+    } finally {
+      sourceConvertTiming.hostWaitMaxMs = wait
+    }
+    expect(m.calls.filter((c) => /^(jobCleanup|sourceCleanup|sourceFinalize|deleteRange)/.test(c))).toEqual([])
+    expect(getJob(job.id)?.status).toBe("rollback_failed")
+    expect(getJob(job.id)?.error).toContain("range HCBPHALF")
   })
 })

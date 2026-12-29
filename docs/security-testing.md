@@ -21,9 +21,14 @@ The checks exist because [GHSA-3q8g-rm9c-xwxv](https://github.com/ryokubaka/ludu
 | `npm-audit` | `npm-audit.sh` | A dependency advisory of high severity or worse |
 | `build-image` | `image.sh` | `docker/Dockerfile` does not build (Kaniko) |
 | `smoke` | `smoke.sh` | The Compose stack does not answer `/api/health` |
+| `lux-host` | inline | `scripts/lux-host/lux-host` differs from its parts in `scripts/lux-host/src/`, or ShellCheck reports an error in a shell script |
+| `trivy-fs` | inline | A critical or high advisory in the lockfile |
+| `trivy-image` | inline | A critical or high advisory with a fix available, in the app image or the nginx image |
 | `codeql` | GitHub only | CodeQL `security-extended` findings |
 | `security-checklist` | `security-checklist.sh` | A checklist item below failed, or the pull request body could not be updated. The job ticks each passing item |
 | `security-gate/live` | `live-security.sh` | The live suite against a running LUX (below). Public runners cannot reach a lab, so this stays a commit status |
+
+When `trivy-image` fails on a package from a base image, update that image's digest in `docker/Dockerfile` or `docker/nginx/Dockerfile`.
 
 `test:security` runs the suites in `src/security/`:
 
@@ -93,7 +98,7 @@ The `codeql` job runs the `security-extended` suite, then drops a result when a 
 
 Jobs that need more than a plain Docker runner carry a tag and wait until a runner with that tag exists:
 
-- `smoke` (tag `docker`) needs a runner that allows privileged Docker-in-Docker.
+- `smoke` and `trivy-image` (tag `docker`) need a runner that allows privileged Docker-in-Docker.
 - `security-live` (tag `lux-lab`) needs a runner that can reach the lab Ludus server. It runs only when the CI/CD variable `LUX_LIVE_SECURITY` is `1`.
 
 Until a `lux-lab` runner exists, run `live-security.sh` locally with `GITLAB_TOKEN` set and check the `security-gate/live` external status on the merge request.

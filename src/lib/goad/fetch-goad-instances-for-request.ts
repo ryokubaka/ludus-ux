@@ -5,6 +5,7 @@ import { ludusGet } from "@/lib/ludus/ludus-client"
 import type { GoadInstance, RangeObject } from "@/lib/core/types"
 import { getAllInstanceRangesLocal } from "@/lib/goad/goad-instance-range-store"
 import type { ResolvedSession } from "@/lib/session/session"
+import { liveSessionIsAdmin } from "@/lib/session/session-admin-check"
 
 export interface GoadInstancesTimings {
   /** Time spent in the GOAD SSH listing (including cache hits). */
@@ -117,7 +118,9 @@ export async function fetchGoadInstancesForRequest(
     })
 
     const adminViewParam = request.nextUrl.searchParams.get("adminView") === "1"
-    const isAdminGlobalView = session?.isAdmin && (!impersonateApiKey || adminViewParam)
+    const isAdminGlobalView = Boolean(session)
+      && (!impersonateApiKey || adminViewParam)
+      && await liveSessionIsAdmin(session!)
 
     const myRangeIds = new Set(userToRangeIds.get(viewAsLudusUserKey) ?? [])
 

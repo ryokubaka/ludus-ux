@@ -21,7 +21,7 @@ import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-imperson
 import { getSettings } from "@/lib/settings/settings-store"
 import { goadCommandRunsAsHostAccount, setRangeHostProcessActive, shouldDeferHostWorkspaceChown } from "@/lib/goad/goad-deploy-link"
 import { chownGoadInstance, listGoadInstances, readGoadRangeId, sshExecAsWorkspaceUser, writeGoadRangeId } from "@/lib/goad/goad-ssh"
-import { effectivePrivilegedSshUser } from "@/lib/ssh/root-ssh-preflight"
+import { privilegedSshAccount } from "@/lib/ssh/root-ssh-preflight"
 import { ludusRequest, ludusRangeCreateApiKey } from "@/lib/ludus/ludus-client"
 import { ludusCallerFromGetUser } from "@/lib/ludus/ludus-user-from-profile"
 import { bustAdminCache } from "@/lib/admin/admin-data"
@@ -163,7 +163,7 @@ export async function POST(
     shouldDeferHostWorkspaceChown({
       directoryOwner,
       targetUser: ownerLinux,
-      hostUser: effectivePrivilegedSshUser(settings.proxmoxSshUser),
+      hostUser: privilegedSshAccount(settings).user,
       hostProcessActive: runsAsHost || taskActive,
     })
   ) {

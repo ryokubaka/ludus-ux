@@ -403,6 +403,17 @@ export function VMTable({
   const [pendingPowerAction, setPendingPowerAction] = useState<Map<string, "on" | "off" | "restart">>(new Map())
   const [destroyingProxmoxId, setDestroyingProxmoxId] = useState<number | null>(null)
   const [pendingDestroy, setPendingDestroy] = useState<VMObject | null>(null)
+  // A selection or an open prompt belongs to the range it was made in.
+  const [stateRangeId, setStateRangeId] = useState(rangeId)
+  if (stateRangeId !== rangeId) {
+    setStateRangeId(rangeId)
+    setSelectedVMs(new Set())
+    setLoadingVMs(new Set())
+    setPendingPowerAction(new Map())
+    setDestroyingProxmoxId(null)
+    setPendingDestroy(null)
+    cancelConfirm()
+  }
   const scrollRef = useRef<HTMLDivElement | null>(null)
 
   const vmName = vmDisplayName

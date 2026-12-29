@@ -55,7 +55,7 @@ export async function POST(request: NextRequest) {
       hint = HOTCLONE_USERNAME
     } catch (err) {
       return NextResponse.json(
-        { error: err instanceof Error ? err.message : "Could not use the hotclone user" },
+        { error: logAndSafeError("range/create", err, "Could not use the hotclone user") },
         { status: 502 },
       )
     }

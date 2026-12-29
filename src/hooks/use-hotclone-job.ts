@@ -51,7 +51,11 @@ export function useHotcloneJob(jobId: string | null): UseHotcloneJobResult {
   const [streamSteps, setStreamSteps] = useState<HotcloneStepRow[]>([])
   const [streamOpen, setStreamOpen] = useState(false)
   const [streamError, setStreamError] = useState<string | null>(null)
-  const [attempt, setAttempt] = useState(0)
+  // Reconnect counter, tied to its job so a new job never starts mid-backoff.
+  const [retry, setRetry] = useState<{ jobId: string | null; n: number }>({ jobId: null, n: 0 })
+  const attempt = retry.jobId === jobId ? retry.n : 0
+  // Connections lost since the last one that opened. Drives the backoff.
+  const failuresRef = useRef(0)
 
   const jobKey = useMemo(() => queryKeys.hotcloneJob(scopeTag, jobId ?? ""), [scopeTag, jobId])
 
@@ -75,9 +79,13 @@ export function useHotcloneJob(jobId: string | null): UseHotcloneJobResult {
 
   // Refs read inside EventSource callbacks.
   const kindRef = useRef<string | null>(null)
-  kindRef.current = job?.kind ?? null
   const terminalRef = useRef(false)
-  terminalRef.current = terminal || gone
+  const jobKind = job?.kind ?? null
+  const finished = terminal || gone
+  useEffect(() => {
+    kindRef.current = jobKind
+    terminalRef.current = finished
+  }, [jobKind, finished])
 
   // Reset when the job changes.
   useEffect(() => {
@@ -85,7 +93,7 @@ export function useHotcloneJob(jobId: string | null): UseHotcloneJobResult {
     setStreamSteps([])
     setStreamError(null)
     setStreamOpen(false)
-    setAttempt(0)
+    failuresRef.current = 0
   }, [jobId])
 
   useEffect(() => {
@@ -120,6 +128,7 @@ export function useHotcloneJob(jobId: string | null): UseHotcloneJobResult {
 
     es.onopen = () => {
       if (closed) return
+      failuresRef.current = 0
       // The server replays the whole log on every connect.
       buffer = []
       setLines([])
@@ -173,8 +182,9 @@ export function useHotcloneJob(jobId: string | null): UseHotcloneJobResult {
       flush()
       setStreamOpen(false)
       if (exited || terminalRef.current) return
-      const delay = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)]
-      retryTimer = setTimeout(() => setAttempt((n) => n + 1), delay)
+      const delay = BACKOFF_MS[Math.min(failuresRef.current, BACKOFF_MS.length - 1)]
+      failuresRef.current += 1
+      retryTimer = setTimeout(() => setRetry({ jobId, n: attempt + 1 }), delay)
     }
 
     return () => {

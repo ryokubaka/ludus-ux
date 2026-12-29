@@ -1,18 +1,21 @@
 "use client"
 
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Button } from "@/components/ui/button"
 import { LogViewerCompound } from "@/components/range/log-viewer"
 import {
   APP_LOG_PAGE_SIZE,
-  appendAppLogStreamLines,
   MAX_APP_LOG_LOADED_LINES,
   parseAppLogLineTs,
   prependAppLogHistoryLines,
 } from "@/lib/logs/log-buffer"
 import { Loader2 } from "lucide-react"
+import { appendAppLogBatch } from "./app-log-lines"
+
+const FLUSH_MS = 100
+const RECONNECT_MS = 5_000
 
 type LogFilter = "all" | "auth" | "app"
 type LogSortOrder = "asc" | "desc"
@@ -40,6 +43,9 @@ export function AdminAppLogsPageClient() {
   const [hasOlder, setHasOlder] = useState(true)
   const [sortOrder, setSortOrder] = useState<LogSortOrder>("desc")
 
+  // Changes with every stream, so a slow history page cannot land in another filter.
+  const viewRef = useRef(0)
+
   const reconnect = useCallback(() => {
     setStreamKey((k) => k + 1)
   }, [])
@@ -48,44 +54,79 @@ export function AdminAppLogsPageClient() {
     setLines([])
     setConnected(false)
     setHasOlder(true)
+    setLoadingOlder(false)
+    viewRef.current += 1
+
+    let buffer: string[] = []
+    let replayed = false
+    let opened = false
+    let flushTimer: ReturnType<typeof setTimeout> | null = null
+    let retryTimer: ReturnType<typeof setTimeout> | null = null
+
+    const flush = () => {
+      flushTimer = null
+      const batch = buffer
+      const dedupe = replayed
+      buffer = []
+      replayed = false
+      if (batch.length > 0) setLines((prev) => appendAppLogBatch(prev, batch, dedupe))
+    }
 
     const es = new EventSource(streamUrl(filter))
 
-    es.onopen = () => setConnected(true)
+    es.onopen = () => {
+      // EventSource reconnects by itself, and the server replays its tail.
+      if (opened) {
+        if (flushTimer) clearTimeout(flushTimer)
+        flush()
+        replayed = true
+      }
+      opened = true
+      setConnected(true)
+    }
     es.onmessage = (event: MessageEvent<string>) => {
       const line = event.data.trim()
       if (!line || line.startsWith("[ERROR]")) return
-      setLines((prev) => appendAppLogStreamLines(prev, line))
+      buffer.push(line)
+      if (!flushTimer) flushTimer = setTimeout(flush, FLUSH_MS)
     }
     es.onerror = () => {
-      if (es.readyState === EventSource.CONNECTING) {
-        setConnected(false)
+      setConnected(false)
+      // CLOSED means the browser gave up (an HTTP error), so start a new stream.
+      if (es.readyState === EventSource.CLOSED && !retryTimer) {
+        retryTimer = setTimeout(reconnect, RECONNECT_MS)
       }
     }
 
     return () => {
       es.close()
+      if (flushTimer) clearTimeout(flushTimer)
+      if (retryTimer) clearTimeout(retryTimer)
       setConnected(false)
     }
-  }, [filter, streamKey])
+  }, [filter, streamKey, reconnect])
 
   const loadOlder = useCallback(async () => {
     if (loadingOlder || !lines.length) return
     const before = parseAppLogLineTs(lines[0])
     if (before == null) return
 
+    const view = viewRef.current
     setLoadingOlder(true)
     try {
       const res = await fetch(historyUrl(filter, before))
       if (!res.ok) return
       const data = (await res.json()) as { lines?: string[] }
+      if (view !== viewRef.current) return
       const batch = data.lines ?? []
       if (batch.length < APP_LOG_PAGE_SIZE) setHasOlder(false)
       if (batch.length > 0) {
         setLines((prev) => prependAppLogHistoryLines(prev, [...batch].reverse()))
       }
+    } catch {
+      /* The button stays, so the person can try again. */
     } finally {
-      setLoadingOlder(false)
+      if (view === viewRef.current) setLoadingOlder(false)
     }
   }, [filter, lines, loadingOlder])
 

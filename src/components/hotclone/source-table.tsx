@@ -23,8 +23,11 @@ import { formatRamGb, isBusySourceStatus, sourceStatusView } from "./hotclone-st
 export const REBUILD_CONFIRM =
   "Rebuild deploys a new source next to this one. When it is ready it takes over Published and this one is retired. Retired sources stay until the ranges cloned from them are deleted."
 
-export function deleteConfirmText(source: Pick<HotcloneSource, "label" | "rangeId">): string {
-  return `Delete source ${source.label}? This destroys range ${source.rangeId} and its VMs.`
+export function deleteConfirmText(source: Pick<HotcloneSource, "label" | "rangeId" | "createdByLux">): string {
+  if (!source.createdByLux) {
+    return `Delete source ${source.label}? This removes it from LUX only. LUX has no record of creating range ${source.rangeId}, so the range and its VMs stay in Ludus. Delete the range there if you no longer need it.`
+  }
+  return `Delete source ${source.label}? This destroys range ${source.rangeId} and its VMs, unless LUX can no longer confirm that it created the range.`
 }
 
 export function sourceKindLabel(source: Pick<HotcloneSource, "kind" | "blueprintId">): string {

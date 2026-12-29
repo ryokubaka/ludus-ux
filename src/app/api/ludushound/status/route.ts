@@ -1,15 +1,14 @@
 import { NextRequest, NextResponse } from "next/server"
 import { getSettings } from "@/lib/settings/settings-store"
-import { resolveLudushoundSession } from "@/lib/ludushound/ludushound-session"
+import { requireLudushoundSession } from "@/lib/ludushound/ludushound-session"
 import { isLudushoundSshConfigured, probeLudushoundHost } from "@/lib/ludushound/ludushound-ssh"
 import { isLudushoundCollectionInstalled } from "@/lib/ludushound/ludushound-ansible-requirements"
 import type { LudushoundStatus } from "@/lib/core/types"
 
 export async function GET(request: NextRequest) {
-  const ctx = await resolveLudushoundSession(request)
-  if (!ctx) {
-    return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
-  }
+  const gate = await requireLudushoundSession(request)
+  if (!gate.ok) return gate.response
+  const { ctx } = gate
 
   const settings = getSettings()
   if (!settings.ludushoundEnabled) {
@@ -63,7 +62,9 @@ export async function GET(request: NextRequest) {
     collectionTarballPresent: probe.collectionTarballPresent,
     collectionTarballPath: probe.collectionTarballPath,
     error: probe.error,
-    message: !probe.repoPresent
+    message: probe.error
+      ? `Could not check the Ludus host: ${probe.error}`
+      : !probe.repoPresent
       ? `LudusHound not found at ${probe.ludushoundPath}. Use “Clone repo” below (needs host SSH for PROXMOX_SSH_USER and git on the Ludus host), or clone manually.`
       : undefined,
   }

@@ -47,10 +47,16 @@ function upgradeHostFailure(message: string, viaDocker: boolean): string {
     : `Could not inspect the LUX host: ${message}`
 }
 
+/** Both transports send this. upgrade.sh runs on the host without its siblings, so the helpers it sources go first. */
 function bundledUpgradeScript(): string {
   const dir = path.join(process.cwd(), "scripts")
-  const text = `${fs.readFileSync(path.join(dir, "lux-verify-tag.sh"), "utf8")}\n${fs.readFileSync(path.join(dir, "upgrade.sh"), "utf8")}`
-  if (!text.includes("lux_verify_signed_tag") || Buffer.byteLength(text) > UPGRADE_SCRIPT_MAX) {
+  // lux-host refuses a body whose first line is not a Bash shebang.
+  const text = [
+    "#!/usr/bin/env bash",
+    ...["lux-git-identity.sh", "lux-verify-tag.sh", "upgrade.sh"]
+      .map((name) => fs.readFileSync(path.join(dir, name), "utf8")),
+  ].join("\n")
+  if (!text.includes("lux_verify_signed_tag") || !text.includes("lux_run_git") || Buffer.byteLength(text) > UPGRADE_SCRIPT_MAX) {
     throw new Error("This LUX build has no scripts/upgrade.sh to send to the host.")
   }
   return text
@@ -75,7 +81,7 @@ async function sshLuxHost(args: readonly string[], stdin: string): Promise<strin
 /**
  * Prefer the local Docker daemon. The running container is not the host, but
  * the mounted socket can start a one-shot container that enters the host
- * namespaces and starts scripts/upgrade.sh with systemd-run, so the switch
+ * namespaces and starts this build's upgrade script with systemd-run, so the switch
  * outlives that container. SSH is only the fallback when this process cannot
  * see the socket (LUX built without that mount). That fallback calls lux-host
  * upgrade-probe and upgrade-start with this build's scripts/upgrade.sh and an
@@ -185,7 +191,7 @@ export async function startLuxUpgrade(
       ? await discoverLuxRepoPathContext()
       : { containerRef: "ludus-ux" as const, candidates: [] as string[] }
     const out = await execOnUpgradeHost(
-      buildStartUpgradeCmd(host.repoPath, tag, startCtx.containerRef),
+      buildStartUpgradeCmd(host.repoPath, tag, bundledUpgradeScript(), startCtx.containerRef),
       upgradeStartArgs(host.repoPath, tag),
     )
     if (!/\bstarted\b/.test(out)) {

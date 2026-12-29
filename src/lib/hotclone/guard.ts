@@ -1,9 +1,9 @@
 /**
  * Deletion and mutation guard for Hot Clone sources and busy targets (spec §3.4, §5.6).
- * SQLite only, synchronous.
+ * Decides from SQLite only, synchronously.
  */
 import "server-only"
-import { getActiveJobForTarget, getSourceByRangeId } from "@/lib/hotclone/store"
+import { getActiveJobForTarget, getSourceByRangeId, listUnresolvedRollbacks } from "@/lib/hotclone/store"
 import type { HotcloneSourceStatus } from "@/lib/hotclone/types"
 
 export type HotcloneGuardAction =
@@ -44,6 +44,17 @@ export function hotcloneRangeGuard(rangeId: string, action: HotcloneGuardAction)
   }
   if (getActiveJobForTarget(id)) {
     return { allowed: false, status: 409, code: "target_busy", error: `A Hot Clone deploy is running for ${id}.` }
+  }
+  const unsettled = listUnresolvedRollbacks(id).find((job) => !job.hostJobEnded)
+  if (unsettled) {
+    // Ask the host in the background, so a retry passes once the clone job is over.
+    void import("@/lib/hotclone/rollback-settle").then((m) => m.settleRollback(unsettled)).catch(() => {})
+    return {
+      allowed: false,
+      status: 409,
+      code: "target_busy",
+      error: `The rollback of a Hot Clone job for ${id} failed, and its clone job on the Ludus host may still be running. LUX is checking the host now. Try again in a minute.`,
+    }
   }
   return ALLOWED
 }

@@ -1,9 +1,11 @@
-import { NextRequest } from "next/server"
+import { NextRequest, NextResponse } from "next/server"
+import { requestOriginAllowed } from "@/lib/core/request-origin"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { streamGoadCommand, isGoadConfigured, readGoadRangeId, listGoadInstances, sshExecAsWorkspaceUser } from "@/lib/goad/goad-ssh"
 import { createTask, appendLine, completeTask, getTask } from "@/lib/goad/goad-task-store"
 import { goadLogShowsFailure } from "@/lib/goad/goad-task-outcome"
-import { resolveSession } from "@/lib/session/session"
+import { resolveSession, type ResolvedSession } from "@/lib/session/session"
+import { beginGoadRunRequest, isGoadRunRequestId, type GoadRunRequest } from "@/lib/goad/goad-run-requests"
 import { registerCleanup, deregisterCleanup, invokeCleanup } from "@/lib/core/task-cleanup-registry"
 import { refreshLudusWallClockFromSsh } from "@/lib/ludus/ludus-wall-clock"
 import { filterLudusDeployTags } from "@/lib/ludus/ludus-deploy-tags"
@@ -26,6 +28,11 @@ import { ensureHotcloneOperator } from "@/lib/hotclone/hotclone-operator"
 
 export async function POST(request: NextRequest) {
   const session = await resolveSession(request)
+  // This route is excluded from src/proxy.ts so SSE streams are not buffered,
+  // so enforce the same-origin CSRF gate here before processing the request.
+  if (!requestOriginAllowed(request)) {
+    return NextResponse.json({ error: "Cross-origin request blocked" }, { status: 403 })
+  }
   if (!session) {
     return new Response("data: [ERROR] Not authenticated\n\n", {
       status: 401,
@@ -47,21 +54,52 @@ export async function POST(request: NextRequest) {
     )
   }
 
-  const body = await request.json().catch(() => ({ args: "", instanceId: undefined }))
-  const { args, instanceId, impersonateAs, rangeId: bodyRangeId, ludusDeployTags: rawDeployTags, ludusOnlyRoles: rawOnlyRoles, workspaceConfigYaml } = body as {
-    args?: string
-    instanceId?: string
-    /** apiKey is optional: when absent, the session cookie's impersonation key is used. */
-    impersonateAs?: { username: string; apiKey?: string }
-    /** Explicit rangeID to target — passed by the caller when a dedicated range
-     *  is known up-front (e.g. new-instance flow where the range was pre-created). */
-    rangeId?: string
-    ludusDeployTags?: unknown
-    ludusOnlyRoles?: unknown
-    workspaceConfigYaml?: string
-    /** Run the install as the dedicated hotclone Ludus user. Admin only. */
-    hotcloneOperator?: boolean
+  const body = ((await request.json().catch(() => null)) ?? {}) as ExecuteBody
+
+  // The id the browser knows this run by until it reads [TASKID].
+  let run: GoadRunRequest | null = null
+  if (body.requestId !== undefined) {
+    run = isGoadRunRequestId(body.requestId) ? beginGoadRunRequest(session.username, body.requestId) : null
+    if (!run) return runRefused("This run was stopped or already started.")
   }
+  try {
+    return await startGoadRun(request, session, body, run)
+  } finally {
+    run?.finish()
+  }
+}
+
+interface ExecuteBody {
+  args?: string
+  /** Chosen by the client (`run-…`). Stop accepts it in place of the task id. */
+  requestId?: unknown
+  instanceId?: string
+  /** apiKey is optional: when absent, the session cookie's impersonation key is used. */
+  impersonateAs?: { username: string; apiKey?: string }
+  /** Explicit rangeID to target — passed by the caller when a dedicated range
+   *  is known up-front (e.g. new-instance flow where the range was pre-created). */
+  rangeId?: string
+  ludusDeployTags?: unknown
+  ludusOnlyRoles?: unknown
+  workspaceConfigYaml?: string
+  /** Run the install as the dedicated hotclone Ludus user. Admin only. */
+  hotcloneOperator?: boolean
+}
+
+function runRefused(message: string): Response {
+  return new Response(`data: [ERROR] ${message}\n\n`, {
+    status: 409,
+    headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
+  })
+}
+
+async function startGoadRun(
+  request: NextRequest,
+  session: ResolvedSession,
+  body: ExecuteBody,
+  run: GoadRunRequest | null,
+): Promise<Response> {
+  const { args, instanceId, impersonateAs, rangeId: bodyRangeId, ludusDeployTags: rawDeployTags, ludusOnlyRoles: rawOnlyRoles, workspaceConfigYaml } = body
 
   const ludusDeployTags =
     Array.isArray(rawDeployTags) && rawDeployTags.every((x) => typeof x === "string")
@@ -231,7 +269,13 @@ export async function POST(request: NextRequest) {
 
   // Task is attributed to the impersonated user so it appears in their history
   const taskOwner = goadImpersonate?.username ?? session?.username
-  const taskId = createTask(args, instanceId, taskOwner, apiKey ?? undefined)
+  const deployCoversNetwork = ludusDeployTags.length > 0
+    ? ludusDeployTags.includes("network")
+    : ludusOnlyRoles.length === 0
+  // Synchronous from here to `created`: a stop either lands before the task exists or finds it.
+  if (run?.stopRequested()) return runRefused("Stopped before the GOAD task was created.")
+  const taskId = createTask(args, instanceId, taskOwner, apiKey ?? undefined, deployCoversNetwork)
+  run?.created(taskId)
   logAppEvent("goad_execute", `task=${taskId} instance=${instanceId ?? "none"}`, {
     username: session.username,
     ip: clientIpFromRequest(request),
@@ -320,6 +364,12 @@ export async function POST(request: NextRequest) {
           // Register so the /stop endpoint can kill the process even after
           // the SSE client disconnects (sign-out, navigation, etc.)
           registerCleanup(taskId, fn)
+        }).catch((err: unknown) => {
+          deregisterCleanup(taskId)
+          completeTask(taskId, -1, "error")
+          send(`[ERROR] ${err instanceof Error ? err.message : "GOAD could not start."}`)
+          try { controller.close() } catch {}
+          resolve()
         })
       })
 

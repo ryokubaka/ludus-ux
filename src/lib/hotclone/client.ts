@@ -15,6 +15,7 @@ import type {
   HotcloneDeployRequest,
   HotcloneDeployResponse,
   HotcloneDeploysResponse,
+  HotcloneDiscoveredSourcesResponse,
   HotcloneErrorBody,
   HotcloneJob,
   HotclonePluginActionRequest,
@@ -110,6 +111,14 @@ export async function getSourceByRange(
 
 export function createSource(req: HotcloneSourceCreateRequest): Promise<HotcloneSourceCreateResponse> {
   return request("POST", "/sources", req)
+}
+
+export function listDiscoveredSources(): Promise<HotcloneDiscoveredSourcesResponse> {
+  return request("GET", "/sources/discovered")
+}
+
+export function addDiscoveredSource(rangeId: string): Promise<{ source: HotcloneSource }> {
+  return request("POST", "/sources/discovered", { rangeId })
 }
 
 export function getSourceDetail(id: string): Promise<HotcloneSourceDetailResponse> {

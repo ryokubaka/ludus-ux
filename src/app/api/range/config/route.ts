@@ -6,6 +6,8 @@ import { getSettings } from "@/lib/settings/settings-store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
 import { sanitizeNetworkRulesYaml } from "@/lib/range/network-rules"
+import { hotcloneRangeGuard } from "@/lib/hotclone/guard"
+import { listActiveJobs, listSources } from "@/lib/hotclone/store"
 
 export const maxDuration = 120
 
@@ -72,13 +74,67 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ error: "Missing 'config' in request body" }, { status: 400 })
   }
 
-  const { config: rawConfig, rangeId, force } = body as { config: string; rangeId?: string; force?: boolean }
-  // Ludus schema coercions: octet ints, ports comma-string (not YAML arrays)
-  const config = sanitizeNetworkRulesYaml(rawConfig)
-  const ludusPath = rangeId ? `/range/config?rangeID=${encodeURIComponent(rangeId)}` : "/range/config"
+  const { config: rawConfig, rangeId: bodyRangeId, rangeID: bodyRangeID, force } = body as {
+    config: string
+    rangeId?: string
+    rangeID?: string
+    force?: boolean
+  }
+  const rangeId =
+    bodyRangeId?.trim() ||
+    bodyRangeID?.trim() ||
+    request.nextUrl.searchParams.get("rangeID")?.trim() ||
+    undefined
 
   const impersonateApiKey = (await resolveAdminImpersonationFromRequest(session, request)).apiKey
   const effectiveApiKey = impersonateApiKey || session.apiKey
+
+  let guardedRangeId = rangeId
+  if (!guardedRangeId) {
+    let hasHotcloneState = false
+    try {
+      hasHotcloneState = listSources().length > 0 || listActiveJobs().length > 0
+    } catch {
+      hasHotcloneState = false
+    }
+    if (hasHotcloneState) {
+      try {
+        const rangeRes = await ludusFetch(buildLudusUrl("/range", false), {
+          method: "GET",
+          headers: {
+            "X-API-KEY": effectiveApiKey,
+            "Content-Type": "application/json",
+          },
+          cache: "no-store",
+        })
+        if (rangeRes.ok) {
+          const rangeData = (await rangeRes.json().catch(() => null)) as { rangeID?: unknown } | null
+          if (typeof rangeData?.rangeID === "string" && rangeData.rangeID.trim()) {
+            guardedRangeId = rangeData.rangeID.trim()
+          }
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    }
+  }
+  if (guardedRangeId) {
+    const hcGuard = hotcloneRangeGuard(guardedRangeId, "set_config")
+    if (!hcGuard.allowed) {
+      logLuxRouteAction(request, session, {
+        outcome: "failure",
+        detail: `${hcGuard.code} rangeID=${guardedRangeId}`,
+      })
+      return NextResponse.json(
+        { error: hcGuard.error, code: hcGuard.code },
+        { status: hcGuard.status },
+      )
+    }
+  }
+
+  // Ludus schema coercions: octet ints, ports comma-string (not YAML arrays)
+  const config = sanitizeNetworkRulesYaml(rawConfig)
+  const ludusPath = rangeId ? `/range/config?rangeID=${encodeURIComponent(rangeId)}` : "/range/config"
 
   const formData = new FormData()
   const blob = new Blob([config], { type: "application/x-yaml" })

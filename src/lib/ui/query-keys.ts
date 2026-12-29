@@ -20,6 +20,7 @@ export const queryKeys = {
     sc(scopeTag, ["range", "pb-status-bulk", [...rangeIds].sort().join(",") || "all"]),
   /** Dashboard: Ludus host CPU/memory snapshot (process-cached, revalidated). */
   hostResources: (scopeTag: string) => sc(scopeTag, ["host", "resources"]),
+  /** Holds the YAML string itself on every page. Read responses with `rangeConfigYaml`. */
   rangeConfig: (scopeTag: string, rangeId?: string | null) =>
     sc(scopeTag, ["range", "config", rangeId ?? "default"]),
 
@@ -77,6 +78,9 @@ export const queryKeys = {
   blueprintDetail: (scopeTag: string, id: string) => sc(scopeTag, ["blueprints", "detail", id]),
   blueprintSharing: (scopeTag: string, id: string) => sc(scopeTag, ["blueprints", id, "sharing"]),
 
+  /** Whole share-picker directory (users and groups). Narrow it with `select`. */
+  sharePicker: (scopeTag: string) => sc(scopeTag, ["share-picker"]),
+
   // ── Groups ────────────────────────────────────────────────────────────────
   /** With `invalidateQueries(..., { exact: false })`, also invalidates all `groupDetail` keys under this scope. */
   groups: (scopeTag: string) => sc(scopeTag, ["groups"]),
@@ -133,6 +137,7 @@ export const queryKeys = {
   /** With `invalidateQueries(..., { exact: false })`, also invalidates every `hotcloneSource` key under this scope. */
   hotcloneSources: (scopeTag: string) => sc(scopeTag, ["hotclone", "sources"]),
   hotcloneSource: (scopeTag: string, id: string) => sc(scopeTag, ["hotclone", "sources", id]),
+  hotcloneDiscoveredSources: (scopeTag: string) => sc(scopeTag, ["hotclone", "sources", "discovered"]),
   hotcloneConversionCandidates: (scopeTag: string, kind: string, lab = "") =>
     sc(scopeTag, ["hotclone", "sources", "candidates", kind, lab]),
   hotcloneConversionPreflight: (scopeTag: string, kind: string, rangeId: string, ref = "") =>

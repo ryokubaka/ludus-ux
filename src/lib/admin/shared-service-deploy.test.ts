@@ -477,5 +477,50 @@ describe("shared-service-deploy", () => {
         expect(res.rangeId).toBe("ADM_OK")
       }
     })
+
+    it("fails closed when explicit rangeId is provided and GET /range/all errors (cannot bypass hotcloneRangeGuard or isRangeAdminOnly)", async () => {
+      vi.mocked(hotcloneRangeGuard).mockReturnValue({
+        allowed: false,
+        status: 409,
+        code: "source_protected",
+        error: "HC_SRC is protected",
+      })
+      vi.mocked(ludusRequest).mockImplementation(async (path: string) => {
+        if (path === "/range/all") {
+          return { status: 503, error: "Ludus API unavailable" }
+        }
+        if (path === "/ranges/accessible") return { status: 200, data: [] }
+        if (path === "/user/default-range") return { status: 200, data: {} }
+        if (path === "/user") return { status: 200, data: [{ userID: "admin1", isAdmin: true }] }
+        if (path === "/user/all") return { status: 200, data: [{ userID: "admin1", isAdmin: true }] }
+        return { error: `unexpected ${path}`, status: 500 }
+      })
+
+      const nexusRes = await resolveSharedServiceDeployRange({
+        apiKey: "ADM1.key",
+        sessionUsername: "admin1",
+        service: "nexus",
+        requestedRangeId: "BOB",
+      })
+      expect(nexusRes.ok).toBe(false)
+      if (!nexusRes.ok) {
+        expect(nexusRes.status).toBe(503)
+        expect(nexusRes.code).toBe("range_lookup_failed")
+        expect(nexusRes.error).toContain("BOB")
+      }
+
+      const shareRes = await resolveSharedServiceDeployRange({
+        apiKey: "ADM1.key",
+        sessionUsername: "admin1",
+        service: "share",
+        requestedRangeId: "HC_SRC",
+      })
+      expect(shareRes.ok).toBe(false)
+      if (!shareRes.ok) {
+        expect(shareRes.status).toBe(503)
+        expect(shareRes.code).toBe("range_lookup_failed")
+        expect(shareRes.error).toContain("HC_SRC")
+      }
+    })
   })
 })

@@ -47,6 +47,9 @@
 #   mkdir-goad-workspace <goadPath>
 #   prepare-goad-submodule <goadPath> <user>
 #   chown-goad <user> <goadPath> <instanceId>
+#   install-go <version>
+#   ludushound-repo <path>           (clone the LudusHound repository, or fast-forward it)
+#   ludushound-build <path>          (build the LudusHound binary in that clone)
 #   wizard-reap
 #   wizard-yaml <uuid>                (YAML on stdin)
 #   proxmox-token
@@ -62,6 +65,7 @@
 #   patch-windows-static-ip          (no args; longer Windows async startup; netsh if it fails)
 #   patch-windows-sysprep-netnative  (no args; drop .NET Native 2.2 only when installed)
 #   patch-windows-sysprep-verify     (no args; retry Verify Sysprep after a WinRM reset)
+#   patch-windows-fact-timeout       (no args; 60s per fact group on freshly booted VMs)
 #   patch-router-single-clone        (no args; do not clone a second router; one VMID)
 #   chocolatey-checksums on|off      (group_vars: ignore_chocolatey_checksums for every deploy)
 #   ansible-speedups on|off          (systemd drop-in: pipelining and forks; no playbook edit)
@@ -83,6 +87,7 @@
 #   hotclone-clone-start <jobUuid> <srcRangeId> <tgtRangeId>  (plan draft JSON on stdin)
 #   hotclone-clone-status <jobUuid> <offset>
 #   hotclone-cleanup <tgtRangeId> <vmidCsv>                    (800000-899999 only)
+#   hotclone-job-cleanup <uuid> <tgtRangeId>                   (only VMs that still match the job plan)
 #   hotclone-guest-reboot <tgtRangeId> <vmid> <waitSeconds>
 #   hotclone-guest-exec <tgtRangeId> <vmid> <sh|powershell> <timeoutSeconds>  (script on stdin)
 #   hotclone-guest-addrs <tgtRangeId> <vmidCsv>
@@ -176,7 +181,7 @@ home_of() {
   printf '%s' "$home"
 }
 
-reject_privileged_account() {
+reject_system_account() {
   local user="$1" uid
   is_login "$user" || die "bad user"
   case "$user" in
@@ -187,6 +192,34 @@ reject_privileged_account() {
   uid=$(id -u "$user" 2>/dev/null || true)
   [[ -n "$uid" ]] || die "no such user $user"
   [[ "$uid" -ge 1000 ]] || die "refusing uid $uid"
+}
+
+# For operations that hand the caller control of the account: a new password or
+# a command. Membership in any of these groups is a route to root.
+reject_privileged_account() {
+  local user="$1" groups group
+  reject_system_account "$user"
+  groups=$(id -nG "$user" 2>/dev/null || true)
+  for group in $groups; do
+    case "$group" in
+      sudo|wheel|docker|adm|root|disk|shadow|lxd|incus|incus-admin|libvirt) die "refusing privileged group $group" ;;
+    esac
+  done
+}
+
+B64_DIR=/run/lux-host-b64
+
+b64_ensure_dir() {
+  assert_not_symlink "$B64_DIR"
+  if [[ -e "$B64_DIR" && ! -d "$B64_DIR" ]]; then
+    die "b64 staging path is not a directory"
+  fi
+  install -d -m 0700 -o root -g root "$B64_DIR" || die "b64 staging dir"
+  assert_not_symlink "$B64_DIR"
+  local uid
+  uid=$(stat -c %u -- "$B64_DIR" 2>/dev/null || true)
+  [[ "$uid" == "0" ]] || die "b64 staging dir ownership"
+  chmod 0700 "$B64_DIR" || die "b64 staging dir perms"
 }
 
 pvesh_path_ok() {
@@ -259,10 +292,38 @@ cmd_qm_shutdown() {
   qm shutdown "$id" --timeout 90 --forceStop 1
 }
 
-writable_by_sudo_user() {
-  local path="$1"
-  [[ -n "${SUDO_USER:-}" ]] || return 1
-  sudo -u "$SUDO_USER" test -w "$path"
+# Refuse any path controlled by a non-root sudo caller: non-root owner (even if
+# chmod 444), symlink anywhere along the chain, world-writable or non-root
+# group-writable component, or ACL write access for SUDO_USER.
+path_controllable_by_sudo_user() {
+  local target="$1" cur uid gid mode_oct mode
+  [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] || return 1
+  while [[ "$target" != "/" && "$target" == */ ]]; do
+    target="${target%/}"
+  done
+  [[ -e "$target" && ! -L "$target" ]] || return 0
+  cur="$target"
+  while true; do
+    [[ ! -L "$cur" ]] || return 0
+    read -r uid gid mode_oct < <(stat -c '%u %g %a' -- "$cur" 2>/dev/null) || return 0
+    [[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ && "$mode_oct" =~ ^[0-7]+$ ]] || return 0
+    mode=$((8#$mode_oct))
+    if (( uid != 0 )); then
+      return 0
+    fi
+    if (( (mode & 0002) != 0 )); then
+      return 0
+    fi
+    if (( gid != 0 && (mode & 0020) != 0 )); then
+      return 0
+    fi
+    if sudo -u "$SUDO_USER" test -w "$cur" 2>/dev/null; then
+      return 0
+    fi
+    [[ "$cur" == "/" ]] && break
+    cur=$(dirname -- "$cur")
+  done
+  return 1
 }
 
 # HMAC-SHA256 of the body, hex on the first line, using /etc/lux-host.update-key.
@@ -326,14 +387,379 @@ select_upgrade_script() {
     UPGRADE_SCRIPT_IS_TEMP=1
     return 0
   fi
-  if writable_by_sudo_user "$repo/scripts/upgrade.sh"; then
+  if path_controllable_by_sudo_user "$repo/scripts/upgrade.sh" \
+    || path_controllable_by_sudo_user "$repo/docker-compose.yml" \
+    || { [[ -e "$repo/scripts/lux-git-identity.sh" || -L "$repo/scripts/lux-git-identity.sh" ]] && path_controllable_by_sudo_user "$repo/scripts/lux-git-identity.sh"; } \
+    || { [[ -e "$repo/.git/config" || -L "$repo/.git/config" ]] && path_controllable_by_sudo_user "$repo/.git/config"; }; then
     die "upgrade script is writable by the caller"
   fi
   UPGRADE_SCRIPT="$repo/scripts/upgrade.sh"
   UPGRADE_SCRIPT_IS_TEMP=0
 }
 
-# Insert a raw task ahead of Ludus's dbus install so Debian 11 apt uses the
+# The checkout the running ludus-ux container was started from: the parent of its
+# /app/data bind mount, or its Compose working directory.
+is_running_lux_checkout() {
+  local want got
+  want=$(realpath -e -- "$1" 2>/dev/null) || return 1
+  got=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Source}}{{end}}{{end}}' ludus-ux 2>/dev/null || true)
+  if [[ "$got" == /*/data ]]; then
+    got=$(realpath -e -- "${got%/data}" 2>/dev/null || true)
+    [[ "$got" == "$want" ]] && return 0
+  fi
+  got=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' ludus-ux 2>/dev/null || true)
+  [[ "$got" == /* ]] || return 1
+  got=$(realpath -e -- "$got" 2>/dev/null || true)
+  [[ "$got" == "$want" ]]
+}
+
+# The signature covers the script body, not the directory it runs in. Without this
+# a caller could replay a captured body against a directory of their own, and the
+# script would build that directory's Compose file as root.
+assert_upgrade_checkout() {
+  path_controllable_by_sudo_user "$1/docker-compose.yml" || return 0
+  is_running_lux_checkout "$1" || die "$1 is not the checkout the ludus-ux container runs from"
+}
+
+# Pick the uid that may run git in the current directory. A repository's config and
+# attributes can name programs to run (filter.*.clean, core.fsmonitor, ...), and
+# command-line overrides cannot list every one. Whoever can write the repository
+# therefore runs git in it, never root. Call it after cd: the open directory cannot
+# be swapped, and only root can give a file away.
+LUX_GIT_UID=0
+lux_git_select_uid() {
+  local p uid caller=""
+  LUX_GIT_UID=0
+  if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+    caller=$(id -u "$SUDO_USER" 2>/dev/null) || die "no such user $SUDO_USER"
+    [[ "$caller" =~ ^[0-9]+$ ]] || die "uid"
+  fi
+  for p in . .git .git/config; do
+    [[ -e "$p" || -L "$p" ]] || continue
+    if [[ -n "$caller" ]] && sudo -u "$SUDO_USER" test -w "$p" 2>/dev/null; then
+      LUX_GIT_UID="$caller"
+      return 0
+    fi
+    uid=$(stat -c %u -- "$p") || die "stat"
+    if [[ "$uid" != "0" ]]; then
+      LUX_GIT_UID="$uid"
+      return 0
+    fi
+  done
+  if [[ -n "$caller" ]] && path_controllable_by_sudo_user "$(pwd -P)"; then
+    LUX_GIT_UID="$caller"
+  fi
+}
+
+lux_run_as_git_uid() {
+  local entry user home gid
+  if [[ "$LUX_GIT_UID" == "$EUID" ]]; then
+    "$@"
+    return $?
+  fi
+  entry=$(getent passwd "$LUX_GIT_UID" || true)
+  user=${entry%%:*}
+  if [[ -n "$user" ]]; then
+    home=$(printf '%s' "$entry" | cut -d: -f6)
+    runuser -u "$user" -- env HOME="${home:-/nonexistent}" "$@"
+    return $?
+  fi
+  gid=$(stat -c %g .) || return 1
+  [[ "$gid" != "0" ]] || gid="$LUX_GIT_UID"
+  setpriv --reuid="$LUX_GIT_UID" --regid="$gid" --clear-groups env HOME=/nonexistent "$@"
+}
+
+# Run local read-only git commands without trusting repo .git/config hooks,
+# fsmonitor, sshCommand, external diff, pager, credential helpers, or ext/file protocols.
+lux_safe_git() {
+  lux_run_as_git_uid git \
+    -c core.fsmonitor=false \
+    -c core.hooksPath=/dev/null \
+    -c core.sshCommand=/bin/false \
+    -c core.pager=cat \
+    -c core.autocrlf=false \
+    -c core.askPass=/bin/false \
+    -c credential.helper= \
+    -c protocol.ext.allow=never \
+    -c protocol.file.allow=never \
+    -c diff.external= \
+    "$@"
+}
+
+# Trusted inline copy of scripts/lux-git-identity.sh so release-refs never
+# sources a caller-controlled file from $repo as root.
+lux_git_shell_quote() {
+  local _q
+  _q=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
+  printf "'%s'" "$_q"
+}
+
+lux_git_ssh_host() {
+  local _url="$1" _host=""
+  case "$_url" in
+    git@*:*)
+      _host=${_url#git@}
+      _host=${_host%%:*}
+      ;;
+    ssh://*@*/*)
+      _host=${_url#ssh://}
+      _host=${_host#*@}
+      _host=${_host%%/*}
+      _host=${_host%%:*}
+      ;;
+    ssh://*/*)
+      _host=${_url#ssh://}
+      _host=${_host%%/*}
+      _host=${_host%%:*}
+      ;;
+    *)
+      _host=""
+      ;;
+  esac
+  case "$_host" in
+    ""|*[!A-Za-z0-9.-]*) printf '' ;;
+    *) printf '%s' "$_host" ;;
+  esac
+}
+
+lux_profile_has_key() {
+  local _dir="$1/.ssh" _k
+  [ -d "$_dir" ] || return 1
+  for _k in "$_dir"/id_*; do
+    [ -f "$_k" ] || continue
+    [ -L "$_k" ] && continue
+    case "$_k" in
+      *.pub) continue ;;
+    esac
+    return 0
+  done
+  return 1
+}
+
+lux_profile_mentions_host() {
+  local _file="$1" _needle="$2"
+  [ -f "$_file" ] || return 1
+  grep -F -q -- "$_needle" "$_file"
+}
+
+lux_ssh_profile_for_host() {
+  local _host="$1" _bases _only="" _count=0 _from_config="" _config_count=0 _from_known="" _known_count=0 _oldifs _base _home _name
+  [ -n "$_host" ] || return 1
+  if [ -n "${LUX_SSH_PROFILE_BASE:-}" ]; then
+    _bases=$LUX_SSH_PROFILE_BASE
+  else
+    _bases="/run/desktop/mnt/host/c/Users
+/run/desktop/mnt/host/C/Users
+/mnt/c/Users
+/host_mnt/c/Users"
+  fi
+  _oldifs=$IFS
+  IFS='
+'
+  for _base in $_bases; do
+    [ -d "$_base" ] || continue
+    for _home in "$_base"/*; do
+      [ -d "$_home" ] || continue
+      _name=${_home##*/}
+      case "$_name" in
+        Public|Default|Default\ User|All\ Users|WsiAccount|defaultuser0|.*) continue ;;
+      esac
+      lux_profile_has_key "$_home" || continue
+      _count=$((_count + 1))
+      _only=$_home
+      if lux_profile_mentions_host "$_home/.ssh/config" "$_host"; then
+        _from_config=$_home
+        _config_count=$((_config_count + 1))
+      elif lux_profile_mentions_host "$_home/.ssh/known_hosts" "$_host"; then
+        _from_known=$_home
+        _known_count=$((_known_count + 1))
+      fi
+    done
+  done
+  IFS=$_oldifs
+  if [ "$_config_count" -eq 1 ]; then
+    printf '%s' "$_from_config"
+    return 0
+  fi
+  if [ "$_config_count" -eq 0 ] && [ "$_known_count" -eq 1 ]; then
+    printf '%s' "$_from_known"
+    return 0
+  fi
+  if [ "$_count" -eq 1 ]; then
+    printf '%s' "$_only"
+    return 0
+  fi
+  return 1
+}
+
+lux_stage_ssh_home() {
+  local _src="$1/.ssh" _stage _f _bn _rewritten _line _key _path _base
+  _stage=$(mktemp -d) || return 1
+  chmod 700 "$_stage" || { rm -rf "$_stage"; return 1; }
+  mkdir -m 700 "$_stage/.ssh" || { rm -rf "$_stage"; return 1; }
+  for _f in "$_src"/*; do
+    [ -f "$_f" ] || continue
+    [ -L "$_f" ] && continue
+    _bn=${_f##*/}
+    case "$_bn" in
+      *[!A-Za-z0-9._-]*) continue ;;
+      config|known_hosts|known_hosts.old|id_*|*.pub) ;;
+      *) continue ;;
+    esac
+    if [ "$_bn" = "config" ] || [ "$_bn" = "known_hosts" ] || [ "$_bn" = "known_hosts.old" ]; then
+      tr -d '\015' < "$_f" > "$_stage/.ssh/$_bn"
+    else
+      cp "$_f" "$_stage/.ssh/$_bn" || { rm -rf "$_stage"; return 1; }
+    fi
+    chmod 600 "$_stage/.ssh/$_bn" || { rm -rf "$_stage"; return 1; }
+  done
+  if [ -f "$_stage/.ssh/config" ]; then
+    _rewritten=$(mktemp) || { rm -rf "$_stage"; return 1; }
+    while IFS= read -r _line || [ -n "$_line" ]; do
+      _key=$(printf '%s' "$_line" | awk '{print tolower($1)}')
+      if [ "$_key" = "identityfile" ]; then
+        _path=$(printf '%s' "$_line" | awk '{print $2}' | tr -d '"' | tr -d "'")
+        _base=${_path##*/}
+        _base=${_base##*\\}
+        case "$_base" in
+          *[!A-Za-z0-9._-]*) printf '%s\n' "$_line" ;;
+          *)
+            if [ -f "$_stage/.ssh/$_base" ]; then
+              printf 'IdentityFile %s\n' "$_stage/.ssh/$_base"
+            else
+              printf '%s\n' "$_line"
+            fi
+            ;;
+        esac
+      else
+        printf '%s\n' "$_line"
+      fi
+    done < "$_stage/.ssh/config" > "$_rewritten"
+    mv "$_rewritten" "$_stage/.ssh/config"
+    chmod 600 "$_stage/.ssh/config"
+  fi
+  printf '%s' "$_stage"
+}
+
+lux_run_git() {
+  local _url="$1" _host _repo_uid _home _user _ssh _profile="" _stage _rc
+  shift
+  [ "${1:-}" = "--" ] && shift
+  _host=$(lux_git_ssh_host "$_url")
+  _repo_uid=$(stat -c %u . 2>/dev/null || echo 0)
+  if [ "$(id -u)" -eq 0 ] && [ "$_repo_uid" != "0" ] && command -v runuser >/dev/null 2>&1; then
+    _home=$(getent passwd "$_repo_uid" | awk -F: '{print $6}')
+    _user=$(getent passwd "$_repo_uid" | awk -F: '{print $1}')
+    if [ -n "$_home" ] && [ -n "$_user" ] && lux_profile_has_key "$_home"; then
+      _ssh="ssh -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new"
+      if [ -f "$_home/.ssh/config" ]; then
+        _ssh="$_ssh -F $(lux_git_shell_quote "$_home/.ssh/config")"
+      fi
+      if runuser -u "$_user" -- env HOME="$_home" GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$_ssh" "$@"; then
+        return 0
+      else
+        return $?
+      fi
+    fi
+  fi
+  if [ -n "$_host" ]; then
+    _profile=$(lux_ssh_profile_for_host "$_host" || true)
+  fi
+  if [ -z "$_profile" ]; then
+    if GIT_TERMINAL_PROMPT=0 "$@"; then
+      return 0
+    else
+      return $?
+    fi
+  fi
+  _stage=$(lux_stage_ssh_home "$_profile") || {
+    if GIT_TERMINAL_PROMPT=0 "$@"; then
+      return 0
+    else
+      return $?
+    fi
+  }
+  _ssh="ssh -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new"
+  if [ -f "$_stage/.ssh/config" ]; then
+    _ssh="$_ssh -F $(lux_git_shell_quote "$_stage/.ssh/config")"
+  fi
+  if env HOME="$_stage" GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$_ssh" "$@"; then
+    _rc=0
+  else
+    _rc=$?
+  fi
+  rm -rf "$_stage"
+  return $_rc
+}
+
+# Same listing as buildHostReleaseRefsCmd. vX.Y.Z only, from this clone's remote.
+list_origin_release_refs() {
+  local repo="$1" remote url refs git_root
+  local -a git_ls_args
+  if [[ ! -f "$repo/docker-compose.yml" || ! -f "$repo/scripts/upgrade.sh" || ! -d "$repo/.git" ]]; then
+    printf 'ok=no\nreason=not_found\n'
+    return 0
+  fi
+  cd "$repo" || { printf 'ok=no\nreason=not_found\n'; return 0; }
+  git_root=$(pwd -P)
+  lux_git_select_uid
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$git_root"
+  if lux_safe_git remote | grep -qx origin; then
+    remote=origin
+  else
+    remote=$(lux_safe_git remote | head -n 1)
+  fi
+  case "$remote" in
+    "") printf 'ok=no\nreason=no_remote\n'; return 0 ;;
+    *[!A-Za-z0-9._-]*) printf 'ok=no\nreason=remote\n'; return 0 ;;
+  esac
+  url=$(lux_safe_git remote get-url "$remote" 2>/dev/null || true)
+  url=$(printf '%s' "$url" | head -n 1 | tr -d '\015')
+  printf 'url=%s\n' "$url"
+  case "$url" in
+    https://*/*|http://*/*|ssh://*/*|git@*:*) ;;
+    *) printf 'ok=no\nreason=remote\n'; return 0 ;;
+  esac
+  [[ "$url" != *[[:space:]]* && "$url" != -* ]] || { printf 'ok=no\nreason=remote\n'; return 0; }
+  # Contact the URL from /, so the repository's own config is not read here. This
+  # step may run as root to use root's SSH key.
+  git_ls_args=(
+    -C /
+    -c core.hooksPath=/dev/null
+    -c core.pager=cat
+    -c core.askPass=/bin/false
+    -c protocol.ext.allow=never
+    -c protocol.file.allow=never
+  )
+  lux_ls() {
+    if command -v timeout >/dev/null 2>&1; then
+      lux_run_git "$url" -- timeout 40 git "${git_ls_args[@]}" ls-remote --heads --tags -- "$url"
+      return $?
+    fi
+    lux_run_git "$url" -- git "${git_ls_args[@]}" ls-remote --heads --tags -- "$url"
+  }
+  refs=$(lux_ls) || { printf 'ok=no\nreason=ls_remote\n'; return 0; }
+  printf '%s\n' "$refs" | while IFS=$'\t' read -r _sha ref; do
+    name=""
+    kind=""
+    case "$ref" in
+      refs/heads/*)
+        name=${ref#refs/heads/}
+        kind=head
+        ;;
+      refs/tags/*)
+        name=${ref#refs/tags/}
+        name=${name%"^{}"}
+        kind=tag
+        ;;
+      *) continue ;;
+    esac
+    printf '%s' "$name" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || continue
+    printf '%s=%s\n' "$kind" "$name"
+  done
+  printf 'ok=yes\n'
+}
+
 # HTTPS archive. Bullseye LTS ended 2026-08-31: security.debian.org still
 # publishes the package index, and the pool objects 404. The archive serves
 # those objects on port 443. The task is replaced on every run so a newer
@@ -1904,61 +2330,72 @@ patch_adguard_host_dns() {
   printf 'status=ok\nchanged=yes\n'
 }
 
-# Same listing as buildHostReleaseRefsCmd. vX.Y.Z only, from this clone's remote.
-list_origin_release_refs() {
-  local repo="$1" remote url refs
-  if [[ ! -f "$repo/docker-compose.yml" || ! -f "$repo/scripts/upgrade.sh" || ! -d "$repo/.git" ]]; then
-    printf 'ok=no\nreason=not_found\n'
+# Ansible gives Windows 10 seconds per group of facts. A clone that has just
+# booted can take longer, and the play then goes on without that group: the
+# first task fails because ansible_system is undefined. Allow 60 seconds in the
+# plays that gather facts from freshly booted Windows VMs. A play that already
+# sets gather_timeout keeps its own value. LUX_FACT_TIMEOUT_PLAYBOOK is for
+# tests; sudo env_reset drops it.
+patch_windows_fact_timeout() {
+  local playbook
+  if [[ -n "${LUX_FACT_TIMEOUT_PLAYBOOK:-}" ]]; then
+    playbook=$LUX_FACT_TIMEOUT_PLAYBOOK
+    is_abs_path "$playbook" || die "bad playbook path"
+    [[ "$playbook" == /tmp/* ]] || die "bad playbook path"
+    [[ "$(basename -- "$playbook")" == "ludus.yml" ]] || die "bad playbook path"
+  else
+    playbook=/opt/ludus/ansible/range-management/ludus.yml
+    if [[ -e "$playbook" || -L "$playbook" ]]; then
+      realpath_under "$playbook" /opt/ludus/ansible >/dev/null
+    fi
+  fi
+  if [[ ! -f "$playbook" ]]; then
+    printf 'status=skipped\nreason=missing\n'
     return 0
   fi
-  cd "$repo" || { printf 'ok=no\nreason=not_found\n'; return 0; }
-  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD"
-  if git remote | grep -qx origin; then
-    remote=origin
-  else
-    remote=$(git remote | head -n 1)
+  assert_not_symlink "$playbook"
+  local out
+  out=$(mktemp)
+  # shellcheck disable=SC2064
+  trap "rm -f $(printf '%q' "$out")" RETURN
+  if ! awk '
+    function flush_play(   i) {
+      for (i = 1; i <= n; i++) {
+        print play[i]
+        if (i == 1 && wanted && !has_timeout) {
+          print "  # BEGIN LUX-FACT-TIMEOUT"
+          print "  gather_timeout: 60"
+          print "  # END LUX-FACT-TIMEOUT"
+        }
+      }
+      n = 0; wanted = 0; has_timeout = 0
+    }
+    /^[[:space:]]*# BEGIN LUX-FACT-TIMEOUT$/ { skip=1; next }
+    /^[[:space:]]*# END LUX-FACT-TIMEOUT$/ { skip=0; next }
+    skip { next }
+    /^- / { flush_play() }
+    /^- name:[[:space:]]*"?(Configure IP and Hostname for all VMs|Sysprep Windows VMs|Configure primary DC|Configure additional DCs|Configure Windows VMs)"?[[:space:]]*$/ {
+      wanted = 1
+      found = 1
+    }
+    /^  gather_timeout:/ { has_timeout = 1 }
+    { play[++n] = $0 }
+    END { flush_play(); if (!found) exit 3 }
+  ' "$playbook" > "$out"; then
+    printf 'status=skipped\nreason=task\n'
+    return 0
   fi
-  case "$remote" in
-    "") printf 'ok=no\nreason=no_remote\n'; return 0 ;;
-    *[!A-Za-z0-9._-]*) printf 'ok=no\nreason=remote\n'; return 0 ;;
-  esac
-  url=$(git remote get-url "$remote" 2>/dev/null || true)
-  url=$(printf '%s' "$url" | head -n 1 | tr -d '\015')
-  printf 'url=%s\n' "$url"
-  # shellcheck source=scripts/lux-git-identity.sh
-  . "$repo/scripts/lux-git-identity.sh"
-  lux_ls() {
-    if command -v timeout >/dev/null 2>&1; then
-      lux_run_git "$url" -- timeout 40 git ls-remote --heads --tags "$remote"
-      return $?
-    fi
-    lux_run_git "$url" -- git ls-remote --heads --tags "$remote"
-  }
-  refs=$(lux_ls) || { printf 'ok=no\nreason=ls_remote\n'; return 0; }
-  printf '%s\n' "$refs" | while IFS=$'\t' read -r _sha ref; do
-    name=""
-    kind=""
-    case "$ref" in
-      refs/heads/*)
-        name=${ref#refs/heads/}
-        kind=head
-        ;;
-      refs/tags/*)
-        name=${ref#refs/tags/}
-        name=${name%"^{}"}
-        kind=tag
-        ;;
-      *) continue ;;
-    esac
-    printf '%s' "$name" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || continue
-    printf '%s=%s\n' "$kind" "$name"
-  done
-  printf 'ok=yes\n'
+  if cmp -s "$out" "$playbook"; then
+    printf 'status=ok\nchanged=no\n'
+    return 0
+  fi
+  cat "$out" > "$playbook"
+  printf 'status=ok\nchanged=yes\n'
 }
 
 # ── Hot Clone (pve-hotclone) ─────────────────────────────────────────────────
 # Keep LUX_HOST_VERSION equal to what `version` prints.
-LUX_HOST_VERSION=19
+LUX_HOST_VERSION=20
 HC_BIN=/usr/local/bin/hotclone
 HC_PREFIX=/usr/local/lib/hotclone
 HC_SHARE=/usr/local/share/lux-hotclone
@@ -2063,6 +2500,54 @@ goad_export_safe_dirs() {
   done
 }
 hc_busy() { systemctl list-units --type=service --state=active,activating --no-legend 'lux-hotclone-*' 2>/dev/null | grep -q .; }
+# For an operation that destroys VMs: true only when systemd answered and lists no unit.
+hc_idle() {
+  local units
+  units=$(systemctl list-units --type=service --state=active,activating,reloading,deactivating \
+    --no-legend 'lux-hotclone-*' 2>/dev/null) || return 1
+  [[ -z "${units//[[:space:]]/}" ]]
+}
+
+# A clone start holds this lock from before it reads the host until it exits, so a job
+# without a unit is known to be starting or known to have never started.
+hc_start_lock() {
+  exec 7>"$HC_LOCK.start-$1" || hc_fail "start lock"
+  flock -n 7 || die "job exists"
+}
+hc_start_held() {
+  [[ -e "$HC_LOCK.start-$1" ]] || return 1
+  ! flock -n "$HC_LOCK.start-$1" true
+}
+
+# Sets HC_JOB_STATE and HC_JOB_RC for one clone job. `done` and `missing` are the only
+# answers that mean nothing runs and nothing will start. The lock is read first: what is
+# read after a free lock cannot change under a start.
+hc_job_state() {
+  local dir="$HC_STATE/jobs/$1" held=no unit
+  HC_JOB_STATE=unknown
+  HC_JOB_RC=-
+  if hc_start_held "$1"; then held=yes; fi
+  unit=$(systemctl show -p ActiveState --value "lux-hotclone-$1.service" 2>/dev/null) || unit=""
+  if [[ -f "$dir/exit" ]]; then
+    HC_JOB_STATE=done
+    HC_JOB_RC=$(head -c 16 "$dir/exit" | tr -cd '0-9')
+    [[ -n "$HC_JOB_RC" ]] || HC_JOB_RC=1
+  elif [[ "$unit" == active || "$unit" == activating || "$unit" == reloading || "$unit" == deactivating ]]; then
+    HC_JOB_STATE=running
+    if [[ ! -s "$dir/clone.out" || "$(head -c 64 "$dir/clone.out")" == "waiting for the host clone lock" ]]; then
+      HC_JOB_STATE=waiting
+    fi
+  elif [[ "$held" == yes ]]; then
+    HC_JOB_STATE=starting
+  elif [[ ! -d "$dir" || -L "$dir" ]]; then
+    HC_JOB_STATE=missing
+  elif [[ ( "$unit" == inactive || "$unit" == failed ) && -f "$dir/start" ]]; then
+    # The start ended and no unit is left. It was killed before it wrote an exit code.
+    HC_JOB_STATE=done
+    HC_JOB_RC=137
+  fi
+}
+
 # Install and repair restart pvedaemon and pveproxy. A Ludus deploy in flight would fail.
 hc_heavy_busy() { pgrep -x ansible-playbook >/dev/null 2>&1 || pgrep -x packer >/dev/null 2>&1; }
 
@@ -2200,9 +2685,80 @@ hc_tmpdir() {
   printf -v "$1" '%s' "$d"
 }
 
+hc_state_init() {
+  umask 077
+  install -d -o root -g root -m 700 "$HC_STATE" "$HC_STATE/jobs" || hc_fail "install -d"
+  assert_not_symlink "$HC_STATE"
+  assert_not_symlink "$HC_STATE/jobs"
+  find "$HC_STATE/jobs" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf -- {} + 2>/dev/null || true
+  find "${HC_LOCK%/*}" -mindepth 1 -maxdepth 1 -type f -name "${HC_LOCK##*/}.start-*" -mtime +1 -delete 2>/dev/null || true
+}
+
 hc_fail() {
   echo "lux-host: $*" >&2
   exit 3
+}
+
+hc_in_pool() {
+  local members
+  members=$(hc_py pool-vmids "$1") || return 1
+  grep -qx -- "$2" <<< "$members"
+}
+
+# Resolve the tag again and refuse when it is not the commit the caller was shown.
+hc_install_resolved() {
+  local repo="$1" tag="$2" expect="$3" line got
+  is_hc_repo "$repo" || die "repo"
+  is_hc_tag "$tag" || die "tag"
+  hc_tag_allowed "$tag" || die "tag"
+  is_hc_commit "$expect" || die "commit"
+  line=$(hc_read_tags "$repo" "$tag") || die "could not read tags"
+  [[ -n "$line" ]] || die "no compatible tag"
+  got=${line%%$'\t'*}
+  [[ "$got" == "$expect" ]] || die "tag moved"
+  hc_install "$repo" "$got" "$tag"
+}
+
+# Shared by both install forms. `commit` is the commit `hc_read_tags` just returned.
+# The clone checks out the tag, then refuses to run install.sh unless HEAD is that commit.
+hc_install() {
+  local repo="$1" commit="$2" tag="$3" tmp f rc head
+  is_hc_tag "$tag" || die "tag"
+  is_hc_commit "$commit" || die "commit"
+  hc_busy && die "busy"
+  hc_heavy_busy && die "busy"
+  command -v git >/dev/null 2>&1 || die "git is required"
+  command -v python3 >/dev/null 2>&1 || die "python3 is required"
+  command -v perl >/dev/null 2>&1 || die "perl is required"
+  hc_tmpdir tmp
+  GIT_TERMINAL_PROMPT=0 git -c protocol.file.allow=never -c core.hooksPath=/dev/null \
+    clone --quiet --depth 1 --branch "$tag" -- "$repo" "$tmp/src" || hc_fail "git clone failed"
+  head=$(git -C "$tmp/src" rev-parse HEAD) || hc_fail "git rev-parse failed"
+  [[ "$head" == "$commit" ]] || die "commit: $tag is $head, expected $commit"
+  for f in install.sh repair.sh uninstall.sh src/hotclone/__init__.py scripts/patch-nodes.py \
+    scripts/hotclone-start-incoming.pl perl/PVE/API2/HotClone.pm; do
+    [[ -f "$tmp/src/$f" && ! -L "$tmp/src/$f" ]] || die "checkout is missing $f"
+  done
+  chown -R root:root -- "$tmp/src" || hc_fail "chown"
+  chmod -R go-w -- "$tmp/src" || hc_fail "chmod"
+  install -d -o root -g root -m 700 "$HC_SHARE" || hc_fail "install -d"
+  assert_not_symlink "$HC_SHARE"
+  rm -rf -- "$HC_CHECKOUT.old"
+  if [[ -e "$HC_CHECKOUT" || -L "$HC_CHECKOUT" ]]; then
+    mv -- "$HC_CHECKOUT" "$HC_CHECKOUT.old" || hc_fail "mv"
+  fi
+  mv -- "$tmp/src" "$HC_CHECKOUT" || hc_fail "mv"
+  rm -rf -- "$HC_CHECKOUT.old"
+  (
+    umask 077
+    printf 'repo=%s\ntag=%s\ncommit=%s\ninstalled_at=%s\n' "$repo" "$tag" "$commit" "$(date +%s)" > "$HC_SOURCE_FILE"
+  ) || hc_fail "write $HC_SOURCE_FILE"
+  sh "$HC_CHECKOUT/install.sh"
+  rc=$?
+  [[ $rc -eq 0 ]] || exit "$rc"
+  install -d -o root -g root -m 700 "$HC_STATE" "$HC_STATE/jobs" || hc_fail "install -d"
+  echo "installed=yes"
+  echo "version=$(hc_version)"
 }
 
 # One embedded Python program for the Hot Clone operations. It never runs a
@@ -2705,23 +3261,41 @@ def cmd_pool_vmids(pool):
         print(vmid)
 
 
-def cmd_pool_names(pool):
-    res = vm_resources() or {}
-    rows = []
-    for vmid in sorted(res):
-        row = res[vmid]
-        if str(row.get("pool") or "") == pool:
-            name = re.sub(r"[^A-Za-z0-9._-]", "", str(row.get("name") or ""))
-            rows.append("%s:%d" % (name, vmid))
-    print(",".join(rows))
-
-
-def cmd_vm_pools():
-    res = vm_resources()
-    if res is None:
+def cmd_pool_state(pool):
+    """Exits 1 unless every member of the pool could be read and named."""
+    listed = pvesh_json("/pools")
+    if not isinstance(listed, list):
         sys.exit(1)
-    for vmid in sorted(res):
-        print("%d %s" % (vmid, str(res[vmid].get("pool") or "-")))
+    if not any(isinstance(row, dict) and str(row.get("poolid")) == pool for row in listed):
+        print("pool=no\npool_read=ok\npool_vms=\npool_other=0")
+        return
+    data = pvesh_json("/pools/" + pool)
+    if isinstance(data, list):
+        data = data[0] if data else None
+    members = data.get("members") if isinstance(data, dict) else None
+    res = vm_resources()
+    if not isinstance(members, list) or res is None:
+        sys.exit(1)
+    names, other = {}, 0
+    for member in members:
+        kind = member.get("type") if isinstance(member, dict) else None
+        if kind == "storage":
+            continue
+        if kind != "qemu":
+            other += 1
+            continue
+        vmid = as_int(member.get("vmid")) or as_int(str(member.get("id") or "").rpartition("/")[2])
+        if not vmid:
+            sys.exit(1)
+        names[vmid] = str(member.get("name") or (res.get(vmid) or {}).get("name") or "")
+    for vmid, row in res.items():
+        if str(row.get("pool") or "") == pool:
+            names.setdefault(vmid, str(row.get("name") or ""))
+    names = {vmid: re.sub(r"[^A-Za-z0-9._-]", "", name) for vmid, name in names.items()}
+    if not all(names.values()):
+        sys.exit(1)
+    rows = ",".join("%s:%d" % (names[vmid], vmid) for vmid in sorted(names))
+    print("pool=yes\npool_read=ok\npool_vms=%s\npool_other=%d" % (rows, other))
 
 
 def load_draft(path):
@@ -3023,21 +3597,113 @@ def cmd_finalize_source_job(job_dir, tgt):
     print("finalized=yes")
 
 
-def cmd_source_cleanup(vmids_csv):
-    out = []
-    confs = conf_files("qemu-server")
-    for tok in vmids_csv.split(","):
-        vmid = int(tok)
-        if vmid not in confs:
-            out.append({"vmid": vmid, "status": "missing"})
+def conf_macs(conf):
+    out = set()
+    for key, value in conf.items():
+        if re.match(r"^net\d+$", key):
+            m = re.search(r"(?:^|[=,])([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})(?:,|$)", value)
+            if m:
+                out.add(m.group(1).upper())
+    return out
+
+
+def job_vm_problem(target, tgt, job_dir):
+    """Reads the VM now. None: it carries the plan's name, the MACs LUX generated for this job, and
+    the pool. A VMID is not proof, because Proxmox reuses it. Anything unread or absent is a problem."""
+    vmid = target["target_vmid"]
+    if os.path.lexists(os.path.join(job_dir, "finalized")):
+        return "the conversion is finalized"
+    resources = vm_resources()
+    if resources is None:
+        return "its pool could not be read"
+    path = conf_files("qemu-server").get(vmid)
+    conf = conf_sections(path)[0] if path else {}
+    planned = {str(n.get("mac") or "").upper() for n in target.get("net") or [] if isinstance(n, dict)}
+    if not target.get("name") or conf.get("name") != target.get("name"):
+        return "its name is not the one this job set"
+    if not planned or "" in planned or conf_macs(conf) != planned:
+        return "its network addresses (MAC) are not the ones this job set"
+    if str((resources.get(vmid) or {}).get("pool") or "") != tgt:
+        return "it is not in pool %s" % tgt
+    return None
+
+
+def destroy_checked(vmid, argv):
+    """Runs the destroy command and reports what is left, not what the command claims."""
+    rc, _, err = run(argv, 900)
+    if vmid in conf_files("qemu-server"):
+        return {"vmid": vmid, "status": "error",
+                "error": "it could not be destroyed: %s" % (err.strip() or "exit %d" % rc)[:300]}
+    return {"vmid": vmid, "status": "destroyed"}
+
+
+def cmd_band_cleanup(tgt, hc_bin, vmids_csv):
+    """For a job without a plan on the host. Name and pool are read again right before each VM."""
+    rows = []
+    for vmid in sorted({int(tok) for tok in vmids_csv.split(",")}):
+        path = conf_files("qemu-server").get(vmid)
+        if path is None:
+            rows.append({"vmid": vmid, "status": "missing"})
             continue
-        run(["qm", "stop", str(vmid), "--timeout", "30"], 60)
-        rc, _, err = run(["qm", "destroy", str(vmid), "--purge", "--destroy-unreferenced-disks", "1"], 180)
-        if rc == 0:
-            out.append({"vmid": vmid, "status": "destroyed"})
-        else:
-            out.append({"vmid": vmid, "status": "error", "error": (err.strip() or ("exit %d" % rc))[:300]})
-    print(json.dumps(out))
+        resources = vm_resources()
+        why = None
+        if resources is None:
+            why = "its pool could not be read"
+        elif not str(conf_sections(path)[0].get("name") or "").startswith(tgt + "-"):
+            why = "it is not named %s-*" % tgt
+        elif str((resources.get(vmid) or {}).get("pool") or "") != tgt:
+            why = "it is not in pool %s" % tgt
+        if why is not None:
+            rows.append({"vmid": vmid, "status": "kept", "error": why})
+            continue
+        rows.append(destroy_checked(vmid, [hc_bin, "cleanup", "--vmid", str(vmid), "--force", "--json"]))
+    print(json.dumps(rows))
+
+
+def cmd_job_cleanup(job_dir, tgt, hc_bin, vmin, vmax, only=None):
+    """Destroys only the VMs this job's own plan allocated, one at a time, each checked right before."""
+    vmin, vmax = int(vmin), int(vmax)
+    plan_path = os.path.join(job_dir, "plan.json")
+    if not os.path.isdir(job_dir) or os.path.islink(job_dir):
+        fail("clone job not found")
+    if not os.path.isfile(plan_path) or os.path.islink(plan_path):
+        fail("clone job plan missing")
+    try:
+        plan = json.load(open(plan_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        fail("clone job plan unreadable")
+    targets = plan.get("targets") if isinstance(plan, dict) else None
+    if not isinstance(targets, list) or not targets or any(
+        not isinstance(t, dict) or type(t.get("target_vmid")) is not int or t.get("pool") != tgt for t in targets
+    ):
+        fail("clone job does not match target range %s" % tgt)
+    full = plan.get("kind") == "source_convert"
+    for target in targets:
+        vmid = target["target_vmid"]
+        if (vmid < 100 or vmid >= vmin) if full else not (vmin <= vmid <= vmax):
+            fail("vmid %d is outside the job's band" % vmid)
+    if only is not None:
+        wanted = {int(tok) for tok in only.split(",")}
+        targets = [t for t in targets if t["target_vmid"] in wanted]
+    rows = []
+    for target in targets:
+        vmid = target["target_vmid"]
+        if vmid not in conf_files("qemu-server"):
+            if vmid in conf_files("lxc"):
+                rows.append({"vmid": vmid, "status": "kept", "error": "it is a container, not this job's VM"})
+            else:
+                rows.append({"vmid": vmid, "status": "missing"})
+            continue
+        why = job_vm_problem(target, tgt, job_dir)
+        if full and why is None:
+            run(["qm", "stop", str(vmid), "--timeout", "30"], 60)
+            why = job_vm_problem(target, tgt, job_dir)
+        if why is not None:
+            rows.append({"vmid": vmid, "status": "kept", "error": why})
+            continue
+        rows.append(destroy_checked(vmid, ["qm", "destroy", str(vmid), "--purge", "--destroy-unreferenced-disks", "1"]
+                                    if full else [hc_bin, "cleanup", "--vmid", str(vmid), "--force", "--json"]))
+    print(json.dumps(rows))
 
 
 def read_agent_json():
@@ -3658,12 +4324,12 @@ def cmd_workspace_rewrite(dst, src_range, dst_range, src_inst, dst_inst, src_oct
 
 
 COMMANDS = {
-    "facts": cmd_facts, "pool-vmids": cmd_pool_vmids, "pool-names": cmd_pool_names,
-    "vm-pools": cmd_vm_pools, "validate-draft": cmd_validate_draft,
+    "facts": cmd_facts, "pool-vmids": cmd_pool_vmids, "pool-state": cmd_pool_state,
+    "validate-draft": cmd_validate_draft,
     "validate-source-draft": cmd_validate_source_draft,
     "allocate": cmd_allocate, "allocate-source": cmd_allocate_source,
     "verify-source-job": cmd_verify_source_job, "finalize-source-job": cmd_finalize_source_job,
-    "source-cleanup": cmd_source_cleanup,
+    "job-cleanup": cmd_job_cleanup, "band-cleanup": cmd_band_cleanup,
     "macs": cmd_macs, "ipv4": cmd_ipv4, "exec-json": cmd_exec_json, "strip-check": strip_check_json,
     "dependents": cmd_dependents, "gc": cmd_gc, "convert-efi": cmd_convert_efi, "unpatch-nodes": cmd_unpatch_nodes,
     "workspace-rewrite": cmd_workspace_rewrite,
@@ -3676,66 +4342,96 @@ LUX_HC_PY
   python3 -c "$src" "$@"
 }
 
-hc_in_pool() {
-  local members
-  members=$(hc_py pool-vmids "$1") || return 1
-  grep -qx -- "$2" <<< "$members"
+# ── LudusHound (clone, build) ────────────────────────────────────────────────
+# Git and Go run as whoever can write the checkout, never as root in a tree
+# another account controls. See lux_git_select_uid.
+LUDUSHOUND_REPO_URL=https://github.com/bagelByt3s/LudusHound.git
+
+# Print the checked, symlink-free path of the LudusHound checkout.
+ludushound_root() {
+  local root="${1%/}"
+  is_goad_root "$root" || die "LudusHound path must be under /opt and outside /opt/ludus"
+  root=$(realpath_under "$root" /opt) || exit $?
+  is_goad_root "$root" || die "LudusHound path must be under /opt and outside /opt/ludus"
+  printf '%s' "$root"
 }
 
-# Resolve the tag again and refuse when it is not the commit the caller was shown.
-hc_install_resolved() {
-  local repo="$1" tag="$2" expect="$3" line got
-  is_hc_repo "$repo" || die "repo"
-  is_hc_tag "$tag" || die "tag"
-  hc_tag_allowed "$tag" || die "tag"
-  is_hc_commit "$expect" || die "commit"
-  line=$(hc_read_tags "$repo" "$tag") || die "could not read tags"
-  [[ -n "$line" ]] || die "no compatible tag"
-  got=${line%%$'\t'*}
-  [[ "$got" == "$expect" ]] || die "tag moved"
-  hc_install "$repo" "$got" "$tag"
+# Enter the checkout and pick the account that may work in it.
+ludushound_enter() {
+  cd -- "$1" || die "cannot open $1"
+  [[ "$(pwd -P)" == "$1" ]] || die "$1 moved"
+  lux_git_select_uid
 }
 
-# Shared by both install forms. `commit` is the commit `hc_read_tags` just returned.
-# The clone checks out the tag, then refuses to run install.sh unless HEAD is that commit.
-hc_install() {
-  local repo="$1" commit="$2" tag="$3" tmp f rc head
-  is_hc_tag "$tag" || die "tag"
-  is_hc_commit "$commit" || die "commit"
-  hc_busy && die "busy"
-  hc_heavy_busy && die "busy"
-  command -v git >/dev/null 2>&1 || die "git is required"
-  command -v python3 >/dev/null 2>&1 || die "python3 is required"
-  command -v perl >/dev/null 2>&1 || die "perl is required"
-  hc_tmpdir tmp
-  GIT_TERMINAL_PROMPT=0 git -c protocol.file.allow=never -c core.hooksPath=/dev/null \
-    clone --quiet --depth 1 --branch "$tag" -- "$repo" "$tmp/src" || hc_fail "git clone failed"
-  head=$(git -C "$tmp/src" rev-parse HEAD) || hc_fail "git rev-parse failed"
-  [[ "$head" == "$commit" ]] || die "commit: $tag is $head, expected $commit"
-  for f in install.sh repair.sh uninstall.sh src/hotclone/__init__.py scripts/patch-nodes.py \
-    scripts/hotclone-start-incoming.pl perl/PVE/API2/HotClone.pm; do
-    [[ -f "$tmp/src/$f" && ! -L "$tmp/src/$f" ]] || die "checkout is missing $f"
-  done
-  chown -R root:root -- "$tmp/src" || hc_fail "chown"
-  chmod -R go-w -- "$tmp/src" || hc_fail "chmod"
-  install -d -o root -g root -m 700 "$HC_SHARE" || hc_fail "install -d"
-  assert_not_symlink "$HC_SHARE"
-  rm -rf -- "$HC_CHECKOUT.old"
-  if [[ -e "$HC_CHECKOUT" || -L "$HC_CHECKOUT" ]]; then
-    mv -- "$HC_CHECKOUT" "$HC_CHECKOUT.old" || hc_fail "mv"
+ludushound_is_checkout() {
+  [[ -d .git && ! -L .git && -f LudusHound.go && -d Collections ]]
+}
+
+# Every LUX user writes generated ranges here, so it is sticky like /tmp.
+ludushound_workspaces() {
+  [[ ! -L workspaces ]] || die "refusing symlink workspaces"
+  if [[ ! -d workspaces ]]; then
+    lux_run_as_git_uid mkdir -- workspaces || die "cannot create workspaces"
   fi
-  mv -- "$tmp/src" "$HC_CHECKOUT" || hc_fail "mv"
-  rm -rf -- "$HC_CHECKOUT.old"
-  (
-    umask 077
-    printf 'repo=%s\ntag=%s\ncommit=%s\ninstalled_at=%s\n' "$repo" "$tag" "$commit" "$(date +%s)" > "$HC_SOURCE_FILE"
-  ) || hc_fail "write $HC_SOURCE_FILE"
-  sh "$HC_CHECKOUT/install.sh"
-  rc=$?
-  [[ $rc -eq 0 ]] || exit "$rc"
-  install -d -o root -g root -m 700 "$HC_STATE" "$HC_STATE/jobs" || hc_fail "install -d"
-  echo "installed=yes"
-  echo "version=$(hc_version)"
+  if [[ "$(stat -c %a workspaces)" != "1777" ]]; then
+    lux_run_as_git_uid chmod 1777 workspaces \
+      || die "$(stat -c %U workspaces) owns $PWD/workspaces, so it cannot be opened to every user. Run as root: chmod 1777 $PWD/workspaces"
+  fi
+}
+
+cmd_ludushound_repo() {
+  local root action=pull
+  root=$(ludushound_root "$1") || exit $?
+  command -v git >/dev/null 2>&1 || die "git not found on the Ludus host"
+  umask 022
+  export GIT_TERMINAL_PROMPT=0
+  if [[ ! -e "$root" ]]; then
+    ludushound_enter "$(dirname -- "$root")"
+    lux_run_as_git_uid mkdir -- "$(basename -- "$root")" || die "cannot create $root"
+  fi
+  ludushound_enter "$root"
+  goad_add_safe_dir "$root"
+  if ludushound_is_checkout; then
+    lux_run_as_git_uid git pull --ff-only || die "git pull failed in $root"
+  else
+    [[ -z "$(ls -A .)" ]] || die "$root exists and is not a LudusHound clone. Move it, or set LUDUSHOUND_PATH."
+    action=clone
+    lux_run_as_git_uid git clone -- "$LUDUSHOUND_REPO_URL" . || die "git clone failed"
+    ludushound_is_checkout || die "$root is not a LudusHound clone"
+  fi
+  ludushound_workspaces
+  echo "CLONE_OK $action"
+}
+
+LUDUSHOUND_BUILD_DIR=""
+
+# Build in a copy, so go.mod and go.sum never block a later pull.
+cmd_ludushound_build() {
+  local root go_bin
+  root=$(ludushound_root "$1") || exit $?
+  [[ -d "$root" ]] || die "$root not found"
+  export PATH="/usr/local/go/bin:$PATH"
+  go_bin=$(command -v go) || die "go not found on the Ludus host"
+  umask 022
+  ludushound_enter "$root"
+  ludushound_is_checkout || die "$root is not a LudusHound clone"
+  ludushound_workspaces
+  LUDUSHOUND_BUILD_DIR=$(lux_run_as_git_uid mktemp -d /tmp/lux-ludushound-build.XXXXXXXX) || die "mktemp"
+  trap 'rm -rf -- "$LUDUSHOUND_BUILD_DIR"' EXIT
+  lux_run_as_git_uid mkdir -- "$LUDUSHOUND_BUILD_DIR/src" || die "build dir"
+  lux_run_as_git_uid tar --exclude=./.git --exclude=./Collections --exclude=./Ansible --exclude=./Images \
+    --exclude=./Tmp --exclude=./LudusRanges --exclude=./workspaces --exclude=./LudusHound -cf - . \
+    | lux_run_as_git_uid tar -C "$LUDUSHOUND_BUILD_DIR/src" -xf - || die "copy source"
+  # shellcheck disable=SC2016
+  lux_run_as_git_uid env HOME="$LUDUSHOUND_BUILD_DIR" GOPATH="$LUDUSHOUND_BUILD_DIR/go" \
+    GOCACHE="$LUDUSHOUND_BUILD_DIR/cache" GOENV=off GOFLAGS=-modcacherw CGO_ENABLED=0 \
+    sh -c 'set -e
+cd "$1/src"
+[ -f go.mod ] || "$2" mod init LudusHound
+"$2" mod tidy
+"$2" build -buildvcs=false -o "$1/LudusHound" .' sh "$LUDUSHOUND_BUILD_DIR" "$go_bin" || die "go build failed"
+  lux_run_as_git_uid install -m 755 -- "$LUDUSHOUND_BUILD_DIR/LudusHound" LudusHound || die "install LudusHound"
+  echo BUILD_OK
 }
 
 op="${1:-}"
@@ -3777,12 +4473,6 @@ case "$op" in
   run-as-user)
     [[ $# -eq 1 ]] || die "run-as-user"
     reject_privileged_account "$1"
-    groups=$(id -nG "$1" 2>/dev/null || true)
-    for group in $groups; do
-      case "$group" in
-        sudo|wheel|docker|adm) die "refusing privileged group $group" ;;
-      esac
-    done
     tmp="$(mktemp)"
     trap 'rm -f "$tmp"' EXIT
     head -c 524289 > "$tmp"
@@ -3828,7 +4518,8 @@ case "$op" in
   bashrc-apikey-get)
     [[ $# -eq 1 ]] || die "user"
     home=$(home_of "$1") || exit $?
-    grep -E '^(export[[:space:]]+)?LUDUS_API_KEY=' "$home/.bashrc" "$home/.profile" 2>/dev/null | tail -1 || true
+    # The account controls these paths, so read them as that account.
+    runuser -u "$1" -- grep -hE '^(export[[:space:]]+)?LUDUS_API_KEY=' "$home/.bashrc" "$home/.profile" 2>/dev/null | tail -1 || true
     ;;
   bashrc-apikey-set)
     [[ $# -eq 1 ]] || die "user"
@@ -3837,15 +4528,21 @@ case "$op" in
     [[ -n "$key" ]] || die "empty key"
     [[ "$key" != *$'\n'* ]] || die "key"
     [[ "$key" =~ ^[A-Za-z0-9._~+/=:@!-]{8,512}$ ]] || die "key charset"
-    touch "$home/.bashrc"
-    chown "$1:$1" "$home/.bashrc"
+    umask 077
     tmp=$(mktemp)
-    grep -Ev '^(export[[:space:]]+)?LUDUS_API_KEY=' "$home/.bashrc" >"$tmp" || true
-    grep -Ev '^(export[[:space:]]+)?LUDUS_VERSION=' "$tmp" >"$tmp.2" || true
-    mv "$tmp.2" "$tmp"
+    trap 'rm -f "$tmp" "$tmp.2"' EXIT
+    # Read and write as the account. It controls the path, and as root a symlink
+    # swapped in after a check would expose or replace another file. A .bashrc that
+    # is a symlink into a dotfiles directory keeps working.
+    if ! runuser -u "$1" -- cat -- "$home/.bashrc" 2>/dev/null >"$tmp.2"; then
+      ! runuser -u "$1" -- test -e "$home/.bashrc" || die "read .bashrc"
+      : >"$tmp.2"
+    fi
+    grep -Ev '^(export[[:space:]]+)?LUDUS_(API_KEY|VERSION)=' "$tmp.2" >"$tmp" || true
     printf 'export LUDUS_API_KEY=%s\nexport LUDUS_VERSION=2\n' "$key" >>"$tmp"
-    install -o "$1" -g "$1" -m 644 "$tmp" "$home/.bashrc"
-    rm -f "$tmp"
+    # shellcheck disable=SC2016
+    runuser -u "$1" -- sh -c 'umask 077; cat > "$1" && chmod 600 "$1"' sh "$home/.bashrc" <"$tmp" || die "write .bashrc"
+    rm -f "$tmp" "$tmp.2"
     ;;
   chpasswd)
     [[ $# -eq 1 ]] || die "user"
@@ -4001,29 +4698,40 @@ case "$op" in
   b64-init)
     [[ $# -eq 1 ]] || die "id"
     is_uuid "$1" || die "id"
-    mkdir -p /tmp/lux-host-b64
-    chmod 700 /tmp/lux-host-b64
-    : >"/tmp/lux-host-b64/$1"
+    b64_ensure_dir
+    assert_not_symlink "$B64_DIR/$1"
+    umask 077
+    : >"$B64_DIR/$1"
+    chmod 600 "$B64_DIR/$1"
     ;;
   b64-append)
     [[ $# -eq 2 ]] || die "append"
     is_uuid "$1" || die "id"
     [[ "$2" =~ ^[A-Za-z0-9+/=]+$ ]] || die "chunk"
-    [[ -f "/tmp/lux-host-b64/$1" ]] || die "missing upload"
-    printf '%s' "$2" >>"/tmp/lux-host-b64/$1"
+    [[ -d "$B64_DIR" && ! -L "$B64_DIR" ]] || die "missing upload"
+    assert_not_symlink "$B64_DIR/$1"
+    [[ -f "$B64_DIR/$1" ]] || die "missing upload"
+    printf '%s' "$2" >>"$B64_DIR/$1"
     ;;
   b64-finish)
     [[ $# -eq 2 ]] || die "finish"
     is_uuid "$1" || die "id"
     assert_packer_path "$2"
+    assert_not_symlink "$2"
+    [[ -d "$B64_DIR" && ! -L "$B64_DIR" ]] || die "missing upload"
+    assert_not_symlink "$B64_DIR/$1"
+    [[ -f "$B64_DIR/$1" ]] || die "missing upload"
     mkdir -p -- "$(dirname -- "$2")"
-    base64 -d "/tmp/lux-host-b64/$1" >"$2"
-    rm -f "/tmp/lux-host-b64/$1"
+    base64 -d "$B64_DIR/$1" >"$2"
+    rm -f -- "$B64_DIR/$1"
     ;;
   b64-abort)
     [[ $# -eq 1 ]] || die "id"
     is_uuid "$1" || die "id"
-    rm -f "/tmp/lux-host-b64/$1"
+    if [[ -d "$B64_DIR" && ! -L "$B64_DIR" ]]; then
+      assert_not_symlink "$B64_DIR/$1"
+      rm -f -- "$B64_DIR/$1"
+    fi
     ;;
   guest-ansible)
     # Run one Ansible module against one inventory host in a range the API key
@@ -4667,6 +5375,14 @@ LUX_TOKEN_PY
     [[ $# -eq 0 ]] || die "read-ludus-requirements"
     cat /opt/ludus/ansible/requirements.yml
     ;;
+  ludushound-repo)
+    [[ $# -eq 1 ]] || die "ludushound-repo"
+    cmd_ludushound_repo "$1"
+    ;;
+  ludushound-build)
+    [[ $# -eq 1 ]] || die "ludushound-build"
+    cmd_ludushound_build "$1"
+    ;;
   install-go)
     [[ $# -eq 1 ]] || die "version"
     [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version"
@@ -4711,18 +5427,20 @@ LUX_TOKEN_PY
     [[ -f "$repo/docker-compose.yml" ]] && printf 'compose=yes\n' || printf 'compose=no\n'
     [[ -f "$repo/scripts/upgrade.sh" ]] && printf 'script=yes\n' || printf 'script=no\n'
     [[ -d "$repo/.git" ]] && printf 'git=yes\n' || printf 'git=no\n'
-    if ! cd "$repo"; then printf 'ok=no\nreason=not_found\n'; exit 0; fi
-    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD"
-    if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-      printf 'git_ok=no\nok=no\nreason=git_failed\n'
-      exit 0
-    fi
-    if [[ -n "$(git status --porcelain 2>/dev/null)" ]]; then printf 'dirty=yes\n'; else printf 'dirty=no\n'; fi
-    printf 'checkout=%s\n' "$(git describe --tags --exact-match 2>/dev/null || git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
     select_upgrade_script "$repo"
     if [[ "$UPGRADE_SCRIPT_IS_TEMP" -eq 1 ]]; then
       rm -f "$UPGRADE_SCRIPT"
     fi
+    if ! cd "$repo"; then printf 'ok=no\nreason=not_found\n'; exit 0; fi
+    git_root=$(pwd -P)
+    lux_git_select_uid
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$git_root"
+    if ! lux_safe_git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      printf 'git_ok=no\nok=no\nreason=git_failed\n'
+      exit 0
+    fi
+    if [[ -n "$(lux_safe_git status --porcelain 2>/dev/null)" ]]; then printf 'dirty=yes\n'; else printf 'dirty=no\n'; fi
+    printf 'checkout=%s\n' "$(lux_safe_git describe --tags --exact-match 2>/dev/null || lux_safe_git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
     printf 'ok=yes\n'
     ;;
   patch-debian11-apt)
@@ -4764,6 +5482,10 @@ LUX_TOKEN_PY
   patch-windows-sysprep-verify)
     [[ $# -eq 0 ]] || die "patch-windows-sysprep-verify"
     patch_windows_sysprep_verify
+    ;;
+  patch-windows-fact-timeout)
+    [[ $# -eq 0 ]] || die "patch-windows-fact-timeout"
+    patch_windows_fact_timeout
     ;;
   patch-router-single-clone)
     [[ $# -eq 0 ]] || die "patch-router-single-clone"
@@ -4820,12 +5542,18 @@ LUX_TOKEN_PY
     [[ -n "$trusted_key" ]] && trusted_env="$trusted_env --setenv=LUX_UPGRADE_TRUSTED_KEY=$trusted_key"
     [[ -n "$trusted_fpr" ]] && trusted_env="$trusted_env --setenv=LUX_UPGRADE_TRUSTED_FPR=$trusted_fpr"
     select_upgrade_script "$1"
+    if [[ "$UPGRADE_SCRIPT_IS_TEMP" -eq 1 ]]; then
+      trap 'rm -f -- "$UPGRADE_SCRIPT"' EXIT
+      assert_upgrade_checkout "$1"
+      trap - EXIT
+    fi
     repo="$1"
     tag="$2"
     data=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Source}}{{end}}{{end}}' ludus-ux 2>/dev/null || true)
     [[ -n "$data" ]] || data="$repo/data"
     mkdir -p "$data"
     log="$data/lux-upgrade.log"
+    assert_not_symlink "$log"
     printf '%s\n' "=== LUX switch to $tag started $(date -u +%Y-%m-%dT%H:%M:%SZ) ===" >"$log"
     command -v systemd-run >/dev/null 2>&1 || die "systemd-run not found"
     if [[ "$UPGRADE_SCRIPT_IS_TEMP" -eq 1 ]]; then
@@ -4919,32 +5647,6 @@ LUX_UPGRADE_EOF
     if [[ -f /var/log/lux-ludus-upgrade.log ]]; then
       tail -n 80 /var/log/lux-ludus-upgrade.log
     fi
-    ;;
-  self-update)
-    # Replace this helper and its sudoers rule. The body is stdin, not argv:
-    # one base64 line for the script, one for sudoers, then the update key.
-    [[ $# -eq 0 ]] || die "self-update"
-    IFS= read -r helper_b64 || die "helper"
-    IFS= read -r sudoers_b64 || die "sudoers"
-    key=$(cat)
-    key="${key//$'\r'/}"
-    key="${key//$'\n'/}"
-    [[ "$helper_b64" =~ ^[A-Za-z0-9+/=]+$ ]] || die "helper"
-    [[ "$sudoers_b64" =~ ^[A-Za-z0-9+/=]+$ ]] || die "sudoers"
-    [[ "$key" =~ ^[0-9a-f]{64}$ ]] || die "update key"
-    umask 077
-    stage="$(mktemp -d)"
-    printf '%s' "$helper_b64" | base64 -d > "$stage/lux-host" || die "helper"
-    printf '%s' "$sudoers_b64" | base64 -d > "$stage/sudoers" || die "sudoers"
-    bash -n "$stage/lux-host" || die "helper"
-    visudo -cf "$stage/sudoers" || die "sudoers"
-    install -o root -g root -m 755 "$stage/lux-host" /usr/local/sbin/lux-host
-    install -o root -g root -m 440 "$stage/sudoers" /etc/sudoers.d/lux-host
-    printf '%s' "$key" > /etc/lux-host.update-key
-    chown root:root /etc/lux-host.update-key
-    chmod 600 /etc/lux-host.update-key
-    rm -rf "$stage"
-    echo installed
     ;;
   hotclone-status)
     [[ $# -eq 0 ]] || die "hotclone-status"
@@ -5119,17 +5821,13 @@ LUX_UPGRADE_EOF
     is_range_number "$2" || die "range number"
     n=$((10#$2))
     node=$(hostname -s)
-    pool=no
-    pool_vms=""
-    if pvesh get "/pools/$1" --output-format json >/dev/null 2>&1; then
-      pool=yes
-      pool_vms=$(hc_py pool-names "$1") || pool_vms=""
-    fi
+    # pool_read=failed: the pool may hold anything. It is not an empty pool.
+    pool=$(hc_py pool-state "$1") || pool=$'pool=no\npool_read=failed\npool_vms=\npool_other=0'
     bridge_vmbr=no; [[ -e "/sys/class/net/vmbr$((1000 + n))" ]] && bridge_vmbr=yes
     bridge_sdn=no; [[ -e "/sys/class/net/r$n" ]] && bridge_sdn=yes
     mem=$(awk '/^MemAvailable:/ { printf "%d", $2 / 1024 }' /proc/meminfo 2>/dev/null)
-    printf 'pool=%s\npool_vms=%s\nbridge_vmbr=%s\nbridge_sdn=%s\nmem_available_mb=%s\nnode=%s\n' \
-      "$pool" "$pool_vms" "$bridge_vmbr" "$bridge_sdn" "${mem:-0}" "$node"
+    printf '%s\nbridge_vmbr=%s\nbridge_sdn=%s\nmem_available_mb=%s\nnode=%s\n' \
+      "$pool" "$bridge_vmbr" "$bridge_sdn" "${mem:-0}" "$node"
     ;;
   hotclone-clone-start)
     # stdin: the plan draft. The helper picks the target VMIDs, the pool, and the
@@ -5146,16 +5844,14 @@ LUX_UPGRADE_EOF
     [[ "$(wc -c < "$draft")" -le 262144 ]] || die "plan too large"
     node=$(hostname -s)
     is_node "$node" || hc_fail "hostname"
+    hc_start_lock "$job"
     hc_py validate-draft "$draft" "$2" "$3" "$node" || exit 2
     [[ -x "$HC_BIN" ]] || die "not installed"
     dir="$HC_STATE/jobs/$job"
     [[ ! -e "$dir" && ! -L "$dir" ]] || die "job exists"
-    umask 077
-    install -d -o root -g root -m 700 "$HC_STATE" "$HC_STATE/jobs" || hc_fail "install -d"
-    assert_not_symlink "$HC_STATE"
-    assert_not_symlink "$HC_STATE/jobs"
-    find "$HC_STATE/jobs" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf -- {} + 2>/dev/null
+    hc_state_init
     mkdir -m 700 -- "$dir" 2>/dev/null || die "job exists"
+    : > "$dir/start" || { rm -rf -- "$dir"; hc_fail "write start"; }
     exec 8>"$HC_LOCK.alloc" || hc_fail "lock"
     flock -w 60 8 || hc_fail "allocation lock"
     vmids=$(hc_py allocate "$draft" "$3" "$dir" "$HC_VMID_MIN" "$HC_VMID_MAX") || { rm -rf -- "$dir"; exit 3; }
@@ -5171,7 +5867,9 @@ LUX_UPGRADE_EOF
       > "$dir/run.sh" || { rm -rf -- "$dir"; hc_fail "write run.sh"; }
     chmod 700 "$dir/run.sh"
     if ! systemd-run --quiet --unit="lux-hotclone-$job" --collect /bin/bash "$dir/run.sh"; then
-      rm -rf -- "$dir"
+      # Without a clear "no unit" the job record stays, so the job is not taken for one that never ran.
+      unit=$(systemctl show -p ActiveState --value "lux-hotclone-$job.service" 2>/dev/null) || unit=""
+      [[ "$unit" == inactive || "$unit" == failed ]] && rm -rf -- "$dir"
       hc_fail "systemd-run"
     fi
     flock -u 8
@@ -5183,34 +5881,16 @@ LUX_UPGRADE_EOF
     is_uuid "$1" || die "uuid"
     [[ "$2" =~ ^[0-9]{1,12}$ ]] || die "offset"
     dir="$HC_STATE/jobs/$1"
-    if [[ ! -d "$dir" || -L "$dir" ]]; then
-      printf 'state=missing\nrc=-\nbytes=0\n---\n'
+    # startup=tracked: this helper can tell a job that is starting from one that ended.
+    hc_job_state "$1"
+    if [[ "$HC_JOB_STATE" == missing ]]; then
+      printf 'startup=tracked\nstate=missing\nrc=-\nbytes=0\n---\n'
       exit 0
     fi
     out="$dir/clone.out"
     bytes=0
     [[ -f "$out" ]] && bytes=$(stat -c %s -- "$out")
-    unit=$(systemctl show -p ActiveState --value "lux-hotclone-$1.service" 2>/dev/null)
-    rc=-
-    if [[ -f "$dir/exit" ]]; then
-      state=done
-    elif [[ "$unit" == active || "$unit" == activating || "$unit" == reloading || "$unit" == deactivating ]]; then
-      state=running
-      if [[ ! -s "$out" || "$(head -c 64 "$out")" == "waiting for the host clone lock" ]]; then
-        state=waiting
-      fi
-    elif [[ -f "$dir/exit" ]]; then
-      state=done
-    else
-      # The unit is gone and wrote no exit code.
-      state=done
-      rc=137
-    fi
-    if [[ "$state" == done && "$rc" == - ]]; then
-      rc=$(head -c 16 "$dir/exit" | tr -cd '0-9')
-      [[ -n "$rc" ]] || rc=1
-    fi
-    printf 'state=%s\nrc=%s\nbytes=%s\n---\n' "$state" "$rc" "$bytes"
+    printf 'startup=tracked\nstate=%s\nrc=%s\nbytes=%s\n---\n' "$HC_JOB_STATE" "$HC_JOB_RC" "$bytes"
     off=$((10#$2))
     if [[ -f "$out" && "$off" -lt "$bytes" ]]; then
       tail -c +"$((off + 1))" -- "$out" | head -c 65536
@@ -5231,10 +5911,14 @@ LUX_UPGRADE_EOF
     [[ -s "$draft" ]] || die "empty plan"
     [[ "$(wc -c < "$draft")" -le 262144 ]] || die "plan too large"
     node=$(hostname -s)
+    is_node "$node" || hc_fail "hostname"
+    hc_start_lock "$job"
     hc_py validate-source-draft "$draft" "$2" "$3" "$node" || exit 2
     hc_state_init
     dir="$HC_STATE/jobs/$job"
+    [[ ! -e "$dir" && ! -L "$dir" ]] || die "job exists"
     mkdir -m 700 -- "$dir" 2>/dev/null || die "job exists"
+    : > "$dir/start" || { rm -rf -- "$dir"; hc_fail "write start"; }
     exec 8>"$HC_LOCK.alloc" || hc_fail "lock"
     flock -w 60 8 || hc_fail "allocation lock"
     vmids=$(hc_py allocate-source "$draft" "$2" "$3" "$dir" "$HC_VMID_MIN") || { rm -rf -- "$dir"; exit 3; }
@@ -5512,7 +6196,9 @@ LUX_SC_PY
       > "$dir/run.sh" || { rm -rf -- "$dir"; hc_fail "write run.sh"; }
     chmod 700 "$dir/run.sh"
     if ! systemd-run --quiet --unit="lux-hotclone-$job" --collect /bin/bash "$dir/run.sh"; then
-      rm -rf -- "$dir"
+      # Without a clear "no unit" the job record stays, so the job is not taken for one that never ran.
+      unit=$(systemctl show -p ActiveState --value "lux-hotclone-$job.service" 2>/dev/null) || unit=""
+      [[ "$unit" == inactive || "$unit" == failed ]] && rm -rf -- "$dir"
       hc_fail "systemd-run"
     fi
     flock -u 8
@@ -5528,17 +6214,11 @@ LUX_SC_PY
     for v in "${vmids[@]}"; do
       is_non_band_vmid "$v" || die "VMID $v must be in 100-$((HC_VMID_MIN - 1))"
     done
-    hc_busy && die "busy"
     hc_py verify-source-job "$HC_STATE/jobs/$1" "$2" "$3" "$HC_VMID_MIN" || exit 2
-    pools=$(hc_py vm-pools) || hc_fail "cannot read VM pools"
-    for v in "${vmids[@]}"; do
-      conf=$(hc_conf_path "$v") || continue
-      name=$(sed -n '/^\[/q; s/^name: *//p' "$conf" | head -n 1)
-      [[ "$name" == "$2-"* ]] || die "VM $v is not named $2-*"
-      vm_pool=$(awk -v id="$v" '$1 == id { print $2 }' <<< "$pools")
-      [[ -z "$vm_pool" || "$vm_pool" == "-" || "$vm_pool" == "$2" ]] || die "VM $v is in pool $vm_pool"
-    done
-    hc_py source-cleanup "$3"
+    exec 7>"$HC_LOCK.start-$1" || hc_fail "start lock"
+    flock -n 7 || die "busy"
+    hc_idle || die "busy"
+    hc_py job-cleanup "$HC_STATE/jobs/$1" "$2" "$HC_BIN" "$HC_VMID_MIN" "$HC_VMID_MAX" "$3"
     ;;
   hotclone-source-guest-exec)
     # stdin: the script. Runs through the QEMU guest agent only for an active,
@@ -5739,17 +6419,21 @@ LUX_ACL_PY
     for v in "${vmids[@]}"; do
       is_hc_band "$v" || die "VMID $v is outside $HC_VMID_MIN-$HC_VMID_MAX"
     done
-    hc_busy && die "busy"
+    hc_idle || die "busy"
     [[ -x "$HC_BIN" ]] || die "not installed"
-    pools=$(hc_py vm-pools) || hc_fail "cannot read VM pools"
-    for v in "${vmids[@]}"; do
-      conf=$(hc_conf_path "$v") || continue
-      name=$(sed -n '/^\[/q; s/^name: *//p' "$conf" | head -n 1)
-      [[ "$name" == "$1-"* ]] || die "VM $v is not named $1-*"
-      vm_pool=$(awk -v id="$v" '$1 == id { print $2 }' <<< "$pools")
-      [[ -z "$vm_pool" || "$vm_pool" == "-" || "$vm_pool" == "$1" ]] || die "VM $v is in pool $vm_pool"
-    done
-    exec "$HC_BIN" cleanup --vmid "$2" --force --json
+    hc_py band-cleanup "$1" "$HC_BIN" "$2"
+    ;;
+  hotclone-job-cleanup)
+    # Rollback of one clone job, instant or full. Takes no VMID: the job's own
+    # plan.json names them, and each VM must still match that plan. With the start lock
+    # held and no unit listed, the job does not run and cannot start.
+    [[ $# -eq 2 ]] || die "hotclone-job-cleanup"
+    is_uuid "$1" || die "uuid"
+    is_range_id "$2" || die "range"
+    exec 7>"$HC_LOCK.start-$1" || hc_fail "start lock"
+    flock -n 7 || die "busy"
+    hc_idle || die "busy"
+    hc_py job-cleanup "$HC_STATE/jobs/$1" "$2" "$HC_BIN" "$HC_VMID_MIN" "$HC_VMID_MAX"
     ;;
   hotclone-guest-reboot)
     [[ $# -eq 3 ]] || die "hotclone-guest-reboot"
@@ -5883,7 +6567,7 @@ LUX_ACL_PY
     is_hc_source_range_id "$1" || die "source range"
     is_non_band_vmid "$2" || die "vmid outside 100-799999"
     [[ "$3" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "storage"
-    hc_busy && die "busy"
+    hc_idle || die "busy"
     hc_py convert-efi "$1" "$2" "$3"
     ;;
   goad-clone-workspace)
@@ -5899,7 +6583,7 @@ LUX_ACL_PY
     is_octet "$src_oct" || die "source octet"
     is_octet "$dst_oct" || die "destination octet"
     is_uuid "$job" || die "uuid"
-    reject_privileged_account "$dst_user"
+    reject_system_account "$dst_user"
     ws="$goad/workspace"
     src="$ws/$src_inst"
     dst="$ws/$dst_inst"

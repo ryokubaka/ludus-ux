@@ -45,7 +45,7 @@ export interface UseGoadInstanceActionHandlersParams {
   setInitializingRange: Dispatch<SetStateAction<boolean>>
   setReprovisioningExtension: Dispatch<SetStateAction<string | null>>
   setRemovingExtension: Dispatch<SetStateAction<string | null>>
-  stop: () => void | Promise<void>
+  stop: () => Promise<boolean>
   stopRangeStreaming: () => void
   /** While true, the instance page must not open Ludus range-deploy logs. */
   suppressRangeLogsRef: MutableRefObject<boolean>
@@ -96,7 +96,13 @@ export function useGoadInstanceActionHandlers(params: UseGoadInstanceActionHandl
     confirm("Stop all VMs?", () => runAction("stop", `-i ${instanceId} -t stop`))
 
   const handleAbort = useCallback(async () => {
-    try { await stop() } catch { /* stop() already swallows errors */ }
+    if (!(await stop())) {
+      toast({
+        variant: "destructive",
+        title: "GOAD task was not stopped",
+        description: "The server did not accept the stop. The task may still be running. The reason is in the GOAD log.",
+      })
+    }
     stopRangeStreaming()
 
     const rangeId = instance?.ludusRangeId
@@ -116,6 +122,7 @@ export function useGoadInstanceActionHandlers(params: UseGoadInstanceActionHandl
     }
   }, [
     stop,
+    toast,
     stopRangeStreaming,
     abortRangeUnified,
     instance?.ludusRangeId,

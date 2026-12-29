@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const taskGate = vi.hoisted(() => ({
   status: "absent" as "absent" | "running" | "completed",
@@ -150,25 +150,13 @@ function workspace(instanceId: string, ownerUserId: string): GoadInstance {
   }
 }
 
-const originalGoadSshUser = process.env.GOAD_SSH_USER
-
-function restoreGoadSshUser() {
-  if (originalGoadSshUser === undefined) delete process.env.GOAD_SSH_USER
-  else process.env.GOAD_SSH_USER = originalGoadSshUser
-}
-
 describe("finalizeGoadDeployLinkage", () => {
   beforeEach(() => {
     order.length = 0
     taskGate.status = "absent"
     taskGate.listed = []
     vi.clearAllMocks()
-    delete process.env.GOAD_SSH_USER
     vi.mocked(getSettings).mockReturnValue({ proxmoxSshUser: "root" } as ReturnType<typeof getSettings>)
-  })
-
-  afterEach(() => {
-    restoreGoadSshUser()
   })
 
   it("chowns a host-owned workspace before writing .goad_range_id and then records it", async () => {
@@ -216,9 +204,11 @@ describe("finalizeGoadDeployLinkage", () => {
     expect(setInstanceRangeLocal).toHaveBeenCalledWith("inst-1", "alice-range")
   })
 
-  it("chowns a workspace created by GOAD_SSH_USER when the Settings user is root", async () => {
-    process.env.GOAD_SSH_USER = "ludus"
-    vi.mocked(getSettings).mockReturnValue({ proxmoxSshUser: "root" } as ReturnType<typeof getSettings>)
+  it("chowns a workspace created by the legacy GOAD account when the Settings user is root", async () => {
+    vi.mocked(getSettings).mockReturnValue({
+      proxmoxSshUser: "root",
+      legacySsh: { user: "ludus", password: "" },
+    } as ReturnType<typeof getSettings>)
     const linked = await finalizeGoadDeployLinkage({
       taskId: "task-1",
       rangeId: "alice-range",
@@ -233,9 +223,11 @@ describe("finalizeGoadDeployLinkage", () => {
     expect(writeGoadRangeId).toHaveBeenCalledWith("inst-1", "alice-range", runAsOwner)
   })
 
-  it("does not chown a Settings-user workspace when GOAD_SSH_USER is a different account", async () => {
-    process.env.GOAD_SSH_USER = "ludus"
-    vi.mocked(getSettings).mockReturnValue({ proxmoxSshUser: "alice" } as ReturnType<typeof getSettings>)
+  it("does not chown a Settings-user workspace when the legacy GOAD account is a different one", async () => {
+    vi.mocked(getSettings).mockReturnValue({
+      proxmoxSshUser: "alice",
+      legacySsh: { user: "ludus", password: "" },
+    } as ReturnType<typeof getSettings>)
     const linked = await finalizeGoadDeployLinkage({
       taskId: "task-1",
       rangeId: "bob-range",
@@ -385,7 +377,6 @@ describe("scheduleGoadDeployLinkage", () => {
     taskGate.status = "absent"
     taskGate.listed = []
     vi.clearAllMocks()
-    delete process.env.GOAD_SSH_USER
     vi.mocked(getSettings).mockReturnValue({ proxmoxSshUser: "ludus" } as ReturnType<typeof getSettings>)
     vi.mocked(createDeployHandoff).mockReturnValue({
       id: "handoff-1",
@@ -393,10 +384,6 @@ describe("scheduleGoadDeployLinkage", () => {
       username: "bob",
       createdAt: 0,
     })
-  })
-
-  afterEach(() => {
-    restoreGoadSshUser()
   })
 
   it("does not chown a known workspace owned by someone else", async () => {

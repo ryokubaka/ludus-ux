@@ -4,18 +4,68 @@
 
 import "server-only"
 
-import { sshExec, type SSHCreds, isGoadConfigured } from "@/lib/goad/goad-ssh"
+import {
+  buildWorkspaceSshExecPlan,
+  isGoadConfigured,
+  runWorkspaceSshPlan,
+  sshExec,
+  sshExecAccountOrUser,
+  type SSHCreds,
+  type SshExecResult,
+} from "@/lib/goad/goad-ssh"
 import { resolveLudushoundPath } from "@/lib/core/runtime-paths"
+import { ensureLuxHostCurrent } from "@/lib/lux/lux-host-sync"
+import { getSettings } from "@/lib/settings/settings-store"
+import { isRootProxmoxSshConfigured } from "@/lib/ssh/root-ssh-auth"
+import { privilegedSshAccount } from "@/lib/ssh/root-ssh-preflight"
 import {
   LUDUSHOUND_COLLECTION_TARBALL,
-  LUDUSHOUND_GIT_URL,
   LUDUSHOUND_GO_VERSION,
+  assertValidLudushoundWorkspaceId,
+  parseValidNeo4jHost,
   shellQuote,
   type LudushoundGenerateArgs,
   buildLudushoundCommand,
 } from "@/lib/ludushound/ludushound-wizard-args"
 
 export { type SSHCreds }
+
+/** Whose files a workspace command touches. No `creds` means an admin is impersonating `linuxUser`. */
+export interface LudushoundActor {
+  creds?: SSHCreds
+  linuxUser: string
+}
+
+/** Run a workspace command as its owner, never as the host account. */
+async function execAsActor(command: string, actor: LudushoundActor): Promise<SshExecResult> {
+  const settings = getSettings()
+  const plan = buildWorkspaceSshExecPlan({
+    owner: actor.linuxUser,
+    innerCommand: command,
+    ownerSshCreds: actor.creds,
+    privilegedSshConfigured: isRootProxmoxSshConfigured(settings),
+    // The session gate gives a caller without their own credentials an actor only when an admin impersonates.
+    callerIsAdmin: !actor.creds,
+    hostSshUser: privilegedSshAccount(settings).user,
+  })
+  if (!plan.ok) throw new Error(plan.error)
+  return runWorkspaceSshPlan(plan)
+}
+
+/** Run a lux-host operation this LUX release added, updating the helper on the host first. */
+async function runHostOperation(args: readonly string[]): Promise<SshExecResult> {
+  let sync = await ensureLuxHostCurrent()
+  if (!sync.ok) sync = await ensureLuxHostCurrent({ force: true })
+  const result = await sshExec(args)
+  if (result.code !== 0 && !sync.ok) {
+    return { ...result, stderr: `lux-host on the Ludus host could not be updated: ${sync.detail}` }
+  }
+  return result
+}
+
+function failureText(result: SshExecResult, fallback: string): string {
+  return result.stderr.trim() || result.stdout.trim() || `${fallback} (exit ${result.code})`
+}
 
 export function isLudushoundSshConfigured(): boolean {
   return isGoadConfigured()
@@ -64,7 +114,7 @@ export async function probeLudushoundHost(creds?: SSHCreds): Promise<LudushoundH
   ].join("; ")
 
   try {
-    const { stdout, stderr, code } = await sshExec(cmd, creds)
+    const { stdout, stderr, code } = await sshExecAccountOrUser(cmd, creds)
     if (code !== 0 && !stdout.includes("REPO:")) {
       return {
         configured: true,
@@ -101,63 +151,18 @@ export async function probeLudushoundHost(creds?: SSHCreds): Promise<LudushoundH
   }
 }
 
-/**
- * Clone (or fast-forward pull) LudusHound on the Ludus host under LUDUSHOUND_PATH.
- * Runs as root SSH (undefined creds) so `/opt/...` is writable.
- */
-export async function cloneLudushoundRepo(opts?: {
-  creds?: SSHCreds
-  /** Force root SSH even when user creds exist (default true for /opt installs). */
-  asRoot?: boolean
-}): Promise<{ ok: boolean; detail: string; stdout: string; stderr: string }> {
+/** Clone LudusHound under LUDUSHOUND_PATH, or fast-forward an existing clone. */
+export async function cloneLudushoundRepo(): Promise<{ ok: boolean; detail: string }> {
   const root = resolveLudushoundPath()
-  const asRoot = opts?.asRoot !== false
-  const creds = asRoot ? undefined : opts?.creds
-
-  const cmd = [
-    `command -v git >/dev/null 2>&1 || { echo 'git not found on Ludus host'; exit 3; }`,
-    `ROOT=${shellQuote(safePath(root))}`,
-    `URL=${shellQuote(LUDUSHOUND_GIT_URL)}`,
-    `PARENT=$(dirname "$ROOT")`,
-    `mkdir -p "$PARENT"`,
-    `if [ -d "$ROOT/.git" ]; then`,
-    `  git -C "$ROOT" pull --ff-only`,
-    `  echo CLONE_OK pull`,
-    `elif [ -e "$ROOT" ] && [ "$(ls -A "$ROOT" 2>/dev/null | wc -l)" -gt 0 ]; then`,
-    `  echo "Path $ROOT exists and is not an empty LudusHound git clone. Move/remove it, or set LUDUSHOUND_PATH."`,
-    `  exit 4`,
-    `else`,
-    `  rm -rf "$ROOT"`,
-    `  git clone "$URL" "$ROOT"`,
-    `  echo CLONE_OK clone`,
-    `fi`,
-    `test -d "$ROOT/.git" && test -d "$ROOT/Collections"`,
-  ].join("\n")
-
   try {
-    const { stdout, stderr, code } = await sshExec(cmd, creds)
-    if (code !== 0 || !stdout.includes("CLONE_OK")) {
-      return {
-        ok: false,
-        detail: stderr || stdout || `git clone/pull failed (exit ${code})`,
-        stdout,
-        stderr,
-      }
+    const result = await runHostOperation(["ludushound-repo", root])
+    if (result.code !== 0 || !result.stdout.includes("CLONE_OK")) {
+      return { ok: false, detail: failureText(result, "git clone or pull failed") }
     }
-    const action = stdout.includes("CLONE_OK pull") ? "updated (git pull)" : "cloned"
-    return {
-      ok: true,
-      detail: `LudusHound ${action} at ${root}`,
-      stdout,
-      stderr,
-    }
+    const action = result.stdout.includes("CLONE_OK pull") ? "updated (git pull)" : "cloned"
+    return { ok: true, detail: `LudusHound ${action} at ${root}` }
   } catch (err) {
-    return {
-      ok: false,
-      detail: (err as Error).message,
-      stdout: "",
-      stderr: (err as Error).message,
-    }
+    return { ok: false, detail: (err as Error).message }
   }
 }
 
@@ -208,93 +213,85 @@ export async function ensureGoToolchain(): Promise<{ ok: boolean; detail: string
   return { ok: installed.ok, detail: installed.detail }
 }
 
-/** Build LudusHound binary on the Ludus host when missing. Installs Go if needed. */
-export async function buildLudushoundBinary(
-  creds?: SSHCreds,
-): Promise<{ ok: boolean; stdout: string; stderr: string; error?: string }> {
-  const go = await ensureGoToolchain()
-  if (!go.ok) {
-    return {
-      ok: false,
-      stdout: "",
-      stderr: go.detail,
-      error: go.detail || "Go toolchain not found on Ludus host; cannot build LudusHound binary.",
+/** Build the LudusHound binary on the Ludus host. Installs Go if needed. */
+export async function buildLudushoundBinary(): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const go = await ensureGoToolchain()
+    if (!go.ok) {
+      return { ok: false, error: go.detail || "Go is not installed on the Ludus host, so LudusHound cannot be built." }
     }
-  }
-
-  const root = resolveLudushoundPath()
-  // Root SSH for /opt write; PATH includes /usr/local/go/bin after LUX install.
-  const runCreds = creds ?? undefined
-  const cmd = [
-    `export PATH="/usr/local/go/bin:$PATH"`,
-    `cd ${shellQuote(root)} || exit 2`,
-    `command -v go >/dev/null 2>&1 || { echo 'go toolchain not found on Ludus host'; exit 3; }`,
-    `go mod init LudusHound 2>/dev/null || true`,
-    `go get gopkg.in/yaml.v3`,
-    `go mod tidy`,
-    `go build -o LudusHound .`,
-    `test -x ./LudusHound && echo BUILD_OK`,
-  ].join(" && ")
-
-  const { stdout, stderr, code } = await sshExec(cmd, runCreds)
-  if (code !== 0 || !stdout.includes("BUILD_OK")) {
-    return {
-      ok: false,
-      stdout,
-      stderr,
-      error: stderr || stdout || `go build failed (exit ${code})`,
+    const result = await runHostOperation(["ludushound-build", resolveLudushoundPath()])
+    if (result.code !== 0 || !result.stdout.includes("BUILD_OK")) {
+      return { ok: false, error: failureText(result, "go build failed") }
     }
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: (err as Error).message }
   }
-  return { ok: true, stdout, stderr }
 }
 
 export async function ensureLudushoundWorkspace(
   workspaceId: string,
-  creds?: SSHCreds,
+  actor: LudushoundActor,
 ): Promise<string> {
   const root = resolveLudushoundPath()
-  const safeId = workspaceId.replace(/[^a-zA-Z0-9._-]/g, "")
+  const safeId = assertValidLudushoundWorkspaceId(workspaceId)
   const dir = `${root}/workspaces/${safeId}`
-  await sshExec(`mkdir -p ${shellQuote(dir)}/uploads ${shellQuote(dir)}/out`, creds)
+  const result = await execAsActor(
+    `mkdir -p ${shellQuote(`${dir}/uploads`)} ${shellQuote(`${dir}/out`)}`,
+    actor,
+  )
+  if (result.code !== 0) {
+    throw new Error(
+      `${failureText(result, `Could not create ${dir}`)}. A LUX admin can fix folder access with Update repo on the LudusHound page.`,
+    )
+  }
   return dir
 }
 
 export async function writeLudushoundRangeId(
   workspaceId: string,
   rangeId: string,
-  creds?: SSHCreds,
+  actor: LudushoundActor,
 ): Promise<void> {
   const root = resolveLudushoundPath()
-  const safeId = workspaceId.replace(/[^a-zA-Z0-9._-]/g, "")
-  const file = `${root}/workspaces/${safeId}/.ludushound_range_id`
-  await sshExec(
-    `mkdir -p ${shellQuote(`${root}/workspaces/${safeId}`)} && printf '%s' ${shellQuote(rangeId)} > ${shellQuote(file)}`,
-    creds,
+  const safeId = assertValidLudushoundWorkspaceId(workspaceId)
+  const dir = `${root}/workspaces/${safeId}`
+  const file = `${dir}/.ludushound_range_id`
+  await execAsActor(
+    `mkdir -p ${shellQuote(dir)} && printf '%s' ${shellQuote(rangeId)} > ${shellQuote(file)}`,
+    actor,
   )
 }
+
+/** Linux limits one command argument to 128 KiB, and this grows by a third as Base64. */
+const WRITE_CHUNK_BYTES = 48 * 1024
 
 export async function writeRemoteTextFile(
   remotePath: string,
   content: string,
-  creds?: SSHCreds,
+  actor: LudushoundActor,
 ): Promise<void> {
-  const b64 = Buffer.from(content, "utf8").toString("base64")
+  const bytes = Buffer.from(content, "utf8")
   const dir = remotePath.includes("/") ? remotePath.slice(0, remotePath.lastIndexOf("/")) : "."
-  const cmd = [
-    `mkdir -p ${shellQuote(dir)}`,
-    `echo ${shellQuote(b64)} | base64 -d > ${shellQuote(remotePath)}`,
-  ].join(" && ")
-  const { code, stderr } = await sshExec(cmd, creds)
-  if (code !== 0) throw new Error(stderr || `Failed to write ${remotePath}`)
+  const part = shellQuote(`${remotePath}.part`)
+  for (let at = 0; at === 0 || at < bytes.length; at += WRITE_CHUNK_BYTES) {
+    const b64 = bytes.subarray(at, at + WRITE_CHUNK_BYTES).toString("base64")
+    const steps = [`printf '%s' ${shellQuote(b64)} | base64 -d ${at === 0 ? ">" : ">>"} ${part}`]
+    if (at === 0) steps.unshift(`mkdir -p ${shellQuote(dir)}`)
+    if (at + WRITE_CHUNK_BYTES >= bytes.length) steps.push(`mv -f ${part} ${shellQuote(remotePath)}`)
+    const { code, stderr } = await execAsActor(steps.join(" && "), actor)
+    if (code !== 0) throw new Error(stderr || `Failed to write ${remotePath}`)
+  }
 }
 
 export async function readRemoteTextFile(
   remotePath: string,
-  creds?: SSHCreds,
+  actor: LudushoundActor,
 ): Promise<string> {
-  const { stdout, stderr, code } = await sshExec(
+  const { stdout, stderr, code } = await execAsActor(
     `cat ${shellQuote(remotePath)} 2>/dev/null || true`,
-    creds,
+    actor,
   )
   if (code !== 0) throw new Error(stderr || `Failed to read ${remotePath}`)
   return stdout
@@ -302,11 +299,12 @@ export async function readRemoteTextFile(
 
 export async function runLudushoundGenerate(
   args: LudushoundGenerateArgs,
-  creds?: SSHCreds,
+  workspaceDir: string,
+  actor: LudushoundActor,
 ): Promise<{ ok: boolean; stdout: string; stderr: string; code: number }> {
   const root = resolveLudushoundPath()
-  const cmd = buildLudushoundCommand(root, args)
-  const result = await sshExec(cmd, creds)
+  const cmd = buildLudushoundCommand(root, args, workspaceDir)
+  const result = await execAsActor(cmd, actor)
   return {
     ok: result.code === 0,
     stdout: result.stdout,
@@ -322,8 +320,14 @@ export async function probeNeo4jFromHost(
   pass: string,
   creds?: SSHCreds,
 ): Promise<{ ok: boolean; detail: string }> {
-  const host = server.replace(/['"\\\s]/g, "")
-  const url = `http://${host}:7474/db/neo4j/tx/commit`
+  const parsed = parseValidNeo4jHost(server)
+  if (!parsed) {
+    return {
+      ok: false,
+      detail: "Invalid Neo4j server host. Provide a bare hostname or IPv4/IPv6 address.",
+    }
+  }
+  const url = `http://${parsed.urlHost}:7474/db/neo4j/tx/commit`
   const body = JSON.stringify({
     statements: [{ statement: "MATCH (n:Domain) RETURN n.name AS name LIMIT 5" }],
   })
@@ -331,14 +335,14 @@ export async function probeNeo4jFromHost(
   const auth = Buffer.from(`${user}:${pass}`, "utf8").toString("base64")
   const cmd = [
     `BODY=$(echo ${shellQuote(b64)} | base64 -d)`,
-    `curl -sS -m 15 -o /tmp/lux-lh-neo4j.json -w '%{http_code}' ` +
+    `curl -sS -m 15 -o /dev/null -w '%{http_code}' ` +
       `-H 'Content-Type: application/json' ` +
       `-H @- ` +
       `-d "$BODY" ${shellQuote(url)}`,
   ].join("; ")
 
   try {
-    const { stdout, stderr, code } = await sshExec(cmd, creds, { stdin: `Authorization: Basic ${auth}\n` })
+    const { stdout, stderr, code } = await sshExecAccountOrUser(cmd, creds, { stdin: `Authorization: Basic ${auth}\n` })
     const httpCode = stdout.trim().slice(-3)
     const ok = code === 0 && (httpCode === "200" || httpCode === "201")
     const detail = ok
@@ -367,7 +371,8 @@ export async function listLudushoundWorkspaces(creds?: SSHCreds): Promise<
     `done`,
   ].join("\n")
 
-  const { stdout } = await sshExec(cmd, creds)
+  const { stdout, stderr, code } = await sshExecAccountOrUser(cmd, creds)
+  if (code !== 0) throw new Error(stderr || `Could not list workspaces (exit ${code})`)
   return stdout
     .split("\n")
     .map((line) => line.trim())

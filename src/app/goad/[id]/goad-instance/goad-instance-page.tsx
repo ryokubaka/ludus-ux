@@ -5,7 +5,7 @@
  *  causing spurious reconnects on Ludus' ~10 s log-flush intervals. */
 const DEPLOY_STREAM_STALL_MS = 15_000
 
-import { useState, useEffect, useRef, useCallback, Suspense } from "react"
+import { useState, useEffect, useRef, useCallback, useMemo, Suspense } from "react"
 import { useParams, usePathname, useRouter } from "next/navigation"
 import { useDeployLogContext } from "@/lib/logs/deploy-log-context"
 import Link from "next/link"
@@ -40,7 +40,9 @@ import { useToast } from "@/hooks/use-toast"
 import { useConfirm } from "@/hooks/use-confirm"
 import { useGoadRunAction } from "@/hooks/use-goad-run-action"
 import { useGoadInstanceActionHandlers } from "@/hooks/use-goad-instance-action-handlers"
+import { startVisiblePolling, useVisiblePolling } from "@/hooks/use-visible-polling"
 import { useImpersonation } from "@/lib/session/impersonation-context"
+import { fetchSharedSession } from "@/lib/session/session-fetch"
 import { useRange } from "@/lib/range/range-context"
 import {
   hrefForGoadRangeSwitch,
@@ -75,7 +77,6 @@ import {
 } from "@/lib/range/network-rules"
 import { LUDUS_WAIT_ABSOLUTE_MAX_MS, waitUntilLudusRangeNotDeploying } from "@/lib/range/wait-ludus-range-state"
 import { waitForNetworkTagDeployCompletion } from "@/lib/range/wait-lux-network-tag-deploy"
-import { fetchDeployElapsedAnchorMs } from "@/lib/range/range-deploy-elapsed-anchor"
 import { useAbortRange } from "@/lib/ui/use-abort-range"
 import {
   parseAnsibleInstalledSets,
@@ -85,6 +86,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { queryKeys } from "@/lib/ui/query-keys"
 import { STALE } from "@/lib/ui/query-client"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
+import { useScopeGeneration } from "@/hooks/use-scope-generation"
+import { autoStartRangeLog, refreshRangeLog, type RangeLogControls } from "@/components/goad/goad-range-log-refresh"
 import { useShellSession } from "@/components/providers/shell-session-provider"
 import {
   normalizeGoadInstanceTab,
@@ -267,30 +270,35 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
 
   const rangeLogRefreshLock = useRef(false)
   const [rangeLogRefreshBusy, setRangeLogRefreshBusy] = useState(false)
+  /** Bumps when the page leaves its range, so an awaited refresh cannot act on the shared stream. */
+  const rangeLogGen = useRef(0)
+  useEffect(() => () => {
+    rangeLogGen.current++
+    rangeLogRefreshLock.current = false
+    setRangeLogRefreshBusy(false)
+  }, [instance?.ludusRangeId])
+  /** Destroy keeps the Ludus deploy log closed. */
+  const suppressRangeLogsRef = useRef(false)
+  const rangeLogControls = useMemo<RangeLogControls>(() => ({
+    gen: rangeLogGen,
+    lock: rangeLogRefreshLock,
+    suppressed: suppressRangeLogsRef,
+    fetchHistory: (historyId) => ludusApi.getRangeLogHistory(historyId),
+    start: startRangeStreaming,
+    stop: stopRangeStreaming,
+    needsStart: rangeStreamNeedsStart,
+    refreshState: refreshRangeStateFromServer,
+    setBusy: setRangeLogRefreshBusy,
+    schedule: (fn, ms) => { window.setTimeout(fn, ms) },
+  }), [startRangeStreaming, stopRangeStreaming, rangeStreamNeedsStart, refreshRangeStateFromServer])
+  /** Reconnect without being asked. Every start that waits for the anchor goes through here or Refresh. */
+  const autoStartRangeLogs = useCallback(
+    (rid: string, isWanted: () => boolean): Promise<boolean> => autoStartRangeLog(rangeLogControls, rid, isWanted),
+    [rangeLogControls],
+  )
   const handleRefreshRangeLogs = useCallback(() => {
-    const rid = instance?.ludusRangeId?.trim()
-    if (!rid || rangeLogRefreshLock.current) return
-    rangeLogRefreshLock.current = true
-    setRangeLogRefreshBusy(true)
-    stopRangeStreaming()
-    void (async () => {
-      const historyAnchor = await fetchDeployElapsedAnchorMs((id) => ludusApi.getRangeLogHistory(id), rid)
-      startRangeStreaming(rid, {
-        snapshotStart: false,
-        ...(historyAnchor != null ? { deployElapsedAnchorMs: historyAnchor } : {}),
-      })
-      void refreshRangeStateFromServer(rid)
-      window.setTimeout(() => {
-        rangeLogRefreshLock.current = false
-        setRangeLogRefreshBusy(false)
-      }, 750)
-    })()
-  }, [
-    instance?.ludusRangeId,
-    stopRangeStreaming,
-    startRangeStreaming,
-    refreshRangeStateFromServer,
-  ])
+    void refreshRangeLog(rangeLogControls, instance?.ludusRangeId)
+  }, [rangeLogControls, instance?.ludusRangeId])
 
   // Track when the GOAD process started so we can show a live elapsed timer.
   const [goadStreamStartedAt, setGoadStreamStartedAt] = useState<number | null>(null)
@@ -321,13 +329,21 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
   // disrupt range state / log continuity during long GOAD+Ludus runs).
   const prevPbDeployingRef = useRef(false)
   const lastDeployStreamReconnectRef = useRef(0)
+  const rangeWorkActive =
+    isRunning ||
+    isRangeStreaming ||
+    rangeState === "DEPLOYING" ||
+    rangeState === "WAITING" ||
+    rangeState === "DESTROYING"
   useEffect(() => {
     if (activeTab !== "deploy") return
     const rid = instance?.ludusRangeId?.trim()
     if (!rid) return
 
+    let cancelled = false
     const tick = async () => {
       const rs = await refreshRangeStateFromServer(rid)
+      if (cancelled) return
       const deploying = rs === "DEPLOYING" || rs === "WAITING"
       const now = Date.now()
       if (deploying && !isRangeStreamingRef.current) {
@@ -348,11 +364,13 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
       }
     }
     void tick()
-    const id = window.setInterval(() => {
-      void tick()
-    }, 5000)
-    return () => window.clearInterval(id)
-  }, [activeTab, instance?.ludusRangeId, refreshRangeStateFromServer, handleRefreshRangeLogs])
+    // An idle range is checked less often, and not at all in a hidden tab.
+    const stopPolling = startVisiblePolling(() => void tick(), rangeWorkActive ? 5_000 : 15_000, rangeWorkActive)
+    return () => {
+      cancelled = true
+      stopPolling()
+    }
+  }, [activeTab, instance?.ludusRangeId, rangeWorkActive, refreshRangeStateFromServer, handleRefreshRangeLogs])
   const [templates, setTemplates] = useState<TemplateObject[]>([])
   const [ansibleInstalled, setAnsibleInstalled] = useState<AnsibleInstalledSets | null>(null)
   const [ansibleInstalledLoading, setAnsibleInstalledLoading] = useState(false)
@@ -415,14 +433,21 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
     if (!isTerminalError || !isRunning || !sawDeployingRef.current || autoStoppedRef.current) return
     autoStoppedRef.current = true
     // ERROR is a failed deploy. ABORTED is the operator stopping the range.
-    void stop({ asError: rangeState === "ERROR" })
+    void stop({ asError: rangeState === "ERROR" }).then((stopped) => {
+      if (stopped) return
+      toast({
+        variant: "destructive",
+        title: "GOAD task was not stopped",
+        description: "The server did not accept the stop. The task may still be running. The reason is in the GOAD log.",
+      })
+    })
     toast({
       variant: "destructive",
       title: rangeState === "ERROR" ? "Range deployment failed" : "Range deployment aborted",
       description:
         rangeState === "ERROR"
-          ? "The Ludus range reported an error. The GOAD command was stopped and marked failed."
-          : "The Ludus range was aborted. The GOAD command has been stopped.",
+          ? "The Ludus range reported an error. Stopping the GOAD command and marking it failed."
+          : "The Ludus range was aborted. Stopping the GOAD command.",
     })
   // Intentionally omits `stop` and `toast` — both are stable refs; adding them
   // would cause unnecessary re-registrations without changing behavior.
@@ -496,9 +521,12 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
   //     in the URL and are already handled by the URL-param effect above.
   const autoTabRef = useRef(false)
   const wasGoadRunningRef = useRef(false)
-  const suppressRangeLogsRef = useRef(false)
   useEffect(() => {
     const rid = instance?.ludusRangeId
+    let cancelled = false
+    const cancel = () => { cancelled = true }
+    // A run or a refresh may have opened a newer stream while the anchor loaded.
+    const isWanted = () => !cancelled && rangeStreamNeedsStart(rid)
     const deletingRange =
       suppressRangeLogsRef.current || currentAction === "destroy" || rangeState === "DESTROYING"
     if (deletingRange) {
@@ -521,16 +549,9 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
       // of the last run. runAction() clears these and restarts with
       // snapshotStart: true when a new deploy begins, so this doesn't
       // interfere with fresh deploys.
-      if (rid && rangeStreamNeedsStart(rid) && !suppressRangeLogsRef.current) {
-        void (async () => {
-          if (suppressRangeLogsRef.current) return
-          const historyAnchor = await fetchDeployElapsedAnchorMs((id) => ludusApi.getRangeLogHistory(id), rid)
-          if (suppressRangeLogsRef.current) return
-          startRangeStreaming(rid, {
-            snapshotStart: false,
-            ...(historyAnchor != null ? { deployElapsedAnchorMs: historyAnchor } : {}),
-          })
-        })()
+      if (rid && rangeStreamNeedsStart(rid)) {
+        void autoStartRangeLogs(rid, isWanted)
+        return cancel
       }
       return
     }
@@ -555,16 +576,8 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
     // snapshotStart: false — after refresh/re-enter, omit skipping the first Ludus
     // snapshot; otherwise the panel stays empty until the next *new* line (History
     // still shows prior output).
-    if (isDeployAction && rid && rangeStreamNeedsStart(rid) && !suppressRangeLogsRef.current) {
-      void (async () => {
-        if (suppressRangeLogsRef.current) return
-        const historyAnchor = await fetchDeployElapsedAnchorMs((id) => ludusApi.getRangeLogHistory(id), rid)
-        if (suppressRangeLogsRef.current) return
-        startRangeStreaming(rid, {
-          snapshotStart: false,
-          ...(historyAnchor != null ? { deployElapsedAnchorMs: historyAnchor } : {}),
-        })
-      })()
+    if (isDeployAction && rid && rangeStreamNeedsStart(rid)) {
+      void autoStartRangeLogs(rid, isWanted)
     }
 
     if (!autoTabRef.current && isDeployAction) {
@@ -575,7 +588,6 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
     // Fallback: deploy hint missing but a GOAD task is still running and
     // Ludus is deploying — still stream + Deploy tab.
     if (!isDeployAction && rid && rangeStreamNeedsStart(rid)) {
-      let cancelled = false
       void (async () => {
         try {
           const res = await fetch(
@@ -586,12 +598,7 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
           const data = (await res.json()) as { rangeState?: string }
           const rs = String(data.rangeState ?? "").toUpperCase()
           if (rs !== "DEPLOYING" && rs !== "WAITING") return
-          if (cancelled || suppressRangeLogsRef.current || !rangeStreamNeedsStart(rid)) return
-          const historyAnchor = await fetchDeployElapsedAnchorMs((id) => ludusApi.getRangeLogHistory(id), rid)
-          startRangeStreaming(rid, {
-            snapshotStart: false,
-            ...(historyAnchor != null ? { deployElapsedAnchorMs: historyAnchor } : {}),
-          })
+          if (cancelled || !(await autoStartRangeLogs(rid, isWanted))) return
           if (!autoTabRef.current) {
             autoTabRef.current = true
             setActiveTab("deploy")
@@ -600,10 +607,8 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
           /* ignore */
         }
       })()
-      return () => {
-        cancelled = true
-      }
     }
+    return cancel
   // Intentionally omits streaming callbacks and action-state vars — they are
   // stable refs or change in response to the same triggers. Re-registering on
   // every state change would cause double-starts of the range log stream.
@@ -712,7 +717,7 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
           cache: "no-store",
         })
         if (!res.ok) return
-        const data = await res.json() as { snapshot: NetworkSnapshot | null }
+        const data = await res.json() as { snapshot: NetworkSnapshot | null; generation?: string | null; deployCoversNetwork?: boolean }
         const snapshot = data.snapshot
         if (!snapshot) {
           wizardNetworkHandledRef.current = true
@@ -720,10 +725,31 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
         }
         if (wizardNetworkHandledRef.current) return
         wizardNetworkHandledRef.current = true
+        // Taking the rules removed the stored copy. Until Ludus accepts the deploy, a failure puts them back.
+        const keepRules = async (why: string) => {
+          const query = `returned=${encodeURIComponent(data.generation ?? "")}`
+          const status = await fetch(`/api/goad/instances/${encodeURIComponent(id)}/pending-network?${query}`, {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json", ...impersonationHeaders() },
+            body: JSON.stringify(snapshot),
+          }).then((r) => r.status, () => 0)
+          // Newer rules replaced these, so there is nothing left to apply here.
+          if (status === 409) return
+          toast({
+            variant: "destructive",
+            title: "Network rules were not applied",
+            description: status === 200 ? `${why} Reload this page to try again.` : `${why} The rules could not be kept. Set them on the range again.`,
+          })
+        }
 
         const currentConfig = await ludusApi.getRangeConfig(rangeId)
         const currentYaml = currentConfig.data?.result
-        if (!shouldStartPendingNetworkDeploy(currentYaml, snapshot)) return
+        if (currentConfig.error || !currentYaml) {
+          await keepRules("LUX could not read the range config.")
+          return
+        }
+        if (!shouldStartPendingNetworkDeploy(currentYaml, snapshot, data.deployCoversNetwork === true)) return
 
         const completedId = taskIdRef.current
         setPostProcessingStep("network-deploying")
@@ -736,10 +762,13 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
           }).catch(() => {})
         }
 
+        let accepted = false
+        let why = "Ludus did not accept the network deploy."
         try {
-          if (currentYaml) {
-            const merged = mergeNetworkSection(currentYaml, snapshot)
-            await ludusApi.setRangeConfig(merged, rangeId)
+          const saved = await ludusApi.setRangeConfig(mergeNetworkSection(currentYaml, snapshot), rangeId)
+          if (saved.error) {
+            why = "LUX could not save the range config."
+            return
           }
           // Match runAction / startNetworkTagDeploy: do not start a tag deploy while
           // Ludus is still in DEPLOYING/WAITING from GOAD's internal range deploy.
@@ -751,6 +780,7 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
             const tagRunAt = Date.now()
             const dep = await ludusApi.deployRange(["network"], undefined, rangeId)
             if (!dep.error) {
+              accepted = true
               await registerLuxDeployTagRun(rangeId, ["network"], tagRunAt)
               const nw = await waitForNetworkTagDeployCompletion({
                 rangeId,
@@ -783,10 +813,11 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
             }).catch(() => {})
           }
           setPostProcessingStep("idle")
+          if (!accepted) await keepRules(why)
         }
       } catch { /* best-effort */ }
     })()
-  }, [exitCode, instance?.instanceId, instance?.ludusRangeId, impersonationHeaders])
+  }, [exitCode, instance?.instanceId, instance?.ludusRangeId, impersonationHeaders, toast])
 
   const [reprovisioningExtension, setReprovisioningExtension] = useState<string | null>(null)
   const [removingExtension, setRemovingExtension] = useState<string | null>(null)
@@ -805,7 +836,7 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
     try {
       if (sessionStorage.getItem("ludus-sidebar-is-admin") === "true") { setIsAdmin(true); return }
     } catch { /* ignore */ }
-    fetch("/api/auth/session")
+    fetchSharedSession()
       .then((r) => r.json())
       .then((d) => { if (d?.isAdmin) setIsAdmin(true) })
       .catch(() => {})
@@ -1114,13 +1145,9 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
   // The workspace is often missing from the list until GOAD finishes creating it,
   // and a Hot Clone install stays owned by the host account until the end.
   // Keep asking until the real record (with its lab name) is listed.
-  useEffect(() => {
-    if (loading || instance?.lab) return
-    const timer = window.setInterval(() => {
-      void fetchInstances(true)
-    }, 3_000)
-    return () => window.clearInterval(timer)
-  }, [loading, instance, fetchInstances])
+  useVisiblePolling(() => void fetchInstances(true), loading || instance?.lab ? null : 3_000, {
+    runWhenHidden: isRunning,
+  })
 
   // set-range often finishes after the first instance fetch. Keep asking until
   // the dedicated range id is on the instance so range logs can stream live.
@@ -1644,7 +1671,9 @@ function GoadInstancePage({ routeInstanceId }: { routeInstanceId?: string }) {
   )
 }
 
+/** Logs, history, and the followed task live in component state, so another identity gets a new page. */
 export function GoadInstancePageClient({ routeInstanceId }: { routeInstanceId?: string }) {
+  const { id } = useScopeGeneration()
   return (
     <Suspense
       fallback={
@@ -1653,7 +1682,7 @@ export function GoadInstancePageClient({ routeInstanceId }: { routeInstanceId?: 
         </div>
       }
     >
-      <GoadInstancePage routeInstanceId={routeInstanceId} />
+      <GoadInstancePage key={id} routeInstanceId={routeInstanceId} />
     </Suspense>
   )
 }

@@ -9,6 +9,7 @@ export {
   getSession,
   getSessionFromRequest,
   isLegacyCookiePayload,
+  readCookieToken,
   sessionTtlMs,
   setSessionCookie,
   toSessionData,

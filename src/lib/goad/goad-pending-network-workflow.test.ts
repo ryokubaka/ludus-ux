@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync } from "fs"
+import { mkdtempSync, readdirSync, rmSync } from "fs"
 import os from "os"
 import path from "path"
+import yaml from "js-yaml"
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
 
 const dataDir = mkdtempSync(path.join(os.tmpdir(), "lux-pn-workflow-"))
@@ -18,6 +19,7 @@ vi.mock("@/lib/goad/goad-instance-range-store", () => ({
 
 vi.mock("@/lib/goad/goad-deploy-handoff-store", () => ({
   getHandoffByTaskId: (taskId: string) => gate.handoffs.get(taskId) ?? null,
+  clearHandoffNetworkRules: vi.fn(),
 }))
 
 vi.mock("@/lib/goad/goad-task-store", () => ({
@@ -56,15 +58,20 @@ vi.mock("@/lib/ludus/ludus-fetch", () => ({
   }),
 }))
 
+import { ludusFetch } from "@/lib/ludus/ludus-fetch"
+import { assertRouterTemplateReady } from "@/lib/ludus/ludus-router-template-assert"
+import { waitForNetworkTagDeployCompletion } from "@/lib/range/wait-lux-network-tag-deploy"
 import { writeAppLog } from "@/lib/logs/app-log"
-import { readPendingNetworkEnvelope, writePendingNetworkSnapshot } from "@/lib/goad/goad-pending-network-fs"
+import { ludusRequest } from "@/lib/ludus/ludus-client"
+import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patches"
+import { claimPendingNetworkEnvelope, readPendingNetworkEnvelope, writePendingNetworkSnapshot } from "@/lib/goad/goad-pending-network-fs"
 import { runAfterGoadTaskCompleteIfNeeded } from "@/lib/goad/goad-pending-network-workflow"
 
 afterAll(() => {
   rmSync(dataDir, { recursive: true, force: true })
 })
 
-function completeAliceTask() {
+function completeAliceTask(deployCoversNetwork?: boolean) {
   return runAfterGoadTaskCompleteIfNeeded({
     taskId: "task-alice",
     command: "--repl 'use alice-lab;provide'",
@@ -73,6 +80,7 @@ function completeAliceTask() {
     instanceId: "alice-lab",
     username: "alice",
     ludusApiKey: "alice-key",
+    deployCoversNetwork,
   })
 }
 
@@ -106,6 +114,35 @@ describe("runAfterGoadTaskCompleteIfNeeded", () => {
     expect(gate.puts[0].body).toContain("alice-allow")
   })
 
+  it("does not redeploy when the range already has the rules", async () => {
+    vi.mocked(ludusRequest).mockResolvedValueOnce({
+      data: { result: yaml.dump({ ludus: [], network: aliceRules }) },
+      status: 200,
+    })
+    writePendingNetworkSnapshot("alice-lab", JSON.stringify(aliceRules), "alice")
+    await completeAliceTask(true)
+    expect(gate.puts).toEqual([])
+    expect(ensureRangeDeployHostPatches).not.toHaveBeenCalled()
+  })
+
+  it.each([false, undefined])("still runs the network tag when the deploy did not cover it (%s)", async (covers) => {
+    vi.mocked(ludusRequest).mockResolvedValueOnce({
+      data: { result: yaml.dump({ ludus: [], network: aliceRules }) },
+      status: 200,
+    })
+    writePendingNetworkSnapshot("alice-lab", JSON.stringify(aliceRules), "alice")
+    await completeAliceTask(covers)
+    expect(gate.puts).toEqual([])
+    expect(ensureRangeDeployHostPatches).toHaveBeenCalledWith({ tags: "network" })
+  })
+
+  it("applies a snapshot once when two consumers race", async () => {
+    writePendingNetworkSnapshot("alice-lab", JSON.stringify(aliceRules), "alice")
+    expect(claimPendingNetworkEnvelope("alice-lab")?.snapshot).toEqual(aliceRules)
+    expect(claimPendingNetworkEnvelope("alice-lab")).toBeNull()
+    expect(readdirSync(path.join(dataDir, "pending-network"))).toEqual(["alice-lab.json.generation"])
+  })
+
   it("prefers the range on the task owner's handoff over the instance link", async () => {
     gate.instanceRange.set("alice-lab", "poisoned-range")
     gate.handoffs.set("task-alice", { rangeId: "alice-range", username: "alice" })
@@ -113,6 +150,27 @@ describe("runAfterGoadTaskCompleteIfNeeded", () => {
     await completeAliceTask()
     expect(gate.puts).toHaveLength(1)
     expect(gate.puts[0].url).toContain("rangeID=alice-range")
+  })
+
+  it.each([
+    ["the config cannot be read", () => vi.mocked(ludusRequest).mockResolvedValueOnce({ error: "down", status: 502 } as never)],
+    ["the config cannot be saved", () => vi.mocked(ludusFetch).mockResolvedValueOnce(new Response("{}", { status: 500 }) as never)],
+    ["the router template is not ready", () => undefined],
+  ])("keeps the rules and starts no deploy when %s", async (_why, fail) => {
+    fail()
+    gate.handoffs.set("task-alice", { rangeId: "alice-range", username: "alice", networkRulesJson: JSON.stringify(aliceRules) })
+    await completeAliceTask()
+    expect(vi.mocked(ludusRequest).mock.calls.some(([path]) => String(path).startsWith("/range/deploy"))).toBe(false)
+    expect(readPendingNetworkEnvelope("alice-lab")).toMatchObject({ snapshot: aliceRules, username: "alice" })
+    expect(writeAppLog).toHaveBeenCalledWith(expect.objectContaining({ event: "pending_network_not_applied" }))
+  })
+
+  it("does not keep the rules once Ludus accepted the deploy", async () => {
+    vi.mocked(assertRouterTemplateReady).mockResolvedValueOnce({ ok: true } as never)
+    vi.mocked(waitForNetworkTagDeployCompletion).mockResolvedValueOnce({ ok: true } as never)
+    writePendingNetworkSnapshot("alice-lab", JSON.stringify(aliceRules), "alice")
+    await completeAliceTask()
+    expect(readPendingNetworkEnvelope("alice-lab")).toBeNull()
   })
 
   it("ignores a handoff that belongs to another user", async () => {

@@ -16,12 +16,17 @@
 import { NextRequest, NextResponse } from "next/server"
 import { resolveSession } from "@/lib/session/session"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
+import { liveSessionIsAdmin, refreshRevokedAdminCookie } from "@/lib/session/session-admin-check"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { getSettings } from "@/lib/settings/settings-store"
+import { extractArray } from "@/lib/core/utils"
+import type { RangeAccessEntry } from "@/lib/core/types"
 import { logInfo, logWarn } from "@/lib/logs/log-safe"
 
 
 interface RangeData {
+  rangeID?: string
+  RangeID?: string
   allowedDomains?: string[]
   allowedIPs?: string[]
   testingEnabled?: boolean
@@ -34,6 +39,26 @@ async function getEffective(
 ) {
   const { apiKey: impersonateApiKey } = await resolveAdminImpersonationFromRequest(session, request)
   return { effectiveApiKey: impersonateApiKey || session.apiKey }
+}
+
+/** Extract the rangeID field from a Ludus /range response if present. */
+function extractRangeId(data: unknown): string | null {
+  if (!data || typeof data !== "object") return null
+  const obj = Array.isArray(data) ? data[0] : data
+  if (!obj || typeof obj !== "object") return null
+  const d = obj as Record<string, unknown>
+  const inner = (d.result && typeof d.result === "object" ? d.result : d) as Record<string, unknown>
+  const id = inner.rangeID ?? inner.RangeID
+  return typeof id === "string" && id.trim() ? id.trim() : null
+}
+
+async function isRangeInAccessibleList(rangeId: string, apiKey: string): Promise<boolean> {
+  const accRes = await ludusRequest<unknown>("/ranges/accessible", { apiKey })
+  if (accRes.error || accRes.status < 200 || accRes.status >= 300 || accRes.data == null) {
+    return false
+  }
+  const entries = extractArray<RangeAccessEntry>(accRes.data)
+  return entries.some((e) => (e?.rangeID ?? "").trim() === rangeId)
 }
 
 /**
@@ -80,27 +105,49 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
   }
 
-  const rangeId = request.nextUrl.searchParams.get("rangeId")
+  const rangeId = request.nextUrl.searchParams.get("rangeId")?.trim() || ""
   if (!rangeId) {
     return NextResponse.json({ error: "rangeId required" }, { status: 400 })
   }
 
+  const isAdmin = await liveSessionIsAdmin(session)
   const { effectiveApiKey } = await getEffective(request, session)
   const settings = getSettings()
   const rangePath = `/range?rangeID=${encodeURIComponent(rangeId)}`
 
   // Strategy 1: Standard API with the user's API key
   let domains: string[] = []
+  let callerVerifiedRangeAccess = isAdmin
   try {
     const result = await ludusRequest<RangeData>(rangePath, {
       apiKey: effectiveApiKey,
     })
-    domains = extractAllowedDomains(result.data)
+    if (!result.error && result.status >= 200 && result.status < 300 && result.data != null) {
+      const returnedId = extractRangeId(result.data)
+      if (!isAdmin) {
+        if (returnedId) {
+          callerVerifiedRangeAccess = returnedId === rangeId
+        } else {
+          callerVerifiedRangeAccess = await isRangeInAccessibleList(rangeId, effectiveApiKey)
+        }
+      }
+      if (callerVerifiedRangeAccess) {
+        domains = extractAllowedDomains(result.data)
+      }
+    }
   } catch (err) {
     logWarn(`[allowed-domains] standard API failed for ${rangeId}: ${(err as Error).message}`)
   }
 
-  // Strategy 2: Admin API with ROOT API key (if available and strategy 1 came up empty)
+  if (!callerVerifiedRangeAccess) {
+    return refreshRevokedAdminCookie(
+      NextResponse.json({ error: "Range not accessible" }, { status: 403 }),
+      session,
+      isAdmin,
+    )
+  }
+
+  // Strategy 2: Admin API with ROOT API key (only after caller access to rangeId is verified)
   if (domains.length === 0 && settings.rootApiKey && settings.ludusAdminUrl) {
     try {
       const result = await ludusRequest<RangeData>(rangePath, {
@@ -117,5 +164,5 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  return NextResponse.json({ allowedDomains: domains })
+  return refreshRevokedAdminCookie(NextResponse.json({ allowedDomains: domains }), session, isAdmin)
 }

@@ -1,4 +1,4 @@
-# Node 24 is Active LTS (2025–2026); Next 15 engines allow >=20.
+# Node 24 is Active LTS (2025–2026).
 FROM node:24-alpine@sha256:06d7adf3e0ef61a13f1d28682726366f97a15aa1888c934d3ecec86c33918b53 AS base
 
 # Install dependencies only when needed
@@ -9,14 +9,13 @@ WORKDIR /app
 COPY package.json package-lock.json* ./
 COPY vendor/braces ./vendor/braces
 COPY vendor/picomatch ./vendor/picomatch
-# One layer so the builder snapshots node_modules once. Separate npm installs
-# each committed that tree again and dominated a cold `docker compose up --build`.
+# One layer so the builder snapshots node_modules once.
+# esbuild and noVNC come from package-lock.json like everything else.
 # Do not add RUN --mount=type=cache: GitLab builds this file with Kaniko 1.23,
 # which rejects that flag. npm is bumped so the install matches CI; the runner
 # stage deletes it.
 RUN npm install -g npm@11.14.0 \
  && npm ci --legacy-peer-deps \
- && npm install --no-save --no-package-lock esbuild@0.28.1 @novnc/novnc@1.7.0 \
  && mkdir -p /app/novnc-static \
  && ./node_modules/.bin/esbuild node_modules/@novnc/novnc/core/rfb.js \
         --bundle --format=esm --outfile=/app/novnc-static/rfb.js \
@@ -29,6 +28,10 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
 ENV NEXT_TELEMETRY_DISABLED=1
+
+# Next inlines NEXT_PUBLIC_* at build time. .env is not in the build context.
+ARG NEXT_PUBLIC_LUX_GOAD_CHAIN_DEBUG=""
+ENV NEXT_PUBLIC_LUX_GOAD_CHAIN_DEBUG=${NEXT_PUBLIC_LUX_GOAD_CHAIN_DEBUG}
 
 # Copy the bundled noVNC ESM file into the Next.js public directory
 COPY --from=deps /app/novnc-static ./public/novnc
@@ -89,8 +92,9 @@ COPY --from=builder --chown=nextjs:nodejs /app/node_modules/better-sqlite3 ./nod
 
 # Release notes API (`GET /api/changelog`) reads `CHANGELOG.md` from cwd — not part of Next standalone trace.
 COPY --from=builder --chown=nextjs:nodejs /app/CHANGELOG.md ./CHANGELOG.md
-COPY --from=builder --chown=nextjs:nodejs /app/scripts ./scripts
-COPY --from=builder --chown=nextjs:nodejs /app/docs ./docs
+# Only what the app sends to the Ludus or Docker host, or runs itself.
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/upgrade.sh /app/scripts/lux-verify-tag.sh /app/scripts/lux-git-identity.sh ./scripts/
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/lux-host/lux-host /app/scripts/lux-host/sudoers.in /app/scripts/lux-host/record-update-key.mjs ./scripts/lux-host/
 
 # Standalone Next runs with `node` only. The official Node image ships npm under
 # /usr/local/lib/node_modules/npm with its own dependency tree; Trivy reports those

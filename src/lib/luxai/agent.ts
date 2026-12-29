@@ -7,7 +7,7 @@ import type { LuxaiStreamEvent } from "@/lib/luxai/types"
 import { LUXAI_TOOLS, executeTool, parseToolArguments, type ToolContext } from "@/lib/luxai/tools"
 
 export interface RunControl {
-  status: "running" | "paused" | "stopped" | "done"
+  status: "running" | "paused" | "stopped" | "done" | "failed"
   steer: string
 }
 
@@ -26,7 +26,26 @@ export interface AgentRunInput {
   signal?: AbortSignal
   control?: () => RunControl | null
   clearSteer?: () => void
+  /** Maximum time a run may stay paused before terminating. Defaults to 10 minutes. */
+  pauseTimeoutMs?: number
   onEvent: (event: LuxaiStreamEvent) => void
+}
+
+const DEFAULT_PAUSE_TIMEOUT_MS = 10 * 60 * 1000
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(id)
+      resolve()
+    }
+    const id = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
 }
 
 /** Newest messages first, and the newest one is kept even when it is the long command output. */
@@ -73,13 +92,15 @@ Write to them in short sentences. Name the range and what will change, and say t
   let live = ""
   const started = Date.now()
   const deadline = started + Math.min(settings.timeoutSec * settings.maxRounds * 1000, 15 * 60 * 1000)
+  const pauseTimeoutMs = Math.max(100, input.pauseTimeoutMs ?? DEFAULT_PAUSE_TIMEOUT_MS)
+  const pendingSteers: string[] = []
   let current: AbortController | null = null
   let halt: "stop" | "pause" | "steer" | null = null
   const timer = input.control
     ? setInterval(() => {
         if (!current || current.signal.aborted) return
         const control = input.control?.()
-        if (!control || control.status === "stopped") {
+        if (!control || control.status === "stopped" || control.status === "failed") {
           halt = "stop"
           current.abort()
         } else if (control.steer) {
@@ -92,11 +113,22 @@ Write to them in short sentences. Name the range and what will change, and say t
       }, 200)
     : null
 
-  const checkpoint = async () => {
+  const flushPendingSteers = () => {
+    while (pendingSteers.length > 0) {
+      const text = pendingSteers.shift()!
+      turns.push({ role: "user", content: text })
+    }
+  }
+
+  const checkpoint = async (options?: { deferSteer?: boolean }) => {
+    let pausedSince: number | null = null
     for (;;) {
       if (input.signal?.aborted) {
         stopped = true
         return
+      }
+      if (Date.now() > deadline) {
+        throw new Error("This question reached its time limit.")
       }
       const control = input.control?.()
       if (input.control && !control) {
@@ -104,17 +136,22 @@ Write to them in short sentences. Name the range and what will change, and say t
         return
       }
       if (!control) return
-      if (control.status === "stopped") {
+      if (control.status === "stopped" || control.status === "failed") {
         stopped = true
         return
       }
       if (control.steer) {
-        turns.push({ role: "user", content: control.steer })
+        if (options?.deferSteer) pendingSteers.push(control.steer)
+        else turns.push({ role: "user", content: control.steer })
         input.onEvent({ type: "steer", text: control.steer })
         input.clearSteer?.()
       }
       if (control.status !== "paused") return
-      await new Promise((resolve) => setTimeout(resolve, 200))
+      if (pausedSince === null) pausedSince = Date.now()
+      if (Date.now() - pausedSince >= pauseTimeoutMs) {
+        throw new Error("This question timed out while paused.")
+      }
+      await sleepAbortable(200, input.signal)
     }
   }
 
@@ -160,16 +197,17 @@ Write to them in short sentences. Name the range and what will change, and say t
         halt = null
         current = null
         if (why === "pause") {
-          if (live.trim()) {
-            pieces.push(live.trim())
-            turns.push({ role: "assistant", content: live.trim() })
-            live = ""
-          }
+          // Discard the half-written mid-stream text so resuming retries cleanly
+          // without leaving a partial assistant turn or broken tool sequence in history.
+          live = ""
+          input.onEvent({ type: "delta", text: pieces.join("\n\n") })
+          input.onEvent({ type: "status", text: "Paused." })
           round -= 1
           continue
         }
         if (why === "steer") {
           live = ""
+          input.onEvent({ type: "delta", text: pieces.join("\n\n") })
           round -= 1
           continue
         }
@@ -188,21 +226,36 @@ Write to them in short sentences. Name the range and what will change, and say t
         thoughts.push(reasoning)
         input.onEvent({ type: "reasoning", text: thoughts.join("\n\n") })
       }
+      if (result.truncated) {
+        // Half a tool call must not run. The failure below carries the partial text.
+        if (result.text.trim()) pieces.push(result.text.trim())
+        throw new Error("The model reached its output limit before the answer was complete. Ask for a shorter answer, or continue from here.")
+      }
       if (result.toolCalls.length === 0) {
         if (result.text.trim()) pieces.push(result.text.trim())
-        const before = turns.length
-        await checkpoint()
+        await checkpoint({ deferSteer: true })
         if (stopped) break
-        if (turns.length > before) {
+        if (pendingSteers.length > 0) {
+          turns.push({
+            role: "assistant",
+            content: result.text,
+            ...(result.replayBlocks ? { replayBlocks: result.replayBlocks } : {}),
+          })
+          flushPendingSteers()
           round -= 1
           continue
         }
         break
       }
       if (result.text.trim()) pieces.push(result.text.trim())
-      turns.push({ role: "assistant", content: result.text, toolCalls: result.toolCalls })
+      turns.push({
+        role: "assistant",
+        content: result.text,
+        toolCalls: result.toolCalls,
+        ...(result.replayBlocks ? { replayBlocks: result.replayBlocks } : {}),
+      })
       for (const call of result.toolCalls) {
-        await checkpoint()
+        await checkpoint({ deferSteer: true })
         if (stopped) break
         if (toolCalls >= settings.maxToolCalls) {
           turns.push({
@@ -234,7 +287,14 @@ Write to them in short sentences. Name the range and what will change, and say t
         input.onEvent({ type: "tool", name: call.name, ok: outcome.ok })
         if (outcome.change) input.onEvent({ type: "pending", change: outcome.change })
       }
+      if (stopped) break
+      flushPendingSteers()
     }
+  } catch (err) {
+    // The operator already saw this text, so the failure carries it.
+    const partial = [...pieces, live.trim()].filter(Boolean).join("\n\n")
+    if (partial && err instanceof Error) Object.assign(err, { partial })
+    throw err
   } finally {
     if (timer) clearInterval(timer)
   }

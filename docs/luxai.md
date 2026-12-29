@@ -61,7 +61,7 @@ The LUXAI base URL is then `https://your-host/v1`, egress **Local** when that na
 
 ### Claude
 
-Use provider **Anthropic (Claude)** and egress **Cloud**. Base URL `https://api.anthropic.com`. LUXAI calls `POST /v1/messages` with header `anthropic-version: 2026-10-21` and `x-api-key`, and sends tools as `input_schema`. The shape is the [Messages API](https://platform.claude.com/docs/en/api/messages). Tool results go back as a user turn of `tool_result` blocks. Create the key in the Anthropic console. **Test connection** uses `GET /v1/models` and does not send a range. Effort raises the thinking budget: Low stays at 1024 tokens, Medium 4096, High 8192, Extra high 16000.
+Use provider **Anthropic (Claude)** and egress **Cloud**. Base URL `https://api.anthropic.com`. LUXAI calls `POST /v1/messages` with header `anthropic-version: 2026-10-21` and `x-api-key`, and sends tools as `input_schema`. The shape is the [Messages API](https://platform.claude.com/docs/en/api/messages). Tool results go back as a user turn of `tool_result` blocks. Create the key in the Anthropic console. **Test connection** uses `GET /v1/models` and does not send a range. Effort is sent as `output_config.effort` with adaptive thinking. A model that rejects that gets a thinking budget instead: Low 1024 tokens, Medium 4096, High 8192, Extra high 16000.
 
 ### OpenCode
 

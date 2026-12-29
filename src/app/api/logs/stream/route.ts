@@ -109,7 +109,8 @@ export async function GET(request: NextRequest) {
   // A client cancel (new stream, navigation) flips this controller so the poll
   // loop stops without waiting for the next interval or an in-flight read.
   const stopController = new AbortController()
-  request.signal.addEventListener("abort", () => stopController.abort(), { once: true })
+  if (request.signal.aborted) stopController.abort()
+  else request.signal.addEventListener("abort", () => stopController.abort(), { once: true })
 
   const stream = new ReadableStream({
     async start(controller) {
@@ -131,7 +132,6 @@ export async function GET(request: NextRequest) {
 
       const sendLudusOrGoadLine = (prefix: "LUDUS" | "GOAD", line: string, stamp: string) => {
         try {
-          const t = line.trimStart()
           const payload = deployLogLineHasLeadingWallTimestamp(line)
             ? `[${prefix}] ${line}`
             : `[${prefix}] [${stamp}] ${line}`
@@ -208,9 +208,9 @@ export async function GET(request: NextRequest) {
         let lastLogBytes = -1
         const deployDedupe = createDeployLogDedupe()
 
-        /** Client may abort SSE (new stream, navigation) before next poll sees SUCCESS. */
-        const tryEmitTerminalDone = async (reason: string) => {
-          if (streamDone || !wasDeploying || !rangeId) return
+        /** The deadline can pass before the next poll sees SUCCESS. Nobody reads this after a cancel. */
+        const tryEmitTerminalDone = async () => {
+          if (streamDone || !wasDeploying || !rangeId || stopController.signal.aborted) return
           const rangeQuery = `?rangeID=${encodeURIComponent(rangeId)}`
           const snapshot = getCachedLudusWallHmsOrUtc()
           const fr = await ludusGet<{ rangeState: string }>(`/range${rangeQuery}`, { apiKey: effectiveApiKey })
@@ -229,10 +229,7 @@ export async function GET(request: NextRequest) {
 
         while (Date.now() < streamDeadline) {
           pollIdx++
-          if (stopController.signal.aborted) {
-            await tryEmitTerminalDone("request-aborted")
-            break
-          }
+          if (stopController.signal.aborted) break
 
           const rangeQuery = rangeId
             ? `?rangeID=${encodeURIComponent(rangeId)}`
@@ -251,10 +248,7 @@ export async function GET(request: NextRequest) {
               { apiKey: effectiveApiKey },
             ),
           ])
-          if (stopController.signal.aborted) {
-            await tryEmitTerminalDone("request-aborted")
-            break
-          }
+          if (stopController.signal.aborted) break
           const pollStamp = getCachedLudusWallHmsOrUtc()
           const logRead = pollResults[0]!
           const rangeRead = pollResults[1]!
@@ -403,7 +397,7 @@ export async function GET(request: NextRequest) {
           if (remainingMs <= 0) break
           await pollDelay(Math.min(pollIntervalMs(idleMs), remainingMs), stopController.signal)
         }
-        await tryEmitTerminalDone("after-loop")
+        await tryEmitTerminalDone()
         if (!streamDone && !stopController.signal.aborted) {
           try {
             const id = formatDeployLogStreamCursor({

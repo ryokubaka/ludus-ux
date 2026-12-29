@@ -5,7 +5,11 @@ import { catalogExtensions, catalogLabName } from "@/lib/luxai/goad-rules"
 import type { RunControl } from "@/lib/luxai/agent"
 import { resolveGoadDeployPlan, type GoadDeployIntent, type GoadPlanCatalog } from "@/lib/luxai/goad-plan"
 import { describeRangePlan, domainJoinWarnings, parseRangeNetworks, parseRangeRules, parseRangeVms, RANGE_VM_ROLES, scratchRangeYaml, validateDomain, validateNetworks, validateRangeId, validateRangeName, validateRangeVms, validateRules, type RangeRuleDraft, type RangeTemplateChoice } from "@/lib/luxai/range-vms"
+import { clipText } from "@/lib/luxai/redact"
+import { SecretSnapshots } from "@/lib/luxai/secret-snapshots"
 import type { LuxaiChangeView, LuxaiChoice, LuxaiStreamEvent } from "@/lib/luxai/types"
+
+const DEFAULT_CHOICE_TIMEOUT_MS = 10 * 60 * 1000
 
 export interface GoadOfferInput {
   intent: GoadDeployIntent
@@ -15,7 +19,11 @@ export interface GoadOfferInput {
   catalogError: boolean
   catalog: GoadPlanCatalog
   ranges?: Array<{ id: string; name: string }>
-  blueprints?: Array<{ id: string; name: string; description?: string; block?: string }>
+  blueprints?: Array<{ id: string; name: string; description?: string; block?: string; config?: string }>
+  /** Optional loader to fetch the YAML config of a selected blueprint. */
+  readBlueprintConfig?: (blueprintId: string) => Promise<string | null>
+  /** Remembers blueprint secrets, so the proposal that follows can fill them back in. */
+  secrets?: SecretSnapshots
   templates?: RangeTemplateChoice[]
   /** Built templates, Ansible roles, and the Ludus version on this host. */
   inventory?: HostInventory | null
@@ -28,6 +36,8 @@ export interface GoadOfferInput {
   takeAnswer?: () => { choiceId: string; selected: string[]; values?: Record<string, string> } | null
   clearSteer?: () => void
   onChoice?: (choice: LuxaiChoice) => void
+  /** Maximum time to wait for an operator answer before timing out. Defaults to 10 minutes. */
+  choiceTimeoutMs?: number
   propose: (spec: {
     lab: string
     extensions: string[]
@@ -39,7 +49,7 @@ export interface GoadOfferInput {
     rules?: RangeRuleDraft[]
     yaml?: string
     deploy?: boolean
-  }) => LuxaiChangeView
+  }) => LuxaiChangeView | Promise<LuxaiChangeView>
   onEvent: (event: LuxaiStreamEvent) => void
 }
 
@@ -65,6 +75,23 @@ function rangePlanCopy(args: { existing: boolean; deploy: boolean; rangeId: stri
 function installBlock(input: GoadOfferInput, target: { name: string; requiredTemplates?: string[]; requiredRoles?: string[]; ludusSupported?: boolean }): string {
   if (!input.inventory) return ""
   return goadInstallBlock(target, input.inventory)
+}
+
+function rejectedExtensionsMessage(
+  input: GoadOfferInput,
+  rejected: readonly string[],
+): string {
+  const details: string[] = []
+  for (const name of rejected) {
+    const ext = input.catalog.extensions.find((item) => item.name === name)
+    if (ext) {
+      const block = installBlock(input, ext)
+      details.push(block ? `${ext.name} cannot be installed (${block})` : `${ext.name} is not available for this lab`)
+    } else {
+      details.push(`"${name}" is not a valid extension`)
+    }
+  }
+  return `Cannot continue with the selected extension(s): ${details.join("; ")}.`
 }
 
 function say(input: GoadOfferInput, text: string): GoadOfferResult {
@@ -147,9 +174,13 @@ export async function offerGoadDeploy(input: GoadOfferInput): Promise<GoadOfferR
   input.onEvent({ type: "choice", choice })
   const waited = await waitForChoice(input, choice.id, allowed)
   if (waited.stopped) {
-    const text = `${intro}\n\n_Stopped._`
+    const suffix = waited.timedOut ? "_Timed out waiting for a response._" : "_Stopped._"
+    const text = `${intro}\n\n${suffix}`
     input.onEvent({ type: "delta", text })
     return { text, stopped: true }
+  }
+  if (waited.rejected.length > 0) {
+    return say(input, rejectedExtensionsMessage(input, waited.rejected))
   }
 
   if (!isGoadCatalogName(plan.lab)) {
@@ -165,7 +196,7 @@ export async function offerGoadDeploy(input: GoadOfferInput): Promise<GoadOfferR
     `Range: ${plan.rangeId}`,
     `Extensions: ${extensions.length > 0 ? extensions.join(", ") : "none"}`,
   ].join("\n")
-  const change = input.propose({ lab: plan.lab, extensions, rangeId: plan.rangeId, args, summary, preview })
+  const change = await input.propose({ lab: plan.lab, extensions, rangeId: plan.rangeId, args, summary, preview })
   input.onEvent({ type: "pending", change })
   const text = `${intro}\n\n${summary}. Nothing starts until you press Apply.`
   input.onEvent({ type: "delta", text })
@@ -214,9 +245,13 @@ async function askWhereToPutLab(input: GoadOfferInput, labName: string): Promise
   input.onEvent({ type: "choice", choice })
   const waited = await waitForChoice(input, choice.id, allowed)
   if (waited.stopped) {
-    const text = `${intro}\n\n_Stopped._`
+    const suffix = waited.timedOut ? "_Timed out waiting for a response._" : "_Stopped._"
+    const text = `${intro}\n\n${suffix}`
     input.onEvent({ type: "delta", text })
     return { text, stopped: true }
+  }
+  if (waited.rejected.length > 0) {
+    return say(input, rejectedExtensionsMessage(input, waited.rejected))
   }
   const mode = waited.values.rangeMode || "new"
   const create = mode === "new"
@@ -250,7 +285,7 @@ async function askWhereToPutLab(input: GoadOfferInput, labName: string): Promise
     `Extensions: ${extensions.length > 0 ? extensions.join(", ") : "none"}`,
     copy.applyLine,
   ].join("\n")
-  const change = input.propose({
+  const change = await input.propose({
     lab: labName,
     extensions,
     rangeId,
@@ -399,7 +434,8 @@ export async function askHowToBuildRange(input: GoadOfferInput): Promise<GoadOff
   const allowed = new Set(input.catalog.extensions.filter((ext) => !installBlock(input, ext)).map((ext) => ext.name))
   const waited = await waitForChoice(input, choice.id, allowed)
   if (waited.stopped) {
-    const text = `${intro}\n\n_Stopped._`
+    const suffix = waited.timedOut ? "_Timed out waiting for a response._" : "_Stopped._"
+    const text = `${intro}\n\n${suffix}`
     input.onEvent({ type: "delta", text })
     return { text, stopped: true }
   }
@@ -436,14 +472,14 @@ export async function askHowToBuildRange(input: GoadOfferInput): Promise<GoadOff
       const copy = rangePlanCopy({ existing: !create, deploy, rangeId })
       const summary = copy.summary
       const preview = [describeRangePlan(vms, networks, rules, domain), copy.applyLine, ...warnings].filter(Boolean).join("\n\n")
-      const change = input.propose({
+      const change = await input.propose({
         lab: "",
         extensions: [],
         rangeId,
         args: "",
         summary,
         preview,
-        create: create ?? { name: rangeId, rangeId },
+        create,
         rules,
         yaml,
         deploy,
@@ -466,10 +502,32 @@ export async function askHowToBuildRange(input: GoadOfferInput): Promise<GoadOff
       const routerBlock = routerDeployBlock(input.inventory)
       if (routerBlock) return { text: routerBlock, stopped: false }
     }
+    let blueprintYaml = (chosenBlueprint?.config || "").trim()
+    if (!blueprintYaml && blueprint && input.readBlueprintConfig) {
+      try {
+        blueprintYaml = ((await input.readBlueprintConfig(blueprint)) || "").trim()
+      } catch {
+        blueprintYaml = ""
+      }
+    }
+    const secrets = input.secrets ?? new SecretSnapshots()
+    if (rangeId) secrets.allow(`blueprint:${blueprint}`, `range:${rangeId}`)
+    const blueprintInstruction = blueprintYaml
+      ? [
+          `Start from blueprint ${chosenBlueprint?.name || blueprint}. Here is the blueprint YAML:`,
+          "```yaml",
+          clipText(secrets.redact(`blueprint:${blueprint}`, blueprintYaml), 24_000),
+          "```",
+          "Use that YAML directly (there is no blueprint-read tool).",
+          "Keep each [redacted-N] placeholder on the same VM and key. LUX fills in the secret.",
+        ].join("\n")
+      : blueprint
+        ? `The operator selected blueprint ${chosenBlueprint?.name || blueprint}, but its YAML could not be loaded and there is no blueprint-read tool. Ask the operator to paste the blueprint YAML or describe the desired VMs using ask_operator.`
+        : "No blueprint was chosen and there is no blueprint-read tool. Ask the operator what VMs or YAML they want using ask_operator."
     const followUp = [
       "The operator wants a Ludus range, not a GOAD lab.",
       create ? `Create range id ${create.rangeId || "(missing)"} named ${create.name || "(missing)"}.` : `Use existing range ${rangeId}.`,
-      `Start from blueprint ${blueprint || "(none chosen)"}. Read that blueprint. If the range does not exist yet, call propose_create_range with that YAML in yaml. The operator edits it on the proposal before Apply.`,
+      blueprintInstruction,
       deploy
         ? (create
           ? "Call propose_create_range with that YAML and deploy true. Apply creates the range, uploads the config, and starts a full deploy. Do not call propose_deploy separately."
@@ -483,6 +541,9 @@ export async function askHowToBuildRange(input: GoadOfferInput): Promise<GoadOff
   }
   if (!rangeId || (create && !create.name)) {
     return { text: "A new GOAD range needs an id and a name.", stopped: false }
+  }
+  if (waited.rejected.length > 0) {
+    return say(input, rejectedExtensionsMessage(input, waited.rejected))
   }
   const rawLab = labs.find((lab) => lab.name === kind)
   if (rawLab?.ludusSupported === false) return { text: `${rawLab.name} cannot be deployed. No Ludus provider`, stopped: false }
@@ -523,14 +584,14 @@ export async function askHowToBuildRange(input: GoadOfferInput): Promise<GoadOff
     copy.applyLine,
   ].join("\n")
   if (!deploy) {
-    const change = input.propose({
+    const change = await input.propose({
       lab: labName,
       extensions,
       rangeId,
       args: "",
       summary,
       preview,
-      create: create ?? { name: rangeId, rangeId },
+      create,
       rules,
     })
     input.onEvent({ type: "pending", change })
@@ -538,7 +599,7 @@ export async function askHowToBuildRange(input: GoadOfferInput): Promise<GoadOff
     input.onEvent({ type: "delta", text })
     return { text, stopped: false }
   }
-  const change = input.propose({ lab: labName, extensions, rangeId, args, summary, preview, create, rules })
+  const change = await input.propose({ lab: labName, extensions, rangeId, args, summary, preview, create, rules })
   input.onEvent({ type: "pending", change })
   const text = `${intro}\n\n${summary}. Nothing starts until you press Apply.`
   input.onEvent({ type: "delta", text })
@@ -549,21 +610,41 @@ async function waitForChoice(
   input: GoadOfferInput,
   choiceId: string,
   allowed: Set<string>,
-): Promise<{ selected: string[]; values: Record<string, string>; stopped: boolean }> {
+): Promise<{
+  selected: string[]
+  rejected: string[]
+  values: Record<string, string>
+  stopped: boolean
+  timedOut: boolean
+}> {
+  const timeoutMs = Math.max(50, input.choiceTimeoutMs ?? DEFAULT_CHOICE_TIMEOUT_MS)
+  const deadline = Date.now() + timeoutMs
   for (;;) {
-    if (input.signal?.aborted) return { selected: [], values: {}, stopped: true }
+    if (input.signal?.aborted) return { selected: [], rejected: [], values: {}, stopped: true, timedOut: false }
     const control = input.control?.()
-    if (input.control && !control) return { selected: [], values: {}, stopped: true }
-    if (control?.status === "stopped") return { selected: [], values: {}, stopped: true }
+    if (input.control && !control) return { selected: [], rejected: [], values: {}, stopped: true, timedOut: false }
+    if (control?.status === "stopped" || control?.status === "failed") {
+      return { selected: [], rejected: [], values: {}, stopped: true, timedOut: false }
+    }
     const answer = input.takeAnswer?.()
-    if (answer && answer.choiceId === choiceId) {
-      const selected = answer.selected.filter((name) => allowed.has(name))
-      return { selected: [...new Set(selected)], values: answer.values ?? {}, stopped: false }
+    if (answer) {
+      if (answer.choiceId === choiceId) {
+        const selected = [...new Set(answer.selected.filter((name) => allowed.has(name)))]
+        const rejected = [...new Set(answer.selected.filter((name) => !allowed.has(name)))]
+        return { selected, rejected, values: answer.values ?? {}, stopped: false, timedOut: false }
+      }
+      input.onEvent({
+        type: "status",
+        text: "Ignored answer for an older prompt; waiting for the current selection.",
+      })
+    }
+    if (Date.now() >= deadline) {
+      return { selected: [], rejected: [], values: {}, stopped: true, timedOut: true }
     }
     if (control && control.status !== "paused" && control.steer) {
       input.onEvent({ type: "steer", text: control.steer })
       input.clearSteer?.()
     }
-    await new Promise((resolve) => setTimeout(resolve, 200))
+    await new Promise((resolve) => setTimeout(resolve, Math.min(200, Math.max(10, deadline - Date.now()))))
   }
 }

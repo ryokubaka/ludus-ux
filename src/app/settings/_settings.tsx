@@ -38,6 +38,7 @@ import { HostToolsCard } from "@/components/hotclone/host-tools-card"
 import { useResolvedSession } from "@/hooks/use-resolved-session"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { queryKeys } from "@/lib/ui/query-keys"
+import { changedSettings } from "@/lib/settings/settings-form"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
 import { STALE } from "@/lib/ui/query-client"
 import { canSubmitLuxHostInstall } from "@/lib/ssh/root-ssh-preflight"
@@ -62,8 +63,8 @@ interface Settings {
   /** New value typed by the admin. The server never sends the stored key. */
   rootApiKey?: string
   rootApiKeySet?: boolean
-  /** Server: non-empty LUDUS_ROOT_API_KEY env overrides SQLite for the effective key. */
-  rootApiKeyOverriddenByEnv?: boolean
+  /** The saved key is in use and LUDUS_ROOT_API_KEY holds a different one. */
+  rootApiKeyOverridesEnv?: boolean
   proxmoxSshUser?: string
   /** New value typed by the admin. The server never sends the stored password. */
   proxmoxSshPassword?: string
@@ -265,12 +266,10 @@ function SettingsContent() {
   )
 
   const handleSave = async () => {
-    if (!draft) return
+    if (!draft || !settings) return
     setSaving(true)
     try {
-      const payload: Settings & { confirmPassword?: string } = { ...draft }
-      if (!payload.rootApiKey?.trim()) delete payload.rootApiKey
-      if (!payload.proxmoxSshPassword?.trim()) delete payload.proxmoxSshPassword
+      const payload: Partial<Settings> & { confirmPassword?: string } = changedSettings(draft, settings)
       if (endpointChanged) payload.confirmPassword = confirmPassword
       const res = await fetch("/api/settings", {
         method: "POST",
@@ -325,6 +324,7 @@ function SettingsContent() {
           proxmoxSshUser: draft.proxmoxSshUser,
           ...(draft.proxmoxSshPassword?.trim() ? { proxmoxSshPassword: draft.proxmoxSshPassword } : {}),
           proxmoxSshKeyPath: draft.proxmoxSshKeyPath,
+          ...(endpointChanged ? { confirmPassword } : {}),
         }),
       })
       const data = await res.json().catch(() => null)
@@ -355,6 +355,7 @@ function SettingsContent() {
           proxmoxSshUser: draft.proxmoxSshUser,
           ...(draft.proxmoxSshPassword?.trim() ? { proxmoxSshPassword: draft.proxmoxSshPassword } : {}),
           rootPassword,
+          ...(endpointChanged ? { confirmPassword } : {}),
         }),
       })
       const data = await res.json().catch(() => null) as { error?: string; message?: string } | null
@@ -429,7 +430,7 @@ function SettingsContent() {
             placeholder="Required to change the Ludus URL or SSH host"
           />
           <p className="text-xs text-muted-foreground">
-            Re-enter the password you used to log in. This confirms the new endpoint before API keys are sent there.
+            Re-enter the password you used to log in. This confirms the new endpoint before API keys are sent there, including when you test or install before saving.
           </p>
         </div>
       )}
@@ -528,7 +529,7 @@ function SettingsContent() {
                 </Label>
                 <Input id="admin-url" value={draft?.ludusAdminUrl || ""} onChange={(e) => setDraft((d) => d ? { ...d, ludusAdminUrl: e.target.value } : d)} disabled={!session?.isAdmin} className="font-mono text-xs" placeholder="https://127.0.0.1:18081" />
                 <p className="text-xs text-muted-foreground">
-                  A new Ludus server listens on 127.0.0.1:8081 only. Leave this as https://127.0.0.1:18081 so LUX uses the SSH tunnel it opens at startup. Use https://&lt;ludus-host&gt;:8081 only after that port accepts connections from this container.
+                  A new Ludus server listens on 127.0.0.1:8081 only. Use https://127.0.0.1:18081 so LUX goes through the SSH tunnel it opens at startup. Use https://&lt;ludus-host&gt;:8081 only after that port accepts connections from this container.
                 </p>
               </div>
               <div className="space-y-1.5">
@@ -542,11 +543,11 @@ function SettingsContent() {
                   <code className="text-primary">{draft?.ludusInstallPath || "<LUDUS_INSTALL_PATH>"}/install/root-api-key</code> on the server.
                   LUX also sends this value as the PocketBase password for root@ludus.internal. Ludus sets that password only when it first creates the root user. A valid key can still be rejected there after the key changes, or when that first write did not re-read the key file.
                 </p>
-                {draft?.rootApiKeyOverriddenByEnv ? (
+                {draft?.rootApiKeyOverridesEnv ? (
                   <Alert variant="default" className="mt-2 border-status-warning/40 bg-status-warning/10">
                     <Info className="h-4 w-4 text-status-warning" />
                     <AlertDescription className="text-xs text-amber-100/90">
-                      The environment value overrides this field. A 401 means that value does not match the server key.
+                      The key saved here is used instead of the different one in LUDUS_ROOT_API_KEY. If Ludus rejects it, enter the current key from the server.
                     </AlertDescription>
                   </Alert>
                 ) : null}

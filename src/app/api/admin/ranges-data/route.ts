@@ -61,7 +61,7 @@ export async function GET(request: NextRequest) {
   } catch (err) {
     const response = await finishAdminResponse(
       NextResponse.json(
-        { error: (err as Error).message || "Failed to fetch admin data" },
+        { error: logAndSafeError("admin/ranges-data", err, "Failed to fetch admin data") },
         { status: 500 },
       ),
       admin,

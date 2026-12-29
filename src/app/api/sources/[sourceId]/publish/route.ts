@@ -12,6 +12,7 @@ import { syncSource } from "@/lib/sources/ludus-source-client"
 import { setSourcePublished } from "@/lib/sources/source-publication"
 import { removeSourceInstalledItems } from "@/lib/sources/source-unpublish"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
+import { logAndSafeError } from "@/lib/ui/safe-client-error"
 
 export const maxDuration = 300
 
@@ -63,7 +64,7 @@ export async function POST(
     try {
       await syncSource(adminKey, id, { globalRoles: true })
     } catch (err) {
-      warnings.push(err instanceof Error ? err.message : "Could not install roles and collections for all users")
+      warnings.push(logAndSafeError("sources/publish", err, "Could not install roles and collections for all users"))
     }
 
     const listed = await ludusRequest<unknown>("/blueprints", { apiKey: adminKey })

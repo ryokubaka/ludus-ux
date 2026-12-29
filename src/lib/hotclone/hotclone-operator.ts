@@ -49,7 +49,8 @@ function usersOf(data: unknown): UserObject[] {
   return []
 }
 
-function findHotclone(users: UserObject[]): UserObject | undefined {
+/** The Ludus user that owns every Hot Clone source range. */
+export function findHotcloneUser(users: readonly UserObject[]): UserObject | undefined {
   return users.find((user) => {
     const id = (user.userID || "").trim().toLowerCase()
     const name = (user.name || "").trim().toLowerCase()
@@ -116,7 +117,7 @@ async function keyBelongsToHotclone(apiKey: string, userId: string): Promise<boo
 }
 
 async function ensureUser(adminApiKey: string): Promise<UserObject> {
-  let user = findHotclone(await listUsers(adminApiKey))
+  let user = findHotcloneUser(await listUsers(adminApiKey))
   if (!user) {
     const created = await ludusRequest("/user", {
       method: "POST",
@@ -136,7 +137,7 @@ async function ensureUser(adminApiKey: string): Promise<UserObject> {
     }
     for (let attempt = 0; attempt < 10 && !user; attempt++) {
       await sleep(2_000)
-      user = findHotclone(await listUsers(adminApiKey))
+      user = findHotcloneUser(await listUsers(adminApiKey))
     }
   }
   if (!user) {

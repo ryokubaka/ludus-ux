@@ -246,8 +246,34 @@ export async function waitRangeSettled(
 }
 
 const ANSI_ESCAPE = /\x1b\[[0-9;]*[A-Za-z]/g
-const LUDUS_ERROR_LINE = /\b(?:fatal|ERROR!|FAILED!|UNREACHABLE!)\b|^\s*"?(?:msg|stderr)"?\s*:/i
+const ANSIBLE_FAILURE = /^(?:fatal|failed): \[|\b(?:ERROR|FAILED|UNREACHABLE)!/
+const LOOSE_ERROR = /\bfatal\b|^"?(?:msg|stderr)"?\s*:/i
+const ANSIBLE_DETAIL = /^"?(?:msg|stderr)"?\s*:/i
+const RECAP_FAILURE = /\b(?:unreachable|failed)=[1-9]/
 
+/**
+ * Index of the last task failure Ansible did not ignore, or -1. Ansible keeps
+ * going for the other hosts after one fails, so this can be hundreds of lines
+ * before the end. `...ignoring` is printed after the failure it belongs to.
+ */
+function lastAnsibleFailure(lines: string[]): number {
+  let ignored = false
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trim()
+    if (line === "...ignoring") ignored = true
+    else if (/^(?:TASK|PLAY) \[/.test(line)) ignored = false
+    else if (ANSIBLE_FAILURE.test(line)) {
+      if (!ignored) return i
+      ignored = false
+    }
+  }
+  return -1
+}
+
+/**
+ * The last lines of a deploy log and one line that says why it failed. The
+ * failure comes first in `lines` when it is further back than the tail.
+ */
 export function extractLudusLogFailureTail(
   rawText: string,
   maxLines = 20,
@@ -258,17 +284,24 @@ export function extractLudusLogFailureTail(
     .map((line) => line.trimEnd())
     .filter((line) => line.trim().length > 0)
   if (cleaned.length === 0) return { lines: [], summary: null }
-  const lines = cleaned.slice(-Math.max(1, maxLines))
-  let summary: string | null = null
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const trimmed = lines[i]!.trim()
-    if (LUDUS_ERROR_LINE.test(trimmed)) {
-      summary = trimmed
-      break
+  const tail = cleaned.slice(-Math.max(1, maxLines))
+  const at = lastAnsibleFailure(cleaned)
+  if (at >= 0) {
+    let summary = cleaned[at]!.trim()
+    // The YAML log format puts the message on a later line.
+    if (/=>\s*\{?$/.test(summary)) {
+      const detail = cleaned.slice(at + 1, at + 11).find((line) => ANSIBLE_DETAIL.test(line.trim()))
+      if (detail) summary = `${summary} ${detail.trim()}`
     }
+    const inTail = at >= cleaned.length - tail.length
+    return { lines: inTail ? tail : [summary, ...tail], summary: summary.slice(0, 240) }
   }
-  if (!summary) summary = lines[lines.length - 1]!.trim()
-  return { lines, summary: summary ? summary.slice(0, 240) : null }
+  const trimmed = tail.map((line) => line.trim())
+  const summary =
+    trimmed.findLast((line) => LOOSE_ERROR.test(line) && !/^fatal: \[/.test(line)) ??
+    trimmed.findLast((line) => RECAP_FAILURE.test(line)) ??
+    trimmed[trimmed.length - 1]!
+  return { lines: tail, summary: summary.slice(0, 240) }
 }
 
 /**
@@ -312,21 +345,37 @@ export async function powerRange(apiKey: string, rangeId: string, on: boolean): 
   if (res.error || res.status >= 400) fail(`Ludus could not power ${on ? "on" : "off"} ${rangeId}`, res)
 }
 
-/** `DELETE /range?rangeID=…&force=true`, then waits until the range is gone. A 404 counts as done. */
-export async function deleteRangeAndWait(apiKey: string, rangeId: string): Promise<void> {
+/**
+ * `DELETE /range?rangeID=…&force=true`, then waits until the range is gone. A 404 counts as done.
+ * The wait for an in-flight run is long enough for the ID or the pool to change, so `confirm` runs
+ * after it, right before the delete, and throws to stop it. Use `deleteClaimedRange` in destroy-gate.ts.
+ */
+export async function deleteRangeAndWait(
+  apiKey: string,
+  rangeId: string,
+  opts: { confirm: (range: RangeObject) => Promise<void> },
+): Promise<void> {
   const deadline = Date.now() + ludusRangeTiming.deleteMaxMs
   // A destroy or deploy in flight must finish before Ludus accepts the delete.
-  while (Date.now() < deadline) {
+  for (;;) {
     const res = await ludusRequest<RangeObject>(`/range?${rangeQuery(rangeId)}`, { apiKey, timeout: 45_000 })
     if (res.status === 404) {
       removeOwnership(rangeId)
       return
     }
-    const state = String(res.data?.rangeState ?? "").trim().toUpperCase()
-    if (state !== "DESTROYING" && !IN_FLIGHT.has(state)) break
+    if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+      fail(`Ludus could not read range ${rangeId}`, res)
+    }
+    // An answer without a state does not say that the range is idle.
+    const state = res.error || res.status >= 400 ? "" : String(res.data?.rangeState ?? "").trim().toUpperCase()
+    if (state && state !== "DESTROYING" && !IN_FLIGHT.has(state)) break
+    if (Date.now() >= deadline) {
+      throw new LudusRangeError(`Range ${rangeId} is ${state || "in an unknown state"}, so it was not deleted.`, 0)
+    }
     await sleep(ludusRangeTiming.pollMs)
   }
 
+  await opts.confirm(await getRange(apiKey, rangeId))
   const del = await ludusRequest(`/range?${rangeQuery(rangeId)}&force=true`, { method: "DELETE", apiKey, timeout: 120_000 })
   if (del.status !== 404 && (del.error || del.status >= 400)) fail(`Ludus could not delete ${rangeId}`, del)
 
@@ -345,12 +394,19 @@ export async function deleteRangeAndWait(apiKey: string, rangeId: string): Promi
 /**
  * `DELETE /range/{rangeID}/vms`, then polls `GET /range` until Ludus finishes
  * destroying non-router VMs while preserving the range itself. A 404 counts as done.
+ * `confirm` sees the range as read right before the delete and throws to stop it.
  */
 export async function deleteRangeVmsAndWait(
   apiKey: string,
   rangeId: string,
-  opts?: { onPoll?: (remaining: number, state: string) => void },
+  opts: { confirm: (range: RangeObject) => Promise<void>; onPoll?: (remaining: number, state: string) => void },
 ): Promise<void> {
+  try {
+    await opts.confirm(await getRange(apiKey, rangeId))
+  } catch (err) {
+    if (isLudusNotFound(err)) return
+    throw err
+  }
   const deadline = Date.now() + ludusRangeTiming.deleteMaxMs
   const del = await ludusRequest(`/range/${encodeURIComponent(rangeId)}/vms`, {
     method: "DELETE",
@@ -386,7 +442,7 @@ export async function deleteRangeVmsAndWait(
       const counted = typeof res.data?.numberOfVMs === "number" ? res.data.numberOfVMs : vms.length
       const extraCounted = counted > vms.length ? Math.max(0, counted - routerCount) : 0
       remaining = Math.max(nonRouter.length, extraCounted)
-      opts?.onPoll?.(remaining, state)
+      opts.onPoll?.(remaining, state)
       if (state !== "DESTROYING" && !IN_FLIGHT.has(state) && remaining === 0) {
         settled = true
         break

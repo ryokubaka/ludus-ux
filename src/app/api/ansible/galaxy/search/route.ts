@@ -4,6 +4,7 @@ import type { GalaxySearchHit } from "@/lib/ansible/ansible-galaxy-search"
 import { resolveSession } from "@/lib/session/session"
 import { checkRateLimit } from "@/lib/core/rate-limit"
 import { clientIpFromRequest } from "@/lib/session/security-audit-log"
+import { logAndSafeError } from "@/lib/ui/safe-client-error"
 
 const GALAXY_RATE_MAX = Number(process.env.GALAXY_SEARCH_RATE_LIMIT_MAX ?? "30")
 const GALAXY_RATE_WINDOW_MS = Number(
@@ -42,7 +43,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ items })
   } catch (err) {
     return NextResponse.json(
-      { error: (err as Error).message || "Galaxy search failed" },
+      { error: logAndSafeError("ansible/galaxy/search", err, "Galaxy search failed") },
       { status: 502 },
     )
   }

@@ -8,7 +8,6 @@ import { randomUUID } from "node:crypto"
 import { getAdminData } from "@/lib/admin/admin-data"
 import { fetchPbRangeStatus } from "@/lib/core/pocketbase-client"
 import { ludusBlueprintPath } from "@/lib/blueprints/blueprint-api-path"
-import { mapWithConcurrency } from "@/lib/core/concurrency"
 import { resolveGoadPath } from "@/lib/core/runtime-paths"
 import type { GoadInstance, RangeObject } from "@/lib/core/types"
 import { applyMemberDomains, buildGoadDirectory, learnGoadDomains } from "@/lib/goad/goad-domain-map"
@@ -20,6 +19,25 @@ import {
 import { invalidateGoadInstanceCache, isGoadConfigured, listGoadInstances, readGoadDomainSources } from "@/lib/goad/goad-ssh"
 import { isGoadCatalogName } from "@/lib/goad/goad-wizard-args"
 import { callerCanUseBlueprint, type HotcloneCaller } from "@/lib/hotclone/access"
+import {
+  assertNoSourceAddresses as assertNoSourceAddressesShared,
+  captureLudusDeployFailure,
+  createOrAdoptRange,
+  errorText,
+  followHostClone,
+  isNonBandVmid,
+  mapAllocatedCloneMembers,
+  probeResumedHostClone,
+  readFullCloneOutput,
+  readdressScriptForMember,
+  rollbackHostClone,
+  retryWhileBusy as retryWhileBusyShared,
+  rollbackCreatedRange,
+  runGuestScriptsOrdered,
+  sleep,
+  waitForLudusRangeDeploy,
+  waitForStableGuestAgents as waitForStableGuestAgentsShared,
+} from "@/lib/hotclone/clone-pipeline"
 import { evaluateConversionCompatibility } from "@/lib/hotclone/compat"
 import {
   HOTCLONE_DEPLOY_TAGS,
@@ -27,15 +45,13 @@ import {
   HOTCLONE_MEMORY_HEADROOM_MB,
   HOTCLONE_SOURCE_RANGE_ID,
   HOTCLONE_TARGET_RANGE_ID,
-  HOTCLONE_VMID_MIN,
 } from "@/lib/hotclone/constants"
+import { assertClaimedRange, probeTarget, rangeClaimFromState } from "@/lib/hotclone/destroy-gate"
 import { HotcloneError, isHotcloneError } from "@/lib/hotclone/errors"
 import { newGoadInstanceId, unregisterGoadClone } from "@/lib/hotclone/goad-workspace"
 import {
   HOTCLONE_CLEANUP_OK,
   HOTCLONE_READDRESS_OK,
-  linuxReaddressScript,
-  windowsReaddressScript,
   windowsStaleNetworkScript,
 } from "@/lib/hotclone/guest-scripts"
 import {
@@ -53,15 +69,11 @@ import { parseCloneOutput } from "@/lib/hotclone/host-parse"
 import { emitJobEvent } from "@/lib/hotclone/job-log"
 import { finishJob, kickJobs, withHostCloneLock, type HotcloneJobContext } from "@/lib/hotclone/job-runner"
 import {
-  createRangeForOwner,
-  deleteRangeAndWait,
   deployRange,
   getRange,
   getRangeConfigYaml,
   putRangeConfigYaml,
   rangeExists,
-  readRangeLogsTail,
-  waitRangeSettled,
 } from "@/lib/hotclone/ludus-range"
 import { buildPlanDraft, rangeBridgeKind } from "@/lib/hotclone/plan"
 import { getPluginStatus } from "@/lib/hotclone/plugin-service"
@@ -72,11 +84,13 @@ import {
   deriveDnsPlanFromGoadDirectory,
   deriveDnsPlanFromLudusConfig,
   hashConfig,
+  configRouterName,
   isRouterVmName,
   stripRolesFromRangeConfig,
 } from "@/lib/hotclone/range-config"
 import { hotcloneSourceRangeId } from "@/lib/hotclone/source-range-id"
 import {
+  clearSourceCreation,
   getJobInternal,
   getSource,
   getSourceByRangeId,
@@ -84,7 +98,11 @@ import {
   insertSource,
   listAllCloneRangeIds,
   listSources,
+  getSourceInternal,
+  markSourceRangeDeleting,
+  markSourceRangeRemoved,
   publishSourceExclusive,
+  recordSourceCreation,
   retireSourceForSuccessor,
   saveJobState,
   sortedExtensions,
@@ -100,7 +118,6 @@ import {
   type HotcloneConversionCandidatesResponse,
   type HotcloneConversionPreflightResponse,
   type HotcloneDnsPlan,
-  type HotcloneGuestShell,
   type HotcloneHostFacts,
   type HotcloneSourceConvertPayload,
   type HotcloneSourceConvertState,
@@ -111,11 +128,11 @@ import {
 import { reconcilePbAfterFollowOnLudusDeploy } from "@/lib/goad/goad-ludus-reconcile"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { ensureLudusPlatformAnsibleRequirements } from "@/lib/ludus/ludus-platform-ansible-requirements"
-import { isLudusRangeRouterVmName } from "@/lib/ludus/ludus-range-router-vm"
+import { isLudusRangeRouterVmName, isLudusVmRunning } from "@/lib/ludus/ludus-range-router-vm"
 import { routerTemplateBlockMessage } from "@/lib/ludus/ludus-router-template"
 import { assertRouterTemplateReady } from "@/lib/ludus/ludus-router-template-assert"
 import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patches"
-import { removeOwnership, setOwnership } from "@/lib/range/range-ownership-store"
+import { setOwnership } from "@/lib/range/range-ownership-store"
 import { getSettings } from "@/lib/settings/settings-store"
 import { rootPasswordCredsIfSet } from "@/lib/ssh/root-ssh-auth"
 import { logAndSafeError } from "@/lib/ui/safe-client-error"
@@ -169,24 +186,19 @@ interface InternalPreflight {
   goadExtensions: string[]
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-function isNonBandVmid(vmid: number): boolean {
-  return Number.isInteger(vmid) && vmid >= 100 && vmid < HOTCLONE_VMID_MIN
-}
-
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
-
 function st(ctx: HotcloneJobContext): HotcloneSourceConvertState {
   return (getJobInternal(ctx.job.id)?.state ?? ctx.job.state) as HotcloneSourceConvertState
 }
 
 function patchState(ctx: HotcloneJobContext, patch: Partial<HotcloneSourceConvertState>): HotcloneSourceConvertState {
-  return saveJobState<HotcloneSourceConvertState>(ctx.job.id, (prev) => ({ ...prev, ...patch }))
+  const next = saveJobState<HotcloneSourceConvertState>(ctx.job.id, (prev) => ({ ...prev, ...patch }))
+  ctx.job.state = next
+  return next
+}
+
+/** The proof this job holds for the source range it created. */
+function targetClaim(ctx: HotcloneJobContext) {
+  return rangeClaimFromState(ctx.job.id, st(ctx), getSource(ctx.job.sourceId)?.label ?? "")
 }
 
 function checkCancel(ctx: HotcloneJobContext): void {
@@ -316,8 +328,8 @@ export async function listConversionCandidates(
     const isPriorHotclone = priorHotcloneRangeIds.has(rangeId)
 
     const vms = Array.isArray(range.VMs) ? range.VMs : Array.isArray(range.vms) ? range.vms : []
-    const nonRouterVms = vms.filter((vm) => !isLudusRangeRouterVmName(vm.name || ""))
-    const runningVmCount = nonRouterVms.filter((vm) => vm.poweredOn).length
+    const nonRouterVms = vms.filter((vm) => !isLudusRangeRouterVmName(vm.name || vm.vmName))
+    const runningVmCount = nonRouterVms.filter(isLudusVmRunning).length
     const rangeState = String(range.rangeState ?? "").trim().toUpperCase()
     const rangeNumber = Number.isInteger(range.rangeNumber) ? range.rangeNumber : null
     const testingEnabled = range.testingEnabled === true
@@ -707,50 +719,6 @@ export async function startSourceConversion(
 
 type ConvertMember = NonNullable<HotcloneSourceConvertState["members"]>[number]
 
-async function retryWhileBusy<T>(fn: () => Promise<T>, onWait: () => void): Promise<T> {
-  const deadline = Date.now() + sourceConvertTiming.busyMaxMs
-  for (;;) {
-    try {
-      return await fn()
-    } catch (err) {
-      if (isHotcloneError(err) && err.code === "plugin_busy" && Date.now() < deadline) {
-        onWait()
-        await sleep(sourceConvertTiming.busyRetryMs)
-        continue
-      }
-      throw err
-    }
-  }
-}
-
-async function readFullCloneOutput(hostJobUuid: string): Promise<{ text: string; rc: number | null }> {
-  let offset = 0
-  let text = ""
-  let rc: number | null = null
-  for (let i = 0; i < 64; i++) {
-    const res = await hostOps.cloneStatus(hostJobUuid, offset)
-    rc = res.rc
-    text += res.chunk
-    offset += Buffer.byteLength(res.chunk, "utf8")
-    if (offset >= res.bytes || res.chunk.length === 0) break
-  }
-  return { text, rc }
-}
-
-async function waitForHostJob(hostJobUuid: string): Promise<"done" | "missing" | null> {
-  const deadline = Date.now() + sourceConvertTiming.hostWaitMaxMs
-  while (Date.now() < deadline) {
-    try {
-      const res = await hostOps.cloneStatus(hostJobUuid, 0)
-      if (res.state === "done" || res.state === "missing") return res.state
-    } catch {
-      // Transient host hiccup; retry until deadline.
-    }
-    await sleep(sourceConvertTiming.hostJobPollMs)
-  }
-  return null
-}
-
 async function assertNoSourceAddresses(
   jobUuid: string,
   tgt: string,
@@ -758,113 +726,30 @@ async function assertNoSourceAddresses(
   srcOctet: number,
   tgtOctet: number,
 ): Promise<void> {
-  const prefix = srcOctet === tgtOctet ? null : `10.${srcOctet}.`
-  let silent: number[] = []
-  for (let attempt = 1; attempt <= sourceConvertTiming.gateAttempts; attempt++) {
-    const rows = await hostOps.sourceGuestAddresses(jobUuid, tgt, vmids)
-    const byVmid = new Map(rows.map((r) => [r.vmid, r]))
-    const holding: string[] = []
-    silent = []
-    for (const vmid of vmids) {
-      const row = byVmid.get(vmid)
-      if (!row || !row.agentOk) {
-        silent.push(vmid)
-        continue
-      }
-      const bad = prefix ? row.ips.filter((ip) => ip.startsWith(prefix)) : []
-      if (bad.length > 0) holding.push(`VM ${vmid} (${bad.join(", ")})`)
-    }
-    if (holding.length === 0 && silent.length === 0) return
-    if (attempt < sourceConvertTiming.gateAttempts) {
-      await sleep(sourceConvertTiming.gateRetryMs)
-      continue
-    }
-    if (holding.length > 0) {
-      throw new HotcloneError(
-        "guest_readdress_failed",
-        `These converted VMs still hold a source range address: ${holding.join("; ")}. Ludus was not started, so the original range is untouched.`,
-      )
-    }
-  }
-  throw new HotcloneError(
-    "guest_readdress_failed",
-    `The guest agent did not answer on VM ${silent.join(", ")}, so its address could not be checked. Ludus was not started.`,
-  )
+  return assertNoSourceAddressesShared({
+    fetchAddresses: () => hostOps.sourceGuestAddresses(jobUuid, tgt, vmids),
+    vmids,
+    srcOctet,
+    tgtOctet,
+    attempts: sourceConvertTiming.gateAttempts,
+    retryMs: sourceConvertTiming.gateRetryMs,
+    retryOnSourceAddress: true,
+    subjectLabel: "converted VMs",
+    sourceLabel: "original range",
+  })
 }
 
-/** qemu-ga can answer one ping and then drop. Require two good reads before guest scripts. */
 async function waitForStableGuestAgents(
   jobUuid: string,
   tgt: string,
   vmids: number[],
 ): Promise<void> {
-  let stable = 0
-  for (let attempt = 1; attempt <= sourceConvertTiming.guestAgentSettleAttempts; attempt++) {
-    const rows = await hostOps.sourceGuestAddresses(jobUuid, tgt, vmids)
-    const byVmid = new Map(rows.map((r) => [r.vmid, r]))
-    const ready = vmids.every((vmid) => byVmid.get(vmid)?.agentOk === true)
-    if (ready) {
-      stable += 1
-      if (stable >= 2) return
-    } else {
-      stable = 0
-    }
-    if (attempt < sourceConvertTiming.guestAgentSettleAttempts) {
-      await sleep(sourceConvertTiming.guestAgentSettleMs)
-    }
-  }
-  throw new HotcloneError(
-    "guest_readdress_failed",
-    "The guest agent did not stay ready on every converted VM. Ludus was not started.",
-  )
-}
-
-async function runSourceGuestScripts(
-  ctx: HotcloneJobContext,
-  jobUuid: string,
-  tgt: string,
-  members: ConvertMember[],
-  opts: {
-    script: (member: ConvertMember) => { shell: HotcloneGuestShell; text: string }
-    marker: string
-    attempts: number
-    retryMs: number
-    failCode: "guest_readdress_failed" | "guest_cleanup_failed"
-    what: string
-  },
-): Promise<void> {
-  const failed: string[] = []
-  const runOne = async (member: ConvertMember) => {
-    const { shell, text } = opts.script(member)
-    let last = ""
-    for (let attempt = 1; attempt <= opts.attempts; attempt++) {
-      try {
-        const res = await hostOps.sourceGuestExec(jobUuid, tgt, member.targetVmid, shell, text)
-        const out = res.output.trim()
-        if (res.exitCode === 0 && out.includes(opts.marker)) {
-          ctx.log(`${member.name}: ${opts.what} ok.`)
-          return
-        }
-        last = out || `exit ${res.exitCode}`
-      } catch (err) {
-        last = errorText(err)
-      }
-      if (attempt < opts.attempts) {
-        ctx.log(`${member.name}: ${opts.what} attempt ${attempt} failed (${last.slice(0, 160)}). Retrying.`)
-        await sleep(opts.retryMs)
-      }
-    }
-    failed.push(`${member.name}: ${last.slice(0, 200)}`)
-  }
-
-  const dcs = members.filter((m) => m.isDc)
-  const rest = members.filter((m) => !m.isDc)
-  if (dcs.length > 0) await mapWithConcurrency(dcs, GUEST_CONCURRENCY, runOne)
-  if (rest.length > 0) await mapWithConcurrency(rest, GUEST_CONCURRENCY, runOne)
-
-  if (failed.length > 0) {
-    throw new HotcloneError(opts.failCode, `${opts.what} failed. ${failed.join("; ")}`)
-  }
+  return waitForStableGuestAgentsShared({
+    fetchAddresses: () => hostOps.sourceGuestAddresses(jobUuid, tgt, vmids),
+    vmids,
+    attempts: sourceConvertTiming.guestAgentSettleAttempts,
+    retryMs: sourceConvertTiming.guestAgentSettleMs,
+  })
 }
 
 async function runHostSourceClone(
@@ -876,7 +761,39 @@ async function runHostSourceClone(
   const tgt = payload.targetRangeId
   let jobUuid = state.hostJobUuid
   let hostOffset = state.hostLogOffset ?? 0
-  let logBuf = ""
+
+  if (jobUuid) {
+    const action = await probeResumedHostClone({
+      uuid: jobUuid,
+      offset: hostOffset,
+      hasRecordedVmids: (state.targetVmids?.length ?? 0) > 0,
+      missingRecordedMessage: "The host full-clone job disappeared after a restart. Its result is unknown.",
+    })
+    if (action === "restart_fresh") {
+      ctx.log("The full clone had not started before the restart. Starting it now.")
+      jobUuid = undefined
+      hostOffset = 0
+      patchState(ctx, { hostJobUuid: undefined, hostLogOffset: 0 })
+    } else if (action === "abandon_unrecorded") {
+      await followHostClone({
+        uuid: jobUuid,
+        initialOffset: hostOffset,
+        onOffset: (nextOffset) => patchState(ctx, { hostLogOffset: nextOffset }),
+        log: ctx.log,
+        pollMs: sourceConvertTiming.hostJobPollMs,
+        maxMs: sourceConvertTiming.hostWaitMaxMs,
+        missingMessage: "The host full-clone job disappeared before finishing.",
+        timeoutMessage: "The host full-clone job timed out.",
+        skipJsonLines: true,
+      })
+      throw new HotcloneError(
+        "clone_failed",
+        "LUX restarted while the full clone was starting. The partial clone is removed; start the conversion again.",
+      )
+    } else {
+      ctx.log(`Resuming full-clone job ${jobUuid}.`)
+    }
+  }
 
   if (!jobUuid) {
     const srcFacts = await hostOps.facts(payload.sourceRangeId)
@@ -895,62 +812,25 @@ async function runHostSourceClone(
     })
 
     jobUuid = randomUUID()
-    patchState(ctx, { hostJobUuid: jobUuid, hostLogOffset: 0 })
+    patchState(ctx, { hostJobUuid: jobUuid, hostLogOffset: 0, cloneDone: false })
     ctx.log(`Starting full clone of ${draft.targets.length} VM(s) from ${payload.sourceRangeId} into ${tgt} on storage ${draft.storage}.`)
     const { vmids } = await hostOps.sourceCloneStart(jobUuid, payload.sourceRangeId, tgt, draft)
-    const mappedMembers: ConvertMember[] = draft.targets.map((t, i) => {
-      const m = members.find((x) => x.sourceVmid === t.source_vmid)
-      return {
-        sourceVmid: t.source_vmid,
-        targetVmid: vmids[i]!,
-        name: t.name,
-        os: m?.os ?? "other",
-        macs: macsBySourceVmid[t.source_vmid] ?? [],
-        isDc: m?.isDc ?? false,
-      }
-    })
+    const mappedMembers = mapAllocatedCloneMembers(draft, members, macsBySourceVmid, vmids)
     patchState(ctx, { targetVmids: vmids, members: mappedMembers })
     ctx.log(`Allocated non-band VMIDs ${vmids.join(", ")} in ${tgt}.`)
-  } else {
-    ctx.log(`Resuming full-clone job ${jobUuid}.`)
   }
 
-  const deadline = Date.now() + sourceConvertTiming.hostWaitMaxMs
-  let rc: number | null = null
-  for (;;) {
-    const res = await hostOps.cloneStatus(jobUuid, hostOffset)
-    if (res.chunk) {
-      hostOffset += Buffer.byteLength(res.chunk, "utf8")
-      patchState(ctx, { hostLogOffset: hostOffset })
-      logBuf += res.chunk
-      const lines = logBuf.split("\n")
-      logBuf = lines.pop() ?? ""
-      for (const line of lines) {
-        const trimmed = line.trim()
-        if (
-          trimmed &&
-          !trimmed.startsWith("{") &&
-          !trimmed.startsWith("}") &&
-          !trimmed.startsWith("[") &&
-          !trimmed.startsWith("]") &&
-          !trimmed.startsWith("\"")
-        ) {
-          ctx.log(trimmed)
-        }
-      }
-    }
-    if (res.state === "done") {
-      rc = res.rc
-      break
-    }
-    if (res.state === "missing") {
-      throw new HotcloneError("clone_failed", "The host full-clone job disappeared before finishing.")
-    }
-    if (Date.now() >= deadline) {
-      throw new HotcloneError("clone_failed", "The host full-clone job timed out.")
-    }
-    await sleep(sourceConvertTiming.hostJobPollMs)
-  }
+  const { rc } = await followHostClone({
+    uuid: jobUuid,
+    initialOffset: hostOffset,
+    onOffset: (nextOffset) => patchState(ctx, { hostLogOffset: nextOffset }),
+    log: ctx.log,
+    pollMs: sourceConvertTiming.hostJobPollMs,
+    maxMs: sourceConvertTiming.hostWaitMaxMs,
+    missingMessage: "The host full-clone job disappeared before finishing.",
+    timeoutMessage: "The host full-clone job timed out.",
+    skipJsonLines: true,
+  })
 
   patchState(ctx, { cloneDone: true })
   const full = await readFullCloneOutput(jobUuid)
@@ -987,39 +867,30 @@ export async function rollbackSourceConvert(ctx: HotcloneJobContext, cause: Hotc
     }
   }
 
-  let vmids = state.targetVmids ?? []
-  let hostJobEnded = true
-  if (state.hostJobUuid && !state.cloneDone) {
-    ctx.log("Waiting for the host full-clone job to finish before cleaning up.")
-    const ended = await waitForHostJob(state.hostJobUuid)
-    if (ended === null) {
-      hostJobEnded = false
-      left.push(`host full-clone job ${state.hostJobUuid}`)
-    } else if (ended === "done" && vmids.length === 0) {
-      try {
-        const out = await readFullCloneOutput(state.hostJobUuid)
-        vmids = (parseCloneOutput(out.text).results ?? []).filter((r) => r.ok).map((r) => r.target_vmid)
-      } catch (err) {
-        ctx.log(`Could not read host full-clone output: ${errorText(err)}`)
-      }
-    }
-  }
+  const { hostJobEnded, vmsLeft } = await rollbackHostClone({
+    hostJobUuid: state.hostJobUuid,
+    cloneDone: state.cloneDone,
+    rangeId: tgt,
+    recordedVmids: state.targetVmids,
+    members: state.members ?? [],
+    waitOpts: { maxMs: sourceConvertTiming.hostWaitMaxMs, pollMs: sourceConvertTiming.hostJobPollMs },
+    busyOpts: { retryMs: sourceConvertTiming.busyRetryMs, maxMs: sourceConvertTiming.busyMaxMs },
+    cleanupVmids: (vmids) => hostOps.sourceCleanup(state.hostJobUuid!, tgt, vmids),
+    log: ctx.log,
+    attempt,
+    recordLeft: (item) => left.push(item),
+  })
 
-  const nonBandVmids = vmids.filter(isNonBandVmid)
-  if (state.hostJobUuid && nonBandVmids.length > 0 && hostJobEnded) {
-    const uuid = state.hostJobUuid
-    await attempt(`VMs ${nonBandVmids.join(", ")} in ${tgt}`, async () => {
-      await retryWhileBusy(
-        () => hostOps.sourceCleanup(uuid, tgt, nonBandVmids),
-        () => ctx.log("Host is busy. Retrying source conversion VM cleanup."),
-      )
-      ctx.log(`Removed partial VMs ${nonBandVmids.join(", ")} from ${tgt}.`)
+  // Guards read this after the job ends as `rollback_failed`.
+  if (state.hostJobUuid) {
+    patchState(ctx, {
+      ...(hostJobEnded ? { hostJobEndedAt: state.hostJobEndedAt ?? Date.now() } : {}),
+      ...(vmsLeft ? { rollbackVms: vmsLeft } : {}),
     })
-  } else if (nonBandVmids.length > 0) {
-    left.push(`VMs ${nonBandVmids.join(", ")} in ${tgt}`)
   }
 
-  if (state.hostJobUuid && hostJobEnded) {
+  // The seal ends the job's right to remove its VMs, so it waits until none is left.
+  if (state.hostJobUuid && hostJobEnded && vmsLeft?.length === 0) {
     try {
       await hostOps.sourceFinalize(state.hostJobUuid, tgt)
     } catch {
@@ -1030,10 +901,14 @@ export async function rollbackSourceConvert(ctx: HotcloneJobContext, cause: Hotc
   if (state.goadInstanceId && state.hostJobUuid) {
     const instanceId = state.goadInstanceId
     const uuid = state.hostJobUuid
-    await attempt(`GOAD workspace ${instanceId}`, async () => {
-      await unregisterGoadClone(instanceId, uuid)
-      ctx.log(`Removed cloned GOAD workspace ${instanceId}.`)
-    })
+    if (!hostJobEnded) {
+      left.push(`GOAD workspace ${instanceId}`)
+    } else {
+      await attempt(`GOAD workspace ${instanceId}`, async () => {
+        await unregisterGoadClone(instanceId, uuid)
+        ctx.log(`Removed cloned GOAD workspace ${instanceId}.`)
+      })
+    }
   }
 
   let apiKey: string | null = null
@@ -1042,18 +917,29 @@ export async function rollbackSourceConvert(ctx: HotcloneJobContext, cause: Hotc
   } catch {
     apiKey = null
   }
-  if (state.createdRange) {
-    if (!apiKey) {
-      left.push(`range ${tgt}`)
-    } else {
-      const key = apiKey
-      await attempt(`range ${tgt}`, async () => {
-        await deleteRangeAndWait(key, tgt)
-        removeOwnership(tgt)
-        ctx.log(`Deleted range ${tgt}.`)
-      })
-    }
-  }
+  await rollbackCreatedRange({
+    rangeId: tgt,
+    claim: targetClaim(ctx),
+    createdRange: state.createdRange,
+    createRangeStartedAt: state.createRangeStartedAt,
+    rangeRemovedAt: state.rangeRemovedAt,
+    routerName: configRouterName(getSourceInternal(sourceId)?.configYaml, tgt),
+    onDeleting: (started) => {
+      patchState(ctx, { rangeDeleteStartedAt: started ? Date.now() : undefined })
+      markSourceRangeDeleting(sourceId, started)
+    },
+    hostJobEnded,
+    apiKey,
+    log: ctx.log,
+    attempt,
+    recordLeft: (item) => left.push(item),
+    // The source keeps no claim on an ID that someone else may take next.
+    onRemoved: () => {
+      patchState(ctx, { rangeRemovedAt: Date.now() })
+      markSourceRangeRemoved(sourceId)
+      if (getSource(sourceId)) updateSource(sourceId, { rangeNumber: null })
+    },
+  })
 
   const source = getSource(sourceId)
   if (source && source.status !== "ready") {
@@ -1179,19 +1065,6 @@ async function ensureHotcloneAnsibleDeps(
   return configText
 }
 
-async function captureLudusDeployFailure(
-  ctx: HotcloneJobContext,
-  apiKey: string,
-  rangeId: string,
-): Promise<{ lines: string[]; summary: string | null }> {
-  const tail = await readRangeLogsTail(apiKey, rangeId)
-  if (tail.lines.length > 0) {
-    ctx.log(`Last ${tail.lines.length} line(s) of Ludus deploy log for ${rangeId}:`)
-    for (const line of tail.lines) ctx.log(`Ludus: ${line}`)
-  }
-  return tail
-}
-
 async function runLudusDeployWithRecovery(
   ctx: HotcloneJobContext,
   opts: {
@@ -1213,24 +1086,21 @@ async function runLudusDeployWithRecovery(
       await ensureHotcloneStorageAcl(ctx, opts.storageId)
       configText = await ensureHotcloneAnsibleDeps(ctx, opts.apiKey, opts.sourceId, opts.rangeId, configText)
       await ensureRangeDeployHostPatches({ tags: opts.tags }, { configText })
+      await assertClaimedRange(opts.apiKey, opts.rangeId, targetClaim(ctx))
       requestedAt = (await deployRange(opts.apiKey, opts.rangeId, opts.tags, HOTCLONE_USERNAME)).requestedAt
       opts.onRequestedAt?.(requestedAt)
       ctx.log(attempt === 1 ? `Started Ludus ${opts.tags} on ${opts.rangeId}.` : `Retried Ludus ${opts.tags} on ${opts.rangeId}.`)
     }
-    let lastLog = Date.now()
-    const result = await waitRangeSettled(opts.apiKey, opts.rangeId, {
+    const result = await waitForLudusRangeDeploy({
+      apiKey: opts.apiKey,
+      rangeId: opts.rangeId,
       requestedAt,
-      onPoll: (rangeState) => {
-        if (Date.now() - lastLog >= 60_000) {
-          lastLog = Date.now()
-          ctx.log(`Range state: ${rangeState}`)
-        }
-      },
+      log: ctx.log,
     })
     ctx.log(`Ludus ${opts.tags} deploy ended: ${result}`)
     if (result === "SUCCESS") return { ok: true }
 
-    const tail = await captureLudusDeployFailure(ctx, opts.apiKey, opts.rangeId)
+    const tail = await captureLudusDeployFailure(opts.apiKey, opts.rangeId, ctx.log)
     if (result !== "ERROR" || attempt >= 2) {
       return { ok: false, result, summary: tail.summary }
     }
@@ -1282,35 +1152,35 @@ export async function runSourceConvertJob(
   }
 
   try {
-    await assertOriginalRangeNotTesting(payload.sourceRangeId, ctx.apiKey())
+    // A restart skips the completed steps, and the range can have changed hands since.
+    if (st(ctx).createdRange) await assertClaimedRange(ctx.apiKey(), tgt, targetClaim(ctx))
+    await assertOriginalRangeNotTesting(payload.sourceRangeId, ctx.assignApiKey() || ctx.apiKey())
 
     await step("create_range", async () => {
       const apiKey = ctx.apiKey()
       const state = st(ctx)
-      let rangeNumber = state.targetRangeNumber
-      let userId = state.targetUserId
-      if (!state.createdRange) {
-        if (state.createRangeStartedAt && (await rangeExists(apiKey, tgt))) {
-          const existing = await getRange(apiKey, tgt)
-          rangeNumber = existing.rangeNumber
-          ctx.log(`Adopting range ${tgt} created before restart (range #${rangeNumber}).`)
-        } else {
-          patchState(ctx, { createRangeStartedAt: Date.now() })
-          const created = await createRangeForOwner({
-            apiKey,
-            adminApiKey: ctx.assignApiKey(),
-            rangeId: tgt,
-            name: getSource(sourceId)?.label ?? tgt,
-            description: SOURCE_RANGE_DESCRIPTION,
-            ownerHint: HOTCLONE_USERNAME,
-            assignedBy: ctx.job.actorUsername,
-          })
-          rangeNumber = created.rangeNumber
-          userId = created.userId
-          ctx.log(`Created fresh Hot Clone source range ${tgt} (range #${rangeNumber}, owner ${HOTCLONE_USERNAME}).`)
-        }
-        patchState(ctx, { createdRange: true, targetRangeNumber: rangeNumber, targetUserId: userId })
-      }
+      const name = state.createdRangeName ?? getSource(sourceId)?.label ?? tgt
+      const { rangeNumber, userId, markerSeen } = await createOrAdoptRange({
+        apiKey,
+        jobId: ctx.job.id,
+        adminApiKey: ctx.assignApiKey(),
+        rangeId: tgt,
+        name,
+        description: SOURCE_RANGE_DESCRIPTION,
+        ownerHint: HOTCLONE_USERNAME,
+        assignedBy: ctx.job.actorUsername,
+        state,
+        markCreateStarted: (startedAt) => {
+          patchState(ctx, { createRangeStartedAt: startedAt, createdRangeName: startedAt == null ? undefined : name })
+          if (startedAt == null) clearSourceCreation(sourceId, ctx.job.id)
+          else recordSourceCreation(sourceId, ctx.job.id, { name, startedAt })
+        },
+        log: ctx.log,
+        createdMessage: (n) => `Created fresh Hot Clone source range ${tgt} (range #${n}, owner ${HOTCLONE_USERNAME}).`,
+        adoptedMessage: (n) => `Adopting range ${tgt} created before restart (range #${n}).`,
+      })
+      patchState(ctx, { createdRange: true, targetRangeNumber: rangeNumber, targetUserId: userId, rangeMarkerSeen: markerSeen })
+      recordSourceCreation(sourceId, ctx.job.id, { rangeNumber, userId, markerSeen })
       if (!rangeNumber || rangeNumber < 1 || rangeNumber > 255) {
         throw new HotcloneError("ludus_error", `Target range ${tgt} got invalid range number ${rangeNumber ?? "unknown"}.`)
       }
@@ -1349,11 +1219,11 @@ export async function runSourceConvertJob(
       const hasRouter = (p: { poolVms: Array<{ name: string }> }) =>
         p.poolVms.some((vm) => isRouterVmName(vm.name, null))
 
-      let probe = await hostOps.targetProbe(tgt, tgtOctet)
+      let probe = await probeTarget(tgt, tgtOctet)
       for (let attempt = 1; !probe.poolExists && attempt < sourceConvertTiming.probeAttempts; attempt++) {
         checkCancel(ctx)
         await sleep(sourceConvertTiming.probeRetryMs)
-        probe = await hostOps.targetProbe(tgt, tgtOctet)
+        probe = await probeTarget(tgt, tgtOctet)
       }
       if (!probe.poolExists) {
         throw new HotcloneError("target_invalid", `Proxmox pool ${tgt} did not appear in time.`)
@@ -1385,7 +1255,7 @@ export async function runSourceConvertJob(
             `Ludus could not build the network for ${tgt} (${outcome.result}).${outcome.summary ? ` ${outcome.summary}` : ""}`,
           )
         }
-        probe = await hostOps.targetProbe(tgt, tgtOctet)
+        probe = await probeTarget(tgt, tgtOctet)
         if (!hasBridge(probe)) {
           throw new HotcloneError("target_invalid", `The network bridge for ${tgt} is still missing on the host.`)
         }
@@ -1404,7 +1274,7 @@ export async function runSourceConvertJob(
     await step("clone", async () => {
       const tgtOctet = st(ctx).targetRangeNumber
       if (!tgtOctet) throw new HotcloneError("ludus_error", "Missing target range number.")
-      await assertOriginalRangeNotTesting(payload.sourceRangeId, ctx.apiKey())
+      await assertOriginalRangeNotTesting(payload.sourceRangeId, ctx.assignApiKey() || ctx.apiKey())
       ctx.log(`Testing mode is off for ${payload.sourceRangeId}.`)
       await withHostCloneLock(ctx.job.id, ctx.log, () => runHostSourceClone(ctx, payload, tgtOctet))
     })
@@ -1425,35 +1295,28 @@ export async function runSourceConvertJob(
       if (unsupported.length > 0) {
         throw new HotcloneError("guest_readdress_failed", `No re-address script exists for ${unsupported.map((m) => m.name).join(", ")}.`)
       }
+      const runReaddress = () =>
+        runGuestScriptsOrdered<ConvertMember>({
+          members,
+          concurrency: GUEST_CONCURRENCY,
+          exec: (m, shell, text) => hostOps.sourceGuestExec(jobUuid, tgt, m.targetVmid, shell, text),
+          script: (m) => readdressScriptForMember(m, payload.sourceRangeNumber, tgtOctet),
+          marker: HOTCLONE_READDRESS_OK,
+          attempts: sourceConvertTiming.readdressAttempts,
+          retryMs: sourceConvertTiming.readdressRetryMs,
+          failCode: "guest_readdress_failed",
+          what: "re-address",
+          log: ctx.log,
+        })
       await waitForStableGuestAgents(jobUuid, tgt, members.map((m) => m.targetVmid))
-      await runSourceGuestScripts(ctx, jobUuid, tgt, members, {
-        script: (m) =>
-          m.os === "linux"
-            ? { shell: "sh", text: linuxReaddressScript(payload.sourceRangeNumber, tgtOctet) }
-            : { shell: "powershell", text: windowsReaddressScript(payload.sourceRangeNumber, tgtOctet) },
-        marker: HOTCLONE_READDRESS_OK,
-        attempts: sourceConvertTiming.readdressAttempts,
-        retryMs: sourceConvertTiming.readdressRetryMs,
-        failCode: "guest_readdress_failed",
-        what: "re-address",
-      })
+      await runReaddress()
       try {
         await assertNoSourceAddresses(jobUuid, tgt, members.map((m) => m.targetVmid), payload.sourceRangeNumber, tgtOctet)
       } catch (err) {
         if (!(err instanceof HotcloneError) || err.code !== "guest_readdress_failed") throw err
         ctx.log("A converted VM still reported a source address. Running re-address again.")
         await waitForStableGuestAgents(jobUuid, tgt, members.map((m) => m.targetVmid))
-        await runSourceGuestScripts(ctx, jobUuid, tgt, members, {
-          script: (m) =>
-            m.os === "linux"
-              ? { shell: "sh", text: linuxReaddressScript(payload.sourceRangeNumber, tgtOctet) }
-              : { shell: "powershell", text: windowsReaddressScript(payload.sourceRangeNumber, tgtOctet) },
-          marker: HOTCLONE_READDRESS_OK,
-          attempts: sourceConvertTiming.readdressAttempts,
-          retryMs: sourceConvertTiming.readdressRetryMs,
-          failCode: "guest_readdress_failed",
-          what: "re-address",
-        })
+        await runReaddress()
         await assertNoSourceAddresses(jobUuid, tgt, members.map((m) => m.targetVmid), payload.sourceRangeNumber, tgtOctet)
       }
       ctx.log(`Every converted VM holds a 10.${tgtOctet}. address.`)
@@ -1513,7 +1376,10 @@ export async function runSourceConvertJob(
       const jobUuid = state.hostJobUuid
       const windows = (state.members ?? []).filter((m) => m.os === "windows")
       if (!tgtOctet || !jobUuid || payload.sourceRangeNumber === tgtOctet || windows.length === 0) return
-      await runSourceGuestScripts(ctx, jobUuid, tgt, windows, {
+      await runGuestScriptsOrdered<ConvertMember>({
+        members: windows,
+        concurrency: GUEST_CONCURRENCY,
+        exec: (m, shell, text) => hostOps.sourceGuestExec(jobUuid, tgt, m.targetVmid, shell, text),
         script: (m) => ({
           shell: "powershell",
           text: windowsStaleNetworkScript(payload.sourceRangeNumber, tgtOctet, { isDc: m.isDc }),
@@ -1523,6 +1389,7 @@ export async function runSourceConvertJob(
         retryMs: sourceConvertTiming.cleanupRetryMs,
         failCode: "guest_cleanup_failed",
         what: "Windows network cleanup",
+        log: ctx.log,
       })
     })
 
@@ -1544,6 +1411,7 @@ export async function runSourceConvertJob(
         instanceId = newGoadInstanceId(payload.sourceGoadInstanceId, existing)
         patchState(ctx, { goadInstanceId: instanceId })
       }
+      recordSourceCreation(sourceId, ctx.job.id, { goadInstanceId: instanceId, hostJobUuid: jobUuid })
       if (!existing.has(instanceId)) {
         await hostOps.goadCloneWorkspace({
           goadPath: resolveGoadPath().replace(/\/+$/, ""),

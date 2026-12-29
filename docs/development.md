@@ -8,6 +8,10 @@ npm run dev
 
 Local dev does **not** use Compose nginx; unset **`TRUST_PROXY_TLS`** / **`DISABLE_HTTPS`** or set **`DISABLE_HTTPS=false`** so cookies match plain HTTP. The **Docker Compose** stack uses **`DISABLE_HTTPS=true`** + **`TRUST_PROXY_TLS=true`** with nginx on **:443** instead.
 
+## Unit tests
+
+`npm run test:unit` gives every test file its own temporary `DATA_DIR`, so the suite never opens `./data`. In a container, still leave `./data`, `./ssh`, and `.env` out of the mount when LUX runs from the same checkout.
+
 ## E2E (Playwright)
 
 With the stack up and HTTPS (e.g. `docker compose up`, `https://localhost`), install browsers once: `npx playwright install` (Linux/WSL: `npx playwright install-deps chromium` if the runner errors on missing `.so` libraries).
@@ -25,6 +29,16 @@ npm run test:perf
 Config file: [`config/playwright.config.ts`](../config/playwright.config.ts).
 
 Authenticated specs need `E2E_ADMIN_USER` and `E2E_ADMIN_PASSWORD` in the environment or in a gitignored `.security-gate.env`; there are no defaults. `E2E_IMPERSONATE_USER` defaults to `testuser`. **Unauthenticated** specs (`e2e/health.spec.ts`, `auth-gate`, `login-ui`, `goad-task-acl`) only need the app reachable. **Authenticated** specs (`navigation`, `logout`, `impersonation`, `goad-instance-tabs`, `goad-instance-deploy`) need valid SSH login and at least one GOAD instance when testing instance tabs; impersonation may need `E2E_LUDUS_API_KEY`. Shared helpers: `e2e/helpers/auth.ts`, `e2e/helpers/goad.ts`. WSL notes: [`playwright.yaml`](playwright.yaml).
+
+## Editing lux-host
+
+`scripts/lux-host/lux-host` is a generated file. Edit the parts in `scripts/lux-host/src/`, then rebuild it:
+
+```bash
+bash scripts/lux-host/build.sh
+```
+
+The script joins the parts in file name order. It stops on a syntax error, a repeated operation name, or a call to a helper that is not defined. Raise `LUX_HOST_VERSION` in the same change so installed hosts pick up the new script. Commit the parts and the generated file together. CI runs `bash scripts/lux-host/build.sh --check`, which fails when they differ, and then ShellCheck.
 
 ## CI
 

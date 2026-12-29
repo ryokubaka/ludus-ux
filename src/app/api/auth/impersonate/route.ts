@@ -15,11 +15,17 @@ import {
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { ludusCallerFromGetUser } from "@/lib/ludus/ludus-user-from-profile"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
+import {
+  liveSessionIsAdmin,
+  refreshRevokedAdminCookie,
+  sessionHasImpersonation,
+} from "@/lib/session/session-admin-check"
 import { clientIpFromRequest } from "@/lib/session/security-audit-log"
 import { logAppEvent } from "@/lib/logs/app-log"
 import { clearSelectedRangeCookie } from "@/lib/range/selected-range-cookie"
 import { ensureHotcloneOperator } from "@/lib/hotclone/hotclone-operator"
 import { isHotcloneError } from "@/lib/hotclone/errors"
+import { logAndSafeError } from "@/lib/ui/safe-client-error"
 
 export async function GET(request: NextRequest) {
   await markRouteDynamic()
@@ -27,21 +33,31 @@ export async function GET(request: NextRequest) {
   if (!session) {
     return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
   }
-  const impersonating = !!(
-    session.impersonationUserId?.trim() && session.impersonationApiKey?.trim()
-  )
-  return NextResponse.json({
+  const isAdmin = await liveSessionIsAdmin(session)
+  const impersonating =
+    isAdmin && !!(session.impersonationUserId?.trim() && session.impersonationApiKey?.trim())
+  const response = NextResponse.json({
     impersonating,
     username: impersonating ? session.impersonationUserId! : null,
     ludusUserId: impersonating ? session.impersonationLudusUserId ?? null : null,
     sshLogin: impersonating ? session.impersonationSshLogin ?? null : null,
   })
+  return refreshRevokedAdminCookie(response, session, isAdmin)
 }
 
 export async function POST(request: NextRequest) {
   await markRouteDynamic()
   const admin = await requireAdmin(request)
-  if (!admin.ok) return admin.response
+  if (!admin.ok) {
+    if (admin.response.status === 403) {
+      const revokedSession = await resolveSession(request)
+      if (revokedSession && sessionHasImpersonation(revokedSession)) {
+        await clearSessionImpersonation(admin.response, { ...revokedSession, isAdmin: false })
+        clearSelectedRangeCookie(admin.response)
+      }
+    }
+    return admin.response
+  }
   const { session } = admin
 
   let body: {
@@ -79,7 +95,7 @@ export async function POST(request: NextRequest) {
       })
     } catch (err) {
       return NextResponse.json(
-        { error: err instanceof Error ? err.message : "Failed to start impersonation" },
+        { error: logAndSafeError("auth/impersonate", err, "Failed to start impersonation") },
         { status: 500 },
       )
     }
@@ -153,7 +169,7 @@ export async function POST(request: NextRequest) {
       outcome: "failure",
     })
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Failed to start impersonation" },
+      { error: logAndSafeError("auth/impersonate", err, "Failed to start impersonation") },
       { status: 500 },
     )
   }

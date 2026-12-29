@@ -2,7 +2,7 @@
  * Ludus creates the PocketBase superuser `root@ludus.internal` once, when the
  * root API key file does not exist yet, and sets that password from the file.
  * A later key change updates the Ludus user hash only. LUX still sends
- * LUDUS_ROOT_API_KEY as the superuser password.
+ * the ROOT API key as the superuser password.
  */
 
 export type PocketBaseAuthAttempt = {
@@ -21,12 +21,12 @@ export function explainPocketBaseAuthFailure(
   keySet: boolean,
 ): string {
   if (!keySet) {
-    return "PocketBase login skipped: LUDUS_ROOT_API_KEY is empty."
+    return "PocketBase login skipped: no ROOT API key in Settings or LUDUS_ROOT_API_KEY."
   }
   const rejected = attempts.find((attempt) => attempt.status === 400)
   if (rejected) {
     return (
-      "PocketBase rejected LUDUS_ROOT_API_KEY as the password for root@ludus.internal. " +
+      "PocketBase rejected the ROOT API key as the password for root@ludus.internal. " +
       "Ludus accepts this value as the ROOT API key. It copies that key into the superuser password only when the root user is first created, and a later key change does not update it. " +
       "Set the superuser password to the current root API key."
     )

@@ -63,4 +63,17 @@ describe("uninstall lux-host", () => {
     expect(result.status).not.toBe(0)
     expect(`${result.stdout ?? ""}${result.stderr ?? ""}`).toContain("Unknown option")
   })
+
+  it("ignores commented .env lines and inline comments", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "lux-uninstall-env-"))
+    writeFileSync(
+      path.join(dir, ".env"),
+      "# LUDUS_SSH_HOST=example.invalid\nLUDUS_SSH_HOST=10.0.0.5 # lab\n#LUDUS_SSH_PORT=2222\nPROXMOX_SSH_PASSWORD='a #b'\n",
+    )
+    const result = run(`cd ${JSON.stringify(dir)}
+for k in LUDUS_SSH_HOST LUDUS_SSH_PORT PROXMOX_SSH_PASSWORD; do printf '%s=[%s]\\n' "$k" "$(lux_uninstall_read_env "$k")"; done`)
+    expect(result.output).toContain("LUDUS_SSH_HOST=[10.0.0.5]")
+    expect(result.output).toContain("LUDUS_SSH_PORT=[]")
+    expect(result.output).toContain("PROXMOX_SSH_PASSWORD=[a #b]")
+  })
 })

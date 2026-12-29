@@ -7,7 +7,7 @@ import {
   normalizeOpenAiBase,
   type LuxaiEgress,
 } from "@/lib/luxai/endpoint-policy"
-import { readSse } from "@/lib/luxai/sse"
+import { readNdjson, readSse } from "@/lib/luxai/sse"
 import type { LuxaiModelInfo, LuxaiModelParameter, LuxaiProvider } from "@/lib/luxai/types"
 
 export interface ToolSpec {
@@ -22,15 +22,32 @@ export interface ToolCall {
   arguments: string
 }
 
+/**
+ * One assistant content block as Claude returned it. The turn goes back in the same order
+ * with the same text, because Claude ties a thinking signature to the history around it.
+ */
+export type AnthropicReplayBlock =
+  | { type: "thinking"; thinking: string; signature: string }
+  | { type: "redacted_thinking"; data: string }
+  | { type: "text"; text: string }
+  | { type: "tool_use"; id: string; name: string; input: unknown }
+
+/** `adaptive` is what current Claude models take, `budget` what older ones take. */
+export type AnthropicThinkingMode = "adaptive" | "budget" | "none"
+
 export type ProviderTurn =
-  | { role: "system" | "user" | "assistant"; content: string }
-  | { role: "assistant"; content: string; toolCalls: ToolCall[] }
+  | { role: "system" | "user" | "assistant"; content: string; replayBlocks?: AnthropicReplayBlock[] }
+  | { role: "assistant"; content: string; toolCalls: ToolCall[]; replayBlocks?: AnthropicReplayBlock[] }
   | { role: "tool"; toolCallId: string; name: string; content: string }
 
 export interface ProviderResult {
   text: string
   reasoning: string
   toolCalls: ToolCall[]
+  /** Set by the Anthropic provider when the turn holds thinking. */
+  replayBlocks?: AnthropicReplayBlock[]
+  /** The model stopped at a token limit. The text is partial, and a tool call may be cut in half. */
+  truncated?: boolean
 }
 
 export interface ProviderRequest {
@@ -138,7 +155,27 @@ export function parseOpenAiBody(payload: unknown): ProviderResult {
   }
 }
 
-export function buildAnthropicBody(input: ProviderRequest): { url: string; body: Record<string, unknown> } {
+function parseToolInput(text: string): unknown {
+  try {
+    const value: unknown = JSON.parse(text)
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {}
+  } catch {
+    return {}
+  }
+}
+
+/** Only a turn with thinking needs its exact blocks back. */
+function replayFields(blocks: AnthropicReplayBlock[]): { replayBlocks?: AnthropicReplayBlock[] } {
+  const hasThinking = blocks.some((block) => block.type === "thinking" || block.type === "redacted_thinking")
+  return hasThinking ? { replayBlocks: blocks } : {}
+}
+
+const ANTHROPIC_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"])
+
+export function buildAnthropicBody(
+  input: ProviderRequest,
+  mode: AnthropicThinkingMode = "adaptive",
+): { url: string; body: Record<string, unknown> } {
   const system = input.messages
     .filter((message) => message.role === "system")
     .map((message) => message.content)
@@ -160,31 +197,39 @@ export function buildAnthropicBody(input: ProviderRequest): { url: string; body:
       }
       continue
     }
-    if (message.role === "assistant" && "toolCalls" in message && message.toolCalls.length > 0) {
-      const content: Array<Record<string, unknown>> = []
-      if (message.content.trim()) content.push({ type: "text", text: message.content })
-      for (const call of message.toolCalls) {
-        let inputArgs: unknown = {}
-        try {
-          inputArgs = JSON.parse(call.arguments)
-        } catch {
-          inputArgs = {}
-        }
-        content.push({ type: "tool_use", id: call.id, name: call.name, input: inputArgs })
+    if (message.role === "assistant") {
+      const replay = "replayBlocks" in message ? message.replayBlocks : undefined
+      const toolCalls = "toolCalls" in message ? message.toolCalls : []
+      if (mode !== "none" && replay?.length) {
+        messages.push({ role: "assistant", content: replay })
+        continue
       }
-      messages.push({ role: "assistant", content })
-      continue
+      if (toolCalls.length > 0) {
+        const content: Array<Record<string, unknown>> = []
+        if (message.content.trim()) content.push({ type: "text", text: message.content })
+        for (const call of toolCalls) {
+          content.push({ type: "tool_use", id: call.id, name: call.name, input: parseToolInput(call.arguments) })
+        }
+        messages.push({ role: "assistant", content })
+        continue
+      }
+      // The API rejects an empty text turn.
+      if (!message.content.trim()) continue
     }
     messages.push({ role: message.role, content: message.content })
   }
   const budget = thinkingBudget(input.effort)
+  const maxTokens = budget + 4096
   const body: Record<string, unknown> = {
     model: input.model,
-    max_tokens: budget + 4096,
+    max_tokens: mode === "adaptive" ? Math.max(maxTokens, 16_000) : maxTokens,
     messages,
     stream: true,
   }
-  if (input.provider === "anthropic") {
+  if (mode === "adaptive") {
+    body.thinking = { type: "adaptive", display: "summarized" }
+    if (ANTHROPIC_EFFORTS.has(input.effort ?? "")) body.output_config = { effort: input.effort }
+  } else if (mode === "budget") {
     body.thinking = { type: "enabled", budget_tokens: budget }
   }
   if (system.trim()) body.system = system
@@ -203,12 +248,34 @@ export function parseAnthropicBody(payload: unknown): ProviderResult {
   if (!Array.isArray(content)) throw new Error("The model response had no content.")
   const texts: string[] = []
   const thoughts: string[] = []
+  const replayBlocks: AnthropicReplayBlock[] = []
   const toolCalls: ToolCall[] = []
   for (const block of content) {
-    const record = block as { type?: string; text?: string; thinking?: string; id?: string; name?: string; input?: unknown }
-    if (record.type === "thinking" && typeof record.thinking === "string") thoughts.push(record.thinking.trim())
-    if (record.type === "text" && typeof record.text === "string") texts.push(record.text)
+    const record = block as {
+      type?: string
+      text?: string
+      thinking?: string
+      signature?: string
+      data?: string
+      id?: string
+      name?: string
+      input?: unknown
+    }
+    if (record.type === "thinking" && typeof record.thinking === "string") {
+      thoughts.push(record.thinking.trim())
+      if (typeof record.signature === "string" && record.signature) {
+        replayBlocks.push({ type: "thinking", thinking: record.thinking, signature: record.signature })
+      }
+    }
+    if (record.type === "redacted_thinking" && typeof record.data === "string" && record.data) {
+      replayBlocks.push({ type: "redacted_thinking", data: record.data })
+    }
+    if (record.type === "text" && typeof record.text === "string") {
+      texts.push(record.text)
+      if (record.text) replayBlocks.push({ type: "text", text: record.text })
+    }
     if (record.type === "tool_use" && typeof record.id === "string" && typeof record.name === "string") {
+      replayBlocks.push({ type: "tool_use", id: record.id, name: record.name, input: record.input ?? {} })
       toolCalls.push({
         id: record.id,
         name: record.name,
@@ -221,6 +288,7 @@ export function parseAnthropicBody(payload: unknown): ProviderResult {
     text: split.text,
     reasoning: [thoughts.filter(Boolean).join("\n\n"), split.reasoning].filter(Boolean).join("\n\n"),
     toolCalls,
+    ...replayFields(replayBlocks),
   }
 }
 
@@ -405,25 +473,41 @@ interface OpenAiStreamState {
 }
 
 function applyOpenAiEvent(state: OpenAiStreamState, event: unknown, input: ProviderRequest) {
-  const choice = (event as { choices?: Array<{ delta?: Record<string, unknown>; message?: Record<string, unknown> }> }).choices?.[0]
-  const delta = choice?.delta || choice?.message || {}
+  const payload = event as {
+    choices?: Array<{ delta?: Record<string, unknown>; message?: Record<string, unknown> }>
+    message?: Record<string, unknown>
+    response?: unknown
+  }
+  const choice = payload.choices?.[0]
+  const delta = choice?.delta || choice?.message || payload.message || {}
   if (typeof delta.content === "string" && delta.content) {
     state.text += delta.content
     notify(input, { text: state.text })
+  } else if (!choice && !payload.message && typeof payload.response === "string" && payload.response) {
+    state.text += payload.response
+    notify(input, { text: state.text })
   }
-  const thought = reasoningChunk(delta.reasoning_content) || reasoningChunk(delta.reasoning)
+  const thought =
+    reasoningChunk(delta.reasoning_content) ||
+    reasoningChunk(delta.reasoning) ||
+    reasoningChunk(delta.thinking)
   if (thought) {
     state.reasoning += thought
     notify(input, { reasoning: state.reasoning })
   }
   const parts = Array.isArray(delta.tool_calls) ? delta.tool_calls : []
-  for (const part of parts) {
-    const record = part as { index?: number; id?: string; function?: { name?: string; arguments?: string } }
-    const index = record.index ?? 0
+  for (let pos = 0; pos < parts.length; pos++) {
+    const record = parts[pos] as { index?: number; id?: string; function?: { name?: string; arguments?: unknown } }
+    const index = record.index ?? pos
     const current = state.calls.get(index) || { id: "", name: "", arguments: "" }
     if (record.id) current.id = record.id
+    else if (!current.id && payload.message && record.function?.name) current.id = `call_${index + 1}`
     if (record.function?.name) current.name += record.function.name
-    if (record.function?.arguments) current.arguments += record.function.arguments
+    if (typeof record.function?.arguments === "string") {
+      current.arguments += record.function.arguments
+    } else if (record.function?.arguments && typeof record.function.arguments === "object") {
+      current.arguments = JSON.stringify(record.function.arguments)
+    }
     state.calls.set(index, current)
   }
 }
@@ -442,32 +526,61 @@ interface AnthropicBlock {
   id: string
   name: string
   text: string
+  signature: string
+  data: string
 }
 
 function applyAnthropicEvent(blocks: AnthropicBlock[], event: unknown, input: ProviderRequest) {
   const record = event as {
     type?: string
     index?: number
-    content_block?: { type?: string; id?: string; name?: string; text?: string; thinking?: string }
-    delta?: { type?: string; text?: string; thinking?: string; partial_json?: string }
+    content_block?: {
+      type?: string
+      id?: string
+      name?: string
+      text?: string
+      thinking?: string
+      signature?: string
+      data?: string
+    }
+    delta?: {
+      type?: string
+      text?: string
+      thinking?: string
+      signature?: string
+      partial_json?: string
+    }
   }
   if (record.type === "content_block_start" && record.content_block) {
-    blocks.push({
+    const block: AnthropicBlock = {
       type: record.content_block.type || "text",
       id: record.content_block.id || "",
       name: record.content_block.name || "",
       text: record.content_block.text || record.content_block.thinking || "",
-    })
+      signature: record.content_block.signature || "",
+      data: record.content_block.data || "",
+    }
+    if (typeof record.index === "number" && record.index >= 0) {
+      blocks[record.index] = block
+    } else {
+      blocks.push(block)
+    }
   }
   if (record.type === "content_block_delta" && record.delta) {
     const block = blocks[record.index ?? blocks.length - 1]
     if (!block) return
     if (record.delta.type === "thinking_delta" && record.delta.thinking) {
       block.text += record.delta.thinking
-      notify(input, { reasoning: blocks.filter((item) => item.type === "thinking").map((item) => item.text).join("\n\n") })
+      notify(input, {
+        reasoning: blocks.filter((item) => item?.type === "thinking").map((item) => item.text).join("\n\n"),
+      })
+    } else if (record.delta.type === "signature_delta" && record.delta.signature) {
+      block.signature += record.delta.signature
     } else if (record.delta.type === "text_delta" && record.delta.text) {
       block.text += record.delta.text
-      notify(input, { text: blocks.filter((item) => item.type === "text").map((item) => item.text).join("") })
+      notify(input, {
+        text: blocks.filter((item) => item?.type === "text").map((item) => item.text).join(""),
+      })
     } else if (record.delta.partial_json) {
       block.text += record.delta.partial_json
     }
@@ -475,17 +588,45 @@ function applyAnthropicEvent(blocks: AnthropicBlock[], event: unknown, input: Pr
 }
 
 function finishAnthropic(blocks: AnthropicBlock[]): ProviderResult {
-  const texts = blocks.filter((block) => block.type === "text").map((block) => block.text)
-  const thoughts = blocks.filter((block) => block.type === "thinking").map((block) => block.text.trim())
+  const present = blocks.filter(Boolean)
+  const texts = present.filter((block) => block.type === "text").map((block) => block.text)
+  const thoughts = present.filter((block) => block.type === "thinking").map((block) => block.text.trim())
+  const replayBlocks: AnthropicReplayBlock[] = []
+  for (const block of present) {
+    if (block.type === "thinking" && block.signature) {
+      replayBlocks.push({ type: "thinking", thinking: block.text, signature: block.signature })
+    } else if (block.type === "redacted_thinking" && block.data) {
+      replayBlocks.push({ type: "redacted_thinking", data: block.data })
+    } else if (block.type === "text" && block.text) {
+      replayBlocks.push({ type: "text", text: block.text })
+    } else if (block.type === "tool_use" && block.id && block.name) {
+      replayBlocks.push({ type: "tool_use", id: block.id, name: block.name, input: parseToolInput(block.text || "{}") })
+    }
+  }
   const split = splitThink(texts.join("\n"))
-  const toolCalls = blocks
+  const toolCalls = present
     .filter((block) => block.type === "tool_use" && block.id && block.name)
     .map((block) => ({ id: block.id, name: block.name, arguments: block.text || "{}" }))
   return {
     text: split.text,
     reasoning: [thoughts.filter(Boolean).join("\n\n"), split.reasoning].filter(Boolean).join("\n\n"),
     toolCalls,
+    ...replayFields(replayBlocks),
   }
+}
+
+/** Servers can report a failure inside an HTTP 200 answer, after part of the text was already sent. */
+function throwProviderError(payload: unknown, apiKey: string): void {
+  if (!payload || typeof payload !== "object") return
+  const record = payload as { type?: unknown; error?: unknown }
+  if (!record.error && record.type !== "error") return
+  const error = record.error as string | { message?: unknown; type?: unknown } | undefined
+  const detail = typeof error === "string"
+    ? error
+    : typeof error?.message === "string" && error.message
+      ? error.message
+      : typeof error?.type === "string" ? error.type : ""
+  throw new Error(scrubProviderError(`The model server reported an error. ${detail}`.trim().slice(0, 400), apiKey))
 }
 
 async function requestModel(
@@ -523,27 +664,46 @@ async function requestModel(
     ;(error as Error & { body?: string }).body = raw
     throw error
   }
-  if (contentType.includes("text/event-stream") || contentType.includes("application/x-ndjson")) {
-    if (input.provider === "anthropic") {
-      const blocks: AnthropicBlock[] = []
-      await readSse(response, (data) => {
-        try {
-          applyAnthropicEvent(blocks, JSON.parse(data), input)
-        } catch {
-          // Ignore keep-alive lines that are not JSON.
-        }
-      })
-      return finishAnthropic(blocks)
-    }
+  const lowerType = contentType.toLowerCase()
+  const isSse = lowerType.includes("text/event-stream")
+  const isNdjson = lowerType.includes("application/x-ndjson") || lowerType.includes("application/ndjson")
+  if (isSse || isNdjson) {
+    // finish_reason, [DONE], Ollama's done, or Anthropic's stop. Servers differ, so any one of them is enough.
+    let closed = false
+    let truncated = false
+    const readStream = isNdjson
+      ? (onChunk: (data: string) => void) => readNdjson(response, onChunk)
+      : (onChunk: (data: string) => void) => readSse(response, (data) => onChunk(data), () => { closed = true })
+    const blocks: AnthropicBlock[] = []
     const state: OpenAiStreamState = { text: "", reasoning: "", calls: new Map() }
-    await readSse(response, (data) => {
+    await readStream((data) => {
+      let event: unknown
       try {
-        applyOpenAiEvent(state, JSON.parse(data), input)
+        event = JSON.parse(data)
       } catch {
-        // Ignore keep-alive lines that are not JSON.
+        return // Ignore keep-alive lines that are not JSON.
+      }
+      if (!event || typeof event !== "object") return
+      throwProviderError(event, input.apiKey)
+      const type = (event as { type?: unknown }).type
+      if (input.provider === "anthropic") {
+        const stopReason = (event as { delta?: { stop_reason?: unknown } | null }).delta?.stop_reason
+        if (isTokenLimit(stopReason)) truncated = true
+        if (type === "message_stop" || (type === "message_delta" && stopReason)) closed = true
+        applyAnthropicEvent(blocks, event, input)
+      } else {
+        const record = event as { done?: unknown; done_reason?: unknown; choices?: Array<{ finish_reason?: unknown }> }
+        if (isTokenLimit(record.done_reason) || isTokenLimit(record.choices?.[0]?.finish_reason)) truncated = true
+        if (record.done === true || record.choices?.[0]?.finish_reason) closed = true
+        applyOpenAiEvent(state, event, input)
       }
     })
-    return finishOpenAi(state)
+    const result = input.provider === "anthropic" ? finishAnthropic(blocks) : finishOpenAi(state)
+    // A cut connection must not run half a tool call or pass a partial answer off as complete.
+    if (!closed) {
+      throw new Error("The model stream ended before the answer was complete.")
+    }
+    return truncated ? { ...result, truncated } : result
   }
   const raw = await readLimited(response, 2_000_000)
   let payload: unknown
@@ -552,10 +712,18 @@ async function requestModel(
   } catch {
     throw new Error("The model server did not return JSON.")
   }
+  throwProviderError(payload, input.apiKey)
   const parsed = input.provider === "anthropic" ? parseAnthropicBody(payload) : parseOpenAiBody(payload)
   if (parsed.reasoning) notify(input, { reasoning: parsed.reasoning })
   if (parsed.text) notify(input, { text: parsed.text })
-  return parsed
+  const ending = payload as { stop_reason?: unknown; done_reason?: unknown; choices?: Array<{ finish_reason?: unknown }> }
+  const stopped = [ending.stop_reason, ending.done_reason, ending.choices?.[0]?.finish_reason]
+  return stopped.some(isTokenLimit) ? { ...parsed, truncated: true } : parsed
+}
+
+/** OpenAI and Ollama say `length`. Anthropic has its own two. */
+function isTokenLimit(reason: unknown): boolean {
+  return reason === "length" || reason === "max_tokens" || reason === "model_context_window_exceeded"
 }
 
 export async function completeProvider(
@@ -563,17 +731,40 @@ export async function completeProvider(
   fetchImpl: typeof fetch = fetch,
 ): Promise<ProviderResult> {
   if (input.provider === "cursor") return completeCursor(input, fetchImpl)
-  const built = input.provider === "anthropic" ? buildAnthropicBody(input) : buildOpenAiBody(input)
-  try {
-    return await requestModel(input, built.url, built.body, fetchImpl)
-  } catch (err) {
-    const message = err instanceof Error ? err.message : ""
-    const body = (err as { body?: string }).body || ""
-    if (input.provider === "anthropic" && /thinking/i.test(`${message}\n${body}`)) {
-      const retry = { ...built.body }
-      delete retry.thinking
-      return await requestModel(input, built.url, retry, fetchImpl)
+  if (input.provider === "anthropic") return completeAnthropic(input, fetchImpl)
+  const built = buildOpenAiBody(input)
+  return requestModel(input, built.url, built.body, fetchImpl)
+}
+
+/** The thinking mode each model accepted last, so later rounds skip the rejected request. */
+const anthropicModes = new Map<string, AnthropicThinkingMode>()
+const ANTHROPIC_MODES: readonly AnthropicThinkingMode[] = ["adaptive", "budget", "none"]
+
+export function resetAnthropicModesForTests(): void {
+  anthropicModes.clear()
+}
+
+async function completeAnthropic(input: ProviderRequest, fetchImpl: typeof fetch): Promise<ProviderResult> {
+  const key = `${input.baseUrl}\0${input.model}`
+  const known = anthropicModes.get(key)
+  const order = known ? [known, ...ANTHROPIC_MODES.filter((mode) => mode !== known)] : ANTHROPIC_MODES
+  const replaysThinking = input.messages.some((message) => "replayBlocks" in message && message.replayBlocks?.length)
+  let failure: unknown
+  for (const mode of order) {
+    const built = buildAnthropicBody(input, mode)
+    try {
+      const result = await requestModel(input, built.url, built.body, fetchImpl)
+      // A rejected replay says nothing about the model, so only a clean history teaches "none".
+      if (mode !== "none" || !replaysThinking) {
+        if (anthropicModes.size > 64) anthropicModes.clear()
+        anthropicModes.set(key, mode)
+      }
+      return result
+    } catch (err) {
+      const { status, body = "" } = err as { status?: number; body?: string }
+      if (status !== 400 || !/thinking|output_config|effort/i.test(body)) throw err
+      failure ??= err
     }
-    throw err
   }
+  throw failure
 }

@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useMemo, useCallback, useRef } from "react"
+import { useState, useMemo, useCallback } from "react"
 import { useRouter } from "next/navigation"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { queryKeys } from "@/lib/ui/query-keys"
@@ -42,6 +42,7 @@ import { formatLudusUserDeleteError } from "@/lib/users/user-delete-errors"
 import type { UserObject, RangeObject } from "@/lib/core/types"
 import { useToast } from "@/hooks/use-toast"
 import { cn, downloadTextFile } from "@/lib/core/utils"
+import { ImpersonateDialog } from "@/components/admin/impersonate-dialog"
 import { saveImpersonation } from "@/lib/session/impersonation-context"
 import { ludusImpersonationFields } from "@/lib/ludus/ludus-user-from-profile"
 
@@ -53,10 +54,7 @@ export function UsersPageClient() {
 
   // ── Impersonation ──────────────────────────────────────────────────────────
   const [impersonateTarget, setImpersonateTarget] = useState<ReturnType<typeof ludusImpersonationFields> | null>(null)
-  const [impersonateApiKey, setImpersonateApiKey] = useState("")
   const [fetchingKey, setFetchingKey] = useState<string | null>(null)
-  const [showImpersonateKey, setShowImpersonateKey] = useState(false)
-  const apiKeyInputRef = useRef<HTMLInputElement>(null)
 
   const startImpersonate = useCallback(async (user: UserObject) => {
     const fields = ludusImpersonationFields(user)
@@ -68,7 +66,16 @@ export function UsersPageClient() {
       )
       const data = (await res.json()) as { apiKey?: string | null; message?: string; error?: string }
       if (res.ok && data.apiKey) {
-        await saveImpersonation({ ...fields, apiKey: data.apiKey })
+        try {
+          await saveImpersonation({ ...fields, apiKey: data.apiKey })
+        } catch (err) {
+          toast({
+            variant: "destructive",
+            title: "Could not start impersonation",
+            description: err instanceof Error ? err.message : "Unknown error",
+          })
+          return
+        }
         toast({ title: `Now managing as ${fields.ludusPrincipal}` })
         router.push("/")
         return
@@ -91,18 +98,14 @@ export function UsersPageClient() {
     } catch { /* SSH unavailable — fall through to manual dialog */ }
     finally { setFetchingKey(null) }
     setImpersonateTarget(fields)
-    setImpersonateApiKey("")
-    setShowImpersonateKey(false)
-    setTimeout(() => apiKeyInputRef.current?.focus(), 50)
   }, [router, toast])
 
-  const commitImpersonate = async () => {
-    if (!impersonateTarget || !impersonateApiKey.trim()) {
-      toast({ variant: "destructive", title: "API key required" })
-      return
-    }
-    await saveImpersonation({ ...impersonateTarget, apiKey: impersonateApiKey.trim() })
-    toast({ title: `Now managing as ${impersonateTarget.ludusPrincipal}` })
+  const commitImpersonate = async (
+    target: ReturnType<typeof ludusImpersonationFields>,
+    apiKey: string,
+  ) => {
+    await saveImpersonation({ ...target, apiKey })
+    toast({ title: `Now managing as ${target.ludusPrincipal}` })
     setImpersonateTarget(null)
     router.push("/")
   }
@@ -816,57 +819,19 @@ export function UsersPageClient() {
 
       {/* ── Impersonation fallback dialog (when auto-read API key fails) ──── */}
       {impersonateTarget && (
-        <Dialog open onOpenChange={() => setImpersonateTarget(null)}>
-          <DialogContent className="max-w-md">
-            <DialogHeader>
-              <DialogTitle className="flex items-center gap-2">
-                <Terminal className="h-4 w-4 text-primary" />
-                Manage as <code className="text-primary font-mono">{impersonateTarget.ludusPrincipal}</code>
-              </DialogTitle>
-            </DialogHeader>
-            <div className="space-y-4 py-2">
-              <Alert>
-                <AlertDescription className="text-xs">
-                  Could not auto-read the API key from <code className="font-mono">~{impersonateTarget.sshLogin}/.bashrc</code>{" "}
-                  over host SSH. Enter it manually below.
-                  Commands will run via that host SSH account (root, or <code>sudo -n /usr/local/sbin/lux-host</code>) and <code>sudo -u {impersonateTarget.sshLogin}</code>.
-                </AlertDescription>
-              </Alert>
-              <div className="space-y-1.5">
-                <Label htmlFor="users-impersonate-apikey" className="text-xs">
-                  {impersonateTarget.ludusPrincipal}&apos;s Ludus API Key
-                </Label>
-                <div className="flex gap-2">
-                  <Input
-                    id="users-impersonate-apikey"
-                    ref={apiKeyInputRef}
-                    type={showImpersonateKey ? "text" : "password"}
-                    placeholder="JUF3QT.XXXXXXXXXXXX"
-                    className="font-mono text-xs flex-1"
-                    value={impersonateApiKey}
-                    onChange={(e) => setImpersonateApiKey(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter") commitImpersonate() }}
-                  />
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    aria-label={showImpersonateKey ? "Hide impersonation API key" : "Show impersonation API key"}
-                    onClick={() => setShowImpersonateKey(!showImpersonateKey)}
-                  >
-                    {showImpersonateKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </Button>
-                </div>
-              </div>
-            </div>
-            <DialogFooter>
-              <Button variant="ghost" onClick={() => setImpersonateTarget(null)}>Cancel</Button>
-              <Button onClick={commitImpersonate} disabled={!impersonateApiKey.trim()}>
-                <Terminal className="h-4 w-4" />
-                Manage Ludus Ranges
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        <ImpersonateDialog
+          title={<>Manage as <code className="font-mono text-primary">{impersonateTarget.ludusPrincipal}</code></>}
+          description={
+            <>
+              LUX could not read the API key from <code>~{impersonateTarget.sshLogin}/.bashrc</code> over host SSH.
+              Enter it to manage their ranges. Commands run as <code>{impersonateTarget.sshLogin}</code> on the Ludus host.
+            </>
+          }
+          displayName={impersonateTarget.ludusPrincipal}
+          submitLabel="Manage Ludus Ranges"
+          onSubmit={(apiKey) => commitImpersonate(impersonateTarget, apiKey)}
+          onClose={() => setImpersonateTarget(null)}
+        />
       )}
 
       {/* ── Change Password Dialog ──────────────────────────────────────────── */}

@@ -1,9 +1,17 @@
 import { NextRequest, NextResponse } from "next/server"
+import { effectiveScopeTagFromSession } from "@/lib/session/effective-scope"
 import { requireSession } from "@/lib/session/require-session"
-import { ChangeStartedError, applyStoredChange, createLiveHost, luxaiActor, revertStoredChange } from "@/lib/luxai/actions"
+import { revalidateLudusResource, revalidateLudusScopeResource } from "@/lib/ludus/ludus-cache-revalidate"
+import { ChangeStartedError, HotcloneBlockedError, applyStoredChange, createLiveHost, luxaiActor, revertStoredChange } from "@/lib/luxai/actions"
 import { logAppEvent } from "@/lib/logs/app-log"
-import { addMessage, claimPending, getChangeForUser, markChange, noteAppliedOutput, sessionOwned, setChangeAfterText, settleClaim } from "@/lib/luxai/store"
+import { addMessage, claimAppliedForRevert, claimPending, getChangeForUser, markChange, noteAppliedOutput, sessionOwned, setChangeAfterText, settleClaim, settleRevertClaim } from "@/lib/luxai/store"
 import { prepareUploadedYaml } from "@/lib/luxai/tools"
+
+function revalidateRangeCache(session: Parameters<typeof effectiveScopeTagFromSession>[0]): void {
+  const scopeTag = effectiveScopeTagFromSession(session)
+  revalidateLudusResource("ranges")
+  revalidateLudusScopeResource(scopeTag, "ranges")
+}
 
 export async function POST(
   request: NextRequest,
@@ -54,8 +62,10 @@ export async function POST(
         afterText,
         host,
         actor.apiKey,
+        (text) => setChangeAfterText(actor.username, id, text),
       )
       settleClaim(id, actor.username, "applied")
+      if (change.kind !== "guest_command") revalidateRangeCache(gate.session)
       if (change.kind === "guest_command") noteAppliedOutput(id, actor.username, detail)
       logAppEvent("luxai_apply", `${change.kind} ${change.rangeId}`, {
         username: actor.username,
@@ -66,6 +76,14 @@ export async function POST(
       return NextResponse.json({ ok: true, status: "applied", detail, ...(navigate ? { navigate } : {}) })
     } catch (err) {
       const message = err instanceof Error ? err.message : "Apply failed."
+      if (err instanceof HotcloneBlockedError) {
+        settleClaim(id, actor.username, "pending")
+        logAppEvent("luxai_apply", `${change.kind} ${change.rangeId}`, {
+          username: actor.username,
+          outcome: "failure",
+        })
+        return NextResponse.json({ error: message.slice(0, 500) }, { status: 409 })
+      }
       if (err instanceof ChangeStartedError && !err.retryable) {
         settleClaim(id, actor.username, "applied")
         noteAppliedOutput(id, actor.username, message)
@@ -91,7 +109,7 @@ export async function POST(
   }
 
   if (action === "revert") {
-    if (change.status !== "applied") {
+    if (!claimAppliedForRevert(id, actor.username)) {
       return NextResponse.json({ error: "Only an applied change can be reverted." }, { status: 409 })
     }
     try {
@@ -103,9 +121,8 @@ export async function POST(
         host,
         actor.apiKey,
       )
-      if (!markChange(id, actor.username, "reverted")) {
-        return NextResponse.json({ error: "That change was not applied." }, { status: 409 })
-      }
+      settleRevertClaim(id, actor.username, "reverted")
+      revalidateRangeCache(gate.session)
       logAppEvent("luxai_revert", `${change.kind} ${change.rangeId}`, {
         username: actor.username,
         outcome: "success",
@@ -113,8 +130,10 @@ export async function POST(
       addMessage(change.sessionId, "assistant", `The operator reverted proposal ${id}. ${detail}`)
       return NextResponse.json({ ok: true, status: "reverted", detail })
     } catch (err) {
+      settleRevertClaim(id, actor.username, "applied")
       const message = err instanceof Error ? err.message : "Revert failed."
-      return NextResponse.json({ error: message.slice(0, 500) }, { status: 502 })
+      const status = err instanceof HotcloneBlockedError ? 409 : 502
+      return NextResponse.json({ error: message.slice(0, 500) }, { status })
     }
   }
 

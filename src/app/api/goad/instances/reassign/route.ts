@@ -28,7 +28,7 @@ import { setPbRangeOwner } from "@/lib/core/pocketbase-client"
 import { bustAdminCache } from "@/lib/admin/admin-data"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { isRootProxmoxSshConfigured } from "@/lib/ssh/root-ssh-auth"
-import { effectivePrivilegedSshUser } from "@/lib/ssh/root-ssh-preflight"
+import { privilegedSshAccount } from "@/lib/ssh/root-ssh-preflight"
 import { getSettings } from "@/lib/settings/settings-store"
 
 
@@ -57,7 +57,7 @@ export async function POST(request: NextRequest) {
     shouldDeferHostWorkspaceChown({
       directoryOwner,
       targetUser: targetUserId,
-      hostUser: effectivePrivilegedSshUser(settings.proxmoxSshUser),
+      hostUser: privilegedSshAccount(settings).user,
       hostProcessActive: setRangeHostProcessActive(instanceId),
     })
   ) {
@@ -88,7 +88,7 @@ export async function POST(request: NextRequest) {
             innerCommand: command,
             privilegedSshConfigured: isRootProxmoxSshConfigured(settings),
             callerIsAdmin: true,
-            hostSshUser: effectivePrivilegedSshUser(settings.proxmoxSshUser),
+            hostSshUser: privilegedSshAccount(settings).user,
           })
           if (!plan.ok) throw new Error(plan.error)
           return runWorkspaceSshPlan(plan)
@@ -104,7 +104,7 @@ export async function POST(request: NextRequest) {
     // Ranges Overview and in the per-user range list.
     const pbErr = await setPbRangeOwner(rangeId, targetUserId)
     if (pbErr) {
-      errors.push(`Range ownership transfer failed: ${pbErr}. Ensure LUDUS_ROOT_API_KEY is set.`)
+      errors.push(`Range ownership transfer failed: ${pbErr}. Check the ROOT API key in Settings.`)
     }
 
     // Bust server-side admin data cache so Ranges Overview reflects the change

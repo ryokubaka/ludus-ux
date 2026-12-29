@@ -16,10 +16,12 @@
 
 set -e
 
+# Resolved before the cd below, so `cd scripts && bash upgrade.sh` still works.
+_lux_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "${LUX_UPGRADE_YES:-}" == "1" && -n "${REPO:-}" && -d "${REPO}" ]]; then
   ROOT="$(cd "$REPO" && pwd)"
 else
-  ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  ROOT="$(cd "$_lux_script_dir/.." && pwd)"
 fi
 cd "$ROOT"
 
@@ -33,20 +35,50 @@ if ! command -v git &>/dev/null; then
   exit 1
 fi
 
+# The in-app switch runs one temporary copy of these scripts joined
+# together, so both helpers are defined already. Look for that first: the copy
+# sits in a shared directory, and a file next to it is not ours.
+for _lux_helper in lux-git-identity.sh:lux_as_owner lux-verify-tag.sh:lux_verify_signed_tag; do
+  declare -F "${_lux_helper#*:}" >/dev/null 2>&1 && continue
+  if [[ "$_lux_script_dir" == "$ROOT/scripts" && -f "$_lux_script_dir/${_lux_helper%%:*}" ]]; then
+    # shellcheck source=/dev/null
+    . "$_lux_script_dir/${_lux_helper%%:*}"
+  else
+    echo "Error: missing scripts/${_lux_helper%%:*}." >&2
+    exit 1
+  fi
+done
+unset _lux_script_dir _lux_helper
+
+# Every git command goes through repo_git or lux_git, so root never runs git in
+# a checkout another account can write.
+repo_git() { lux_as_owner git "$@"; }
+lux_require_owner || exit 1
+
 SAFE_ROOT="$(cd "$ROOT" && pwd -P)"
 lux_git_n=${GIT_CONFIG_COUNT:-0}
 case "$lux_git_n" in
   ''|*[!0-9]*) lux_git_n=0 ;;
 esac
-printf -v "GIT_CONFIG_KEY_${lux_git_n}" '%s' safe.directory
-printf -v "GIT_CONFIG_VALUE_${lux_git_n}" '%s' "$SAFE_ROOT"
-export "GIT_CONFIG_KEY_${lux_git_n}"
-export "GIT_CONFIG_VALUE_${lux_git_n}"
-GIT_CONFIG_COUNT=$((lux_git_n + 1))
+for lux_git_pair in \
+  "safe.directory=$SAFE_ROOT" \
+  core.fsmonitor=false \
+  core.hooksPath=/dev/null \
+  protocol.ext.allow=never; do
+  printf -v "GIT_CONFIG_KEY_${lux_git_n}" '%s' "${lux_git_pair%%=*}"
+  printf -v "GIT_CONFIG_VALUE_${lux_git_n}" '%s' "${lux_git_pair#*=}"
+  export "GIT_CONFIG_KEY_${lux_git_n}"
+  export "GIT_CONFIG_VALUE_${lux_git_n}"
+  lux_git_n=$((lux_git_n + 1))
+done
+GIT_CONFIG_COUNT=$lux_git_n
 export GIT_CONFIG_COUNT
+# refs/replace could otherwise swap the content of a verified commit.
+export GIT_NO_REPLACE_OBJECTS=1
+lux_restore_checkout_owner
 
 git_err=""
-if ! git_err="$(git rev-parse --is-inside-work-tree 2>&1)"; then
+if ! git_err="$(repo_git rev-parse --is-inside-work-tree 2>&1)"; then
   if [[ "$git_err" == *"dubious ownership"* ]]; then
     echo "Error: git refused this repository because another user owns it. Not switching versions." >&2
   else
@@ -79,10 +111,10 @@ fi
 
 # Prefer origin when present (matches most clones); otherwise first remote.
 pick_remote() {
-  if git remote | grep -qx origin; then
+  if repo_git remote | grep -qx origin; then
     echo origin
   else
-    r="$(git remote | head -n1)"
+    r="$(repo_git remote | head -n1)"
     if [[ -z "$r" ]]; then
       echo "Error: no git remote configured. Add one with: git remote add origin <url>" >&2
       exit 1
@@ -92,7 +124,7 @@ pick_remote() {
 }
 
 REMOTE="$(pick_remote)"
-REMOTE_URL="$(git remote get-url "$REMOTE" 2>/dev/null || echo "?")"
+REMOTE_URL="$(repo_git remote get-url "$REMOTE" 2>/dev/null || echo "?")"
 
 echo "=== Ludus UX (LUX) upgrade ==="
 echo ""
@@ -101,22 +133,9 @@ echo ""
 
 # In-app switches have no terminal. A passphrase prompt or a stuck SSH
 # connection would sit forever and look like a freeze.
-# shellcheck source=scripts/lux-git-identity.sh
-. "$(dirname "${BASH_SOURCE[0]}")/lux-git-identity.sh"
-# A lux-host SSH fallback runs a copy of this file. That copy has no sibling,
-# so the verifier is defined already when this script is concatenated after it.
-_lux_tag_helper="$(dirname "${BASH_SOURCE[0]}")/lux-verify-tag.sh"
-if [[ -f "$_lux_tag_helper" ]]; then
-  # shellcheck source=scripts/lux-verify-tag.sh
-  . "$_lux_tag_helper"
-elif ! declare -F lux_verify_signed_tag >/dev/null 2>&1; then
-  echo "Error: missing scripts/lux-verify-tag.sh." >&2
-  exit 1
-fi
-unset _lux_tag_helper
 lux_git() {
   if [[ "${LUX_UPGRADE_YES:-}" != "1" ]]; then
-    "$@"
+    lux_as_owner "$@"
     return
   fi
   if command -v timeout >/dev/null 2>&1; then
@@ -127,12 +146,17 @@ lux_git() {
 }
 
 echo "Fetching from $REMOTE ..."
-if ! lux_git git fetch "$REMOTE" --prune --tags; then
-  code=$?
+# `if ! cmd; then code=$?` reads the status of `!`, which is always 0 there.
+code=0
+lux_git git fetch "$REMOTE" --prune --tags || code=$?
+if [[ "$code" -ne 0 ]]; then
   if [[ "$code" -eq 124 ]]; then
     echo "Error: git fetch from $REMOTE timed out." >&2
   else
     echo "Error: git fetch from $REMOTE failed. An in-app switch needs a Git remote that works without a password prompt." >&2
+    if [ "$(id -u)" -eq 0 ] && [ "$(lux_repo_owner_uid)" != "0" ]; then
+      echo "Git runs as the owner of this checkout (uid $(lux_repo_owner_uid)), not as root. For an SSH remote, that account needs its own key in ~/.ssh with access to the repository." >&2
+    fi
   fi
   exit 1
 fi
@@ -161,14 +185,27 @@ while IFS= read -r line; do
 done < <(list_remote_heads)
 
 TAGS=()
+ALL_TAGS=()
 while IFS= read -r line; do
   [[ -z "$line" ]] && continue
+  ALL_TAGS+=("$line")
   dup=0
   for b in "${BRANCHES[@]}"; do
     if [[ "$b" == "$line" ]]; then dup=1; break; fi
   done
   [[ $dup -eq 0 ]] && TAGS+=("$line")
 done < <(list_remote_tags)
+
+# A pinned key vouches for tags only. A branch has no signature, and one with
+# the same name must not hide the tag.
+if [[ -n "${LUX_UPGRADE_TRUSTED_KEY:-}" ]]; then
+  if [[ $# -ge 1 && " ${BRANCHES[*]} " == *" $1 "* && " ${ALL_TAGS[*]} " != *" $1 "* ]]; then
+    echo "Error: '$1' is a branch. LUX_UPGRADE_TRUSTED_KEY allows signed release tags only." >&2
+    exit 1
+  fi
+  BRANCHES=()
+  TAGS=("${ALL_TAGS[@]}")
+fi
 
 if [[ ${#BRANCHES[@]} -eq 0 && ${#TAGS[@]} -eq 0 ]]; then
   echo "Error: no branches or tags found on $REMOTE (ls-remote returned empty)." >&2
@@ -194,7 +231,7 @@ for t in "${TAGS[@]}"; do
   i=$((i + 1))
 done
 
-CURRENT="$(git describe --tags --exact-match 2>/dev/null || git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "?")"
+CURRENT="$(repo_git describe --tags --exact-match 2>/dev/null || repo_git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "?")"
 echo "Current checkout: $CURRENT"
 echo ""
 
@@ -250,7 +287,7 @@ if [[ -z "$TARGET" || -z "$KIND" ]]; then
   exit 1
 fi
 
-DIRTY="$(git status --porcelain 2>/dev/null || true)"
+DIRTY="$(repo_git status --porcelain 2>/dev/null || true)"
 if [[ -n "$DIRTY" ]]; then
   echo "Warning: working tree has uncommitted changes."
   echo "          Checkout discards tracked edits and removes untracked files."
@@ -271,15 +308,15 @@ echo ""
 
 if [[ "$KIND" == "branch" ]]; then
   REMOTE_REF="${REMOTE}/${TARGET}"
-  if ! git rev-parse --verify "$REMOTE_REF" >/dev/null 2>&1; then
+  if ! repo_git rev-parse --verify "$REMOTE_REF" >/dev/null 2>&1; then
     lux_git git fetch "$REMOTE" || true
   fi
-  if ! git rev-parse --verify "$REMOTE_REF" >/dev/null 2>&1; then
+  if ! repo_git rev-parse --verify "$REMOTE_REF" >/dev/null 2>&1; then
     echo "Error: missing ref $REMOTE_REF after fetch." >&2
     exit 1
   fi
   echo "Checking out branch $TARGET (tracking $REMOTE_REF) ..."
-  if git show-ref --verify --quiet "refs/heads/$TARGET"; then
+  if repo_git show-ref --verify --quiet "refs/heads/$TARGET"; then
     lux_git git checkout -f "$TARGET"
   else
     lux_git git checkout -B "$TARGET" "$REMOTE_REF"
@@ -288,19 +325,28 @@ if [[ "$KIND" == "branch" ]]; then
 else
   echo "Checking out tag $TARGET (detached HEAD) ..."
   lux_git git fetch "$REMOTE" "refs/tags/$TARGET:refs/tags/$TARGET" || true
-  if ! git rev-parse --verify "$TARGET^{commit}" >/dev/null 2>&1; then
+  if ! COMMIT="$(repo_git rev-parse --verify --quiet "refs/tags/$TARGET^{commit}")"; then
     echo "Error: tag '$TARGET' not found after fetch." >&2
     exit 1
   fi
   if ! lux_verify_signed_tag "$TARGET"; then
     exit 1
   fi
-  lux_git git checkout -f "$TARGET"
+  # With a pinned key, only the commit inside the signed text counts.
+  COMMIT="${LUX_VERIFIED_COMMIT:-$COMMIT}"
+  lux_git git checkout -f --detach "$COMMIT"
+  if [[ "$(repo_git rev-parse HEAD)" != "$COMMIT" ]]; then
+    echo "Error: the checkout does not match tag '$TARGET'." >&2
+    exit 1
+  fi
 fi
 
 echo ""
 echo "Removing untracked files so this build matches $TARGET ..."
-git clean -fd
+if ! repo_git clean -fd; then
+  echo "Error: some untracked files could not be removed, so nothing was rebuilt. If they belong to root, delete them with sudo and run this again." >&2
+  exit 1
+fi
 
 echo ""
 echo "Rebuilding and restarting stack ..."
@@ -308,6 +354,6 @@ lux_compose up -d --build
 
 echo ""
 echo "Done. Running:"
-git log -1 --oneline
+repo_git log -1 --oneline
 echo ""
 echo "Tip: confirm UI version under Settings → About."

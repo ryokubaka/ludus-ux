@@ -1,13 +1,27 @@
+import { readFileSync } from "node:fs"
+import path from "node:path"
+import { renderLuxHostSudoers } from "@/lib/lux/lux-host-install"
+
 const LINUX_USER = /^[a-z_][a-z0-9_-]{0,31}$/
 const PASTE_MARK = "LUX_HOST_PASTE"
 const FILE_MARK = "LUX_HOST_FILE"
 const SUDOERS_MARK = "LUX_HOST_SUDOERS"
 
+function loadLuxHostSudoersTemplate(): string {
+  return readFileSync(path.join(process.cwd(), "scripts", "lux-host", "sudoers.in"), "utf8")
+}
+
 /**
  * One paste for a root shell. The block contains the helper and the sudoers
- * rule, so nothing else has to be copied onto the Ludus host.
+ * rule rendered from `scripts/lux-host/sudoers.in`, so nothing else has to be
+ * copied onto the Ludus host and the manual command cannot drift from the
+ * automated installer.
  */
-export function luxHostManualInstallCommand(user: string, helper: string): string {
+export function luxHostManualInstallCommand(
+  user: string,
+  helper: string,
+  sudoersTemplate?: string,
+): string {
   const name = user.trim()
   if (name === "root" || !LINUX_USER.test(name)) {
     throw new Error("SSH user must be a plain Linux username other than root")
@@ -16,9 +30,13 @@ export function luxHostManualInstallCommand(user: string, helper: string): strin
   if (!body.startsWith("#!")) {
     throw new Error("lux-host script is missing")
   }
-  for (const line of body.split("\n")) {
-    if (line === PASTE_MARK || line === FILE_MARK || line === SUDOERS_MARK) {
-      throw new Error("lux-host script collides with the install command")
+  const template = sudoersTemplate ?? loadLuxHostSudoersTemplate()
+  const sudoers = renderLuxHostSudoers(template, name).replace(/\n$/, "")
+  for (const text of [body, sudoers]) {
+    for (const line of text.split("\n")) {
+      if (line === PASTE_MARK || line === FILE_MARK || line === SUDOERS_MARK) {
+        throw new Error("lux-host script collides with the install command")
+      }
     }
   }
   return [
@@ -37,9 +55,7 @@ export function luxHostManualInstallCommand(user: string, helper: string): strin
     "chmod 755 /usr/local/sbin/lux-host",
     "tmp=$(mktemp)",
     `cat > "$tmp" << '${SUDOERS_MARK}'`,
-    "Cmnd_Alias LUX_HOST = /usr/local/sbin/lux-host",
-    "Defaults!LUX_HOST !use_pty",
-    `${name} ALL=(root) NOPASSWD: LUX_HOST`,
+    sudoers,
     SUDOERS_MARK,
     "visudo -cf \"$tmp\"",
     "install -o root -g root -m 440 \"$tmp\" /etc/sudoers.d/lux-host",

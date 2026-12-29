@@ -1,6 +1,6 @@
 "use client"
 
-import { useState } from "react"
+import { useCallback, useState } from "react"
 
 interface PendingAction {
   label: string
@@ -38,17 +38,21 @@ interface PendingAction {
 export function useConfirm() {
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null)
 
-  const confirm = (label: string, fn: () => void, key?: string) =>
-    setPendingAction({ label, fn, key })
+  // Stable identities, so a memoized row that takes a handler built on `confirm`
+  // does not re-render with every parent render.
+  const confirm = useCallback(
+    (label: string, fn: () => void, key?: string) => setPendingAction({ label, fn, key }),
+    [],
+  )
 
-  const cancelConfirm = () => setPendingAction(null)
+  const cancelConfirm = useCallback(() => setPendingAction(null), [])
 
-  const commitConfirm = () => {
+  const commitConfirm = useCallback(() => {
     if (!pendingAction) return
     const fn = pendingAction.fn
     setPendingAction(null)
     fn()
-  }
+  }, [pendingAction])
 
   return { pendingAction, confirm, cancelConfirm, commitConfirm }
 }

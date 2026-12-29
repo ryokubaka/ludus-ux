@@ -19,12 +19,29 @@ import {
   deleteSessionCredentials,
   getSessionCredentials,
   updateSessionCredentials,
+  type SessionCredentialPayload,
 } from "@/lib/session/session-credential-store"
 import { clearSelectedRangeCookie } from "@/lib/range/selected-range-cookie"
 
 function sessionRemainingTtlMs(loginAt: string): number {
   const elapsed = Date.now() - new Date(loginAt).getTime()
   return Math.max(0, sessionTtlMs() - elapsed)
+}
+
+/**
+ * The vault decides who is impersonated. Any response can put an older cookie back, so the
+ * cookie's own fields count only for a session stored before the vault kept the identity.
+ */
+function withVaultCredentials(slim: SessionData, stored: SessionCredentialPayload): ResolvedSession {
+  const { impersonation, ...creds } = stored
+  if (creds.impersonationApiKey && !impersonation) return { ...slim, ...creds }
+  return {
+    ...slim,
+    impersonationUserId: impersonation?.userId,
+    impersonationLudusUserId: impersonation?.ludusUserId,
+    impersonationSshLogin: impersonation?.sshLogin,
+    ...creds,
+  }
 }
 
 /** Resolve cookie payload + vault credentials (exported for tests). */
@@ -35,7 +52,7 @@ export function resolveSessionPayload(payload: CookiePayload): ResolvedSession |
     // Cookie accidentally carried apiKey (e.g. ResolvedSession spread) — vault wins.
     const existing = getSessionCredentials(sessionId)
     if (existing) {
-      return { ...slim, ...existing }
+      return withVaultCredentials(slim, existing)
     }
     const creds = {
       apiKey: payload.apiKey!,
@@ -49,7 +66,7 @@ export function resolveSessionPayload(payload: CookiePayload): ResolvedSession |
   if (!payload.sessionId?.trim()) return null
   const creds = getSessionCredentials(payload.sessionId)
   if (!creds) return null
-  return { ...toSessionData(payload), ...creds }
+  return withVaultCredentials(toSessionData(payload), creds)
 }
 
 export async function maybeMigrateSessionCookie(
@@ -117,8 +134,14 @@ export async function updateSessionImpersonation(
     impersonationSshLogin: string
   },
 ): Promise<SessionData> {
+  const impersonation = {
+    userId: args.impersonationUserId,
+    ludusUserId: args.impersonationLudusUserId,
+    sshLogin: args.impersonationSshLogin,
+  }
   let ok = updateSessionCredentials(session.sessionId, {
     impersonationApiKey: args.impersonationApiKey,
+    impersonation,
   })
   if (!ok && session.apiKey?.trim()) {
     // Heal missing vault rows (e.g. migrated legacy cookie or fresh DB) when we
@@ -130,6 +153,7 @@ export async function updateSessionImpersonation(
         apiKey: session.apiKey.trim(),
         sshPassword: session.sshPassword,
         impersonationApiKey: args.impersonationApiKey,
+        impersonation,
       },
       sessionRemainingTtlMs(session.loginAt),
     )

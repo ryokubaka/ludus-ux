@@ -120,6 +120,11 @@ export function isRouterVmName(name: string, routerName: string | null): boolean
   return isLudusRangeRouterVmName(name) || (routerName != null && name === routerName)
 }
 
+/** `router.vm_name` of a config with `{{ range_id }}` resolved, or null. */
+export function configRouterName(configYaml: string | null | undefined, rangeId: string): string | null {
+  return configYaml ? parseHotcloneConfig(configYaml, rangeId).routerName : null
+}
+
 /** Reads the `ludus:` entries of a range config. `rangeId` resolves `{{ range_id }}` in names. */
 export function parseHotcloneConfig(configYaml: string, rangeId: string): HotcloneParsedConfig {
   const root = loadRoot(configYaml)

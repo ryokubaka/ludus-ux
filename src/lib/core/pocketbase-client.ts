@@ -9,7 +9,7 @@
  *   email:    root@ludus.internal  (hardcoded by Ludus)
  *   password: the root API key as it was when Ludus first created that superuser
  *
- * LUDUS_ROOT_API_KEY is the current Ludus ROOT API key. Ludus does not update
+ * The saved ROOT API key (Settings, else LUDUS_ROOT_API_KEY) is the current one. Ludus does not update
  * the superuser password when that key changes, so a valid key can still be
  * rejected here.
  *
@@ -53,10 +53,19 @@ const AUTH_ENDPOINTS = [
 interface CachedToken {
   token: string
   expiresAt: number
+  fingerprint: string
 }
 
 let _token: CachedToken | null = null
 let _authInFlight: Promise<string | null> | null = null
+let _authInFlightFingerprint: string | null = null
+
+function settingsFingerprint(): string {
+  const settings = getSettings()
+  const base = (settings.ludusUrl ?? "").trim().replace(/\/$/, "")
+  const password = settings.rootApiKey ?? ""
+  return `${base}\0${password}`
+}
 
 async function authenticate(): Promise<string | null> {
   const settings = getSettings()
@@ -92,24 +101,42 @@ async function authenticate(): Promise<string | null> {
 }
 
 async function getToken(): Promise<string | null> {
+  const fingerprint = settingsFingerprint()
+
+  // Bust cached token and filter backoff immediately if URL or credentials changed
+  if (_token && _token.fingerprint !== fingerprint) {
+    _token = null
+    _rangesFilterBrokenUntil = 0
+  }
+
   // Return cached token if still fresh (5 min safety buffer)
   if (_token && Date.now() < _token.expiresAt - 5 * 60_000) {
     return _token.token
   }
 
-  // Deduplicate concurrent auth requests
-  if (_authInFlight) return _authInFlight
+  // Deduplicate concurrent auth requests for the same settings fingerprint
+  if (_authInFlight && _authInFlightFingerprint === fingerprint) {
+    return _authInFlight
+  }
 
-  _authInFlight = authenticate().then((token) => {
-    if (token) {
-      // Refresh after 23 h (default token lifetime is 30 days)
-      _token = { token, expiresAt: Date.now() + 23 * 60 * 60_000 }
-    }
-    _authInFlight = null
-    return token
-  })
+  const inFlight = authenticate()
+    .then((token) => {
+      if (token && settingsFingerprint() === fingerprint) {
+        // Refresh after 23 h (default token lifetime is 30 days)
+        _token = { token, expiresAt: Date.now() + 23 * 60 * 60_000, fingerprint }
+      }
+      return token
+    })
+    .finally(() => {
+      if (_authInFlight === inFlight) {
+        _authInFlight = null
+        _authInFlightFingerprint = null
+      }
+    })
 
-  return _authInFlight
+  _authInFlight = inFlight
+  _authInFlightFingerprint = fingerprint
+  return inFlight
 }
 
 /** Invalidate the cached token (e.g. after a 401). */
@@ -117,12 +144,54 @@ export function bustPbTokenCache(): void {
   _token = null
 }
 
+/**
+ * Execute an authenticated PocketBase request, retrying once on HTTP 401
+ * after refreshing the PocketBase auth token.
+ */
+async function pbAuthedFetch(
+  url: string,
+  init: RequestInit = {},
+  tokenOverride?: string,
+): Promise<{ res: Response; token: string } | null> {
+  let token = tokenOverride ?? (await getToken())
+  if (!token) return null
+
+  const doFetch = (tok: string) => {
+    const headers = new Headers(init.headers)
+    headers.set("Authorization", `Bearer ${tok}`)
+    return ludusHttpsFetch(url, { ...init, headers, cache: "no-store" })
+  }
+
+  let res = await doFetch(token)
+  if (res.status === 401) {
+    bustPbTokenCache()
+    const refreshed = await getToken()
+    if (!refreshed) return { res, token }
+    token = refreshed
+    res = await doFetch(token)
+    if (res.status === 401) bustPbTokenCache()
+  }
+  return { res, token }
+}
+
 // ── Collection fetcher ────────────────────────────────────────────────────────
 
-interface PbListResponse<T> {
-  items: T[]
-  totalItems: number
+class PocketBaseHttpError extends Error {
+  readonly status: number
+  constructor(collection: string, status: number) {
+    super(`PocketBase [${collection}] HTTP ${status}`)
+    this.name = "PocketBaseHttpError"
+    this.status = status
+  }
 }
+
+interface PbListResponse<T> {
+  items?: T[]
+  totalItems?: number
+  totalPages?: number
+}
+
+const MAX_PB_PAGES = 100
 
 async function fetchAll<T>(
   collection: string,
@@ -132,9 +201,10 @@ async function fetchAll<T>(
   const settings = getSettings()
   const base = settings.ludusUrl.replace(/\/$/, "")
   const items: T[] = []
+  let activeToken = token
   let page = 1
 
-  while (true) {
+  while (page <= MAX_PB_PAGES) {
     const url = new URL(`${base}/api/collections/${collection}/records`)
     url.searchParams.set("perPage", "500")
     url.searchParams.set("page", String(page))
@@ -142,19 +212,21 @@ async function fetchAll<T>(
       for (const [k, v] of Object.entries(extra)) url.searchParams.set(k, v)
     }
 
-    const res = await ludusHttpsFetch(url.toString(), {
-      headers: { Authorization: `Bearer ${token}` },
-      cache: "no-store",
-    })
+    const fetched = await pbAuthedFetch(url.toString(), {}, activeToken)
+    if (!fetched) throw new PocketBaseHttpError(collection, 401)
+    activeToken = fetched.token
+    const res = fetched.res
 
     if (!res.ok) {
-      if (res.status === 401) bustPbTokenCache()
-      throw new Error(`PocketBase [${collection}] HTTP ${res.status}`)
+      throw new PocketBaseHttpError(collection, res.status)
     }
 
     const body = await res.json() as PbListResponse<T>
-    items.push(...body.items)
-    if (items.length >= body.totalItems) break
+    const pageItems = Array.isArray(body.items) ? body.items : []
+    if (pageItems.length === 0) break
+    items.push(...pageItems)
+    if (typeof body.totalItems === "number" && items.length >= body.totalItems) break
+    if (typeof body.totalPages === "number" && page >= body.totalPages) break
     page++
   }
 
@@ -270,8 +342,6 @@ function mapUser(u: Row): UserObject {
 export async function fetchPbRangeStatus(rangeId: string): Promise<RangeObject | null> {
   try {
     if (!rangeId?.trim()) return null
-    const token = await getToken()
-    if (!token) return null
 
     const settings = getSettings()
     const base = settings.ludusUrl.replace(/\/$/, "")
@@ -280,17 +350,12 @@ export async function fetchPbRangeStatus(rangeId: string): Promise<RangeObject |
     url.searchParams.set("filter", `rangeID = "${escapePbFilterLiteral(rangeId.trim())}"`)
     url.searchParams.set("perPage", "1")
 
-    const res = await ludusHttpsFetch(url.toString(), {
-      headers: { Authorization: `Bearer ${token}` },
-      cache: "no-store",
-    })
-
-    if (!res.ok) {
-      if (res.status === 401) bustPbTokenCache()
+    const fetched = await pbAuthedFetch(url.toString())
+    if (!fetched || !fetched.res.ok) {
       return null
     }
 
-    const body = await res.json() as { items?: Row[] }
+    const body = await fetched.res.json() as { items?: Row[] }
     const record = body.items?.[0]
     if (!record) return null
 
@@ -341,12 +406,12 @@ export async function fetchPbRangeStatuses(
 }
 
 /**
- * Tracks whether the server-side `userID = "…"` filter is known to fail on
- * this PocketBase/Ludus deployment.  Set to true on first failure so all
- * subsequent calls skip the doomed filter and go straight to a full scan,
- * avoiding repeated 400 warnings in the logs.
+ * Tracks a short backoff window when the server-side `userID = "…"` filter
+ * returns HTTP 400 on this PocketBase/Ludus deployment. Never permanently
+ * latched and never triggered by transient 5xx/network failures.
  */
-let _rangesFilterBroken = false
+const RANGES_FILTER_BACKOFF_MS = 5 * 60_000
+let _rangesFilterBrokenUntil = 0
 
 /**
  * Fetch all ranges owned by a specific Ludus userID from PocketBase.
@@ -368,24 +433,26 @@ export async function fetchPbUserRanges(userId: string): Promise<RangeObject[]> 
     // on the schema index or rename fields, which returns HTTP 400 for the whole
     // list request. Sort client-side after mapRange instead.
     let rows: Row[]
-    if (!_rangesFilterBroken) {
+    if (Date.now() >= _rangesFilterBrokenUntil) {
       const filterExpr = `userID = "${escapePbFilterLiteral(uid)}"`
       try {
         rows = await fetchAll<Row>("ranges", token, { filter: filterExpr })
       } catch (firstErr) {
-        // Filter is invalid on this PB/Ludus version (field type or name mismatch).
-        // Remember this for the lifetime of the process — subsequent calls will
-        // skip straight to the full-scan path and won't log this warning again.
-        _rangesFilterBroken = true
+        // Only treat HTTP 400 as an unsupported filter schema; transient 5xx /
+        // network errors must not latch fallback mode.
+        if (!(firstErr instanceof PocketBaseHttpError && firstErr.status === 400)) {
+          throw firstErr
+        }
+        _rangesFilterBrokenUntil = Date.now() + RANGES_FILTER_BACKOFF_MS
         console.log(
-          `[pocketbase] ranges filter not supported on this server — using full-scan fallback (this is normal on some Ludus builds):`,
-          (firstErr as Error).message,
+          `[pocketbase] ranges filter returned HTTP 400 — using full-scan fallback for ${Math.round(RANGES_FILTER_BACKOFF_MS / 60_000)}m:`,
+          firstErr.message,
         )
         const all = await fetchAll<Row>("ranges", token)
         rows = all.filter((row) => str(row as Row, "userID") === uid)
       }
     } else {
-      // Filter is known to fail on this deployment; go straight to full scan.
+      // Filter recently returned HTTP 400; use full scan until backoff expires.
       const all = await fetchAll<Row>("ranges", token)
       rows = all.filter((row) => str(row as Row, "userID") === uid)
     }
@@ -439,9 +506,6 @@ export async function setPbUserAdmin(
   isAdmin: boolean,
 ): Promise<string | null> {
   try {
-    const token = await getToken()
-    if (!token) return "PocketBase authentication failed — check LUDUS_ROOT_API_KEY"
-
     const settings = getSettings()
     const base = settings.ludusUrl.replace(/\/$/, "")
 
@@ -450,34 +514,31 @@ export async function setPbUserAdmin(
     searchUrl.searchParams.set("filter", `userID = "${escapePbFilterLiteral(targetUserID)}"`)
     searchUrl.searchParams.set("perPage", "1")
 
-    const searchRes = await ludusHttpsFetch(searchUrl.toString(), {
-      headers: { Authorization: `Bearer ${token}` },
-      cache: "no-store",
-    })
-    if (!searchRes.ok) {
-      if (searchRes.status === 401) bustPbTokenCache()
-      return `PocketBase user lookup failed: HTTP ${searchRes.status}`
+    const searchFetched = await pbAuthedFetch(searchUrl.toString())
+    if (!searchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
+    if (!searchFetched.res.ok) {
+      return `PocketBase user lookup failed: HTTP ${searchFetched.res.status}`
     }
 
-    const searchBody = await searchRes.json() as { items?: Array<{ id: string }> }
+    const searchBody = await searchFetched.res.json() as { items?: Array<{ id: string }> }
     const record = searchBody.items?.[0]
     if (!record?.id) return `User "${targetUserID}" not found in PocketBase`
 
     // Patch the isAdmin field
-    const patchRes = await ludusHttpsFetch(`${base}/api/collections/users/records/${record.id}`, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
+    const patchFetched = await pbAuthedFetch(
+      `${base}/api/collections/users/records/${record.id}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isAdmin }),
       },
-      body: JSON.stringify({ isAdmin }),
-      cache: "no-store",
-    })
+      searchFetched.token,
+    )
+    if (!patchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
 
-    if (!patchRes.ok) {
-      if (patchRes.status === 401) bustPbTokenCache()
-      const errBody = await patchRes.json().catch(() => ({})) as { message?: string }
-      return `PocketBase PATCH failed: HTTP ${patchRes.status} ${errBody.message ?? ""}`
+    if (!patchFetched.res.ok) {
+      const errBody = await patchFetched.res.json().catch(() => ({})) as { message?: string }
+      return `PocketBase PATCH failed: HTTP ${patchFetched.res.status} ${errBody.message ?? ""}`
     }
 
     return null // success
@@ -499,9 +560,6 @@ export async function setPbRangeOwner(
   newOwnerUserId: string,
 ): Promise<string | null> {
   try {
-    const token = await getToken()
-    if (!token) return "PocketBase authentication failed — check LUDUS_ROOT_API_KEY"
-
     const settings = getSettings()
     const base = settings.ludusUrl.replace(/\/$/, "")
 
@@ -510,34 +568,31 @@ export async function setPbRangeOwner(
     searchUrl.searchParams.set("filter", `rangeID = "${escapePbFilterLiteral(rangeId)}"`)
     searchUrl.searchParams.set("perPage", "1")
 
-    const searchRes = await ludusHttpsFetch(searchUrl.toString(), {
-      headers: { Authorization: `Bearer ${token}` },
-      cache: "no-store",
-    })
-    if (!searchRes.ok) {
-      if (searchRes.status === 401) bustPbTokenCache()
-      return `PocketBase range lookup failed: HTTP ${searchRes.status}`
+    const searchFetched = await pbAuthedFetch(searchUrl.toString())
+    if (!searchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
+    if (!searchFetched.res.ok) {
+      return `PocketBase range lookup failed: HTTP ${searchFetched.res.status}`
     }
 
-    const searchBody = await searchRes.json() as { items?: Array<{ id: string }> }
+    const searchBody = await searchFetched.res.json() as { items?: Array<{ id: string }> }
     const record = searchBody.items?.[0]
     if (!record?.id) return `Range "${rangeId}" not found in PocketBase`
 
     // PATCH the userID field to transfer ownership
-    const patchRes = await ludusHttpsFetch(`${base}/api/collections/ranges/records/${record.id}`, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
+    const patchFetched = await pbAuthedFetch(
+      `${base}/api/collections/ranges/records/${record.id}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userID: newOwnerUserId }),
       },
-      body: JSON.stringify({ userID: newOwnerUserId }),
-      cache: "no-store",
-    })
+      searchFetched.token,
+    )
+    if (!patchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
 
-    if (!patchRes.ok) {
-      if (patchRes.status === 401) bustPbTokenCache()
-      const errBody = await patchRes.json().catch(() => ({})) as { message?: string }
-      return `PocketBase PATCH failed: HTTP ${patchRes.status} ${errBody.message ?? ""}`
+    if (!patchFetched.res.ok) {
+      const errBody = await patchFetched.res.json().catch(() => ({})) as { message?: string }
+      return `PocketBase PATCH failed: HTTP ${patchFetched.res.status} ${errBody.message ?? ""}`
     }
 
     return null // success
@@ -562,9 +617,6 @@ export async function setPbRangeState(
   state: RangeState,
 ): Promise<string | null> {
   try {
-    const token = await getToken()
-    if (!token) return "PocketBase authentication failed — check LUDUS_ROOT_API_KEY"
-
     const settings = getSettings()
     const base = settings.ludusUrl.replace(/\/$/, "")
 
@@ -573,33 +625,30 @@ export async function setPbRangeState(
     searchUrl.searchParams.set("filter", `rangeID = "${escapePbFilterLiteral(rangeId)}"`)
     searchUrl.searchParams.set("perPage", "1")
 
-    const searchRes = await ludusHttpsFetch(searchUrl.toString(), {
-      headers: { Authorization: `Bearer ${token}` },
-      cache: "no-store",
-    })
-    if (!searchRes.ok) {
-      if (searchRes.status === 401) bustPbTokenCache()
-      return `PocketBase range lookup failed: HTTP ${searchRes.status}`
+    const searchFetched = await pbAuthedFetch(searchUrl.toString())
+    if (!searchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
+    if (!searchFetched.res.ok) {
+      return `PocketBase range lookup failed: HTTP ${searchFetched.res.status}`
     }
 
-    const searchBody = await searchRes.json() as { items?: Array<{ id: string }> }
+    const searchBody = await searchFetched.res.json() as { items?: Array<{ id: string }> }
     const record = searchBody.items?.[0]
     if (!record?.id) return `Range "${rangeId}" not found in PocketBase`
 
-    const patchRes = await ludusHttpsFetch(`${base}/api/collections/ranges/records/${record.id}`, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
+    const patchFetched = await pbAuthedFetch(
+      `${base}/api/collections/ranges/records/${record.id}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rangeState: state }),
       },
-      body: JSON.stringify({ rangeState: state }),
-      cache: "no-store",
-    })
+      searchFetched.token,
+    )
+    if (!patchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
 
-    if (!patchRes.ok) {
-      if (patchRes.status === 401) bustPbTokenCache()
-      const errBody = await patchRes.json().catch(() => ({})) as { message?: string }
-      return `PocketBase PATCH failed: HTTP ${patchRes.status} ${errBody.message ?? ""}`
+    if (!patchFetched.res.ok) {
+      const errBody = await patchFetched.res.json().catch(() => ({})) as { message?: string }
+      return `PocketBase PATCH failed: HTTP ${patchFetched.res.status} ${errBody.message ?? ""}`
     }
 
     return null // success
@@ -619,9 +668,6 @@ export async function setPbTestingEnabled(
   enabled: boolean,
 ): Promise<string | null> {
   try {
-    const token = await getToken()
-    if (!token) return "PocketBase authentication failed — check LUDUS_ROOT_API_KEY"
-
     const settings = getSettings()
     const base = settings.ludusUrl.replace(/\/$/, "")
 
@@ -629,33 +675,30 @@ export async function setPbTestingEnabled(
     searchUrl.searchParams.set("filter", `rangeID = "${escapePbFilterLiteral(rangeId)}"`)
     searchUrl.searchParams.set("perPage", "1")
 
-    const searchRes = await ludusHttpsFetch(searchUrl.toString(), {
-      headers: { Authorization: `Bearer ${token}` },
-      cache: "no-store",
-    })
-    if (!searchRes.ok) {
-      if (searchRes.status === 401) bustPbTokenCache()
-      return `PocketBase range lookup failed: HTTP ${searchRes.status}`
+    const searchFetched = await pbAuthedFetch(searchUrl.toString())
+    if (!searchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
+    if (!searchFetched.res.ok) {
+      return `PocketBase range lookup failed: HTTP ${searchFetched.res.status}`
     }
 
-    const searchBody = await searchRes.json() as { items?: Array<{ id: string }> }
+    const searchBody = await searchFetched.res.json() as { items?: Array<{ id: string }> }
     const record = searchBody.items?.[0]
     if (!record?.id) return `Range "${rangeId}" not found in PocketBase`
 
-    const patchRes = await ludusHttpsFetch(`${base}/api/collections/ranges/records/${record.id}`, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
+    const patchFetched = await pbAuthedFetch(
+      `${base}/api/collections/ranges/records/${record.id}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ testingEnabled: enabled }),
       },
-      body: JSON.stringify({ testingEnabled: enabled }),
-      cache: "no-store",
-    })
+      searchFetched.token,
+    )
+    if (!patchFetched) return "PocketBase authentication failed — check the ROOT API key in Settings"
 
-    if (!patchRes.ok) {
-      if (patchRes.status === 401) bustPbTokenCache()
-      const errBody = await patchRes.json().catch(() => ({})) as { message?: string }
-      return `PocketBase PATCH failed: HTTP ${patchRes.status} ${errBody.message ?? ""}`
+    if (!patchFetched.res.ok) {
+      const errBody = await patchFetched.res.json().catch(() => ({})) as { message?: string }
+      return `PocketBase PATCH failed: HTTP ${patchFetched.res.status} ${errBody.message ?? ""}`
     }
 
     return null
@@ -674,19 +717,17 @@ function logRowReferencesUser(row: Row, pbUserRecordId: string, ludusUserID: str
   return false
 }
 
-async function fetchPbUserRecordId(token: string, ludusUserID: string): Promise<string | null> {
+async function fetchPbUserRecordId(token: string, ludusUserID: string): Promise<{ id: string; token: string } | null> {
   const settings = getSettings()
   const base = settings.ludusUrl.replace(/\/$/, "")
   const searchUrl = new URL(`${base}/api/collections/users/records`)
   searchUrl.searchParams.set("filter", `userID = "${escapePbFilterLiteral(ludusUserID)}"`)
   searchUrl.searchParams.set("perPage", "1")
-  const searchRes = await ludusHttpsFetch(searchUrl.toString(), {
-    headers: { Authorization: `Bearer ${token}` },
-    cache: "no-store",
-  })
-  if (!searchRes.ok) return null
-  const searchBody = await searchRes.json() as { items?: Array<{ id: string }> }
-  return searchBody.items?.[0]?.id ?? null
+  const fetched = await pbAuthedFetch(searchUrl.toString(), {}, token)
+  if (!fetched || !fetched.res.ok) return null
+  const searchBody = await fetched.res.json() as { items?: Array<{ id: string }> }
+  const id = searchBody.items?.[0]?.id
+  return id ? { id, token: fetched.token } : null
 }
 
 export interface DeletePbLogsResult {
@@ -706,11 +747,13 @@ export async function deletePbLogsForLudusUser(ludusUserID: string): Promise<Del
   if (!uid) return { deleted: 0, error: null }
 
   try {
-    const token = await getToken()
+    let token = await getToken()
     if (!token) return { deleted: 0, error: null }
 
-    const pbUserId = await fetchPbUserRecordId(token, uid)
-    if (!pbUserId) return { deleted: 0, error: null }
+    const userRecord = await fetchPbUserRecordId(token, uid)
+    if (!userRecord) return { deleted: 0, error: null }
+    const pbUserId = userRecord.id
+    token = userRecord.token
 
     const settings = getSettings()
     const base = settings.ludusUrl.replace(/\/$/, "")
@@ -740,20 +783,23 @@ export async function deletePbLogsForLudusUser(ludusUserID: string): Promise<Del
     for (const row of rows) {
       const id = row.id != null ? String(row.id) : ""
       if (!id) continue
-      const res = await ludusHttpsFetch(`${base}/api/collections/logs/records/${encodeURIComponent(id)}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${token}` },
-        cache: "no-store",
-      })
-      if (res.ok || res.status === 404) {
+      const fetched = await pbAuthedFetch(
+        `${base}/api/collections/logs/records/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+        token,
+      )
+      if (!fetched) {
+        return { deleted, error: `Failed to delete logs/${id}: PocketBase authentication failed` }
+      }
+      token = fetched.token
+      if (fetched.res.ok || fetched.res.status === 404) {
         deleted++
         continue
       }
-      if (res.status === 401) bustPbTokenCache()
-      const errBody = await res.json().catch(() => ({})) as { message?: string }
+      const errBody = await fetched.res.json().catch(() => ({})) as { message?: string }
       return {
         deleted,
-        error: `Failed to delete logs/${id}: HTTP ${res.status} ${errBody.message ?? ""}`,
+        error: `Failed to delete logs/${id}: HTTP ${fetched.res.status} ${errBody.message ?? ""}`,
       }
     }
 

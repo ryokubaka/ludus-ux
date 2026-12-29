@@ -38,10 +38,15 @@ import type { RangeOp, RangeOpStatus } from "@/lib/range/range-op-store"
 import { tryToastLudusSlowHttpError } from "@/lib/ludus/ludus-timeout-ui"
 import { useToast } from "@/hooks/use-toast"
 import { cn } from "@/lib/core/utils"
+import { appendStreamLines } from "@/lib/logs/log-buffer"
+import { followDeployLogStream } from "@/lib/logs/deploy-log-follow"
+import type { DeployLogStreamCursor } from "@/lib/logs/deploy-log-stream-cursor"
+import { useVisibleInterval } from "@/lib/ui/use-visible-interval"
 import { useConfirm } from "@/hooks/use-confirm"
 import { ConfirmBar } from "@/components/ui/confirm-bar"
 import { useRange } from "@/lib/range/range-context"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
+import { useScopeGeneration } from "@/hooks/use-scope-generation"
 import {
   prefetchTestingStopEfiForSelectedRange,
   sessionPreviewToNotice,
@@ -292,7 +297,13 @@ function TestingModeMarkersCard({ events }: { events: LuxRangeTestingEvent[] }) 
 
 // ── Component ─────────────────────────────────────────────────────────────────
 
+/** Remounts for a new effective user, so nothing the last one loaded or typed stays on screen. */
 export function TestingPageClient() {
+  const { id } = useScopeGeneration()
+  return <TestingPage key={id} />
+}
+
+function TestingPage() {
   const { toast } = useToast()
   const queryClient = useQueryClient()
   const { pendingAction, confirm, cancelConfirm, commitConfirm } = useConfirm()
@@ -427,14 +438,15 @@ export function TestingPageClient() {
 
     const confirmedAdds = currentAdds.filter(a => serverRaws.includes(a))
     const confirmedRemoves = currentRemoves.filter(r => !serverRaws.includes(r))
+    const stillSelected = () => selectedRangeIdRef.current === rangeId
 
     if (confirmedAdds.length > 0) {
       await deletePendingAllows(rangeId, confirmedAdds, "add", impHeaders)
-      setPendingAdds((prev: string[]) => prev.filter(a => !confirmedAdds.includes(a)))
+      if (stillSelected()) setPendingAdds((prev: string[]) => prev.filter(a => !confirmedAdds.includes(a)))
     }
     if (confirmedRemoves.length > 0) {
       await deletePendingAllows(rangeId, confirmedRemoves, "remove", impHeaders)
-      setPendingRemoves((prev: string[]) => prev.filter(r => !confirmedRemoves.includes(r)))
+      if (stillSelected()) setPendingRemoves((prev: string[]) => prev.filter(r => !confirmedRemoves.includes(r)))
     }
   }, [])
 
@@ -449,30 +461,21 @@ export function TestingPageClient() {
   }, [selectedRangeId, refreshPending, refreshAllowedDomains])
 
   // Auto-poll while pending ops are outstanding
-  useEffect(() => {
-    if (!hasPendingOps || !selectedRangeId) return
-    const id = setInterval(async () => {
-      const rangeId = selectedRangeIdRef.current
-      if (!rangeId) return
-
-      const [domains, pendingResult] = await Promise.all([
-        fetchAllowedDomains(rangeId, getImpersonationHeaders()),
-        fetchPendingAllows(rangeId, getImpersonationHeaders()),
-      ])
-
-      if (selectedRangeIdRef.current !== rangeId) return
-
-      setServerAllowedDomains(domains)
-      setPendingAdds(pendingResult.adds)
-      setPendingRemoves(pendingResult.removes)
-
-      if (pendingResult.adds.length > 0 || pendingResult.removes.length > 0) {
-        await reconcilePending(rangeId, domains, pendingResult.adds, pendingResult.removes)
-      }
-    }, 3000)
-    return () => clearInterval(id)
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasPendingOps, selectedRangeId])
+  useVisibleInterval(async () => {
+    const rangeId = selectedRangeIdRef.current
+    if (!rangeId) return
+    const [domains, pendingResult] = await Promise.all([
+      fetchAllowedDomains(rangeId, getImpersonationHeaders()),
+      fetchPendingAllows(rangeId, getImpersonationHeaders()),
+    ])
+    if (selectedRangeIdRef.current !== rangeId) return
+    setServerAllowedDomains(domains)
+    setPendingAdds(pendingResult.adds)
+    setPendingRemoves(pendingResult.removes)
+    if (pendingResult.adds.length > 0 || pendingResult.removes.length > 0) {
+      await reconcilePending(rangeId, domains, pendingResult.adds, pendingResult.removes)
+    }
+  }, hasPendingOps && selectedRangeId ? 3000 : null)
 
   // ── Derived displayed list ────────────────────────────────────────────────
   // (server list − pendingRemoves) ∪ pendingAdds not yet on server
@@ -499,7 +502,7 @@ export function TestingPageClient() {
       await refetchTestingPageData(rangeId)
       refreshAllRangeStatusDots()
       await refreshAllowedDomains(rangeId)
-      setActiveOp(null)
+      if (selectedRangeIdRef.current === rangeId) setActiveOp(null)
     },
     [refetchTestingPageData, refreshAllRangeStatusDots, refreshAllowedDomains],
   )
@@ -512,6 +515,8 @@ export function TestingPageClient() {
   const [logLines, setLogLines] = useState<string[]>([])
   const [isStreaming, setIsStreaming] = useState(false)
   const abortRef        = useRef<AbortController | null>(null)
+  /** Last log position shown for the selected range. */
+  const logCursorRef    = useRef<DeployLogStreamCursor | null>(null)
   // Refs so async callbacks can read latest values without stale closures
   const isStreamingRef  = useRef(false)
   // Ref to latest startLogStream — breaks the pollOp ↔ startLogStream circular dep
@@ -602,6 +607,8 @@ export function TestingPageClient() {
       })
       if (!res.ok) return
       const { op } = await res.json() as { op: typeof activeOp | null }
+      // The answer is about a range that is no longer on screen.
+      if (selectedRangeIdRef.current !== rangeId) return
 
       setOpInitialising(false)
 
@@ -639,68 +646,51 @@ export function TestingPageClient() {
         }
       }
     } catch {
-      setOpInitialising(false)
+      if (selectedRangeIdRef.current === rangeId) setOpInitialising(false)
       // Non-fatal; next poll will retry
     }
   }, [settleTestingOp, toast])
 
   // ── Log streaming ─────────────────────────────────────────────────────────
 
+  /** Close the stream without the final poll that a finished stream runs. */
+  const stopLogStream = useCallback(() => {
+    abortRef.current?.abort()
+    abortRef.current = null
+    isStreamingRef.current = false
+    setIsStreaming(false)
+  }, [])
+
   const startLogStream = useCallback((rangeId: string, snapshotStart = false) => {
     abortRef.current?.abort()
     const ctrl = new AbortController()
     abortRef.current = ctrl
+    isStreamingRef.current = true
     setIsStreaming(true)
 
-    ;(async () => {
-      try {
-        const url = `/api/logs/stream?rangeId=${encodeURIComponent(rangeId)}${snapshotStart ? "&snapshotStart=true" : ""}`
-        const res = await fetch(
-          url,
-          { signal: ctrl.signal, headers: { ...getImpersonationHeaders() } }
-        )
-        if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`)
-        const reader = res.body.getReader()
-        const dec    = new TextDecoder()
+    // A new action starts after the output that is already there. Reopening the
+    // stream for the same operation continues where the last one stopped.
+    if (snapshotStart) logCursorRef.current = null
 
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          const chunk    = dec.decode(value, { stream: true })
-          const newLines = chunk
-            .split("\n")
-            .filter((l) => l.startsWith("data: "))
-            .map((l) => l.slice(6))
-          // Filter out internal sentinel lines — show only real log content
-          // Filter out internal control lines — never show them as log output
-          const displayLines = newLines.filter(
-            (l) => !l.startsWith("[DONE] ") && !l.startsWith("[STATE] ") && l.trim() !== "[PING]"
-          )
-          if (displayLines.length) setLogLines((prev) => [...prev, ...displayLines])
-
-          // [DONE] <state> — new sentinel; also accept legacy [DEPLOY_COMPLETE]
-          if (newLines.some((l) => l.startsWith("[DONE] ") || l.includes("[DEPLOY_COMPLETE]"))) {
-            // Stream confirmed completion — do a final poll so DB gets updated
-            if (rangeId) await pollOp(rangeId)
-            break
-          }
-        }
-      } catch (err) {
-        if ((err as Error).name === "AbortError") return
-      } finally {
-        // Only clean up if this is still the active stream.  If startLogStream
-        // was called again while this stream was running (e.g. user adds an IP
-        // right after a testing-mode toggle), abortRef.current will have been
-        // replaced with a new controller.  Executing cleanup here would
-        // (a) clear isStreaming for the new stream and (b) cause pollOp to
-        // incorrectly restart the stream, clobbering the new one.
-        if (abortRef.current !== ctrl) return
-        setIsStreaming(false)
-        // One final poll so the DB record updates if [DONE] was missed or the
-        // stream was closed server-side after the op completed.
-        await pollOp(rangeId)
-      }
-    })()
+    void followDeployLogStream({
+      rangeId,
+      snapshotStart,
+      cursor: logCursorRef.current,
+      signal: ctrl.signal,
+      headers: getImpersonationHeaders,
+      onLines: (fresh) => setLogLines((prev) => appendStreamLines(prev, fresh)),
+      onCursor: (cursor) => { logCursorRef.current = cursor },
+    }).then(async (end) => {
+      // A newer stream (e.g. a domain added right after a toggle) owns the pane now.
+      if (end.kind === "aborted" || abortRef.current !== ctrl) return
+      abortRef.current = null
+      isStreamingRef.current = false
+      setIsStreaming(false)
+      if (end.kind === "error") setLogLines((prev) => appendStreamLines(prev, end.message))
+      // One final poll updates the DB record. Not after a failure: that poll
+      // would reopen the stream at once, in a tight loop. The 3 s poll retries.
+      if (end.kind === "done") await pollOp(rangeId)
+    })
   }, [pollOp])
 
   // Keep the ref to startLogStream current so pollOp can call it without a
@@ -709,9 +699,7 @@ export function TestingPageClient() {
 
   // ── Mount / range change ──────────────────────────────────────────────────
 
-  useEffect(() => {
-    return () => abortRef.current?.abort()
-  }, [])
+  useEffect(() => stopLogStream, [stopLogStream])
 
   // When selected range changes: reset per-range UI state, then load allowed
   // domains and any active DB op. PB status comes from the bulk status cache.
@@ -720,16 +708,16 @@ export function TestingPageClient() {
     setActiveOp(null)
     setLogLines([])
     setShowLogs(false)
-    setIsStreaming(false)
+    stopLogStream()
+    logCursorRef.current = null
     setServerAllowedDomains([])
-    abortRef.current?.abort()
     lastOpErrorToastIdRef.current = null
 
     void refreshRangeStatus(selectedRangeId)
     refreshAllowedDomains(selectedRangeId)
     setOpInitialising(true)
     pollOp(selectedRangeId)
-  }, [selectedRangeId, refreshRangeStatus, refreshAllowedDomains, pollOp])
+  }, [selectedRangeId, refreshRangeStatus, refreshAllowedDomains, pollOp, stopLogStream])
 
   // When an op is in progress, always show the log panel so the user sees progress.
   useEffect(() => {
@@ -740,11 +728,12 @@ export function TestingPageClient() {
   // pollOp also drives stream restarts — if the stream terminated while the op
   // is still running (e.g. Ludus hadn't started DEPLOYING yet), the next poll
   // will restart the stream automatically.
-  useEffect(() => {
-    if (!selectedRangeId || !opInProgress) return
-    const id = setInterval(() => pollOp(selectedRangeId), 3000)
-    return () => clearInterval(id)
-  }, [selectedRangeId, opInProgress, pollOp])
+  useVisibleInterval(
+    () => (selectedRangeId ? pollOp(selectedRangeId) : undefined),
+    selectedRangeId && opInProgress ? 3000 : null,
+    // The server checks for completion and retries inside this request.
+    { runWhenHidden: true },
+  )
 
   // ── Toggle testing mode ───────────────────────────────────────────────────
 
@@ -786,7 +775,7 @@ export function TestingPageClient() {
     if (!res.ok) {
       toast({ variant: "destructive", title: "Error", description: data.error || "Unknown error" })
       setShowLogs(false)
-      abortRef.current?.abort()
+      stopLogStream()
       setToggling(false)
       return
     }
@@ -796,7 +785,7 @@ export function TestingPageClient() {
       clearSessionEfiStopPreview(selectedRangeId)
     }
 
-    setActiveOp(data.op)
+    if (selectedRangeIdRef.current === selectedRangeId) setActiveOp(data.op)
     setToggling(false)
 
     if (data.op?.status === "completed" || data.op?.status === "error") {
@@ -924,7 +913,7 @@ export function TestingPageClient() {
     // Write to our DB FIRST so the pending state is durable even if the
     // browser is closed or Ludus is slow.
     const saved = await postPendingAllow(rangeId, val, "add", getImpersonationHeaders())
-    if (saved) {
+    if (saved && selectedRangeIdRef.current === rangeId) {
       setPendingAdds((prev: string[]) => prev.includes(val) ? prev : [...prev, val])
       setNewEntry("")
     }
@@ -1010,7 +999,7 @@ export function TestingPageClient() {
 
     // Write to our DB FIRST so the pending state is durable
     const saved = await postPendingAllow(rangeId, raw, "remove", getImpersonationHeaders())
-    if (saved) {
+    if (saved && selectedRangeIdRef.current === rangeId) {
       setPendingRemoves((prev: string[]) => prev.includes(raw) ? prev : [...prev, raw])
     }
 

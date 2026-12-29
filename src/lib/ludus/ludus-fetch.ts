@@ -7,6 +7,16 @@
 import http from "http"
 import https from "https"
 import { isLudusTlsInsecure } from "@/lib/settings/tls-insecure-env"
+import { sanitizeLogArgument } from "@/lib/logs/log-safe"
+
+function requestError(err: unknown): Error {
+  const source = err instanceof Error ? err : new Error(String(err))
+  const out = new Error(sanitizeLogArgument(source.message))
+  out.name = source.name
+  const code = (source as NodeJS.ErrnoException).code
+  if (code !== undefined) Object.assign(out, { code })
+  return out
+}
 
 function headerRecord(headers: HeadersInit | undefined): Record<string, string> {
   const out: Record<string, string> = {}
@@ -28,6 +38,7 @@ async function materializeBody(body: BodyInit): Promise<{ bytes: Buffer; content
 
 const METADATA_HOSTS = new Set(["169.254.169.254", "metadata.google.internal"])
 const MAX_LUDUS_REDIRECTS = 3
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
 
 /** Lab URLs may be private. Only the scheme, userinfo, and metadata hosts are refused. */
 export function assertLudusFetchUrl(input: string | URL): URL {
@@ -48,6 +59,10 @@ function insecureRequest(input: string | URL, init?: RequestInit): Promise<Respo
   const url = assertLudusFetchUrl(input)
   const transport = url.protocol === "http:" ? http : https
   return (async () => {
+    const signal = init?.signal ?? undefined
+    if (signal?.aborted) {
+      throw Object.assign(new Error("The operation was aborted"), { name: "AbortError" })
+    }
     const headers = headerRecord(init?.headers)
     let payload: Buffer | undefined
     if (init?.body != null) {
@@ -59,6 +74,21 @@ function insecureRequest(input: string | URL, init?: RequestInit): Promise<Respo
       headers["content-length"] = String(payload.length)
     }
     return new Promise<Response>((resolve, reject) => {
+      let settled = false
+      const cleanup = () => {
+        signal?.removeEventListener("abort", abort)
+      }
+      const fail = (err: unknown) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        req.destroy()
+        reject(requestError(err))
+      }
+      const abort = () => {
+        fail(Object.assign(new Error("The operation was aborted"), { name: "AbortError" }))
+      }
+
       // codeql[js/request-forgery]
       const req = transport.request(
         url,
@@ -76,7 +106,11 @@ function insecureRequest(input: string | URL, init?: RequestInit): Promise<Respo
         (res) => {
           const chunks: Buffer[] = []
           res.on("data", (chunk: Buffer) => chunks.push(chunk))
+          res.on("error", fail)
           res.on("end", () => {
+            if (settled) return
+            settled = true
+            cleanup()
             const responseHeaders = new Headers()
             for (const [key, value] of Object.entries(res.headers)) {
               if (value == null) continue
@@ -86,25 +120,27 @@ function insecureRequest(input: string | URL, init?: RequestInit): Promise<Respo
                 responseHeaders.set(key, value)
               }
             }
-            resolve(new Response(Buffer.concat(chunks), {
-              status: res.statusCode ?? 0,
-              headers: responseHeaders,
-            }))
+            const status = res.statusCode ?? 0
+            const body = NULL_BODY_STATUSES.has(status) ? null : Buffer.concat(chunks)
+            try {
+              resolve(new Response(body, {
+                status,
+                headers: responseHeaders,
+              }))
+            } catch (err) {
+              reject(err)
+            }
           })
         },
       )
-      const abort = () => {
-        req.destroy()
-        reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" }))
-      }
-      if (init?.signal) {
-        if (init.signal.aborted) {
+      if (signal) {
+        if (signal.aborted) {
           abort()
           return
         }
-        init.signal.addEventListener("abort", abort, { once: true })
+        signal.addEventListener("abort", abort, { once: true })
       }
-      req.on("error", reject)
+      req.on("error", fail)
       if (payload) req.end(payload)
       else req.end()
     })

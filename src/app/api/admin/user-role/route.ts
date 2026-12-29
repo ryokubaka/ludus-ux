@@ -7,7 +7,7 @@
  *
  * Ludus does not expose a REST endpoint for updating an existing user's admin
  * flag, so we update the record directly in PocketBase (the backing store used
- * by Ludus).  LUDUS_ROOT_API_KEY must be configured in .env for this to work.
+ * by Ludus).  A ROOT API key must be set, in Settings or as LUDUS_ROOT_API_KEY.
  */
 
 import { NextRequest, NextResponse } from "next/server"
@@ -41,7 +41,7 @@ export async function POST(request: NextRequest) {
   const err = await setPbUserAdmin(userID, isAdmin)
   if (err) {
     return NextResponse.json(
-      { error: `Role change failed: ${err}. Ensure LUDUS_ROOT_API_KEY is set in .env.` },
+      { error: `Role change failed: ${err}. Check the ROOT API key in Settings.` },
       { status: 500 },
     )
   }

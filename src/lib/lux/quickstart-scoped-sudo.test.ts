@@ -15,6 +15,7 @@ function offerInstall(
   fakeRoot: boolean,
   fakeHelper = false,
   apply = false,
+  { version = "", input = "\n", brokenNode = false } = {},
 ): { status: number; output: string; calls: string; dir: string; keyFile: string } {
   const dir = mkdtempSync(path.join(tmpdir(), "lux-qs-"))
   const keys = path.join(dir, "keys")
@@ -40,10 +41,14 @@ function offerInstall(
     `#!/bin/bash
 cmd="\${@: -1}"
 printf '%s\\n' "$cmd" >> ${JSON.stringify(posixPath(callLog))}
-if [[ "$cmd" == "true" || "$cmd" == "sudo -n true" ]]; then
+if [[ "$cmd" == "true" || ( "$cmd" == "sudo -n true" && -z "\${FAKE_VERSION}" ) ]]; then
   exit 0
 fi
+if [[ "$cmd" == "sudo -n true" && -n "\${FAKE_VERSION}" ]]; then exit 1; fi
 case "$cmd" in
+  "sudo -n /usr/local/sbin/lux-host version")
+    if [[ -n "\${FAKE_VERSION}" ]]; then echo "\${FAKE_VERSION}"; exit 0; fi
+    ;;&
   "sudo -n /usr/local/sbin/lux-host true")
     if [[ "\${FAKE_HELPER}" == "1" ]]; then exit 0; fi
     exit 1
@@ -103,6 +108,7 @@ exit 1
 `,
     { mode: 0o755 },
   )
+  if (brokenNode) writeFileSync(path.join(bin, "node"), "#!/bin/sh\nexit 1\n", { mode: 0o755 })
   const result = spawnSync(
     "bash",
     [
@@ -120,13 +126,14 @@ printf '%s' "$status"
     ],
     {
       encoding: "utf8",
-      input: "\n",
+      input,
       env: {
         ...process.env,
         PATH: bashPathInherit(bin),
         FAKE_ROOT: fakeRoot ? "1" : "0",
         FAKE_HELPER: fakeHelper ? "1" : "0",
         FAKE_APPLY: apply ? "1" : "0",
+        FAKE_VERSION: version,
         DATA_DIR: dir,
       },
     },
@@ -175,6 +182,22 @@ describe("lux_offer_scoped_host_sudo", () => {
     expect(result.calls).toContain("sudo -n /usr/local/sbin/lux-host ")
     expect(result.calls).not.toContain("sudo -n bash")
     expect(result.calls).not.toContain("sudo -n true")
+  })
+
+  it("keeps a current helper instead of sending it an unsigned self-update", () => {
+    for (const version of ["2", "3", "19"]) {
+      const result = offerInstall(false, true, false, { version, input: "\n\n" })
+      expect(result.status, result.output).toBe(0)
+      expect(result.output).toContain("Kept the installed helper.")
+      expect(result.calls).not.toContain("self-update")
+    }
+  })
+
+  it.skipIf(lacks("userns"))("keeps the update key for the container when host Node cannot store it", () => {
+    const result = offerInstall(true, false, true, { brokenNode: true })
+    expect(result.status, result.output).toBe(0)
+    expect(result.output).toContain("Installed.")
+    expect(result.output).toContain("once its container runs")
   })
 })
 
@@ -269,5 +292,37 @@ printf 'USER=%s\\n' "$(lux_read_env_kv PROXMOX_SSH_USER)"
     expect(result.output).toContain("USER=ludus")
     expect(result.output).toContain("sudo -n /usr/local/sbin/lux-host")
     expect(result.output).toContain("Skipped.")
+  })
+})
+
+describe(".env reading and writing", () => {
+  it("does not take a commented example for a setting", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "lux-qs-env-"))
+    writeFileSync(
+      path.join(dir, ".env"),
+      [
+        "# LUDUS_SERVER_IP=192.168.1.100",
+        "# LUDUS_ADMIN_URL=https://127.0.0.1:18081",
+        "# LUDUS_ADMIN_URL=https://example.invalid:8081",
+        "GOAD_PATH=/opt/first",
+        "GOAD_PATH=\"/opt/last\"  # comment",
+        "",
+      ].join("\n"),
+    )
+    const result = runSourced(
+      `
+printf 'IP=[%s]\\n' "$(lux_read_env_kv LUDUS_SERVER_IP)"
+printf 'GOAD=[%s]\\n' "$(lux_read_env_kv GOAD_PATH)"
+set_kv LUDUS_ADMIN_URL https://10.0.0.5:8081
+printf 'URL=[%s]\\n' "$(lux_read_env_kv LUDUS_ADMIN_URL)"
+grep -c 'LUDUS_ADMIN_URL' .env
+`,
+      "",
+      dir,
+    )
+    expect(result.output).toContain("IP=[]")
+    expect(result.output).toContain("GOAD=[/opt/last]")
+    expect(result.output).toContain("URL=[https://10.0.0.5:8081]")
+    expect(result.output).toContain("\n2\n")
   })
 })

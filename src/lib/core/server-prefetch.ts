@@ -92,6 +92,8 @@ import {
 import { isHttp404Error } from "@/lib/sources/ludus-source-client"
 import { peekHostResourcesPayload } from "@/lib/proxmox/host-resources-cache"
 import type { HostResourcesPayload } from "@/lib/proxmox/host-resources"
+import { registerLudusSwrInvalidator } from "@/lib/ludus/ludus-cache-revalidate"
+import type { LudusCacheResource } from "@/lib/ludus/ludus-cache-tags"
 
 // ── L1 SWR caches (non-blocking peek; fetchers populate L2 via cached-ludus-fetch) ──
 
@@ -126,10 +128,12 @@ export type RangePrefetchSlice = "status" | "logHistory" | "logEnrichment" | "sn
 
 
 
-function rangeCacheKey(apiKey: string, rangeId: string): string {
+function scopedCacheKey(apiKey: string, scopeTag: string): string {
+  return `${scopeTag}:${apiKey}`
+}
 
-  return `${apiKey}:${rangeId}`
-
+function rangeCacheKey(apiKey: string, scopeTag: string, rangeId: string): string {
+  return `${scopeTag}:${apiKey}:${rangeId}`
 }
 
 
@@ -144,7 +148,9 @@ async function peekAccessibleRanges(
 
   const effectiveApiKey = session.impersonationApiKey || session.apiKey
 
-  return rangesCache.peek(effectiveApiKey, () => cachedAccessibleRanges(effectiveApiKey, scopeTag))
+  return rangesCache.peek(scopedCacheKey(effectiveApiKey, scopeTag), () =>
+    cachedAccessibleRanges(effectiveApiKey, scopeTag),
+  )
 
 }
 
@@ -180,7 +186,7 @@ export async function prefetchGlobal(session: ResolvedSession | null) {
 
 
 
-    const ranges = rangesCache.peek(effectiveApiKey, () =>
+    const ranges = rangesCache.peek(scopedCacheKey(effectiveApiKey, scopeTag), () =>
 
       cachedAccessibleRanges(effectiveApiKey, scopeTag),
 
@@ -190,7 +196,7 @@ export async function prefetchGlobal(session: ResolvedSession | null) {
 
     const version = !isImpersonating
 
-      ? versionCache.peek("global", () => cachedLudusVersion(session.apiKey, scopeTag))
+      ? versionCache.peek(`${scopeTag}:global`, () => cachedLudusVersion(session.apiKey, scopeTag))
 
       : null
 
@@ -220,7 +226,7 @@ export async function prefetchAdminData(session: ResolvedSession | null) {
 
     const scopeTag = effectiveScopeTagFromSession(session)
 
-    const data = adminDataCache.peek(`${session.apiKey}:${scopeTag}`, () =>
+    const data = adminDataCache.peek(scopedCacheKey(session.apiKey, scopeTag), () =>
       cachedAdminData(session.apiKey, scopeTag),
     )
 
@@ -246,7 +252,9 @@ export async function prefetchUsersData(session: ResolvedSession | null) {
 
     const scopeTag = effectiveScopeTagFromSession(session)
 
-    const data = usersCache.peek(session.apiKey, () => cachedUsers(session.apiKey, scopeTag))
+    const data = usersCache.peek(scopedCacheKey(session.apiKey, scopeTag), () =>
+      cachedUsers(session.apiKey, scopeTag),
+    )
 
     if (data) queryClient.setQueryData(queryKeys.users(scopeTag), data)
 
@@ -272,7 +280,7 @@ export async function prefetchTemplatesData(session: ResolvedSession | null) {
 
     const effectiveApiKey = session.impersonationApiKey || session.apiKey
 
-    const templates = templatesCache.peek(effectiveApiKey, () =>
+    const templates = templatesCache.peek(scopedCacheKey(effectiveApiKey, scopeTag), () =>
 
       cachedTemplates(effectiveApiKey, scopeTag),
 
@@ -302,7 +310,7 @@ export async function prefetchGroupsData(session: ResolvedSession | null) {
 
     const effectiveApiKey = session.impersonationApiKey || session.apiKey
 
-    const groups = groupsCache.peek(effectiveApiKey, () =>
+    const groups = groupsCache.peek(scopedCacheKey(effectiveApiKey, scopeTag), () =>
 
       cachedGroups(effectiveApiKey, scopeTag),
 
@@ -346,7 +354,7 @@ export async function prefetchAnsibleData(session: ResolvedSession | null) {
 
     const effectiveApiKey = session.impersonationApiKey || session.apiKey
 
-    const ansible = ansibleCache.peek(effectiveApiKey, () =>
+    const ansible = ansibleCache.peek(scopedCacheKey(effectiveApiKey, scopeTag), () =>
 
       cachedAnsible(effectiveApiKey, scopeTag),
 
@@ -405,7 +413,7 @@ export async function prefetchRangePageData(
 
 
 
-    const cacheKey = rangeCacheKey(effectiveApiKey, rangeId)
+    const cacheKey = rangeCacheKey(effectiveApiKey, scopeTag, rangeId)
 
     const enrichmentKey = `${scopeTag}:${rangeId}`
 
@@ -580,6 +588,41 @@ export async function prefetchSourcesData(session: ResolvedSession | null) {
 
 }
 
+/** Clear L1 SWRCache entries for a specific Ludus resource. */
+export function invalidatePrefetchSwrCacheResource(resource: LudusCacheResource): void {
+  switch (resource) {
+    case "ranges":
+      rangesCache.invalidate()
+      rangeStatusCache.invalidate()
+      rangeLogHistoryCache.invalidate()
+      rangeLogEnrichmentCache.invalidate()
+      snapshotsViewCache.invalidate()
+      rangeConfigCache.invalidate()
+      break
+    case "version":
+      versionCache.invalidate()
+      break
+    case "users":
+      usersCache.invalidate()
+      break
+    case "templates":
+      templatesCache.invalidate()
+      break
+    case "groups":
+      groupsCache.invalidate()
+      break
+    case "ansible":
+      ansibleCache.invalidate()
+      break
+    case "admin":
+      adminDataCache.invalidate()
+      break
+    case "blueprints":
+      // Blueprints skip L1 SSR hydration; nothing to clear in L1.
+      break
+  }
+}
+
 /** Clear L1 SWRCache entries after Ludus mutations (Next `"use cache"` tags are separate). */
 export function invalidatePrefetchSwrCaches(): void {
   rangesCache.invalidate()
@@ -595,5 +638,7 @@ export function invalidatePrefetchSwrCaches(): void {
   snapshotsViewCache.invalidate()
   rangeConfigCache.invalidate()
 }
+
+registerLudusSwrInvalidator(invalidatePrefetchSwrCacheResource)
 
 

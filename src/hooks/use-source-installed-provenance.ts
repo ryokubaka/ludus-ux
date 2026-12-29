@@ -1,7 +1,7 @@
 "use client"
 
 import { useMemo } from "react"
-import { useQueries, useQuery } from "@tanstack/react-query"
+import { useQueries, useQuery, type UseQueryResult } from "@tanstack/react-query"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
 import { queryKeys } from "@/lib/ui/query-keys"
 import { STALE } from "@/lib/ui/query-client"
@@ -28,6 +28,17 @@ type BlueprintInstalled = {
   name?: string
   sourceID?: string
   version?: string
+}
+
+/**
+ * Module-level so TanStack Query can memoize the combined value. The raw
+ * `useQueries` array is a new reference on every render.
+ */
+function combineCatalogs<T>(results: UseQueryResult<T>[]) {
+  return {
+    data: results.map((r) => r.data),
+    isLoading: results.some((r) => r.isLoading),
+  }
 }
 
 /**
@@ -103,6 +114,7 @@ export function useSourceInstalledProvenance(opts: {
       enabled: enabled && sourcesAvailable && needRoles,
       staleTime: STALE.short,
     })),
+    combine: combineCatalogs,
   })
 
   const collectionQueries = useQueries({
@@ -112,6 +124,7 @@ export function useSourceInstalledProvenance(opts: {
       enabled: enabled && sourcesAvailable && needCollections,
       staleTime: STALE.short,
     })),
+    combine: combineCatalogs,
   })
 
   const templateQueries = useQueries({
@@ -121,6 +134,7 @@ export function useSourceInstalledProvenance(opts: {
       enabled: enabled && sourcesAvailable && needTemplates,
       staleTime: STALE.short,
     })),
+    combine: combineCatalogs,
   })
 
   const blueprintQueries = useQueries({
@@ -130,14 +144,15 @@ export function useSourceInstalledProvenance(opts: {
       enabled: enabled && sourcesAvailable && needBlueprints,
       staleTime: STALE.short,
     })),
+    combine: combineCatalogs,
   })
 
   const roleCatalogs = useMemo(
     () =>
       sources.map((s, i) => ({
         sourceId: s.id,
-        items: sourceCatalogItems(roleQueries[i]?.data),
-        pins: roleQueries[i]?.data?.pins,
+        items: sourceCatalogItems(roleQueries.data[i]),
+        pins: roleQueries.data[i]?.pins,
       })),
     [sources, roleQueries],
   )
@@ -145,8 +160,8 @@ export function useSourceInstalledProvenance(opts: {
     () =>
       sources.map((s, i) => ({
         sourceId: s.id,
-        items: sourceCatalogItems(collectionQueries[i]?.data),
-        pins: collectionQueries[i]?.data?.pins,
+        items: sourceCatalogItems(collectionQueries.data[i]),
+        pins: collectionQueries.data[i]?.pins,
       })),
     [sources, collectionQueries],
   )
@@ -154,8 +169,8 @@ export function useSourceInstalledProvenance(opts: {
     () =>
       sources.map((s, i) => ({
         sourceId: s.id,
-        items: sourceCatalogItems(templateQueries[i]?.data),
-        pins: templateQueries[i]?.data?.pins,
+        items: sourceCatalogItems(templateQueries.data[i]),
+        pins: templateQueries.data[i]?.pins,
       })),
     [sources, templateQueries],
   )
@@ -163,8 +178,8 @@ export function useSourceInstalledProvenance(opts: {
     () =>
       blueprintCatalogSources.map((s, i) => ({
         sourceId: s.id,
-        items: sourceCatalogItems(blueprintQueries[i]?.data),
-        pins: blueprintQueries[i]?.data?.pins,
+        items: sourceCatalogItems(blueprintQueries.data[i]),
+        pins: blueprintQueries.data[i]?.pins,
       })),
     [blueprintCatalogSources, blueprintQueries],
   )
@@ -195,10 +210,10 @@ export function useSourceInstalledProvenance(opts: {
 
   const catalogsLoading =
     sourcesLoading ||
-    roleQueries.some((q) => q.isLoading) ||
-    collectionQueries.some((q) => q.isLoading) ||
-    templateQueries.some((q) => q.isLoading) ||
-    blueprintQueries.some((q) => q.isLoading)
+    roleQueries.isLoading ||
+    collectionQueries.isLoading ||
+    templateQueries.isLoading ||
+    blueprintQueries.isLoading
 
   return {
     sourcesAvailable,

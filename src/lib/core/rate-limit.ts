@@ -9,6 +9,9 @@ interface WindowEntry {
 
 const store = new Map<string, WindowEntry>()
 
+/** Keys include client addresses, so a spray of them must not grow the map without limit. */
+const MAX_RATE_LIMIT_KEYS = 10_000
+
 const CLEANUP_INTERVAL_MS = 60_000
 const timer = setInterval(() => {
   const now = Date.now()
@@ -34,6 +37,11 @@ export function checkRateLimit(
   if (!entry) {
     entry = { timestamps: [] }
     store.set(key, entry)
+    while (store.size > MAX_RATE_LIMIT_KEYS) {
+      const oldest = store.keys().next()
+      if (oldest.done) break
+      store.delete(oldest.value)
+    }
   }
 
   entry.timestamps = entry.timestamps.filter((t) => now - t < windowMs)

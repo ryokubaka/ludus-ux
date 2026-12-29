@@ -41,8 +41,14 @@ const reconciledTaskIds = new Set<string>()
 const lastAttemptAt = new Map<string, number>()
 /** Throttle one-off diagnostic lines per task + reason (ms). */
 const diagLastAt = new Map<string, number>()
+/** In-flight deduplication locks per task and per range. */
+const inFlightTasks = new Set<string>()
+const inFlightFollowOnRanges = new Map<string, Promise<{ patched: boolean; detail: string }>>()
 
+const MAX_TRACKED_ENTRIES = 500
 const THROTTLE_MS = 30_000
+/** Shorter retry delay when PocketBase PATCH returned OK but read-back still lagged. */
+const RETRY_LAG_COOLDOWN_MS = 5_000
 /** Weighted score after last PLAY RECAP in the same buffer (GOAD log). */
 const MIN_STUCK_SIGNAL_SCORE = 14
 /** Standalone deploy-poll lines in the GOAD task log (string from GOAD ludus.py). */
@@ -55,10 +61,30 @@ const MIN_DEPLOY_POLL_LINES_LUDUS_RECAP = 8
  */
 const LUDUS_RANGE_LOGS_MAX_CHARS = 3_000_000
 
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, max = MAX_TRACKED_ENTRIES): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > max) {
+    const oldest = map.keys().next()
+    if (oldest.done) break
+    map.delete(oldest.value)
+  }
+}
+
+function addBoundedSet<T>(set: Set<T>, value: T, max = MAX_TRACKED_ENTRIES): void {
+  set.delete(value)
+  set.add(value)
+  while (set.size > max) {
+    const oldest = set.values().next()
+    if (oldest.done) break
+    set.delete(oldest.value)
+  }
+}
+
 function diagThrottled(key: string, msg: string, minIntervalMs: number) {
   const t = Date.now()
   if (t - (diagLastAt.get(key) ?? 0) < minIntervalMs) return
-  diagLastAt.set(key, t)
+  setBoundedMap(diagLastAt, key, t)
   logWarn(`[goad-ludus-reconcile] ${msg}`)
 }
 
@@ -66,7 +92,8 @@ function lineBodyForRecap(line: string): string {
   return splitLeadingWallTimestamp(line).body
 }
 
-export function parseAnsibleRecapAllOk(log: string, recapIdx: number): boolean {
+/** Extract host summary lines belonging to the PLAY RECAP starting at `recapIdx`. */
+export function parseAnsibleRecapHostLines(log: string, recapIdx: number): string[] {
   const tail = log.slice(recapIdx)
   const lines = tail.split("\n").slice(0, 150)
   const hostLines: string[] = []
@@ -78,8 +105,15 @@ export function parseAnsibleRecapAllOk(log: string, recapIdx: number): boolean {
       hostLines.push(body)
     }
   }
+  return hostLines
+}
+
+export function parseAnsibleRecapAllOk(log: string, recapIdx: number): boolean {
+  const hostLines = parseAnsibleRecapHostLines(log, recapIdx)
   if (hostLines.length === 0) return false
-  return hostLines.every((l) => /\bfailed\s*=\s*0\b/.test(l))
+  return hostLines.every(
+    (l) => /\bfailed\s*=\s*0\b/.test(l) && /\bunreachable\s*=\s*0\b/.test(l),
+  )
 }
 
 /** True when GOAD/Ludus is polling while rangeState is still DEPLOYING (exact GOAD string from ludus.py). */
@@ -411,6 +445,7 @@ export async function tryReconcileStuckDeploySnapshot(args: {
   const { taskId, instanceId, status, logText, ludusApiKey } = args
   if (status !== "running") return false
   if (reconciledTaskIds.has(taskId)) return false
+  if (inFlightTasks.has(taskId)) return false
 
   const now = Date.now()
   const prev = lastAttemptAt.get(taskId) ?? 0
@@ -419,6 +454,11 @@ export async function tryReconcileStuckDeploySnapshot(args: {
     diagThrottled(`task-${taskId}-no-instance`, `task ${taskId}: skip reconcile (no instanceId on task — rangeId cannot be resolved)`, 300_000)
     return false
   }
+
+  // Acquire in-flight lock and start cooldown BEFORE async SSH/HTTP/PB probes
+  // so rapid log lines (every 6 lines) cannot stampede concurrent checks.
+  inFlightTasks.add(taskId)
+  setBoundedMap(lastAttemptAt, taskId, now)
 
   try {
     const settings = getSettings()
@@ -483,8 +523,6 @@ export async function tryReconcileStuckDeploySnapshot(args: {
     }
     if (current !== "DEPLOYING" && current !== "WAITING") return false
 
-    lastAttemptAt.set(taskId, now)
-
     const err = await setPbRangeState(rid, "SUCCESS")
     if (err) {
       console.warn(`[goad-ludus-reconcile] PocketBase SUCCESS patch failed for ${rid}: ${err}`)
@@ -498,14 +536,15 @@ export async function tryReconcileStuckDeploySnapshot(args: {
       afterPatch == null
 
     if (stillDeploying) {
-      lastAttemptAt.delete(taskId)
+      // Allow a retry sooner than full THROTTLE_MS without stampeding on every 6 lines.
+      setBoundedMap(lastAttemptAt, taskId, Date.now() - THROTTLE_MS + RETRY_LAG_COOLDOWN_MS)
       console.warn(
         `[goad-ludus-reconcile] PocketBase PATCH returned OK but rangeState is still ${afterPatch ?? "unknown"} for "${rid}" — will retry (Ludus may overwrite PB or read lag).`,
       )
       return false
     }
 
-    reconciledTaskIds.add(taskId)
+    addBoundedSet(reconciledTaskIds, taskId)
     console.info(
       `[goad-ludus-reconcile] Patched rangeState=SUCCESS for "${rid}" (task ${taskId}; goadRecap=${goadRecapOk} ludusRecap=${ludusRecapOk} deployPollLines=${deployPollsFull}; verified=${afterPatch})`,
     )
@@ -513,6 +552,8 @@ export async function tryReconcileStuckDeploySnapshot(args: {
   } catch (e) {
     console.warn("[goad-ludus-reconcile]", e)
     return false
+  } finally {
+    inFlightTasks.delete(taskId)
   }
 }
 
@@ -533,62 +574,76 @@ export async function reconcilePbAfterFollowOnLudusDeploy(
   const rid = rangeId.trim()
   if (!rid) return { patched: false, detail: "empty rangeId" }
 
-  const pbRow = await fetchPbRangeStatus(rid)
-  const pbState = String(pbRow?.rangeState ?? "").trim().toUpperCase()
-  if (pbState !== "DEPLOYING" && pbState !== "WAITING") {
-    return { patched: false, detail: `pocketbase not stuck (${pbState || "unknown"})` }
-  }
+  const existing = inFlightFollowOnRanges.get(rid)
+  if (existing) return existing
 
-  const key = ludusUserApiKey?.trim()
-  if (!key) {
-    return { patched: false, detail: "no Ludus API key for GET /range" }
-  }
+  const run = (async (): Promise<{ patched: boolean; detail: string }> => {
+    const pbRow = await fetchPbRangeStatus(rid)
+    const pbState = String(pbRow?.rangeState ?? "").trim().toUpperCase()
+    if (pbState !== "DEPLOYING" && pbState !== "WAITING") {
+      return { patched: false, detail: `pocketbase not stuck (${pbState || "unknown"})` }
+    }
 
-  let ludusState: string | null = null
-  const lr = await ludusGet<unknown>(`/range?rangeID=${encodeURIComponent(rid)}`, {
-    apiKey: key,
-    useAdminEndpoint: false,
-    timeout: 45_000,
-  })
-  if (lr.status >= 200 && lr.status < 300 && lr.data !== undefined) {
-    ludusState = extractRangeStateFromLudusGetBody(lr.data, rid)
-  }
+    const key = ludusUserApiKey?.trim()
+    if (!key) {
+      return { patched: false, detail: "no Ludus API key for GET /range" }
+    }
 
-  if (ludusState === "ERROR" || ludusState === "ABORTED") {
-    return { patched: false, detail: `ludus terminal ${ludusState}` }
-  }
+    let ludusState: string | null = null
+    const lr = await ludusGet<unknown>(`/range?rangeID=${encodeURIComponent(rid)}`, {
+      apiKey: key,
+      useAdminEndpoint: false,
+      timeout: 45_000,
+    })
+    if (lr.status >= 200 && lr.status < 300 && lr.data !== undefined) {
+      ludusState = extractRangeStateFromLudusGetBody(lr.data, rid)
+    }
 
-  if (ludusState === "SUCCESS") {
+    if (ludusState === "ERROR" || ludusState === "ABORTED") {
+      return { patched: false, detail: `ludus terminal ${ludusState}` }
+    }
+
+    if (ludusState === "SUCCESS") {
+      const err = await setPbRangeState(rid, "SUCCESS")
+      if (err) return { patched: false, detail: err }
+      return { patched: true, detail: "pocketbase synced from ludus SUCCESS" }
+    }
+
+    if (ludusState !== "DEPLOYING" && ludusState !== "WAITING") {
+      return {
+        patched: false,
+        detail: `ludus state ${ludusState ?? "unreadable"} — not patching`,
+      }
+    }
+
+    const ludusBlock = await readLudusRangeLogsForReconcile(rid, { taskLudusApiKey: key })
+    const recapLudus = ludusBlock ? ludusBlock.lastIndexOf("PLAY RECAP") : -1
+    const ludusRecapOk =
+      ludusBlock != null &&
+      recapLudus >= 0 &&
+      parseAnsibleRecapAllOk(ludusBlock, recapLudus)
+    if (!ludusRecapOk) {
+      return {
+        patched: false,
+        detail: "pocketbase stuck; ludus still deploying and no clean PLAY RECAP in logs",
+      }
+    }
+
     const err = await setPbRangeState(rid, "SUCCESS")
     if (err) return { patched: false, detail: err }
-    return { patched: true, detail: "pocketbase synced from ludus SUCCESS" }
-  }
+    const after = await readRangeStateForReconcile(rid)
+    if (after === "DEPLOYING" || after === "WAITING" || after == null) {
+      return { patched: false, detail: "PATCH ok but rangeState still deploying (retry later)" }
+    }
+    return { patched: true, detail: "pocketbase patched from PLAY RECAP while ludus API lagged" }
+  })()
 
-  if (ludusState !== "DEPLOYING" && ludusState !== "WAITING") {
-    return {
-      patched: false,
-      detail: `ludus state ${ludusState ?? "unreadable"} — not patching`,
+  inFlightFollowOnRanges.set(rid, run)
+  try {
+    return await run
+  } finally {
+    if (inFlightFollowOnRanges.get(rid) === run) {
+      inFlightFollowOnRanges.delete(rid)
     }
   }
-
-  const ludusBlock = await readLudusRangeLogsForReconcile(rid, { taskLudusApiKey: key })
-  const recapLudus = ludusBlock ? ludusBlock.lastIndexOf("PLAY RECAP") : -1
-  const ludusRecapOk =
-    ludusBlock != null &&
-    recapLudus >= 0 &&
-    parseAnsibleRecapAllOk(ludusBlock, recapLudus)
-  if (!ludusRecapOk) {
-    return {
-      patched: false,
-      detail: "pocketbase stuck; ludus still deploying and no clean PLAY RECAP in logs",
-    }
-  }
-
-  const err = await setPbRangeState(rid, "SUCCESS")
-  if (err) return { patched: false, detail: err }
-  const after = await readRangeStateForReconcile(rid)
-  if (after === "DEPLOYING" || after === "WAITING" || after == null) {
-    return { patched: false, detail: "PATCH ok but rangeState still deploying (retry later)" }
-  }
-  return { patched: true, detail: "pocketbase patched from PLAY RECAP while ludus API lagged" }
 }

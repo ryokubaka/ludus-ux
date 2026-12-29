@@ -11,8 +11,9 @@ export default defineConfig({
   oxc: { jsx: { runtime: "automatic" } },
   test: {
     environment: "node",
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.{ts,tsx}", "server/**/*.test.ts"],
     root: projectRoot,
+    setupFiles: [path.join(configDir, "vitest-data-dir.ts")],
     // Negative-path tests log the failure they are asserting. The suite
     // prints results only; a failing test still reports its assertion.
     silent: true,

@@ -86,7 +86,7 @@ describe("GOAD firewall rules on Apply", () => {
       "key",
     )
     expect(detail).toContain("task-9")
-    expect(reads).toEqual([])
+    expect(reads.length).toBeGreaterThan(0)
     expect(writes[0]).toContain("{{ range_id }}-DC01")
     expect(writes[0]).toMatch(/hostname: DC01\b/)
     expect(writes[0]).not.toMatch(/hostname:.*\{\{ range_id \}\}-DC01/)

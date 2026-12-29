@@ -6,20 +6,25 @@ import { getDb, resetDbForTests } from "@/lib/core/db"
 import { HotcloneError } from "@/lib/hotclone/errors"
 import { appendJobLine, jobLogPath, resetJobLogStateForTests } from "@/lib/hotclone/job-log"
 import {
+  clearSourceCreation,
   deleteSourceRows,
   findPublishedSources,
   getCloneByTargetRange,
   getJob,
   getJobInternal,
   getSource,
+  getSourceInternal,
   insertClone,
   insertJob,
   insertSource,
   listClonesForSource,
   listJobs,
+  listUnresolvedRollbacks,
   markCloneReleased,
+  markSourceRangeRemoved,
   publishSourceExclusive,
   pruneJobs,
+  recordSourceCreation,
   requestCancel,
   retireSourceForSuccessor,
   saveJobState,
@@ -129,16 +134,22 @@ describe("sources", () => {
     expect(getSource(succ.id)!.published).toBe(true)
   })
 
-  it("reports the newest active job and deletes released clone rows with the source", () => {
+  it("reports the newest active job and deletes all clone rows (released and unreleased) with the source", () => {
     const s = source()
+    const other = source({ blueprintId: "bp-2", matchKey: "blueprint:bp-2" })
     const job = deployJob({ sourceId: s.id })
     expect(getSource(s.id)!.activeJobId).toBe(job.id)
-    const kept = insertClone({ sourceId: s.id, jobId: job.id, targetRangeId: "LAB7", targetVmids: [800000], ownerUsername: "alice" })
-    expect(getSource(s.id)!.dependentCount).toBe(1)
-    markCloneReleased(kept.id)
+    const released = insertClone({ sourceId: s.id, jobId: job.id, targetRangeId: "LAB7", targetVmids: [800000], ownerUsername: "alice" })
+    insertClone({ sourceId: s.id, jobId: job.id, targetRangeId: "LAB8", targetVmids: [800001], ownerUsername: "bob" })
+    insertClone({ sourceId: other.id, jobId: job.id, targetRangeId: "LAB9", targetVmids: [800002], ownerUsername: "carol" })
+    expect(getSource(s.id)!.dependentCount).toBe(2)
+    markCloneReleased(released.id)
     deleteSourceRows(s.id)
     expect(getSource(s.id)).toBeNull()
     expect(getCloneByTargetRange("LAB7")).toBeNull()
+    expect(getCloneByTargetRange("LAB8")).toBeNull()
+    expect(listClonesForSource(s.id, { includeReleased: true })).toHaveLength(0)
+    expect(getCloneByTargetRange("LAB9")?.sourceId).toBe(other.id)
   })
 })
 
@@ -252,6 +263,55 @@ describe("jobs", () => {
     expect(getJob(ids[3]!)).not.toBeNull()
     expect(getJob(active.id)).not.toBeNull()
     expect(existsSync(jobLogPath(ids[0]!))).toBe(false)
+  })
+})
+
+describe("source creation record", () => {
+  it("is written once, by one job, and only a refused create clears it", () => {
+    const { id } = source()
+    const read = () => getSourceInternal(id)!.creation
+    recordSourceCreation(id, "j1", { rangeNumber: 5 })
+    expect(read()).toBeNull()
+    recordSourceCreation(id, "j1", { name: "a", startedAt: 1 })
+    clearSourceCreation(id, "j2")
+    clearSourceCreation(id, "j1")
+    expect(read()).toBeNull()
+    recordSourceCreation(id, "j1", { name: "a", startedAt: 1 })
+    recordSourceCreation(id, "j1", { rangeNumber: 5, userId: "U1", markerSeen: undefined })
+    recordSourceCreation(id, "j1", { name: "b", rangeNumber: 6, userId: "U2", markerSeen: false })
+    recordSourceCreation(id, "j2", { name: "c", startedAt: 2, goadInstanceId: "x" })
+    clearSourceCreation(id, "j1")
+    updateSource(id, { rangeNumber: 9, label: "renamed" })
+    const kept = { jobId: "j1", name: "a", startedAt: 1, rangeNumber: 5, userId: "U1", markerSeen: false }
+    expect(read()).toEqual(kept)
+    markSourceRangeRemoved(id)
+    expect(read()).toEqual({ ...kept, rangeRemovedAt: expect.any(Number) })
+  })
+})
+
+describe("listUnresolvedRollbacks", () => {
+  it("keeps a failed rollback until its host job ended and no VM is left, also past pruning", () => {
+    const { id } = deployJob({ targetRangeId: "LAB7" })
+    const save = (state: Record<string, unknown>) => saveJobState(id, () => state)
+    save({ hostJobUuid: "u", members: [{ targetVmid: 800001, name: "LAB7-dc" }] })
+    expect(listUnresolvedRollbacks()).toEqual([])
+    updateJob(id, { status: "rollback_failed" })
+    expect(listUnresolvedRollbacks("LAB7")).toEqual([
+      { jobId: id, targetRangeId: "LAB7", hostJobUuid: "u", hostJobEnded: false, vms: [{ vmid: 800001, name: "LAB7-dc" }] },
+    ])
+    expect(listUnresolvedRollbacks("OTHER")).toEqual([])
+    getDb().prepare("UPDATE hotclone_jobs SET created_at = 1 WHERE id = ?").run(id)
+    const stmt = getDb().prepare(
+      `INSERT INTO hotclone_jobs (id, kind, source_id, status, username, actor_username, payload_json, created_at, updated_at)
+       VALUES (?, 'deploy', 'hcs_aaaaaaaaaaaa', 'succeeded', 'alice', 'alice', '{}', ?, ?)`,
+    )
+    for (let i = 0; i < 201; i++) stmt.run(`hcj_${1000 + i}_aaaaaaaa`, 1000 + i, 1000 + i)
+    pruneJobs()
+    expect(getJob(id)).not.toBeNull()
+    save({ hostJobUuid: "u", hostJobEndedAt: 5, rollbackVms: [] })
+    expect(listUnresolvedRollbacks()).toEqual([])
+    pruneJobs()
+    expect(getJob(id)).toBeNull()
   })
 })
 

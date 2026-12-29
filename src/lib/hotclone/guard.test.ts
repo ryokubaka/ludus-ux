@@ -1,10 +1,15 @@
 import { mkdtempSync, rmSync } from "fs"
 import os from "os"
 import path from "path"
-import { afterAll, beforeEach, describe, expect, it } from "vitest"
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { getDb, resetDbForTests } from "@/lib/core/db"
 import { hotcloneGuardForLudusProxy, hotcloneRangeGuard, type HotcloneGuardAction } from "@/lib/hotclone/guard"
 import type { HotcloneJobStatus, HotcloneSourceStatus } from "@/lib/hotclone/types"
+
+const host = vi.hoisted(() => ({ state: "running" }))
+vi.mock("@/lib/hotclone/host-ops", () => ({
+  hostOps: { cloneStatus: vi.fn(async () => ({ state: host.state, rc: 0, bytes: 0, chunk: "" })) },
+}))
 
 const prevData = process.env.DATA_DIR
 const dirs: string[] = []
@@ -95,6 +100,21 @@ describe("hotcloneRangeGuard — target of an active job", () => {
       for (const action of ACTIONS) expect(hotcloneRangeGuard("LAB7", action)).toEqual({ allowed: true })
     })
   }
+
+  it.each([["running", false], ["starting", false], ["done", true], ["missing", true]])(
+    "after a failed rollback whose host job is %s, a retry passes: %s",
+    async (state, passes) => {
+      host.state = state
+      seedJob("LAB7", "rollback_failed")
+      getDb().prepare("UPDATE hotclone_jobs SET state_json = ?").run(JSON.stringify({ hostJobUuid: "u", targetVmids: [800001] }))
+      for (const action of ACTIONS) expect(hotcloneRangeGuard("LAB7", action)).toMatchObject({ allowed: false, code: "target_busy" })
+      await vi.waitFor(() => {
+        const { state_json } = getDb().prepare("SELECT state_json FROM hotclone_jobs").get() as { state_json: string }
+        expect(state_json.includes("hostJobEndedAt")).toBe(passes)
+      })
+      expect(hotcloneRangeGuard("LAB7", "delete_range").allowed).toBe(passes)
+    },
+  )
 
   it("allows an unrelated range", () => {
     seedSource("ready")

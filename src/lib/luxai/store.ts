@@ -23,20 +23,41 @@ import type {
 } from "@/lib/luxai/types"
 
 let testDb: BetterSqlite3.Database | null = null
+const initializedDbs = new WeakSet<BetterSqlite3.Database>()
+/**
+ * Database files whose interrupted runs were already cleared by this process. Each route
+ * bundle loads its own copy of this module and opens its own connection, so this lives on
+ * `globalThis`: a bundle that loads later must not fail runs that are live in another one.
+ */
+const shared = globalThis as typeof globalThis & { __luxLuxaiRecovered?: Set<string> }
+const recoveredDbs = (shared.__luxLuxaiRecovered ??= new Set<string>())
+const lastRunPruneAt = new WeakMap<BetterSqlite3.Database, number>()
+
+const INTERRUPTED_APPLY =
+  "Apply interrupted: LUX restarted before the host answered. The change may or may not have taken effect. Check the range before proposing it again."
+const RUN_PRUNE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
+const RUN_PRUNE_KEEP_RECENT = 500
+const RUN_PRUNE_INTERVAL_MS = 5 * 60 * 1000
 
 /** Unit tests pass an isolated database. Production uses the LUX sqlite file. */
 export function bindLuxaiDbForTests(db: BetterSqlite3.Database | null): void {
   testDb = db
-  if (db) ensureLuxaiTables(db)
+  if (db) {
+    initializedDbs.delete(db)
+    lastRunPruneAt.delete(db)
+    recoveredDbs.delete(db.name)
+    ensureLuxaiTables(db)
+  }
 }
 
 function database(): BetterSqlite3.Database {
   const db = testDb ?? getDb()
-  ensureLuxaiTables(db)
+  if (!initializedDbs.has(db)) ensureLuxaiTables(db)
   return db
 }
 
 function ensureLuxaiTables(db: BetterSqlite3.Database): void {
+  if (initializedDbs.has(db)) return
   db.exec(`
     CREATE TABLE IF NOT EXISTS luxai_settings (
       key TEXT PRIMARY KEY,
@@ -85,6 +106,7 @@ function ensureLuxaiTables(db: BetterSqlite3.Database): void {
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_luxai_runs_session ON luxai_runs(session_id, created_at DESC);
   `)
   const messageColumns = db.prepare("PRAGMA table_info(luxai_messages)").all() as Array<{ name: string }>
   if (!messageColumns.some((column) => column.name === "reasoning")) {
@@ -97,10 +119,39 @@ function ensureLuxaiTables(db: BetterSqlite3.Database): void {
   if (!runColumns.some((column) => column.name === "choice")) {
     db.exec("ALTER TABLE luxai_runs ADD COLUMN choice TEXT")
   }
+  if (!runColumns.some((column) => column.name === "error")) {
+    db.exec("ALTER TABLE luxai_runs ADD COLUMN error TEXT")
+  }
   const sessionColumns = db.prepare("PRAGMA table_info(luxai_sessions)").all() as Array<{ name: string }>
   if (!sessionColumns.some((column) => column.name === "archived")) {
     db.exec("ALTER TABLE luxai_sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
   }
+  recoverInterruptedWork(db)
+  initializedDbs.add(db)
+}
+
+/** Clears in-flight rows a previous process left behind, so chats are never locked. Once per process. */
+function recoverInterruptedWork(db: BetterSqlite3.Database): void {
+  if (recoveredDbs.has(db.name)) return
+  recoveredDbs.add(db.name)
+  db.prepare(
+    `UPDATE luxai_runs
+     SET status = 'failed', choice = '', error = 'Interrupted by server restart', updated_at = ?
+     WHERE status IN ('running', 'paused')`,
+  ).run(Date.now())
+  db.prepare("UPDATE luxai_changes SET status = 'applied' WHERE status = 'reverting'").run()
+  // Nobody knows whether an interrupted apply reached the host. It is shown as failed and is
+  // not offered again, because a second deploy or guest command could do harm.
+  const cut = db.prepare("SELECT id, session_id AS sessionId FROM luxai_changes WHERE status = 'applying'").all() as Array<{ id: string; sessionId: string }>
+  db.transaction(() => {
+    const now = Date.now()
+    for (const change of cut) {
+      db.prepare("UPDATE luxai_changes SET status = 'applied', applied_at = ?, preview = preview || ? WHERE id = ? AND status = 'applying'")
+        .run(now, `\n\n--- output ---\n${INTERRUPTED_APPLY}`, change.id)
+      db.prepare("INSERT INTO luxai_messages (id, session_id, role, content, created_at) VALUES (?, ?, 'assistant', ?, ?)")
+        .run(randomUUID(), change.sessionId, `Proposal ${change.id}: ${INTERRUPTED_APPLY}`, now)
+    }
+  })()
 }
 
 function appSecret(): string {
@@ -131,6 +182,8 @@ interface LuxaiProviderProfile {
   baseUrl: string
   model: string
   apiKey: string
+  /** The stored key when this APP_SECRET cannot decrypt it. Written back as it is. */
+  unreadableKey?: string
   effort: string
   contextWindow: number
   modelParams: Array<{ id: string; value: string }>
@@ -218,18 +271,29 @@ function emptyProfile(provider: LuxaiProvider): LuxaiProviderProfile {
   }
 }
 
-function readStoredKey(storageKey: string): string {
+/** Keys already reported as unreadable, by storage key. */
+const reportedUnreadable = new Set<string>()
+
+type StoredKey = Pick<LuxaiProviderProfile, "apiKey" | "unreadableKey">
+
+function readStoredKey(storageKey: string): StoredKey {
   const stored = readSetting(storageKey) ?? ""
-  if (!stored) return ""
+  if (!stored) return { apiKey: "" }
   try {
-    return decryptSettingsValueAtRest(stored, appSecret())
+    return { apiKey: decryptSettingsValueAtRest(stored, appSecret()) }
   } catch {
-    return ""
+    if (!reportedUnreadable.has(storageKey)) {
+      reportedUnreadable.add(storageKey)
+      console.error(
+        `[luxai] Could not decrypt ${storageKey}. APP_SECRET does not match this database. The stored key is kept but not used. Restore the old APP_SECRET, or enter the key again on the LUXAI page.`,
+      )
+    }
+    return { apiKey: "", unreadableKey: stored }
   }
 }
 
-function writeStoredKey(storageKey: string, apiKey: string): void {
-  writeSetting(storageKey, apiKey ? encryptSettingsValueAtRest(apiKey, appSecret()) : "")
+function writeStoredKey(storageKey: string, key: StoredKey): void {
+  writeSetting(storageKey, key.apiKey ? encryptSettingsValueAtRest(key.apiKey, appSecret()) : (key.unreadableKey ?? ""))
 }
 
 function parseStoredProfile(provider: LuxaiProvider, raw: string): LuxaiProviderProfile {
@@ -257,7 +321,7 @@ function legacyProfile(provider: LuxaiProvider): LuxaiProviderProfile {
   if (provider === "cursor") return {
     ...profile,
     model: readSetting("model") ?? "",
-    apiKey: readStoredKey("apiKey"),
+    ...readStoredKey("apiKey"),
     effort: readEffort(readSetting("effort")),
     contextWindow: readContext(readSetting("contextWindow")),
     modelParams: readJson("modelParams", cleanModelParams, []),
@@ -268,7 +332,7 @@ function legacyProfile(provider: LuxaiProvider): LuxaiProviderProfile {
     egress: readSetting("egress") === "cloud" ? "cloud" : "local",
     baseUrl: readSetting("baseUrl") ?? "",
     model: readSetting("model") ?? "",
-    apiKey: readStoredKey("apiKey"),
+    ...readStoredKey("apiKey"),
     effort: readEffort(readSetting("effort")),
     contextWindow: readContext(readSetting("contextWindow")),
     modelParams: readJson("modelParams", cleanModelParams, []),
@@ -283,9 +347,11 @@ export function loadLuxaiProfiles(): Record<LuxaiProvider, LuxaiProviderProfile>
   for (const provider of LUXAI_PROVIDERS) {
     const raw = readSetting(`profile.${provider}`)
     const profile = raw ? parseStoredProfile(provider, raw) : (provider === active ? legacyProfile(provider) : emptyProfile(provider))
-    const storedKey = readSetting(`apiKey.${provider}`)
-    profile.apiKey = storedKey != null ? readStoredKey(`apiKey.${provider}`) : (provider === active && !raw ? profile.apiKey : "")
-    profiles[provider] = profile
+    // Without a key of its own, only a legacy profile still holds one.
+    const hasOwnKey = readSetting(`apiKey.${provider}`) != null
+    profiles[provider] = hasOwnKey
+      ? { ...profile, unreadableKey: undefined, ...readStoredKey(`apiKey.${provider}`) }
+      : profile
   }
   return profiles
 }
@@ -402,9 +468,11 @@ function applyProfile(provider: LuxaiProvider, prior: LuxaiProviderProfile, patc
   else if (endpointChanged) next.modelCatalog = []
   if (patch.modelParams) next.modelParams = cleanModelParams(patch.modelParams)
   else if (endpointChanged) next.modelParams = []
-  if (patch.clearKey) next.apiKey = ""
-  else if (typeof patch.apiKey === "string" && patch.apiKey.trim()) next.apiKey = patch.apiKey.trim()
-  else if (endpointChanged) next.apiKey = ""
+  const typedKey = typeof patch.apiKey === "string" ? patch.apiKey.trim() : ""
+  if (patch.clearKey || typedKey || endpointChanged) {
+    next.apiKey = patch.clearKey ? "" : typedKey
+    next.unreadableKey = undefined
+  }
   return next
 }
 
@@ -418,58 +486,61 @@ function writeProfile(provider: LuxaiProvider, profile: LuxaiProviderProfile): v
     modelParams: profile.modelParams,
     modelCatalog: profile.modelCatalog,
   }))
-  writeStoredKey(`apiKey.${provider}`, profile.apiKey)
+  writeStoredKey(`apiKey.${provider}`, profile)
 }
 
 export function saveLuxaiSettings(current: LuxaiSettings, patch: LuxaiSettingsPatch): LuxaiSettings {
-  const profiles = loadLuxaiProfiles()
-  const provider = patch.provider === "openai" || patch.provider === "anthropic" || patch.provider === "cursor"
-    ? patch.provider
-    : current.provider
-  profiles[provider] = applyProfile(provider, profiles[provider], patch)
-  const active = profiles[provider]
-  const next: LuxaiSettings = {
-    ...current,
-    provider,
-    egress: active.egress,
-    baseUrl: active.baseUrl,
-    model: active.model,
-    apiKey: active.apiKey,
-    effort: active.effort,
-    contextWindow: active.contextWindow,
-    modelParams: active.modelParams,
-    modelCatalog: active.modelCatalog,
-  }
-  if (typeof patch.enabled === "boolean") next.enabled = patch.enabled
-  if (typeof patch.maxRounds === "number") next.maxRounds = clampInt(patch.maxRounds, 1, 30, current.maxRounds)
-  if (typeof patch.maxToolCalls === "number") next.maxToolCalls = clampInt(patch.maxToolCalls, 1, 40, current.maxToolCalls)
-  if (typeof patch.timeoutSec === "number") next.timeoutSec = clampInt(patch.timeoutSec, 5, 600, current.timeoutSec)
-  if (patch.resetPrompt) next.systemPrompt = ""
-  else if (typeof patch.systemPrompt === "string") next.systemPrompt = patch.systemPrompt.slice(0, 20_000)
+  const db = database()
+  return db.transaction(() => {
+    const profiles = loadLuxaiProfiles()
+    const provider = patch.provider === "openai" || patch.provider === "anthropic" || patch.provider === "cursor"
+      ? patch.provider
+      : current.provider
+    profiles[provider] = applyProfile(provider, profiles[provider], patch)
+    const active = profiles[provider]
+    const next: LuxaiSettings = {
+      ...current,
+      provider,
+      egress: active.egress,
+      baseUrl: active.baseUrl,
+      model: active.model,
+      apiKey: active.apiKey,
+      effort: active.effort,
+      contextWindow: active.contextWindow,
+      modelParams: active.modelParams,
+      modelCatalog: active.modelCatalog,
+    }
+    if (typeof patch.enabled === "boolean") next.enabled = patch.enabled
+    if (typeof patch.maxRounds === "number") next.maxRounds = clampInt(patch.maxRounds, 1, 30, current.maxRounds)
+    if (typeof patch.maxToolCalls === "number") next.maxToolCalls = clampInt(patch.maxToolCalls, 1, 40, current.maxToolCalls)
+    if (typeof patch.timeoutSec === "number") next.timeoutSec = clampInt(patch.timeoutSec, 5, 600, current.timeoutSec)
+    if (patch.resetPrompt) next.systemPrompt = ""
+    else if (typeof patch.systemPrompt === "string") next.systemPrompt = patch.systemPrompt.slice(0, 20_000)
 
-  if (next.enabled && (!next.baseUrl || !next.model)) {
-    throw new Error("Set a model URL and a model name before enabling LUXAI.")
-  }
-  if (next.enabled && next.egress === "cloud" && !next.apiKey) {
-    throw new Error("A cloud provider needs an API key.")
-  }
+    if (next.enabled && (!next.baseUrl || !next.model)) {
+      throw new Error("Set a model URL and a model name before enabling LUXAI.")
+    }
+    if (next.enabled && next.egress === "cloud" && !next.apiKey) {
+      throw new Error("A cloud provider needs an API key.")
+    }
 
-  for (const id of LUXAI_PROVIDERS) writeProfile(id, profiles[id])
-  writeSetting("enabled", next.enabled ? "true" : "false")
-  writeSetting("provider", next.provider)
-  writeSetting("egress", next.egress)
-  writeSetting("baseUrl", next.baseUrl)
-  writeSetting("model", next.model)
-  writeSetting("effort", next.effort)
-  writeSetting("contextWindow", String(next.contextWindow))
-  writeSetting("modelParams", JSON.stringify(next.modelParams))
-  writeSetting("modelCatalog", JSON.stringify(next.modelCatalog))
-  writeSetting("maxRounds", String(next.maxRounds))
-  writeSetting("maxToolCalls", String(next.maxToolCalls))
-  writeSetting("timeoutSec", String(next.timeoutSec))
-  writeSetting("systemPrompt", next.systemPrompt)
-  writeStoredKey("apiKey", next.apiKey)
-  return next
+    for (const id of LUXAI_PROVIDERS) writeProfile(id, profiles[id])
+    writeSetting("enabled", next.enabled ? "true" : "false")
+    writeSetting("provider", next.provider)
+    writeSetting("egress", next.egress)
+    writeSetting("baseUrl", next.baseUrl)
+    writeSetting("model", next.model)
+    writeSetting("effort", next.effort)
+    writeSetting("contextWindow", String(next.contextWindow))
+    writeSetting("modelParams", JSON.stringify(next.modelParams))
+    writeSetting("modelCatalog", JSON.stringify(next.modelCatalog))
+    writeSetting("maxRounds", String(next.maxRounds))
+    writeSetting("maxToolCalls", String(next.maxToolCalls))
+    writeSetting("timeoutSec", String(next.timeoutSec))
+    writeSetting("systemPrompt", next.systemPrompt)
+    writeStoredKey("apiKey", active)
+    return next
+  })()
 }
 
 export function createSession(username: string, title: string): LuxaiSessionSummary {
@@ -508,7 +579,7 @@ export function listSessions(username: string): LuxaiSessionSummary[] {
     title: row.title,
     updatedAt: row.updatedAt,
     archived: row.archived === 1,
-    runStatus: row.runStatus === "running" || row.runStatus === "paused" || row.runStatus === "done" || row.runStatus === "stopped"
+    runStatus: row.runStatus === "running" || row.runStatus === "paused" || row.runStatus === "done" || row.runStatus === "stopped" || row.runStatus === "failed"
       ? row.runStatus
       : null,
   }))
@@ -595,8 +666,9 @@ export function listMessages(sessionId: string): LuxaiMessageView[] {
 
 export interface LuxaiRunControl {
   id: string
-  status: "running" | "paused" | "stopped" | "done"
+  status: "running" | "paused" | "stopped" | "done" | "failed"
   steer: string
+  error?: string
 }
 
 export function createRun(sessionId: string, username: string): string {
@@ -605,9 +677,46 @@ export function createRun(sessionId: string, username: string): string {
   return id
 }
 
+/** Delete completed/stopped/failed runs older than maxAgeMs or beyond keepRecent. Never removes active runs. */
+export function pruneOldRuns(options?: {
+  maxAgeMs?: number
+  keepRecent?: number
+  now?: number
+}): number {
+  const db = database()
+  const now = options?.now ?? Date.now()
+  const maxAgeMs = options?.maxAgeMs ?? RUN_PRUNE_MAX_AGE_MS
+  const keepRecent = Math.max(0, options?.keepRecent ?? RUN_PRUNE_KEEP_RECENT)
+  const cutoff = now - maxAgeMs
+  const result = db
+    .prepare(
+      `DELETE FROM luxai_runs
+       WHERE status NOT IN ('running', 'paused')
+         AND (
+           updated_at < ?
+           OR id NOT IN (
+             SELECT id FROM luxai_runs
+             WHERE status NOT IN ('running', 'paused')
+             ORDER BY updated_at DESC, created_at DESC
+             LIMIT ?
+           )
+         )`,
+    )
+    .run(cutoff, keepRecent)
+  lastRunPruneAt.set(db, now)
+  return result.changes
+}
+
+function maybePruneOldRuns(db: BetterSqlite3.Database, now: number): void {
+  const last = lastRunPruneAt.get(db) ?? 0
+  if (now - last < RUN_PRUNE_INTERVAL_MS) return
+  pruneOldRuns({ now })
+}
+
 /** One running or paused answer per chat. Another chat can run at the same time. */
 export function createRunIfIdle(sessionId: string, username: string): string | null {
   const db = database()
+  const now = Date.now()
   let id: string | null = null
   db.transaction(() => {
     const active = db
@@ -617,11 +726,11 @@ export function createRunIfIdle(sessionId: string, username: string): string | n
       .get(sessionId, username) as { id: string } | undefined
     if (active) return
     id = randomUUID()
-    const now = Date.now()
     db.prepare(
       "INSERT INTO luxai_runs (id, session_id, username, status, steer, answer, choice, created_at, updated_at) VALUES (?, ?, ?, 'running', '', '', '', ?, ?)",
     ).run(id, sessionId, username, now, now)
   })()
+  if (id) maybePruneOldRuns(db, now)
   return id
 }
 
@@ -664,16 +773,34 @@ export function runFormSource(username: string, id: string): { sessionId: string
 
 export function readRun(username: string, id: string): LuxaiRunControl | null {
   const row = database()
-    .prepare("SELECT id, status, steer FROM luxai_runs WHERE id = ? AND username = ?")
-    .get(id, username) as { id: string; status: LuxaiRunControl["status"]; steer: string | null } | undefined
+    .prepare("SELECT id, status, steer, error FROM luxai_runs WHERE id = ? AND username = ?")
+    .get(id, username) as { id: string; status: LuxaiRunControl["status"]; steer: string | null; error: string | null } | undefined
   if (!row) return null
-  return { id: row.id, status: row.status, steer: row.steer || "" }
+  return {
+    id: row.id,
+    status: row.status,
+    steer: row.steer || "",
+    ...(row.error ? { error: row.error } : {}),
+  }
 }
 
-export function setRunStatus(username: string, id: string, status: LuxaiRunControl["status"]): boolean {
+/**
+ * Moves a run on only while it is still in one of the `from` states, so a late pause or stop
+ * cannot revive a run that finished in the meantime.
+ */
+export function setRunStatus(
+  username: string,
+  id: string,
+  status: LuxaiRunControl["status"],
+  options: { from?: ReadonlyArray<"running" | "paused">; error?: string } = {},
+): boolean {
+  const from = options.from ?? ["running", "paused"]
   const result = database()
-    .prepare("UPDATE luxai_runs SET status = ?, updated_at = ? WHERE id = ? AND username = ?")
-    .run(status, Date.now(), id, username)
+    .prepare(
+      `UPDATE luxai_runs SET status = ?, error = ?, updated_at = ?
+       WHERE id = ? AND username = ? AND status IN (${from.map(() => "?").join(", ")})`,
+    )
+    .run(status, options.error ?? null, Date.now(), id, username, ...from)
   return result.changes === 1
 }
 
@@ -710,30 +837,48 @@ export function setRunAnswer(username: string, id: string, payload: string): boo
   return result.changes === 1
 }
 
-export function takeRunAnswer(username: string, id: string): { choiceId: string; selected: string[]; values: Record<string, string> } | null {
-  const row = database()
-    .prepare("SELECT answer FROM luxai_runs WHERE id = ? AND username = ?")
-    .get(id, username) as { answer: string | null } | undefined
-  if (!row?.answer) return null
-  database()
-    .prepare("UPDATE luxai_runs SET answer = '', choice = '', updated_at = ? WHERE id = ? AND username = ?")
-    .run(Date.now(), id, username)
-  try {
-    const parsed = JSON.parse(row.answer) as { choiceId?: string; selected?: unknown; values?: unknown }
-    const selected = Array.isArray(parsed.selected)
-      ? parsed.selected.filter((item): item is string => typeof item === "string").slice(0, 32)
-      : []
-    const values: Record<string, string> = {}
-    if (parsed.values && typeof parsed.values === "object" && !Array.isArray(parsed.values)) {
-      for (const [key, value] of Object.entries(parsed.values).slice(0, 32)) {
-        if (typeof value === "string" && key.length <= 64 && value.length <= 12_000) values[key] = value
+export function takeRunAnswer(
+  username: string,
+  id: string,
+  expectedChoiceId?: string,
+): { choiceId: string; selected: string[]; values: Record<string, string> } | null {
+  const db = database()
+  return db.transaction(() => {
+    const row = db
+      .prepare("SELECT answer FROM luxai_runs WHERE id = ? AND username = ?")
+      .get(id, username) as { answer: string | null } | undefined
+    if (!row?.answer) return null
+    try {
+      const parsed = JSON.parse(row.answer) as { choiceId?: string; selected?: unknown; values?: unknown }
+      if (!parsed.choiceId) {
+        db.prepare("UPDATE luxai_runs SET answer = '', updated_at = ? WHERE id = ? AND username = ?")
+          .run(Date.now(), id, username)
+        return null
       }
+      if (expectedChoiceId && parsed.choiceId !== expectedChoiceId) {
+        // Clear the stale answer without wiping out the currently active choice.
+        db.prepare("UPDATE luxai_runs SET answer = '', updated_at = ? WHERE id = ? AND username = ?")
+          .run(Date.now(), id, username)
+        return null
+      }
+      db.prepare("UPDATE luxai_runs SET answer = '', choice = '', updated_at = ? WHERE id = ? AND username = ?")
+        .run(Date.now(), id, username)
+      const selected = Array.isArray(parsed.selected)
+        ? parsed.selected.filter((item): item is string => typeof item === "string").slice(0, 32)
+        : []
+      const values: Record<string, string> = {}
+      if (parsed.values && typeof parsed.values === "object" && !Array.isArray(parsed.values)) {
+        for (const [key, value] of Object.entries(parsed.values).slice(0, 32)) {
+          if (typeof value === "string" && key.length <= 64 && value.length <= 12_000) values[key] = value
+        }
+      }
+      return { choiceId: parsed.choiceId, selected, values }
+    } catch {
+      db.prepare("UPDATE luxai_runs SET answer = '', updated_at = ? WHERE id = ? AND username = ?")
+        .run(Date.now(), id, username)
+      return null
     }
-    if (!parsed.choiceId) return null
-    return { choiceId: parsed.choiceId, selected, values }
-  } catch {
-    return null
-  }
+  })()
 }
 
 export interface NewChange {
@@ -880,6 +1025,22 @@ export function noteAppliedOutput(id: string, username: string, output: string):
   if (!row) return
   const preview = `${row.preview}\n\n--- output ---\n${output}`.slice(0, LUXAI_LIMITS.outputMax)
   database().prepare("UPDATE luxai_changes SET preview = ? WHERE id = ? AND username = ?").run(preview, id, username)
+}
+
+export function claimAppliedForRevert(id: string, username: string): boolean {
+  const result = database()
+    .prepare("UPDATE luxai_changes SET status = 'reverting' WHERE id = ? AND username = ? AND status = 'applied'")
+    .run(id, username)
+  return result.changes === 1
+}
+
+export function settleRevertClaim(id: string, username: string, status: "reverted" | "applied"): boolean {
+  const result = database()
+    .prepare(
+      "UPDATE luxai_changes SET status = ?, reverted_at = ? WHERE id = ? AND username = ? AND status = 'reverting'",
+    )
+    .run(status, status === "reverted" ? Date.now() : null, id, username)
+  return result.changes === 1
 }
 
 export function markChange(id: string, username: string, status: "rejected" | "reverted"): boolean {

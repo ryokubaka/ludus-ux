@@ -3,19 +3,69 @@
  * Body: { currentPassword: string; newPassword: string }
  *
  * Self-service password change for any authenticated user.
- * Verifies the current password against the stored session credential,
- * then uses root SSH + chpasswd to apply the change.
+ * Verifies the current password against the stored session credential (or SSH
+ * password auth when the session has no stored SSH password), then uses host
+ * SSH + chpasswd to apply the change and updates the session credential vault.
  */
+import crypto from "crypto"
 import { NextRequest, NextResponse } from "next/server"
+import { Client as SSHClient } from "ssh2"
 import { logAndSafeError } from "@/lib/ui/safe-client-error"
 import { resolveSession } from "@/lib/session/session"
+import { updateSessionCredentials } from "@/lib/session/session-credential-store"
 import { getSettings } from "@/lib/settings/settings-store"
 import { sshExec } from "@/lib/ssh/proxmox-ssh"
 import { isRootProxmoxSshConfigured } from "@/lib/ssh/root-ssh-auth"
+import { attachSshHostVerifier } from "@/lib/ssh/ssh-host-key"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
-import type { UserObject } from "@/lib/core/types"
+import { ludusCallerFromGetUser } from "@/lib/ludus/ludus-user-from-profile"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
+function constantTimeSecretEqual(presented: string, expected: string): boolean {
+  if (!presented || !expected) return false
+  const a = Buffer.from(presented, "utf8")
+  const b = Buffer.from(expected, "utf8")
+  if (a.length !== b.length) return false
+  return crypto.timingSafeEqual(a, b)
+}
+
+function verifySshPassword(
+  host: string,
+  port: number,
+  username: string,
+  password: string,
+): Promise<{ ok: true } | { ok: false; reason: "auth_failed" | "connection_failed" }> {
+  return new Promise((resolve) => {
+    const conn = new SSHClient()
+    let settled = false
+    const done = (result: { ok: true } | { ok: false; reason: "auth_failed" | "connection_failed" }) => {
+      if (settled) return
+      settled = true
+      conn.end()
+      resolve(result)
+    }
+    conn.on("ready", () => done({ ok: true }))
+    conn.on("error", (err) => {
+      const msg = (err.message || String(err)).toLowerCase()
+      const isAuthFail =
+        msg.includes("authentication") ||
+        msg.includes("credentials") ||
+        msg.includes("permission denied") ||
+        msg.includes("auth")
+      done({ ok: false, reason: isAuthFail ? "auth_failed" : "connection_failed" })
+    })
+    conn.connect(
+      attachSshHostVerifier({
+        host,
+        port,
+        username,
+        password,
+        readyTimeout: 10_000,
+        authHandler: ["password"],
+      }),
+    )
+  })
+}
 
 export async function POST(request: NextRequest) {
   const session = await resolveSession(request)
@@ -27,13 +77,17 @@ export async function POST(request: NextRequest) {
   }
   const { currentPassword, newPassword } = body
 
-  if (!currentPassword?.trim()) return NextResponse.json({ error: "Current password is required" }, { status: 400 })
-  if (!newPassword?.trim()) return NextResponse.json({ error: "New password is required" }, { status: 400 })
-  if (newPassword.length < 8) return NextResponse.json({ error: "New password must be at least 8 characters" }, { status: 400 })
-
-  // Verify current password against the session credential
-  if (session.sshPassword && currentPassword !== session.sshPassword) {
-    return NextResponse.json({ error: "Current password is incorrect" }, { status: 401 })
+  if (typeof currentPassword !== "string" || !currentPassword.trim()) {
+    return NextResponse.json({ error: "Current password is required" }, { status: 400 })
+  }
+  if (typeof newPassword !== "string" || !newPassword.trim()) {
+    return NextResponse.json({ error: "New password is required" }, { status: 400 })
+  }
+  if (/[\r\n\0]/.test(newPassword)) {
+    return NextResponse.json({ error: "New password cannot contain newlines or null bytes" }, { status: 400 })
+  }
+  if (newPassword.length < 8) {
+    return NextResponse.json({ error: "New password must be at least 8 characters" }, { status: 400 })
   }
 
   const settings = getSettings()
@@ -41,20 +95,44 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "SSH not configured — contact an administrator" }, { status: 503 })
   }
 
-  // Resolve Linux username (Ludus may map userID to a different proxmoxUsername)
+  // Resolve the caller's own Linux username via non-admin GET /user (works for all users).
   let linuxUser = session.username.toLowerCase()
   try {
-    const userResult = await ludusRequest<UserObject[]>("/user/all", {
+    const userResult = await ludusRequest<unknown>("/user", {
       apiKey: session.apiKey,
-      useAdminEndpoint: true,
     })
-    const found = userResult.data?.find(
-      (u) => u.userID.toLowerCase() === session.username.toLowerCase()
-    )
-    if (found?.proxmoxUsername) linuxUser = found.proxmoxUsername.toLowerCase()
+    if (!userResult.error && userResult.status === 200) {
+      const caller = ludusCallerFromGetUser(userResult.data, session.username)
+      const proxmoxUsername = caller?.user.proxmoxUsername?.trim()
+      if (proxmoxUsername) linuxUser = proxmoxUsername.toLowerCase()
+    }
   } catch { /* fallback to username */ }
 
-  // Change password via root SSH + chpasswd
+  // Verify current password: constant-time check against session credential when
+  // present, otherwise verify directly via SSH password auth (never skip verification).
+  if (session.sshPassword) {
+    if (!constantTimeSecretEqual(currentPassword, session.sshPassword)) {
+      return NextResponse.json({ error: "Current password is incorrect" }, { status: 401 })
+    }
+  } else {
+    const verified = await verifySshPassword(
+      settings.sshHost,
+      settings.sshPort || 22,
+      linuxUser,
+      currentPassword,
+    )
+    if (!verified.ok) {
+      if (verified.reason === "auth_failed") {
+        return NextResponse.json({ error: "Current password is incorrect" }, { status: 401 })
+      }
+      return NextResponse.json(
+        { error: "Could not verify current password against SSH host" },
+        { status: 503 },
+      )
+    }
+  }
+
+  // Change password via host SSH + chpasswd
   try {
     await sshExec(
       settings.sshHost, settings.sshPort,
@@ -65,6 +143,10 @@ export async function POST(request: NextRequest) {
   } catch (err) {
     logLuxRouteAction(request, session, { outcome: "failure", detail: "Failed to change password" })
     return NextResponse.json({ error: logAndSafeError("change-password", err, "Failed to change password") }, { status: 500 })
+  }
+
+  if (session.sessionId) {
+    updateSessionCredentials(session.sessionId, { sshPassword: newPassword })
   }
 
   logLuxRouteAction(request, session)

@@ -147,17 +147,24 @@ LUX runs post-deploy coordination (range linkage, firewall rule application) on 
 
 **[LudusHound](https://github.com/bagelByt3s/LudusHound)** (bagelByt3s) turns BloodHound data into a Ludus range YAML that Ansible roles use to rebuild AD objects and relationships. Unlike GOAD (which runs a long provisioner), LudusHound **generates config**; Ludus then deploys VMs and runs the roles.
 
-**Operator prerequisite:** clone the repo on the Ludus host:
+**Admin prerequisite:** clone the repo on the Ludus host, or use **Clone repo** on the LudusHound page:
 
 ```bash
 git clone https://github.com/bagelByt3s/LudusHound /opt/LudusHound
 ```
 
-LUX builds the binary and installs `bagelByt3s.ludushound` from the local collection tarball. Packer templates named in the generated YAML (plus the Ludus router template) must be built before deploy.
+LUX builds the binary and asks Ludus to install `bagelByt3s.ludushound` from the collection tarball in that clone. The clone must be under `/opt`, outside `/opt/ludus`. If you cloned it by hand, choose **Update repo** once: it creates the shared `workspaces` folder that users generate into. Packer templates named in the generated YAML (plus the Ludus router template) must be built before deploy.
 
 ## Deploying with LudusHound (step by step)
 
 1. Go to **Integrations → LudusHound**
+2. Install the collection from the readiness card. This step needs a LUX admin. LUX also builds the binary, and installs Go on the Ludus host under `/usr/local/go`, when they are missing
+3. **Deploy New** — pick Full replica or Attack Path
+4. For Full + live Neo4j: choose **External**, **Managed CE**, or **FilesMap**; probe Neo4j when using live mode
+5. Enter AliveComputers / Attack Path JSON + DomainController
+6. Pick or create a Ludus range → **Generate YAML** → confirm templates are built → **Deploy range**
+
+Live Neo4j must already contain SharpHound data (or use FilesMap / Attack Path instead).
 
 ---
 
@@ -171,7 +178,7 @@ LUX builds the binary and installs `bagelByt3s.ludushound` from the local collec
 2. Open **Administration → Hot Clones** (or click **Create Hot Clone** from **Blueprints** or **GOAD Management**).
 3. Choose a **Source type**: **Ludus Range** (deploy directly from a Blueprint or choose **Deploy a new range** to open the LUX range wizard), **GOAD** (continue in the GOAD wizard), or **From Existing Range** (pick any user's eligible deployed Ludus or GOAD range and full-clone + re-address it into an independent `hotclone`-owned `HC*` source while leaving the original range untouched).
 4. Once readiness checks pass, toggle **Published** so operators with access to that blueprint or GOAD can deploy from it.
-5. Source ranges are protected from normal delete, VM destroy, redeploy, and testing mode. Use **Rebuild** to roll a new generation without breaking existing clones, and **Delete** (once no dependent clones remain) to remove the range and garbage-collect frozen backing layers.
+5. Source ranges are protected from normal delete, VM destroy, redeploy, and testing mode. Use **Rebuild** to roll a new generation without breaking existing clones, and **Delete** (once no dependent clones remain) to remove the range and garbage-collect frozen backing layers. LUX deletes the range only when it recorded creating it. For a new GOAD source, or one built before 1.8.0, Delete removes the entry in LUX and keeps the range and GOAD workspace; delete those in Ludus if you no longer need them.
 
 ### Deploy from a Hot Clone
 
@@ -179,13 +186,8 @@ LUX builds the binary and installs `bagelByt3s.ludushound` from the local collec
 2. Review the included VMs, RAM, VLANs, and (for GOAD) pre-installed extensions.
 3. Choose a new range or an existing range you own (any existing VMs in it are destroyed before cloning), optionally add firewall rules, and for GOAD optionally select additional extensions to install automatically via GOAD after the base clone finishes.
 4. Click **Deploy from Hot Clone**. Once cloning starts (Step 5), LUX redirects to the new range's Dashboard with a live elapsed timer and persistent progress panel that survives refreshes until the deploy completes, rolling back automatically if any step fails.
-2. Install collection (+ build binary if needed) from the readiness card — LUX installs Go on the Ludus host under `/usr/local/go` when missing
-3. **Deploy New** — pick Full replica or Attack Path
-4. For Full + live Neo4j: choose **External**, **Managed CE**, or **FilesMap**; probe Neo4j when using live mode
-5. Enter AliveComputers / Attack Path JSON + DomainController
-6. Pick or create a Ludus range → **Generate YAML** → confirm templates are built → **Deploy range**
 
-Live Neo4j must already contain SharpHound data (or use FilesMap / Attack Path instead).
+---
 
 ## LUXAI
 

@@ -48,7 +48,7 @@ export const CHECKLIST = [
   {
     id: "origin",
     text: "Mutating requests still pass the origin check.",
-    tests: ["the proxy rejects a mutating cross-site request before the session gate"],
+    tests: ["the proxy rejects a mutating cross-site request before reading the session"],
   },
   {
     id: "finding",

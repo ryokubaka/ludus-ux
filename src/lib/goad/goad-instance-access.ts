@@ -5,7 +5,7 @@ import { writeAppLog } from "@/lib/logs/app-log"
 import { listGoadInstancesResult } from "@/lib/goad/goad-ssh"
 import { listTasks } from "@/lib/goad/goad-task-store"
 import { sameOperator } from "@/lib/users/operator-name"
-import { effectivePrivilegedSshUser } from "@/lib/ssh/root-ssh-preflight"
+import { privilegedSshAccount } from "@/lib/ssh/root-ssh-preflight"
 import type { ResolvedSession } from "@/lib/session/session"
 import { getSettings } from "@/lib/settings/settings-store"
 
@@ -85,7 +85,7 @@ export async function assertGoadInstanceAccess(
     isAdmin: false,
     caller,
     workspaceOwner,
-    hostUser: effectivePrivilegedSshUser(getSettings().proxmoxSshUser),
+    hostUser: privilegedSshAccount(getSettings()).user,
     latestTaskOwner: latestTaskOwner(instanceId),
     allowUnclaimed: opts.allowUnclaimed,
   })

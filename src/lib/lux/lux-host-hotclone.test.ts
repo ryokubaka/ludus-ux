@@ -1,3 +1,4 @@
+import { hotcloneHelper } from "../../test-support/hotclone-helper"
 import { spawnSync } from "node:child_process"
 import { createHmac } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
@@ -8,7 +9,10 @@ import { bashPath, posixPath } from "../../test-support/bash-path"
 import { lacks } from "../../test-support/host-capabilities"
 import { parseHostFacts } from "@/lib/hotclone/host-parse"
 
-const helper = path.join(process.cwd(), "scripts/lux-host/lux-host")
+const fixture = mkdtempSync(path.join(tmpdir(), "lux-hc-helper-"))
+const helper = hotcloneHelper(fixture)
+const opt = posixPath(fixture) + "/opt"
+mkdirSync(path.join(fixture, "opt"))
 const JOB = "0f8e2b9c-1d2a-4b3c-8d4e-5f6a7b8c9d0e"
 const OTHER_JOB = "11111111-2222-4333-8444-555555555555"
 const REAL_PYTHON = "#!/bin/sh\nexec /usr/bin/python3 \"$@\"\n"
@@ -16,6 +20,7 @@ const LOGGING = (name: string) => `#!/bin/sh\necho "${name} $*" >> "\${LUX_HOST_
 
 function fakeRootBin(stubs: Record<string, string> = {}): string {
   const dir = mkdtempSync(path.join(tmpdir(), "lux-host-hc-"))
+  cleanup.push(dir)
   const stub = (name: string, body: string) => writeFileSync(path.join(dir, name), body, { mode: 0o755 })
   stub(
     "id",
@@ -26,6 +31,8 @@ if [ "$1" = "-un" ]; then echo root; exit 0; fi
 echo 0
 `,
   )
+  stub("hostname", "#!/bin/sh\necho ludus\n")
+  for (const name of ["systemctl", "pgrep", "lvs"]) stub(name, "#!/bin/sh\nexit 1\n")
   const names = ["pvesh", "qm", "chown", "chmod", "mkdir", "rm", "find", "cat", "date", "python3", "curl", "git", "systemd-run", "install", "sudo", "perl", "qemu-img"]
   for (const name of names) stub(name, "#!/bin/sh\necho \"$0 $*\" >> \"${LUX_HOST_STUB_LOG}\"\nexit 0\n")
   for (const [name, body] of Object.entries(stubs)) stub(name, body)
@@ -41,7 +48,7 @@ function run(args: string[], stdin = "", stubs: Record<string, string> = {}, env
   const result = spawnSync("bash", [helper, ...args], {
     input: stdin,
     encoding: "utf8",
-    env: { ...process.env, PATH: bashPath(bin), LUX_HOST_STUB_LOG: posixPath(log), ...env },
+    env: { ...process.env, TMPDIR: bin, PATH: bashPath(bin), LUX_HOST_STUB_LOG: posixPath(log), ...env },
   })
   return {
     status: result.status ?? 1,
@@ -73,8 +80,11 @@ esac
 `
 }
 
+const storageRoot = posixPath(path.join(fixture, "vz"))
+mkdirSync(path.join(fixture, "vz", "images"), { recursive: true })
+
 const HOST = {
-  "/storage": [{ storage: "local", type: "dir", path: "/var/lib/vz", content: "images,iso" }],
+  "/storage": [{ storage: "local", type: "dir", path: storageRoot, content: "images,iso" }],
   "/pools/SRC1": { poolid: "SRC1", members: [{ id: "qemu/212", type: "qemu", vmid: 212 }] },
   "/pools/TGT1": { poolid: "TGT1", members: [{ id: "qemu/800002", type: "qemu", vmid: 800002 }] },
   "/nodes/ludus/qemu/212/config": { name: "SRC1-elk" },
@@ -100,33 +110,30 @@ function draft(overrides: { target?: Record<string, unknown>; nic?: Record<strin
   return JSON.stringify({ version: 1, node: "ludus", storage: "local", targets: [target], ...overrides.top })
 }
 
-/** A temp GOAD root under /opt. The helper only accepts /opt/*. */
-function optRoot(): string | null {
-  try {
-    return mkdtempSync("/opt/lux-hc-test-")
-  } catch {
-    return null
-  }
-}
-const optProbe = optRoot()
-const noOpt = optProbe === null
-if (optProbe) rmSync(optProbe, { recursive: true, force: true })
-const cleanup: string[] = []
+const cleanup: string[] = [fixture]
 afterAll(() => {
   for (const dir of cleanup) rmSync(dir, { recursive: true, force: true })
 })
 
 describe("lux-host Hot Clone operations", () => {
-  it("is version 19 and reports a host without the plugin", () => {
-    expect(run(["version"]).stdout.trim()).toBe("19")
+  it("is version 20 and reports a host without the plugin", () => {
+    expect(run(["version"]).stdout.trim()).toBe("20")
     const out = run(["hotclone-status"])
     expect(out.status, out.stderr).toBe(0)
     expect(out.stdout).toMatch(/^installed=no$/m)
     expect(out.stdout).toMatch(/^cli=missing$/m)
     expect(out.stdout).toMatch(/^api=skipped$/m)
     expect(out.stdout).toMatch(/^needs_repair=no$/m)
-    expect(out.stdout).toMatch(/^lux_host_version=19$/m)
+    expect(out.stdout).toMatch(/^lux_host_version=20$/m)
     expect(out.stdout).toMatch(/^check_json=$/m)
+    expect(out.stdout).toMatch(/^registered=no$/m)
+    const registry = path.join(fixture, "Nodes.pm")
+    writeFileSync(registry, 'use PVE::API2::HotClone;\nsubclass => "PVE::API2::HotClone"\n')
+    try {
+      expect(run(["hotclone-status"]).stdout).toMatch(/^registered=yes$/m)
+    } finally {
+      rmSync(registry)
+    }
   })
 
   it("every new operation rejects a bad argument before it runs a host tool", () => {
@@ -210,20 +217,20 @@ describe("lux-host Hot Clone operations", () => {
     denied(["hotclone-source-heal", "../SRC1"])
     denied(["hotclone-source-gc"])
     denied(["hotclone-source-gc", "x"])
-    const ws = ["/opt/goad", "src-inst", "dst-inst", "alice", "SRC1", "TGT1", "26", "28", JOB]
+    const ws = [`${opt}/goad`, "src-inst", "dst-inst", "alice", "SRC1", "TGT1", "26", "28", JOB]
     denied(["goad-clone-workspace", ...ws.slice(0, 8)])
-    denied(["goad-clone-workspace", "/opt/ludus/goad", ...ws.slice(1)])
+    denied(["goad-clone-workspace", `${opt}/ludus/goad`, ...ws.slice(1)])
     denied(["goad-clone-workspace", "/etc/goad", ...ws.slice(1)])
-    denied(["goad-clone-workspace", "/opt/goad/../etc", ...ws.slice(1)])
-    denied(["goad-clone-workspace", "/opt/goad", "same", "same", ...ws.slice(3)])
+    denied(["goad-clone-workspace", `${opt}/goad/../etc`, ...ws.slice(1)])
+    denied(["goad-clone-workspace", `${opt}/goad`, "same", "same", ...ws.slice(3)])
     denied(["goad-clone-workspace", ...ws.slice(0, 6), "256", "28", JOB])
     denied(["goad-clone-workspace", ...ws.slice(0, 7), "0", JOB])
     denied(["goad-clone-workspace", ...ws.slice(0, 8), "bad"])
     denied(["goad-clone-workspace", ws[0], ws[1], ws[2], "root", ...ws.slice(4)], "", /refusing/)
-    denied(["goad-remove-workspace", "/opt/ludus/goad", "inst", JOB])
-    denied(["goad-remove-workspace", "/opt/goad", "../inst", JOB])
-    denied(["goad-remove-workspace", "/opt/goad", "inst", "bad"])
-    denied(["goad-remove-workspace", "/opt/lux-hc-no-such-root", "inst", JOB], "", /missing/)
+    denied(["goad-remove-workspace", `${opt}/ludus/goad`, "inst", JOB])
+    denied(["goad-remove-workspace", `${opt}/goad`, "../inst", JOB])
+    denied(["goad-remove-workspace", `${opt}/goad`, "inst", "bad"])
+    denied(["goad-remove-workspace", `${opt}/lux-hc-no-such-root`, "inst", JOB], "", /missing/)
   })
 
   it("resolves a 0.2.x tag on the host and refuses a commit the caller names", () => {
@@ -366,7 +373,6 @@ exit 0
       expect(out.log).not.toContain("systemd-run")
       expect(out.log).not.toContain("pvesh")
     }
-    // A well-formed draft reaches the host checks. This container has no range bridge.
     const good = start(draft())
     expect(good.status).toBe(2)
     expect(good.stderr).toMatch(/bridge vmbr1005 does not exist/)
@@ -387,6 +393,16 @@ exit 0
     expect(reachesHost.stderr).toMatch(/bridge vmbr1005 does not exist/)
     expect(reachesHost.log).not.toContain("systemd-run")
 
+    // Invalid hostname is rejected by is_node before validation runs.
+    const badHost = run(
+      ["hotclone-source-clone-start", JOB, "SRC1", "HCBP1234"],
+      okDraft,
+      hostStubs({ hostname: "#!/bin/sh\necho 'bad;host'\n" }),
+    )
+    expect(badHost.status).toBe(3)
+    expect(badHost.stderr).toMatch(/hostname/)
+    expect(badHost.log).not.toContain("systemd-run")
+
     // Without a matching conversion plan.json, non-band guest/cleanup/finalize ops are refused.
     const unverifiedExec = run(["hotclone-source-guest-exec", JOB, "HCBP1234", "150", "sh", "60"], "echo hi\n", hostStubs())
     expect(unverifiedExec.status).toBe(2)
@@ -405,18 +421,80 @@ exit 0
     expect(unverifiedFinalize.stdout.trim()).toBe("finalized=yes")
   })
 
+  it.skipIf(lacks("userns"))("hotclone-source-clone-start initializes state via hc_state_init and starts systemd-run", () => {
+    const bin = fakeRootBin({
+      python3: REAL_PYTHON,
+      hostname: "#!/bin/sh\necho ludus\n",
+      pvesh: pveshStub({
+        ...HOST,
+        "/pools/HCBP1234": { poolid: "HCBP1234", members: [] },
+        "/cluster/resources": [{ type: "qemu", vmid: 212 }],
+        "/nodes/ludus/storage": [{ storage: "local", type: "dir", active: 1, content: "images,iso" }],
+        "/nodes/ludus/qemu/212/config": {
+          name: "SRC1-elk",
+          ostype: "l26",
+          agent: "1",
+          scsi0: "local:212/vm-212-disk-0.qcow2,size=32G",
+        },
+        "/nodes/ludus/qemu/212/snapshot": [],
+      }),
+      install: "#!/bin/sh\nexec /usr/bin/install \"$@\"\n",
+      mkdir: "#!/bin/sh\nexec /bin/mkdir \"$@\"\n",
+      chmod: "#!/bin/sh\nexec /bin/chmod \"$@\"\n",
+      find: "#!/bin/sh\nexec /usr/bin/find \"$@\"\n",
+      rm: "#!/bin/sh\nexec /bin/rm \"$@\"\n",
+      cat: "#!/bin/sh\nexec /bin/cat \"$@\"\n",
+      flock: "#!/bin/sh\nexit 0\n",
+      "systemd-run": LOGGING("systemd-run"),
+    })
+    const log = path.join(bin, "stub.log")
+    writeFileSync(log, "")
+    const cloneHelper = hotcloneHelper(bin)
+    mkdirSync(path.join(bin, "sys/class/net/vmbr1005/bridge"), { recursive: true })
+    const result = spawnSync(
+      "unshare",
+      ["--user", "--map-root-user", "bash", cloneHelper, "hotclone-source-clone-start", JOB, "SRC1", "HCBP1234"],
+      {
+        input: draft({ target: { name: "HCBP1234-elk" } }),
+        encoding: "utf8",
+        env: { ...process.env, TMPDIR: bin, PATH: bashPath(bin), LUX_HOST_STUB_LOG: posixPath(log) },
+      },
+    )
+    const stubLog = readFileSync(log, "utf8")
+    expect(result.status, `${result.stderr}\n${result.stdout}\n${stubLog}`).toBe(0)
+    expect(result.stderr).not.toContain("command not found")
+    expect(result.stdout).toMatch(/^started$/m)
+    expect(result.stdout).toMatch(/^vmids=\d+$/m)
+    expect(stubLog).toContain(`systemd-run --quiet --unit=lux-hotclone-${JOB} --collect /bin/bash ${bin}/state/jobs/${JOB}/run.sh`)
+  })
+
   it("lets source conversion ignore snapshots and still refuses EFI conversion when snapshots exist", () => {
-    const helperText = readFileSync(helper, "utf8")
-    const validateStart = helperText.indexOf("def cmd_validate_source_draft")
-    const validateEnd = helperText.indexOf("def used_vmids")
-    const convertStart = helperText.indexOf("def cmd_convert_efi")
-    const convertEnd = helperText.indexOf("def cmd_unpatch_nodes")
-    expect(validateStart).toBeGreaterThan(-1)
-    expect(validateEnd).toBeGreaterThan(validateStart)
-    expect(convertStart).toBeGreaterThan(-1)
-    expect(convertEnd).toBeGreaterThan(convertStart)
-    expect(helperText.slice(validateStart, validateEnd)).not.toContain("has snapshots")
-    expect(helperText.slice(convertStart, convertEnd)).toContain('fail("VM %d has snapshots" % vmid)')
+    const bin = fakeRootBin(hostStubs({
+      pvesh: pveshStub({
+        ...HOST,
+        "/pools/HCBP1234": { poolid: "HCBP1234", members: [] },
+        "/pools/HCGLFSTL": { poolid: "HCGLFSTL", members: [{ type: "qemu", vmid: 212 }] },
+        "/cluster/resources": [{ type: "qemu", vmid: 212 }],
+        "/nodes/ludus/storage": [{ storage: "local", active: 1 }],
+        "/nodes/ludus/qemu/212/config": { agent: "1", efidisk0: "local:212/vm-212-disk-1.raw,efitype=4m" },
+        "/nodes/ludus/qemu/212/snapshot": [{ name: "clean" }, { name: "current" }],
+      }),
+    }))
+    mkdirSync(path.join(bin, "sys/class/net/vmbr1005/bridge"), { recursive: true })
+    const plan = path.join(bin, "draft.json")
+    writeFileSync(plan, draft({ target: { name: "HCBP1234-elk" } }))
+    const log = path.join(bin, "calls")
+    const program = readFileSync(hotcloneHelper(bin), "utf8").split("<<'LUX_HC_PY' || true\n")[1]!.split("\nLUX_HC_PY\n")[0]!
+    const invoke = (...args: string[]) => spawnSync("python3", ["-c", program, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, TMPDIR: bin, PATH: bashPath(bin), LUX_HOST_STUB_LOG: log },
+    })
+    const source = invoke("validate-source-draft", plan, "SRC1", "HCBP1234", "ludus")
+    expect(source.status, source.stderr).toBe(0)
+    const efi = invoke("convert-efi", "HCGLFSTL", "212", "local")
+    expect(efi.status, efi.stderr).toBe(2)
+    expect(efi.stderr).toContain("VM 212 has snapshots")
+    expect(readFileSync(log, "utf8")).not.toContain("move-disk")
   })
 
   it("waits up to 15 minutes for a slow conversion guest agent and still fails if it never answers", { timeout: 20_000 }, () => {
@@ -600,13 +678,13 @@ exit 0
       "/nodes/ludus/qemu/212/snapshot": [{ name: "clean" }, { name: "current" }],
     })
     const qemuImg = `#!/bin/sh
-printf '%s' '[{"filename":"/var/lib/vz/images/212/vm-212-disk-0.qcow2","virtual-size":34359738368},{"filename":"/var/lib/vz/images/212/b1.qcow2"},{"filename":"/var/lib/vz/images/212/b0.qcow2"}]'
+printf '%s' '[{"filename":"${storageRoot}/images/212/vm-212-disk-0.qcow2","virtual-size":34359738368},{"filename":"${storageRoot}/images/212/b1.qcow2"},{"filename":"${storageRoot}/images/212/b0.qcow2"}]'
 `
     const out = run(["hotclone-facts", "SRC1"], "", hostStubs({ pvesh, "qemu-img": qemuImg }))
     expect(out.status, out.stderr).toBe(0)
     const facts = parseHostFacts(out.stdout)
     expect(facts).toMatchObject({ node: "ludus", rangeId: "SRC1", pool: "SRC1" })
-    expect(facts.storage).toEqual([{ name: "local", type: "dir", path: "/var/lib/vz", active: true, snapshotCapable: true, supported: true }])
+    expect(facts.storage).toEqual([{ name: "local", type: "dir", path: storageRoot, active: true, snapshotCapable: true, supported: true }])
     const vm = facts.vms[0]
     expect(vm).toMatchObject({ vmid: 212, name: "SRC1-elk", status: "running", template: false, lock: null, ostype: "l26", agentEnabled: true, memoryMb: 4096, description, snapshots: ["clean"] })
     expect(vm.nics).toEqual([{ index: 0, model: "virtio", bridge: "vmbr1026", tag: 10, mac: "BC:24:11:8B:D2:A4", extraOptions: ["firewall"] }])
@@ -624,7 +702,7 @@ printf '%s' '[{"filename":"/var/lib/vz/images/212/vm-212-disk-0.qcow2","virtual-
   it("reports a missing host job", () => {
     const out = run(["hotclone-clone-status", JOB, "0"])
     expect(out.status).toBe(0)
-    expect(out.stdout).toBe("state=missing\nrc=-\nbytes=0\n---\n")
+    expect(out.stdout).toBe("startup=tracked\nstate=missing\nrc=-\nbytes=0\n---\n")
   })
 
   it("runs guest commands only inside the target pool", () => {
@@ -735,9 +813,8 @@ print(json.dumps([qcow_chain_path(${JSON.stringify(root)}, rel) for rel, _ in ca
     expect(JSON.parse(out.stdout)).toEqual({ dependents: [], layer_bytes: 0 })
   })
 
-  it.skipIf(noOpt)("removes a GOAD workspace only when the marker holds this job", () => {
-    const root = optRoot()!
-    cleanup.push(root)
+  it("removes a GOAD workspace only when the marker holds this job", () => {
+    const root = mkdtempSync(path.join(fixture, "opt", "lux-hc-test-"))
     const dest = path.join(root, "workspace", "inst1")
     mkdirSync(dest, { recursive: true })
     const remove = (job: string) => run(["goad-remove-workspace", root, "inst1", job])
@@ -760,9 +837,8 @@ print(json.dumps([qcow_chain_path(${JSON.stringify(root)}, rel) for rel, _ in ca
     expect(ok.log).toContain(`rm -rf -- ${dest}`)
   })
 
-  it.skipIf(noOpt)("copies a GOAD workspace and rewrites the range, instance, and addresses", () => {
-    const root = optRoot()!
-    cleanup.push(root)
+  it("copies a GOAD workspace and rewrites the range, instance, and addresses", () => {
+    const root = mkdtempSync(path.join(fixture, "opt", "lux-hc-test-"))
     const src = path.join(root, "workspace", "85ba0a-goad-mini-ludus")
     mkdirSync(path.join(src, "provider"), { recursive: true })
     writeFileSync(
@@ -1027,6 +1103,7 @@ print(json.dumps({
       expect(res.out).toEqual({ converted: "1", vmid: "118", restarted: "yes", agent_ready: "yes" })
       // Renamed from colliding vm-118-disk-0.qcow2 to vm-118-disk-1.qcow2!
       expect(res.files).toEqual(["vm-118-disk-1.qcow2"])
+      expect(readFileSync(path.join(fixture, "var/lock/qemu-server/lock-118.conf"), "utf8")).toBe("")
       expect(res.conf).toContain("efidisk0: local:118/vm-118-disk-1.qcow2,efitype=4m,pre-enrolled-keys=1,size=4M")
       expect(res.calls.some((c) => c[0] === "qm" && c[1] === "move-disk" && c.includes("--format") && c.includes("qcow2"))).toBe(true)
     } finally {
@@ -1042,10 +1119,10 @@ print(json.dumps({
     const probe = `${moduleCode}
 import io, contextlib
 storage_rows = lambda: [
-    {"storage": "local", "type": "dir", "path": "/var/lib/vz", "content": "images,iso"},
+    {"storage": "local", "type": "dir", "path": ${JSON.stringify(storageRoot)}, "content": "images,iso"},
     {"storage": "local-lvm", "type": "lvmthin", "content": "images"},
 ]
-scan_dependents = lambda vmids: ({v: [] for v in vmids}, {"local": "/var/lib/vz/images"})
+scan_dependents = lambda vmids: ({v: [] for v in vmids}, {"local": ${JSON.stringify(storageRoot + "/images")}})
 node_name = lambda: "ludus"
 
 # Case 1: already qcow2 -> no-op
@@ -1110,7 +1187,6 @@ print(json.dumps({"out1": kv1, "calls1": calls1, "rc2": rc2, "calls2": calls2, "
   })
 })
 
-/** Run with a real /etc/lux-host.update-key inside a user namespace (tmpfs over /etc). */
 function runWithUpdateKey(args: string[], stdin: string, updateKey: string, remote = "a".repeat(40)): RunResult {
   const bin = fakeRootBin({
     python3: REAL_PYTHON,
@@ -1127,20 +1203,16 @@ exit 1
   })
   const log = path.join(bin, "stub.log")
   writeFileSync(log, "")
-  const script = `
-set -e
-mount -t tmpfs tmpfs /etc
-printf '%s' "$LUX_TEST_UPDATE_KEY" > /etc/lux-host.update-key
-exec bash ${JSON.stringify(helper)} "$@"
-`
-  const result = spawnSync("unshare", ["--user", "--map-root-user", "--mount", "bash", "-c", script, "bash", ...args], {
+  mkdirSync(path.join(bin, "etc"))
+  writeFileSync(path.join(bin, "etc/lux-host.update-key"), updateKey)
+  const result = spawnSync("unshare", ["--user", "--map-root-user", "bash", hotcloneHelper(bin), ...args], {
     input: stdin,
     encoding: "utf8",
     env: {
       ...process.env,
       PATH: bashPath(bin),
       LUX_HOST_STUB_LOG: posixPath(log),
-      LUX_TEST_UPDATE_KEY: updateKey,
+      TMPDIR: bin,
       LUX_FAKE_REMOTE: remote,
     },
   })

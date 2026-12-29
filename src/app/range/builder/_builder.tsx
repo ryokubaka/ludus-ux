@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { useQuery, useQueries, useQueryClient } from "@tanstack/react-query"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
@@ -22,8 +22,10 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Label } from "@/components/ui/label"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { ConfirmBar } from "@/components/ui/confirm-bar"
+import { rangeConfigYaml } from "@/lib/range/range-config-yaml"
 import { queryKeys } from "@/lib/ui/query-keys"
 import { STALE } from "@/lib/ui/query-client"
+import { createKeyedDebounce } from "@/lib/ui/keyed-debounce"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
 import { useImpersonation } from "@/lib/session/impersonation-context"
 import { addPlannedExtensionVms, overlayGoadDomains, pickGoadDirectory, type GoadDirectory, type NamedGoadDirectory } from "@/lib/goad/goad-domain-map"
@@ -243,15 +245,15 @@ export function RangeBuilderPageClient() {
   const seenRangeRef = useRef<string | null>(null)
   const [docRangeId, setDocRangeId] = useState<string | null>(selectedRangeId ?? null)
   const [appliedRangeId, setAppliedRangeId] = useState<string | null>(null)
-  const layoutSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [debounceLayoutSave] = useState(() => createKeyedDebounce(600))
   const layoutRef = useRef<RangeBuilderLayout>({})
   const layoutHydratedRef = useRef(false)
   const layoutOpsRef = useRef<LayoutOp[]>([])
-  const depsRangeRef = useRef(selectedRangeId)
-  if (depsRangeRef.current !== selectedRangeId) {
-    depsRangeRef.current = selectedRangeId
-    if (depsReady) setDepsReady(false)
-  }
+  /** Range on screen now, for work that finishes after an await. */
+  const selectedRangeIdRef = useRef(selectedRangeId)
+  const scopeTagRef = useRef(scopeTag)
+  // Clears the previous range before anything paints. The layout effect
+  // below resets the matching refs.
   if (docRangeId !== (selectedRangeId ?? null)) {
     setDocRangeId(selectedRangeId ?? null)
     setAppliedRangeId(null)
@@ -264,13 +266,6 @@ export function RangeBuilderPageClient() {
     setGoadLabPick(null)
     setGoadExtPick([])
     setDepsReady(false)
-    layoutHydratedRef.current = false
-    layoutOpsRef.current = []
-    layoutRef.current = {}
-    loadedRangeRef.current = null
-    appliedConfigRef.current = null
-    baselineRef.current = null
-    seenRangeRef.current = selectedRangeId ?? null
   }
 
   const { data: cachedConfig, isLoading: configLoading, isError: configError } = useQuery({
@@ -291,9 +286,7 @@ export function RangeBuilderPageClient() {
         )
       })
       if (result.error) throw new Error(result.error)
-      const raw = result.data as { result?: string } | string
-      const yaml = typeof raw === "string" ? raw : (raw as { result?: string })?.result || ""
-      return { rangeId: id, yaml }
+      return rangeConfigYaml(result.data)
     },
     enabled: !!selectedRangeId,
     staleTime: STALE.long,
@@ -412,36 +405,25 @@ export function RangeBuilderPageClient() {
       .catch(() => {})
   }, [])
 
+  // A layout effect, so the canvas's own effects cannot save the previous
+  // range's layout or draft under the new range.
+  useLayoutEffect(() => {
+    selectedRangeIdRef.current = selectedRangeId
+    scopeTagRef.current = scopeTag
+    const rangeId = selectedRangeId ?? null
+    if (seenRangeRef.current === rangeId) return
+    seenRangeRef.current = rangeId
+    loadedRangeRef.current = null
+    appliedConfigRef.current = null
+    baselineRef.current = null
+    layoutHydratedRef.current = false
+    layoutOpsRef.current = []
+    layoutRef.current = {}
+  }, [scopeTag, selectedRangeId])
+
   useEffect(() => {
     const rangeId = selectedRangeId ?? null
-    const rangeChanged = seenRangeRef.current !== rangeId
-    if (rangeChanged) {
-      seenRangeRef.current = rangeId
-      loadedRangeRef.current = null
-      appliedConfigRef.current = null
-      baselineRef.current = null
-      layoutHydratedRef.current = false
-      layoutOpsRef.current = []
-      layoutRef.current = {}
-      setDepsReady(false)
-      setLayout({})
-      setDoc(parseRangeDocument(""))
-      setOriginalYaml("")
-      setDeployStarted(false)
-      setKindChoice("ludus")
-      setGoadLabPick(null)
-      setGoadExtPick([])
-    }
-    const cached = cachedConfig as unknown
-    const yaml =
-      typeof cached === "string"
-        ? cached
-        : cached != null &&
-            typeof cached === "object" &&
-            "rangeId" in cached &&
-            (cached as { rangeId?: string }).rangeId === rangeId
-          ? ((cached as { yaml?: string }).yaml ?? null)
-          : null
+    const yaml = cachedConfig
     if (!rangeId || yaml == null) return
     const saved = canonicalRangeYaml(yaml)
     const draftKey = rangeBuilderDraftKey(scopeTag, rangeId)
@@ -496,16 +478,17 @@ export function RangeBuilderPageClient() {
   }, [cachedConfig, scopeTag, selectedRangeId])
 
   const persistLayout = useCallback((rangeId: string, next: RangeBuilderLayout) => {
-    if (layoutSaveTimer.current) clearTimeout(layoutSaveTimer.current)
-    layoutSaveTimer.current = setTimeout(() => {
+    debounceLayoutSave(rangeId, () => {
+      // Requests carry the signed-in identity, so a save queued by another user is dropped.
+      if (scopeTagRef.current !== scopeTag) return
       void fetch("/api/range/builder-layout", {
         method: "PUT",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ rangeId, layout: next }),
       }).catch(() => {})
-    }, 600)
-  }, [])
+    })
+  }, [scopeTag, debounceLayoutSave])
 
   useEffect(() => {
     if (!selectedRangeId) return
@@ -555,10 +538,10 @@ export function RangeBuilderPageClient() {
 
   const graph = useMemo(() => projectGraph(doc), [doc])
   const configYaml = useMemo(() => serializeRangeDocument(doc), [doc])
-  const depsConfigRef = useRef(configYaml)
-  if (depsConfigRef.current !== configYaml) {
-    depsConfigRef.current = configYaml
-    if (depsReady) setDepsReady(false)
+  const [depsConfig, setDepsConfig] = useState(configYaml)
+  if (depsConfig !== configYaml) {
+    setDepsConfig(configYaml)
+    setDepsReady(false)
   }
 
   const templates = useMemo(
@@ -744,27 +727,32 @@ export function RangeBuilderPageClient() {
   ])
   // Keep the last drawn lab on screen while the next lab or extension is fetched.
   // Falling back to the saved range flashes range-config.yml between those pictures.
-  const previewHold = useRef<{ rangeId: string; key: string; graph: BuilderGraph } | null>(null)
+  const [previewHold, setPreviewHold] = useState<{ rangeId: string; key: string; graph: BuilderGraph } | null>(null)
   const previewRulesDocRef = useRef<{ key: string; doc: RangeDocument } | null>(null)
-  if (previewHold.current && previewHold.current.rangeId !== (selectedRangeId ?? "")) previewHold.current = null
-  if (previewLab && previewGraph && previewSelection && selectedRangeId) {
-    previewHold.current = { rangeId: selectedRangeId, key: previewSelection, graph: previewGraph }
+  if (
+    previewLab && previewGraph && previewSelection && selectedRangeId &&
+    (previewHold?.graph !== previewGraph ||
+      previewHold.key !== previewSelection ||
+      previewHold.rangeId !== selectedRangeId)
+  ) {
+    setPreviewHold({ rangeId: selectedRangeId, key: previewSelection, graph: previewGraph })
   }
   const heldPreview =
-    previewLab && previewHold.current?.rangeId === selectedRangeId && !previewSettled
-      ? previewHold.current.graph
+    previewLab && previewHold?.rangeId === selectedRangeId && !previewSettled
+      ? previewHold.graph
       : null
   let ruleEdit = previewRuleEdit
   if (ruleEdit && ruleEdit.rangeId !== (selectedRangeId ?? "")) {
     ruleEdit = null
     setPreviewRuleEdit(null)
-    previewRulesDocRef.current = null
   } else if (ruleEdit && previewSelection && ruleEdit.key !== previewSelection) {
     ruleEdit = null
     setPreviewRuleEdit(null)
-    previewRulesDocRef.current = null
   }
-  const heldRuleKey = previewHold.current?.rangeId === selectedRangeId ? previewHold.current.key : null
+  useEffect(() => {
+    if (!previewRuleEdit) previewRulesDocRef.current = null
+  }, [previewRuleEdit])
+  const heldRuleKey = previewHold?.rangeId === selectedRangeId ? previewHold.key : null
   const previewRules =
     ruleEdit && (ruleEdit.key === previewSelection || (!previewGraph && ruleEdit.key === heldRuleKey))
       ? ruleEdit.rules
@@ -794,11 +782,13 @@ export function RangeBuilderPageClient() {
     goadState.instance == null ||
     domainMapQuery.isError ||
     (domainMapQuery.data?.hosts.length ?? 0) > 0
-  const revealedRangeRef = useRef<string | null>(null)
-  if (diagramReady && labMapReady && selectedRangeId) revealedRangeRef.current = selectedRangeId
+  const [revealedRangeId, setRevealedRangeId] = useState<string | null>(null)
+  if (diagramReady && labMapReady && selectedRangeId && revealedRangeId !== selectedRangeId) {
+    setRevealedRangeId(selectedRangeId)
+  }
   const showDiagram =
     (diagramReady && labMapReady) ||
-    (revealedRangeRef.current === selectedRangeId && labMapReady)
+    (revealedRangeId === selectedRangeId && labMapReady)
   const surface = builderSurface(rangeStatus)
   const kindLocked = surface === "viewer"
   const kind: BuilderKind = isGoad ? "goad" : kindLocked ? "ludus" : kindChoice
@@ -881,6 +871,12 @@ export function RangeBuilderPageClient() {
         confirmLabel,
         () => {
           void (async () => {
+            const sameUser = () => scopeTagRef.current === scopeTag
+            const onScreen = () => sameUser() && selectedRangeIdRef.current === selectedRangeId
+            // The confirm was about a range or user that is no longer on screen.
+            if (!onScreen()) return
+            // Another range may be on screen by the time this is compared.
+            const baseline = baselineRef.current
             setBlueprintBusyId(blueprint.id)
             try {
               let applyId = blueprint.installedId ?? blueprint.id
@@ -896,6 +892,8 @@ export function RangeBuilderPageClient() {
                   if (found) applyId = found.id
                 }
               }
+              // Requests run as whoever is active now, so stop if that changed.
+              if (!sameUser()) return
               const res = await applyBlueprintToRange(applyId, selectedRangeId)
               if (!res.ok) {
                 toast({ variant: "destructive", title: "Blueprint not loaded", description: res.error })
@@ -909,7 +907,7 @@ export function RangeBuilderPageClient() {
               const blueprintYaml = blueprintRes.error
                 ? ""
                 : substituteRangeIdInConfig(readLudusConfigYaml(blueprintRes.data), selectedRangeId)
-              const picked = pickBlueprintCanvasYaml(baselineRef.current, rangeYaml, blueprintYaml)
+              const picked = pickBlueprintCanvasYaml(baseline, rangeYaml, blueprintYaml)
               const canvasYaml = applyBlueprintNetwork(picked.yaml, blueprintYaml)
               let canvasCanonical = ""
               let rangeCanonical = ""
@@ -920,6 +918,7 @@ export function RangeBuilderPageClient() {
                 canvasCanonical = canvasYaml.trim()
                 rangeCanonical = rangeYaml.trim()
               }
+              if (!sameUser()) return
               if (canvasYaml.trim() && canvasCanonical !== rangeCanonical) {
                 const uploaded = await ludusApi.setRangeConfig(canvasYaml, selectedRangeId, true)
                 if (uploaded.error) {
@@ -932,17 +931,19 @@ export function RangeBuilderPageClient() {
               await queryClient.invalidateQueries({ queryKey: queryKeys.rangeConfig(scopeTag, selectedRangeId) })
               await queryClient.invalidateQueries({ queryKey: queryKeys.blueprints(scopeTag) })
               if (canvasCanonical) {
-                queryClient.setQueryData(queryKeys.rangeConfig(scopeTag, selectedRangeId), {
-                  rangeId: selectedRangeId,
-                  yaml: canvasYaml,
-                })
+                queryClient.setQueryData(queryKeys.rangeConfig(scopeTag, selectedRangeId), canvasYaml)
+              }
+              if (!sameUser()) return
+              if (picked.source !== "unchanged") persistLayout(selectedRangeId, {})
+              if (!onScreen()) {
+                toast({ title: "Blueprint loaded", description: `It was loaded into ${selectedRangeId}.` })
+                return
               }
               if (picked.source !== "unchanged") {
                 layoutOpsRef.current = []
                 layoutRef.current = {}
                 layoutHydratedRef.current = true
                 setLayout({})
-                persistLayout(selectedRangeId, {})
               }
               setResetNonce((n) => n + 1)
               toast({ title: "Blueprint loaded", description: "Review the diagram, then deploy." })
@@ -1052,6 +1053,8 @@ export function RangeBuilderPageClient() {
         queryClient,
       })
       if (!saved) return false
+      // The save landed, but the canvas now holds another range's file.
+      if (selectedRangeIdRef.current !== selectedRangeId) return true
       setOriginalYaml(yaml)
       appliedConfigRef.current = yaml
       baselineRef.current = yaml

@@ -5,7 +5,7 @@
 # developer machine run exactly the same commands. Job names match GitHub.
 #
 # Runner tags:
-#   docker   - a runner that allows privileged Docker-in-Docker (smoke)
+#   docker   - a runner that allows privileged Docker-in-Docker (smoke, trivy-image)
 #   lux-lab  - a runner that can reach the lab Ludus server (security-live)
 # Jobs with a tag stay pending until such a runner is registered.
 # See docs/security-testing.md. No host or credential belongs in this file;
@@ -83,6 +83,21 @@ hygiene:
   script:
     - bash scripts/ci/hygiene.sh
 
+lux-host-build:
+  extends: .node
+  before_script: []
+  script:
+    - bash scripts/lux-host/build.sh --check
+
+shellcheck:
+  stage: check
+  image:
+    name: koalaman/shellcheck-alpine:v0.11.0@sha256:9955be09ea7f0dbf7ae942ac1f2094355bb30d96fffba0ec09f5432207544002
+    entrypoint: [""]
+  script:
+    - shellcheck --severity=error --shell=bash scripts/lux-host/lux-host scripts/lux-host/build.sh scripts/*.sh scripts/ci/*.sh
+    - shellcheck --severity=error docker/*.sh docker/nginx/*.sh
+
 changelog:
   extends: .node
   before_script: []
@@ -131,6 +146,14 @@ sast:
   script:
     - bash scripts/ci/sast.sh
 
+trivy-fs:
+  stage: check
+  image:
+    name: aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c
+    entrypoint: [""]
+  script:
+    - trivy fs --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 --skip-dirs node_modules --skip-dirs .next --skip-dirs .git .
+
 # Same executor arguments as scripts/ci/image.sh; the Kaniko image has no bash.
 build-image:
   stage: build
@@ -141,7 +164,7 @@ build-image:
   script:
     - /kaniko/executor --context "$CI_PROJECT_DIR" --dockerfile "$CI_PROJECT_DIR/docker/Dockerfile" --no-push --destination ludus-ux:ci
 
-smoke:
+.dind:
   stage: build
   tags: [docker]
   image: docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c
@@ -161,18 +184,39 @@ smoke:
     DOCKER_TLS_CERTDIR: ""
     DOCKER_TLS_VERIFY: ""
     DOCKER_CERT_PATH: ""
-    # Published ports land on the dind service, not on localhost.
-    LUX_CI_SMOKE_HOST: dind
   needs: [build-image]
   before_script:
-    - echo "Installing smoke packages"
+    - echo "Installing packages"
     - apk add --no-cache bash curl
     # docker:27-cli sets DOCKER_TLS_CERTDIR=/certs and aborts when ca.pem is missing.
     # An empty CI variable does not always override that image default.
     - unset DOCKER_TLS_CERTDIR DOCKER_TLS_VERIFY DOCKER_CERT_PATH
     - export DOCKER_HOST=tcp://dind:2375
+
+smoke:
+  extends: .dind
+  variables:
+    # Published ports land on the dind service, not on localhost.
+    LUX_CI_SMOKE_HOST: dind
   script:
     - bash scripts/ci/smoke.sh
+
+# Blocks on advisories that have a fix. Trivy runs inside the dind daemon, so
+# the socket it mounts is that daemon's own.
+trivy-image:
+  extends: .dind
+  variables:
+    TRIVY_IMAGE: aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c
+  script:
+    - docker build -f docker/Dockerfile -t ludus-ux:ci .
+    - docker build -t ludus-ux-web:ci docker/nginx
+    - |
+      failed=0
+      for image in ludus-ux:ci ludus-ux-web:ci; do
+        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
+          "$TRIVY_IMAGE" image --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 "$image" || failed=1
+      done
+      exit "$failed"
 
 # Opt-in: set LUX_LIVE_SECURITY=1 and register a lux-lab runner. Variables
 # (protected and masked): PLAYWRIGHT_BASE_URL, E2E_ADMIN_USER,
@@ -180,7 +224,8 @@ smoke:
 security-live:
   stage: live
   tags: [lux-lab]
-  image: mcr.microsoft.com/playwright:v1.59.1-noble
+  # Keep the tag on the @playwright/test version in package-lock.json.
+  image: mcr.microsoft.com/playwright:v1.59.1-noble@sha256:b0ab6f3cb99aa7803adbc14d9027ec1785fc6e433b97e134e0f8fe61683b6b53
   needs: []
   rules:
     - if: $LUX_LIVE_SECURITY == "1"

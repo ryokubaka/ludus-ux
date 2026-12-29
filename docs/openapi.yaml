@@ -11,7 +11,10 @@ info:
     ## Authentication
 
     All protected endpoints require a valid session cookie set by `POST /api/auth/login`.
-    The cookie is AES-256-GCM encrypted and HTTP-only. Sessions expire after 24 hours.
+    The cookie is AES-256-GCM encrypted and HTTP-only. Sessions expire after 8 hours. `SESSION_MAX_AGE_HOURS` can shorten that.
+    The cookie is `__Host-ludus_session` over HTTPS and `ludus_session` over plain HTTP.
+
+    A request that changes state from another origin is refused with 403.
 
     **Admin impersonation headers** (admin sessions only):
     - `X-Impersonate-As` — target username
@@ -19,7 +22,7 @@ info:
     - `X-Ludus-Admin: true` — route to admin API port (8081)
     - `X-Ludus-User` — override Ludus user context
   # Keep in sync with package.json / APP_VERSION (src/lib/core/changelog.ts).
-  version: 1.7.5
+  version: 1.8.0
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -72,8 +75,10 @@ components:
     sessionCookie:
       type: apiKey
       in: cookie
-      name: ludus_session
-      description: AES-256-GCM encrypted HTTP-only session cookie set by the login endpoint.
+      name: __Host-ludus_session
+      description: |
+        AES-256-GCM encrypted HTTP-only session cookie set by the login endpoint.
+        Over plain HTTP (local `npm run dev`) the name is `ludus_session`.
 
   parameters:
     impersonateAs:
@@ -130,6 +135,12 @@ components:
         loginAt:
           type: string
           format: date-time
+        blueprintOperatorUserId:
+          type: [string, 'null']
+          description: Admins only.
+        impersonationLudusPrincipal:
+          type: [string, 'null']
+          description: User being impersonated. Null once the admin role is revoked.
       required: [authenticated]
 
     # ---- Settings ----
@@ -575,7 +586,168 @@ components:
           type: boolean
       required: [success]
 
+    AppLogRow:
+      type: object
+      properties:
+        id:
+          type: string
+        ts:
+          type: integer
+          description: Epoch milliseconds.
+        category:
+          type: string
+          enum:
+            - auth
+            - app
+        level:
+          type: string
+        event:
+          type: string
+        outcome:
+          type:
+            - string
+            - 'null'
+        username:
+          type:
+            - string
+            - 'null'
+        ip:
+          type:
+            - string
+            - 'null'
+        detail:
+          type:
+            - string
+            - 'null'
+      required:
+        - id
+        - ts
+        - category
+        - level
+        - event
+        - outcome
+        - username
+        - ip
+        - detail
+    RangeVmInventoryRow:
+      type: object
+      properties:
+        vmName:
+          type: string
+        proxmoxID:
+          type: integer
+        ip:
+          type: string
+        poweredOn:
+          type: boolean
+        rangeID:
+          type: string
+        rangeName:
+          type: string
+        rangeState:
+          type: string
+        ownerUserID:
+          type: string
+        template:
+          type: string
+        isRouter:
+          type: boolean
+      required:
+        - vmName
+        - proxmoxID
+        - ip
+        - poweredOn
+        - rangeID
+        - rangeName
+        - rangeState
+        - ownerUserID
+        - template
+        - isRouter
+    VmOperation:
+      type: object
+      properties:
+        id:
+          type: string
+        ts:
+          type: integer
+          description: Epoch milliseconds.
+        username:
+          type: string
+        kind:
+          type: string
+          enum:
+            - destroy_vm
+            - remove_extension
+        rangeId:
+          type:
+            - string
+            - 'null'
+        instanceId:
+          type:
+            - string
+            - 'null'
+        vmId:
+          type:
+            - integer
+            - 'null'
+        vmName:
+          type:
+            - string
+            - 'null'
+        extensionName:
+          type:
+            - string
+            - 'null'
+        status:
+          type: string
+          enum:
+            - ok
+            - error
+        detail:
+          type:
+            - string
+            - 'null'
+      required:
+        - id
+        - ts
+        - username
+        - kind
+        - rangeId
+        - instanceId
+        - vmId
+        - vmName
+        - extensionName
+        - status
+        - detail
+    TemplateDeleteError:
+      type: object
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+          enum:
+            - TEMPLATE_IN_USE_BY_VMS
+            - TEMPLATE_INCLUDED
+            - TEMPLATE_DELETE_FAILED
+        templateName:
+          type: string
+        actionUrl:
+          type: string
+        blockingVmCount:
+          type: integer
+      required:
+        - error
+        - code
+        - templateName
+
   responses:
+    BadRequest:
+      description: The request is missing a field or a value is invalid.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
     Unauthorized:
       description: No valid session cookie or session has expired.
       content:
@@ -614,11 +786,13 @@ paths:
         cookie on success.
 
         If the API key is not found in `~/.bashrc`, the server returns
-        `{ needsApiKey: true }` so the UI can prompt for manual entry.
+        `{ needsApiKey: true, continuationToken }` so the UI can prompt for manual entry.
 
-        **Step 2 (manual API key):** Supply `username`, `password`, and `apiKey`.
-        The server validates the supplied key directly.
+        **Step 2 (manual API key):** Supply `continuationToken` and `apiKey`
+        (or `username`, `password`, and `apiKey`). The key is checked against Ludus
+        before it is written to `~/.bashrc`.
       operationId: login
+      security: []
       requestBody:
         required: true
         content:
@@ -634,7 +808,9 @@ paths:
                 apiKey:
                   type: string
                   description: Required only for step 2.
-              required: [username, password]
+                continuationToken:
+                  type: string
+                  description: From step 1. Replaces `username` and `password` in step 2.
             examples:
               step1:
                 summary: SSH-based login (step 1)
@@ -644,8 +820,7 @@ paths:
               step2:
                 summary: Manual API key (step 2)
                 value:
-                  username: alice
-                  password: s3cr3t
+                  continuationToken: 3f0c9a
                   apiKey: LUDUS-XXXXXXXXXXXXXXXXXXXXXXXXXXXX
       responses:
         '200':
@@ -673,18 +848,32 @@ paths:
                         enum: [true]
                       username:
                         type: string
+                      continuationToken:
+                        type: string
                       staleKey:
                         type: boolean
                         description: Set when an existing key was found but is invalid.
                     required: [needsApiKey, username]
         '400':
-          description: Missing required fields.
+          description: Missing required fields, a malformed API key, or login over plain HTTP in production.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: SSH authentication failed or supplied API key is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many attempts. See `Retry-After`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The API key could not be saved.
           content:
             application/json:
               schema:
@@ -733,6 +922,7 @@ paths:
       summary: Logout
       description: Clears the session cookie and ends the current session.
       operationId: logout
+      security: []
       responses:
         '200':
           description: Session cleared.
@@ -741,6 +931,140 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
 
+  /api/auth/impersonate:
+    get:
+      tags:
+        - Auth
+      summary: Current impersonation state
+      operationId: getImpersonation
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Impersonation state. Always inactive for a caller who is no longer an admin.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  impersonating:
+                    type: boolean
+                  username:
+                    type:
+                      - string
+                      - 'null'
+                  ludusUserId:
+                    type:
+                      - string
+                      - 'null'
+                  sshLogin:
+                    type:
+                      - string
+                      - 'null'
+                required:
+                  - impersonating
+                  - username
+                  - ludusUserId
+                  - sshLogin
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags:
+        - Auth
+      summary: Start impersonating a user
+      description: The target API key is kept in the server-side credential vault. A caller whose admin
+        role was revoked gets 403 and any active impersonation is cleared. Admin required.
+      operationId: startImpersonation
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                apiKey:
+                  type: string
+                  description: Ludus API key of the target user. Required unless `asHotclone` is true.
+                ludusPrincipal:
+                  type: string
+                  description: Target user. Must match the owner of `apiKey`. Falls back to `username`.
+                ludusUserId:
+                  type: string
+                sshLogin:
+                  type: string
+                username:
+                  type: string
+                asHotclone:
+                  type: boolean
+                  description: Use the `hotclone` service user. No other field is needed.
+      responses:
+        '200':
+          description: Impersonation started. `username` is returned for `asHotclone`.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  username:
+                    type: string
+                required:
+                  - ok
+        '400':
+          description: A field is missing, or the API key is invalid or belongs to someone else.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The impersonation could not be stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      tags:
+        - Auth
+      summary: Stop impersonating
+      operationId: stopImpersonation
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Impersonation ended.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                required:
+                  - ok
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/auth/revoke:
+    get:
+      tags:
+        - Auth
+      summary: Clear a revoked session cookie
+      description: No authentication required. A live session is left alone, because another site can trigger
+        this GET.
+      operationId: revokeSession
+      security: []
+      responses:
+        '307':
+          description: Redirects to `/login` with the cookie cleared, or to `/` when the session is still
+            live.
+
   # --------------------------------------------------------------------------
   # Proxy
   # --------------------------------------------------------------------------
@@ -748,7 +1072,7 @@ paths:
     parameters:
       - name: path
         in: path
-        required: false
+        required: true
         schema:
           type: string
         description: >
@@ -770,6 +1094,12 @@ paths:
           content:
             application/json:
               schema: {}
+        '400':
+          description: The path contains `.`, `..`, an encoded separator, or an `/api/v2` prefix.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -790,6 +1120,12 @@ paths:
           content:
             application/json:
               schema: {}
+        '400':
+          description: The path contains `.`, `..`, an encoded separator, or an `/api/v2` prefix.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
     put:
@@ -808,6 +1144,12 @@ paths:
           content:
             application/json:
               schema: {}
+        '400':
+          description: The path contains `.`, `..`, an encoded separator, or an `/api/v2` prefix.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
     delete:
@@ -822,6 +1164,12 @@ paths:
           content:
             application/json:
               schema: {}
+        '400':
+          description: The path contains `.`, `..`, an encoded separator, or an `/api/v2` prefix.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
     patch:
@@ -840,6 +1188,12 @@ paths:
           content:
             application/json:
               schema: {}
+        '400':
+          description: The path contains `.`, `..`, an encoded separator, or an `/api/v2` prefix.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
 
@@ -858,6 +1212,8 @@ paths:
         `error` carries the last refresh failure while the previous snapshot is
         still served. Emits `Server-Timing` auth/cache/ssh/total phases.
       operationId: hostResources
+      security:
+        - sessionCookie: []
       responses:
         '200':
           description: Cached node samples plus refresh state.
@@ -881,11 +1237,11 @@ paths:
                       type: object
                       properties:
                         name: { type: string }
-                        cpuPct: { type: number, nullable: true }
-                        memPct: { type: number, nullable: true }
-                        memBytes: { type: integer, nullable: true }
-                        maxMemBytes: { type: integer, nullable: true }
-                        maxCpu: { type: integer, nullable: true }
+                        cpuPct: { type: [number, 'null'] }
+                        memPct: { type: [number, 'null'] }
+                        memBytes: { type: [integer, 'null'] }
+                        maxMemBytes: { type: [integer, 'null'] }
+                        maxCpu: { type: [integer, 'null'] }
                       required: [name]
                 required: [capturedAt, refreshing, nodes]
         '401':
@@ -899,6 +1255,7 @@ paths:
       summary: Liveness check
       description: Returns a simple status payload. No authentication required.
       operationId: healthCheck
+      security: []
       responses:
         '200':
           description: Application is alive.
@@ -935,6 +1292,7 @@ paths:
         from the in-process cache registry, plus uptime and version. Counters
         reset when the process restarts and contain no keys or user data.
       operationId: cacheMetrics
+      security: []
       responses:
         '200':
           description: Cache counters and process metadata.
@@ -996,9 +1354,9 @@ paths:
                       type: object
                       properties:
                         name: { type: string }
-                        cpuPct: { type: number, nullable: true }
-                        memPct: { type: number, nullable: true }
-                        load1: { type: number, nullable: true }
+                        cpuPct: { type: [number, 'null'] }
+                        memPct: { type: [number, 'null'] }
+                        load1: { type: [number, 'null'] }
                         error: { type: string }
                       required: [name]
                 required: [capturedAt, nodes]
@@ -1186,7 +1544,11 @@ paths:
         '404':
           description: Not this user's run.
         '409':
-          description: The run is not in a state that accepts this action.
+          description: The run is not in a state that accepts this action, or `choiceId` is not the current question.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/luxai/changes/{id}:
     post:
       tags: [LUXAI]
@@ -1200,15 +1562,49 @@ paths:
           required: true
           schema:
             type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - action
+              properties:
+                action:
+                  type: string
+                  enum:
+                  - apply
+                  - reject
+                  - revert
+                yaml:
+                  type: string
+                  description: Edited configuration to apply instead of the proposed one.
       responses:
         '200':
           description: The action completed.
+        '400':
+          description: The action is unknown or the edited configuration was refused.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
           description: Not this user's proposal.
         '409':
-          description: The proposal is not in the state that action needs.
+          description: The proposal is not in the state that action needs, a revert is already running, or a Hot Clone protects the range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: The change failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/settings:
     get:
@@ -1432,6 +1828,10 @@ paths:
                   type: string
                   format: password
                   description: Used once to SSH as root. Not stored.
+                confirmPassword:
+                  type: string
+                  format: password
+                  description: SSH password of the signed-in admin. Required when the SSH host or port differs from the saved one.
       responses:
         '200':
           description: The SSH account can run the helper without a password.
@@ -1454,7 +1854,11 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Forbidden'
+          description: Not an admin, or `confirmPassword` is missing or wrong for a different SSH host or port.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
           description: The helper was written but verification did not return uid 0, or the install command failed.
           content:
@@ -1501,6 +1905,171 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
 
+  /api/settings/ssh-host-key:
+    get:
+      tags:
+        - Settings
+      summary: List remembered SSH host keys
+      description: Admin required.
+      operationId: listSshHostKeys
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Keys.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  pinned:
+                    type: boolean
+                    description: True when `LUX_SSH_HOST_KEY` is set.
+                  keys:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        host:
+                          type: string
+                        port:
+                          type: integer
+                        fingerprint:
+                          type: string
+                      required:
+                        - host
+                        - port
+                        - fingerprint
+                required:
+                  - pinned
+                  - keys
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    delete:
+      tags:
+        - Settings
+      summary: Forget an SSH host key
+      description: The next connection to that host stores the key it sees. Admin required.
+      operationId: forgetSshHostKey
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                host:
+                  type: string
+                port:
+                  type: integer
+                  description: Default 22.
+              required:
+                - host
+      responses:
+        '200':
+          description: '`removed` is false when no key was stored.'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  removed:
+                    type: boolean
+                required:
+                  - ok
+                  - removed
+        '400':
+          description: '`host` or `port` is invalid.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/settings/test-credentials:
+    post:
+      tags:
+        - Settings
+      summary: Test host SSH and the admin API
+      description: The body overrides saved settings for this test only. A Ludus URL that differs from the
+        saved one needs `confirmPassword`. A different SSH host or port needs `confirmPassword` or an explicit
+        `proxmoxSshPassword`. Admin required.
+      operationId: testCredentials
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ludusUrl:
+                  type: string
+                ludusAdminUrl:
+                  type: string
+                sshHost:
+                  type: string
+                sshPort:
+                  type: integer
+                proxmoxSshUser:
+                  type: string
+                proxmoxSshPassword:
+                  type: string
+                  format: password
+                proxmoxSshKeyPath:
+                  type: string
+                  description: A file under `/app/ssh`, or the configured `PROXMOX_SSH_KEY_PATH`.
+                confirmPassword:
+                  type: string
+                  format: password
+                  description: SSH password of the signed-in admin.
+      responses:
+        '200':
+          description: 'Results. A failed test is reported here with `ok: false`.'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rootSsh:
+                    type: object
+                    additionalProperties: true
+                  adminApi:
+                    type: object
+                    additionalProperties: true
+                  keyProbe:
+                    type: object
+                    additionalProperties: true
+                required:
+                  - rootSsh
+                  - adminApi
+                  - keyProbe
+        '400':
+          description: '`proxmoxSshKeyPath` is outside the allowed SSH key folders.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Not an admin, or `confirmPassword` is needed for a different SSH host, port, or Ludus
+            URL.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   # --------------------------------------------------------------------------
   # Releases
   # --------------------------------------------------------------------------
@@ -1527,8 +2096,7 @@ paths:
                     type: string
                     example: "1.7.2"
                   latestStable:
-                    type: string
-                    nullable: true
+                    type: [string, 'null']
                   updateAvailable:
                     type: boolean
                   releases:
@@ -1588,16 +2156,13 @@ paths:
                   canSwitch:
                     type: boolean
                   repoPath:
-                    type: string
-                    nullable: true
+                    type: [string, 'null']
                   dirty:
                     type: boolean
                   checkout:
-                    type: string
-                    nullable: true
+                    type: [string, 'null']
                   reason:
-                    type: string
-                    nullable: true
+                    type: [string, 'null']
                   logTail:
                     type: string
                 required: [canSwitch, repoPath, dirty, checkout, reason, logTail]
@@ -1696,8 +2261,7 @@ paths:
                   current:
                     type: string
                   latestStable:
-                    type: string
-                    nullable: true
+                    type: [string, 'null']
                   updateAvailable:
                     type: boolean
                   releasesUrl:
@@ -1819,6 +2383,36 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /api/ludus/share-picker:
+    get:
+      tags:
+        - Users
+      summary: Users and groups for share dialogs
+      operationId: getSharePickerDirectory
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Directory.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/UserObject'
+                  groups:
+                    type: array
+                    items:
+                      type: string
+                required:
+                  - users
+                  - groups
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   # --------------------------------------------------------------------------
   # Logo
   # --------------------------------------------------------------------------
@@ -1828,6 +2422,7 @@ paths:
       summary: Get logo image
       description: Serves the uploaded custom logo if present; otherwise the bundled default image from `public/default-logo.jpeg`.
       operationId: getLogo
+      security: []
       responses:
         '200':
           description: Logo image bytes (custom or default).
@@ -1843,6 +2438,7 @@ paths:
       summary: Probe for custom logo
       description: Returns 200 if a custom logo file exists on disk, 204 if only the default would be served by GET.
       operationId: headLogo
+      security: []
       responses:
         '200':
           description: Custom logo is set.
@@ -2006,6 +2602,54 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /api/logs/clock:
+    get:
+      tags:
+        - Logs
+      summary: First-seen times of deploy log lines
+      operationId: getDeployLogClock
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: rangeId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Stored clocks, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  generations:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                        entries:
+                          type: array
+                          items:
+                            type: object
+                            additionalProperties: true
+                      required:
+                        - id
+                        - entries
+                required:
+                  - generations
+        '400':
+          description: '`rangeId` is missing or malformed.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   # --------------------------------------------------------------------------
   # Admin
   # --------------------------------------------------------------------------
@@ -2149,8 +2793,7 @@ paths:
                 type: object
                 properties:
                   apiKey:
-                    type: string
-                    nullable: true
+                    type: [string, 'null']
                   message:
                     type: string
                 required: [apiKey]
@@ -2330,6 +2973,12 @@ paths:
           schema:
             type: string
           description: Optional Proxmox node name hosting the VM.
+        - name: rangeId
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Range the VM belongs to, for the Hot Clone check.
       responses:
         '200':
           description: Power action submitted.
@@ -2339,6 +2988,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          description: The range is a Hot Clone source, or a Hot Clone deploy is running for it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
     delete:
       tags: [Admin]
       summary: Stop and destroy a Proxmox VM directly
@@ -2361,6 +3016,12 @@ paths:
           schema:
             type: string
           description: Optional Proxmox node name hosting the VM.
+        - name: rangeId
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Range the VM belongs to, for the Hot Clone check.
       responses:
         '200':
           description: VM deleted.
@@ -2370,6 +3031,269 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          description: The range is a Hot Clone source, or a Hot Clone deploy is running for it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/admin/app-logs:
+    get:
+      tags:
+        - Admin
+      summary: List application and auth log rows
+      description: Admin required.
+      operationId: listAppLogs
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: category
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - auth
+              - app
+          description: Only this category. Omit for both.
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+          description: Default 200, clamped to 1-500.
+        - name: before
+          in: query
+          required: false
+          schema:
+            type: integer
+          description: Only rows older than this timestamp (epoch milliseconds).
+      responses:
+        '200':
+          description: Newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  lines:
+                    type: array
+                    items:
+                      type: string
+                  rows:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AppLogRow'
+                required:
+                  - lines
+                  - rows
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/admin/app-logs/stream:
+    get:
+      tags:
+        - Admin
+      summary: Stream application and auth log lines (SSE)
+      description: Admin required.
+      operationId: streamAppLogs
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: category
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - auth
+              - app
+          description: Only this category. Omit for both.
+      responses:
+        '200':
+          description: The last 100 lines, then live lines.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          description: No session. The body is one SSE `[ERROR]` line.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '403':
+          description: Not an admin. The body is one SSE `[ERROR]` line.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+
+  /api/admin/range-vms:
+    get:
+      tags:
+        - Admin
+      summary: VM inventory across all ranges
+      description: Joins the VM list of every range with the template named in its configuration. Admin
+        required.
+      operationId: listAdminRangeVms
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: refresh
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - '1'
+          description: Skip the cached inventory.
+      responses:
+        '200':
+          description: VM rows.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vms:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/RangeVmInventoryRow'
+                  ts:
+                    type: integer
+                    description: Epoch milliseconds.
+                required:
+                  - vms
+                  - ts
+        '400':
+          description: The session has no Ludus API key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The inventory could not be loaded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/admin/user-role:
+    post:
+      tags:
+        - Admin
+      summary: Promote or demote a Ludus user
+      description: Writes the PocketBase record, so a ROOT API key must be set in Settings or as `LUDUS_ROOT_API_KEY`. Admin required.
+      operationId: setUserRole
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                userID:
+                  type: string
+                isAdmin:
+                  type: boolean
+              required:
+                - userID
+                - isAdmin
+      responses:
+        '200':
+          description: Role changed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  userID:
+                    type: string
+                  isAdmin:
+                    type: boolean
+                required:
+                  - ok
+                  - userID
+                  - isAdmin
+        '400':
+          description: A field is missing, or the caller tried to revoke their own admin status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: PocketBase refused the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/admin/user-wireguard:
+    get:
+      tags:
+        - Admin
+      summary: Download another user's WireGuard configuration
+      description: Reads the user's Ludus API key from `~/.bashrc` and calls Ludus with it. Admin required.
+      operationId: getUserWireguard
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: username
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Ludus response.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result:
+                    type: object
+                    properties:
+                      wireGuardConfig:
+                        type: string
+        '400':
+          description: '`username` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: No API key was found in the user's `~/.bashrc`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Ludus returned an error. The Ludus status is passed through when there is one.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   # --------------------------------------------------------------------------
   # Users
@@ -2467,6 +3391,63 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+
+  /api/users/purge-pocketbase-logs:
+    post:
+      tags:
+        - Users
+      summary: Delete deploy log records of a user
+      description: Ludus cannot delete a user while these records exist. Admin required.
+      operationId: purgeUserLogs
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                userId:
+                  type: string
+              required:
+                - userId
+      responses:
+        '200':
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted:
+                    type: integer
+                required:
+                  - deleted
+        '400':
+          description: '`userId` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '502':
+          description: PocketBase returned an error.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                  deleted:
+                    type: integer
+                required:
+                  - error
+                  - deleted
 
   # --------------------------------------------------------------------------
   # Range
@@ -2567,6 +3548,12 @@ paths:
               schema: {}
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: The range is a Hot Clone source, or a Hot Clone deploy is running for it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/range/builder-layout:
     get:
@@ -2729,6 +3716,12 @@ paths:
                     $ref: '#/components/schemas/RangeOp'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: The range is a Hot Clone source, or a Hot Clone deploy is running for it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/range/allowed-domains:
     get:
@@ -2760,8 +3753,20 @@ paths:
                     type: array
                     items:
                       type: string
+        '400':
+          description: '`rangeId` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access this range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/range/pending-allows:
     get:
@@ -2872,6 +3877,664 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /api/range/abort:
+    post:
+      tags:
+        - Range
+      summary: Abort a deploy
+      description: Stops the GOAD task, asks Ludus to abort, waits up to 10 seconds, then writes `ABORTED`
+        to PocketBase if the range is still deploying. The caller must have access to the range, or be an
+        admin.
+      operationId: abortRange
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rangeId:
+                  type: string
+                goadInstanceId:
+                  type: string
+                  description: Stop the running tasks of this instance.
+                goadTaskId:
+                  type: string
+                  description: Stop only this task. Takes precedence over `goadInstanceId`.
+                apiKey:
+                  type: string
+                  description: Admins only. Ignored for other callers.
+              required:
+                - rangeId
+      responses:
+        '200':
+          description: Aborted.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  goadKilled:
+                    type: array
+                    items:
+                      type: string
+                  goadMarkedAborted:
+                    type: array
+                    items:
+                      type: string
+                  ludusAborted:
+                    type: boolean
+                  method:
+                    type: string
+                    enum:
+                      - user-abort
+                      - admin-abort
+                      - none
+                  pbForced:
+                    type: boolean
+                  finalState:
+                    type:
+                      - string
+                      - 'null'
+                  error:
+                    type: string
+                required:
+                  - success
+                  - goadKilled
+                  - goadMarkedAborted
+                  - ludusAborted
+                  - method
+                  - pbForced
+        '400':
+          description: '`rangeId` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access the range, GOAD instance, or GOAD task.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: Neither Ludus nor PocketBase accepted the abort.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  goadKilled:
+                    type: array
+                    items:
+                      type: string
+                  goadMarkedAborted:
+                    type: array
+                    items:
+                      type: string
+                  ludusAborted:
+                    type: boolean
+                  method:
+                    type: string
+                    enum:
+                      - user-abort
+                      - admin-abort
+                      - none
+                  pbForced:
+                    type: boolean
+                  finalState:
+                    type:
+                      - string
+                      - 'null'
+                  error:
+                    type: string
+                required:
+                  - success
+                  - goadKilled
+                  - goadMarkedAborted
+                  - ludusAborted
+                  - method
+                  - pbForced
+
+  /api/range/deploy-tag-run:
+    post:
+      tags:
+        - Range
+      summary: Record a tag-scoped deploy
+      description: Labels the deploy in history. It does not start a deploy.
+      operationId: recordDeployTagRun
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rangeId:
+                  type: string
+                tags:
+                  type: array
+                  items:
+                    type: string
+                requestedAt:
+                  type: integer
+                  description: Epoch milliseconds.
+              required:
+                - rangeId
+                - tags
+      responses:
+        '200':
+          description: Recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  tags:
+                    type: array
+                    items:
+                      type: string
+                  requestedAt:
+                    type: integer
+                    description: Epoch milliseconds.
+                required:
+                  - id
+                  - tags
+                  - requestedAt
+        '400':
+          description: '`rangeId` is missing or no known tag was sent.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/range/force-state:
+    post:
+      tags:
+        - Range
+      summary: Abort a deploy (old path)
+      description: Use `POST /api/range/abort`. This route checks range access and forwards to it.
+      operationId: forceRangeState
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rangeId:
+                  type: string
+                goadInstanceId:
+                  type: string
+                  description: Stop the running tasks of this instance.
+                goadTaskId:
+                  type: string
+                  description: Stop only this task. Takes precedence over `goadInstanceId`.
+                apiKey:
+                  type: string
+                  description: Admins only. Ignored for other callers.
+              required:
+                - rangeId
+      responses:
+        '200':
+          description: Aborted.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  goadKilled:
+                    type: array
+                    items:
+                      type: string
+                  goadMarkedAborted:
+                    type: array
+                    items:
+                      type: string
+                  ludusAborted:
+                    type: boolean
+                  method:
+                    type: string
+                    enum:
+                      - user-abort
+                      - admin-abort
+                      - none
+                  pbForced:
+                    type: boolean
+                  finalState:
+                    type:
+                      - string
+                      - 'null'
+                  error:
+                    type: string
+                required:
+                  - success
+                  - goadKilled
+                  - goadMarkedAborted
+                  - ludusAborted
+                  - method
+                  - pbForced
+        '400':
+          description: '`rangeId` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access the range, GOAD instance, or GOAD task.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: Neither Ludus nor PocketBase accepted the abort.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  goadKilled:
+                    type: array
+                    items:
+                      type: string
+                  goadMarkedAborted:
+                    type: array
+                    items:
+                      type: string
+                  ludusAborted:
+                    type: boolean
+                  method:
+                    type: string
+                    enum:
+                      - user-abort
+                      - admin-abort
+                      - none
+                  pbForced:
+                    type: boolean
+                  finalState:
+                    type:
+                      - string
+                      - 'null'
+                  error:
+                    type: string
+                required:
+                  - success
+                  - goadKilled
+                  - goadMarkedAborted
+                  - ludusAborted
+                  - method
+                  - pbForced
+      deprecated: true
+
+  /api/range/ip-plan:
+    get:
+      tags:
+        - Range
+      summary: Next free range number
+      operationId: getRangeIpPlan
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Plan.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nextRangeNumber:
+                    type: integer
+                  usedRangeNumbers:
+                    type: array
+                    items:
+                      type: integer
+                  globalPlan:
+                    type: boolean
+                    description: False when only the ranges of the caller could be read.
+                  rangeCount:
+                    type: integer
+                required:
+                  - nextRangeNumber
+                  - usedRangeNumbers
+                  - globalPlan
+                  - rangeCount
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/range/log-enrichment:
+    get:
+      tags:
+        - Range
+      summary: Recorded testing events and tag deploys
+      operationId: getRangeLogEnrichment
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: rangeId
+          in: query
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      responses:
+        '200':
+          description: Rows recorded for the effective user.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  testingEvents:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  deployTagRuns:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                required:
+                  - testingEvents
+                  - deployTagRuns
+        '400':
+          description: '`rangeId` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/range/pb-status:
+    get:
+      tags:
+        - Range
+      summary: Range state from PocketBase
+      description: Falls back to the Ludus API when PocketBase has no answer.
+      operationId: getRangePbStatus
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: rangeId
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: rangeIds
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Comma-separated range ids, up to 200. Ids the caller cannot access are left out.
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      responses:
+        '200':
+          description: One range with `rangeId`, a map with `rangeIds`, otherwise an array.
+          headers:
+            X-LUX-Range-State-Source:
+              description: Where the state came from.
+              schema:
+                type: string
+                enum:
+                  - pocketbase
+                  - ludus
+                  - unknown
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/RangeObject'
+                  - type: array
+                    items:
+                      $ref: '#/components/schemas/RangeObject'
+                  - type: object
+                    properties:
+                      ranges:
+                        type: object
+                        additionalProperties:
+                          oneOf:
+                            - $ref: '#/components/schemas/RangeObject'
+                            - type: 'null'
+                      sources:
+                        type: object
+                        additionalProperties:
+                          type: string
+                          enum:
+                            - pocketbase
+                            - ludus
+                            - unknown
+                    required:
+                      - ranges
+                      - sources
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: The range does not exist or the caller cannot access it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Ludus returned an error. The Ludus status is passed through when there is one.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Range access could not be checked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/range/reconcile-pb:
+    post:
+      tags:
+        - Range
+      summary: Clear a stale deploying state
+      description: Corrects PocketBase when Ludus has finished a follow-on deploy.
+      operationId: reconcileRangeState
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rangeId:
+                  type: string
+              required:
+                - rangeId
+      responses:
+        '200':
+          description: Result.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  patched:
+                    type: boolean
+                  detail:
+                    type: string
+                required:
+                  - patched
+                  - detail
+        '400':
+          description: '`rangeId` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access this range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/range/testing-activity:
+    post:
+      tags:
+        - Range
+      summary: Record an allowlist change
+      operationId: recordTestingActivity
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rangeId:
+                  type: string
+                opType:
+                  type: string
+                  enum:
+                    - testing_allow_add
+                    - testing_allow_remove
+                detail:
+                  type: string
+                  description: Cut to 500 characters.
+                success:
+                  type: boolean
+              required:
+                - rangeId
+                - opType
+      responses:
+        '200':
+          description: Recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                required:
+                  - id
+        '400':
+          description: '`rangeId` is missing or `opType` is unknown.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/range/testing-stop-preflight:
+    get:
+      tags:
+        - Range
+      summary: VMs that need new EFI keys before testing mode
+      description: Read only.
+      operationId: getTestingPreflight
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: rangeId
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: refresh
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - '1'
+          description: Skip the cached result.
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      responses:
+        '200':
+          description: 'Result. A failed check is `ok: false` with an `error`.'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  error:
+                    type: string
+                  candidates:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  notice:
+                    type:
+                      - string
+                      - 'null'
+                  cached:
+                    type: boolean
+                  vmFingerprint:
+                    type:
+                      - string
+                      - 'null'
+                required:
+                  - ok
+                  - candidates
+                  - notice
+                  - cached
+                  - vmFingerprint
+        '400':
+          description: '`rangeId` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   # --------------------------------------------------------------------------
   # Templates
   # --------------------------------------------------------------------------
@@ -2884,6 +4547,8 @@ paths:
         (default: `badsectorlabs/ludus`). Results are cached in-process for
         5 minutes. No authentication required.
       operationId: listTemplateSources
+      security:
+        - sessionCookie: []
       parameters:
         - name: source
           in: query
@@ -2913,6 +4578,8 @@ paths:
             default: main
           description: Git ref (branch, tag, or commit SHA).
       responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '200':
           description: Available templates.
           content:
@@ -2983,6 +4650,170 @@ paths:
                         message:
                           type: string
                       required: [name, success, message]
+
+  /api/templates/convert-to-template:
+    post:
+      tags:
+        - Templates
+      summary: Convert a Proxmox VM to a template
+      description: Powers off the VM with that name and converts it. Admin required.
+      operationId: convertToTemplate
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+              required:
+                - name
+      responses:
+        '200':
+          description: Converted, or already a template.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  already:
+                    type: boolean
+                  vmid:
+                    type: integer
+                required:
+                  - ok
+                  - already
+        '400':
+          description: Invalid template name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: No Proxmox guest has that name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: The conversion failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Host SSH is not configured, or guests could not be listed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/templates/delete:
+    delete:
+      tags:
+        - Templates
+      summary: Delete a template
+      description: Removes the template from Ludus and from disk. Admin required.
+      operationId: deleteTemplate
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+              required:
+                - name
+      responses:
+        '200':
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  apiMessage:
+                    type: string
+                required:
+                  - ok
+                  - message
+        '400':
+          description: Invalid name, or the session has no API key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: VMs still use the template, or Ludus refused.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TemplateDeleteError'
+        '502':
+          description: The delete failed. A Ludus error status is passed through.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TemplateDeleteError'
+
+  /api/templates/proxmox-guests:
+    get:
+      tags:
+        - Templates
+      summary: List Proxmox guests
+      description: Admin required.
+      operationId: listProxmoxGuests
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Guests.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  guests:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                required:
+                  - guests
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          description: Guests could not be listed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   # --------------------------------------------------------------------------
   # Sources (Ludus ≥2.2.0)
@@ -3142,7 +4973,7 @@ paths:
                   ref:
                     type: string
         '400':
-          description: Missing ref/url.
+          description: '`ref` and `url` are both missing, or `url` is not an allowed git URL.'
           content:
             application/json:
               schema:
@@ -3588,6 +5419,60 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /api/sources/{sourceId}/publish:
+    post:
+      tags:
+        - Sources
+      summary: Share or unshare a source with every user
+      description: Unsharing removes the items installed from the source. Admin required.
+      operationId: publishSource
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: sourceId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                published:
+                  type: boolean
+              required:
+                - published
+      responses:
+        '200':
+          description: Result.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  published:
+                    type: boolean
+                  warnings:
+                    type: array
+                    items:
+                      type: string
+                required:
+                  - published
+                  - warnings
+        '400':
+          description: The body or source id is missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
   # --------------------------------------------------------------------------
   # Console
   # --------------------------------------------------------------------------
@@ -3623,6 +5508,12 @@ paths:
               schema:
                 type: string
                 format: binary
+        '400':
+          description: '`vmId` is missing or invalid.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':
@@ -3694,38 +5585,99 @@ paths:
     post:
       tags: [LudusHound]
       summary: Clone or git-pull LudusHound on the Ludus host (LUDUSHOUND_PATH)
+      description: Runs the lux-host operation `ludushound-repo`. The path must be under `/opt`, outside `/opt/ludus`. Admin required.
       operationId: cloneLudushoundRepo
       security:
         - sessionCookie: []
       responses:
         '200':
           description: Clone or pull succeeded
+        '400':
+          description: Host SSH is not configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: Clone or pull failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/ludushound/install-collection:
     post:
       tags: [LudusHound]
       summary: Install bagelByt3s.ludushound from local tarball (auto-installs Go + builds binary if needed)
+      description: Builds with the lux-host operation `ludushound-build` and installs the collection through the Ludus API. An installed collection is replaced. Admin required.
       operationId: installLudushoundCollection
       security:
         - sessionCookie: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                buildBinary:
+                  type: boolean
+                  description: Rebuild the binary even when it is present.
       responses:
         '200':
           description: Install result
+        '400':
+          description: The LudusHound repository is not on the host.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The build or the install failed. `error` says why.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: LUX could not check the Ludus host over SSH.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/ludushound/install-go:
     post:
       tags: [LudusHound]
       summary: Install official Go toolchain on Ludus host under /usr/local/go
+      description: Runs on the Ludus host as root. Admin required.
       operationId: installLudushoundGo
       security:
         - sessionCookie: []
       responses:
         '200':
           description: Go install result
+        '400':
+          description: Host SSH is not configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The install failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/ludushound/probe-neo4j:
     post:
       tags: [LudusHound]
@@ -3744,14 +5696,118 @@ paths:
     post:
       tags: [LudusHound]
       summary: Run LudusHound CLI and return generated YAML + template audit
+      description: The session needs an SSH password. A host without the LudusHound binary returns 403 for a non-admin, because building it writes under `/opt` on the host.
       operationId: generateLudushoundYaml
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - mode
+              properties:
+                mode:
+                  type: string
+                  enum:
+                  - full
+                  - attackpath
+                workspaceId:
+                  type: string
+                  description: Letters, numbers, `.`, `_`, and `-`. Path segments such as `..` are
+                    refused.
+                rangeId:
+                  type: string
+                localRoles:
+                  type: boolean
+                bloodhoundSource:
+                  type: string
+                  enum:
+                  - external
+                  - filesmap
+                server:
+                  type: string
+                  description: Neo4j host name or address, without a scheme, port, or path.
+                user:
+                  type: string
+                pass:
+                  type: string
+                  format: password
+                aliveComputers:
+                  type: array
+                  items:
+                    type: string
+                filesMapJsonContent:
+                  type: string
+                attackPathContent:
+                  type: string
+                domainController:
+                  type: string
+      responses:
+        '200':
+          description: Generated YAML
+        '400':
+          description: A field is missing or invalid, or the repository is not on the host.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The binary is missing and the caller is not an admin.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Generation failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: LUX could not reach the Ludus host over SSH.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: The session has no SSH password. Sign in again. An admin who is
+            impersonating a user does not need one, because the host account is used.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      tags:
+        - LudusHound
+      summary: List Ludus templates
+      operationId: listLudushoundTemplates
       security:
         - sessionCookie: []
       responses:
         '200':
-          description: Generated YAML
+          description: Ludus template list.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  templates: {}
+                required:
+                  - templates
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '502':
+          description: Ludus returned an error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /api/ludushound/deploy:
     post:
       tags: [LudusHound]
@@ -3759,13 +5815,63 @@ paths:
       operationId: deployLudushoundRange
       security:
         - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - rangeId
+              - yaml
+              properties:
+                rangeId:
+                  type: string
+                yaml:
+                  type: string
+                workspaceId:
+                  type: string
+                  description: Letters, numbers, `.`, `_`, and `-`. Path segments such as `..` are
+                    refused.
+                force:
+                  type: boolean
+                localRoles:
+                  type: boolean
+                tags:
+                  type: string
+                  description: Comma-separated deploy tags.
+                onlyRoles:
+                  type: string
+                  description: Comma-separated role names.
       responses:
         '200':
           description: Deploy started
-        '409':
-          description: Missing collection or Packer templates
+        '400':
+          description: '`rangeId` or `yaml` is missing, or `workspaceId` is invalid.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: A collection or template is missing, the range is a Hot Clone source, or a Hot Clone deploy is running for it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Ludus refused the configuration or the deploy. The Ludus status is passed through when there is one.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: The session has no SSH password, or the host could not be prepared.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/ludushound/workspaces:
     get:
       tags: [LudusHound]
@@ -3913,11 +6019,9 @@ paths:
                         fqdn:
                           type: string
                         childOf:
-                          type: string
-                          nullable: true
+                          type: [string, 'null']
                         trust:
-                          type: string
-                          nullable: true
+                          type: [string, 'null']
                       required: [fqdn, childOf, trust]
                 required: [hosts, domains]
         '400':
@@ -4028,8 +6132,20 @@ paths:
                           type: boolean
                         error:
                           type: string
+        '400':
+          description: '`rangeId` or `instanceIds` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access the range, or it is a Hot Clone source range and the caller is not an admin.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/goad/instances/{instanceId}/init-range:
     post:
@@ -4255,6 +6371,507 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /api/goad/instances/{instanceId}/pending-network:
+    get:
+      tags:
+        - GOAD
+      summary: Read stored network rules without consuming them
+      operationId: getPendingNetwork
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: instanceId
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      responses:
+        '200':
+          description: Snapshot or null.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  snapshot:
+                    type:
+                      - object
+                      - 'null'
+                    additionalProperties: true
+                required:
+                  - snapshot
+        '400':
+          description: Invalid instance id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access this instance.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      tags:
+        - GOAD
+      summary: Store or consume network rules
+      description: 'Stores the JSON body as the snapshot. A body of exactly `{"__luxConsumePendingNetwork":
+        true}` returns and deletes the stored snapshot instead.'
+      operationId: storePendingNetwork
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: instanceId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: handoffId
+          in: query
+          required: false
+          description: The deploy handoff these rules belong to. A store is refused once its rules were taken.
+          schema:
+            type: string
+        - name: returned
+          in: query
+          required: false
+          description: |
+            Puts back rules that were taken but not applied. The value is the `generation` the take
+            answered with. Refused when newer rules arrived since.
+          schema:
+            type: string
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: '`ok` after a store, `snapshot` after a consume.'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  snapshot:
+                    type:
+                      - object
+                      - 'null'
+                    additionalProperties: true
+                  generation:
+                    type:
+                      - string
+                      - 'null'
+                    description: After a consume. Pass it as `returned` to put the rules back.
+        '400':
+          description: Invalid instance id or snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: The rules for this `handoffId` were already taken, or newer rules replaced the returned ones.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access this instance.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The snapshot could not be written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      tags:
+        - GOAD
+      summary: Discard stored network rules
+      operationId: deletePendingNetwork
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: instanceId
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      responses:
+        '200':
+          description: Discarded.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                required:
+                  - ok
+        '400':
+          description: Invalid instance id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access this instance.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/goad/instances/{instanceId}/refresh-workspace:
+    post:
+      tags:
+        - GOAD
+      summary: Set the extension list before a redeploy
+      description: Writes `extensions` to `instance.json` and removes inventories of extensions that are
+        no longer listed.
+      operationId: refreshGoadWorkspace
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: instanceId
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                extensions:
+                  type: array
+                  items:
+                    type: string
+              required:
+                - extensions
+      responses:
+        '200':
+          description: Workspace updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  extensions:
+                    type: array
+                    items:
+                      type: string
+                  removedInventories:
+                    type: array
+                    items:
+                      type: string
+                required:
+                  - ok
+                  - extensions
+                  - removedInventories
+        '400':
+          description: Invalid instance id, or `extensions` is not an array.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access this instance.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The host script failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: GOAD or host SSH is not configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/goad/instances/{instanceId}/remove-extension:
+    post:
+      tags:
+        - GOAD
+      summary: Remove an extension from a workspace
+      description: Cleans the workspace so a later `provide` does not redeploy the VMs. It does not destroy
+        VMs.
+      operationId: removeGoadExtension
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: instanceId
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                extensionName:
+                  type: string
+              required:
+                - extensionName
+      responses:
+        '200':
+          description: Workspace updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  removedFromInstance:
+                    type: boolean
+                  deletedFiles:
+                    type: array
+                    items:
+                      type: string
+                  updatedConfigs:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  errors:
+                    type: array
+                    items:
+                      type: string
+                required:
+                  - ok
+                  - removedFromInstance
+                  - deletedFiles
+                  - updatedConfigs
+                  - errors
+        '400':
+          description: Invalid instance id, or `extensionName` is missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access this instance.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The host script failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: GOAD or host SSH is not configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/goad/instances/{instanceId}/sync-network:
+    post:
+      tags:
+        - GOAD
+      summary: Write network rules into the workspace configuration
+      description: Send at least one key. `null` removes that block.
+      operationId: syncGoadNetwork
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: instanceId
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                network:
+                  type:
+                    - object
+                    - 'null'
+                  additionalProperties: true
+                ludus_extensions:
+                  description: Any JSON value.
+              minProperties: 1
+      responses:
+        '200':
+          description: Result. `ok` is false with an `error` when the workspace has no provider configuration
+            yet.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  updated:
+                    type: boolean
+                  file:
+                    type: string
+                  error:
+                    type: string
+                required:
+                  - ok
+                  - updated
+                  - file
+        '400':
+          description: Invalid instance id, neither key was sent, or `network` is not an object or null.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access this instance.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The host script failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: GOAD or host SSH is not configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/goad/instances/reassign:
+    post:
+      tags:
+        - GOAD
+      summary: Transfer a GOAD instance to another user
+      description: Changes the workspace owner. With `rangeId`, also transfers the Ludus range. Admin required.
+      operationId: reassignGoadInstance
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                instanceId:
+                  type: string
+                targetUserId:
+                  type: string
+                rangeId:
+                  type: string
+              required:
+                - instanceId
+                - targetUserId
+      responses:
+        '200':
+          description: Transferred.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                required:
+                  - ok
+        '207':
+          description: Some steps failed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  errors:
+                    type: array
+                    items:
+                      type: string
+                required:
+                  - ok
+                  - errors
+        '400':
+          description: '`instanceId` or `targetUserId` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: GOAD is still writing the workspace.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  error:
+                    type: string
+                  errors:
+                    type: array
+                    items:
+                      type: string
+                required:
+                  - ok
+                  - error
+                  - errors
+
   # --------------------------------------------------------------------------
   # GOAD — Execute
   # --------------------------------------------------------------------------
@@ -4297,6 +6914,12 @@ paths:
                 rangeId:
                   type: string
                   description: Explicit Ludus range ID (overrides instance lookup).
+                requestId:
+                  type: string
+                  description: |
+                    Client-chosen id for this run, scoped to the login. The task
+                    and stop routes accept it in place of the task ID, for a
+                    client that has not received `[TASKID]`.
                 impersonateAs:
                   type: object
                   properties:
@@ -4324,6 +6947,20 @@ paths:
                     data: [EXIT] Command exited with code 0
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The request came from another origin, or the caller cannot access the instance.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: |
+            The `requestId` is invalid or was already used, or the run was stopped
+            before it started. The body is one `[ERROR]` event.
+          content:
+            text/event-stream:
+              schema:
+                type: string
 
   # --------------------------------------------------------------------------
   # GOAD — Tasks
@@ -4366,6 +7003,7 @@ paths:
         - name: taskId
           in: path
           required: true
+          description: Task ID, or the `requestId` sent to `/api/goad/execute`.
           schema:
             type: string
       responses:
@@ -4375,8 +7013,80 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GoadTaskDetail'
+        '202':
+          description: The run with this `requestId` has no task yet.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  pending:
+                    type: boolean
+                required: [pending]
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access this task.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Task not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    patch:
+      tags:
+        - GOAD
+      summary: Update deploy queue metadata of a task
+      operationId: updateGoadTask
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                phase:
+                  oneOf:
+                    - type: string
+                      enum:
+                        - network-deploy
+                    - type: 'null'
+                hasNetworkRules:
+                  type: boolean
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                required:
+                  - ok
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access this task.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: Task not found.
           content:
@@ -4428,6 +7138,7 @@ paths:
         - name: taskId
           in: path
           required: true
+          description: Task ID, or the `requestId` sent to `/api/goad/execute`.
           schema:
             type: string
       responses:
@@ -4447,7 +7158,316 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
+          description: Task not found, or LUX has no record of this `requestId`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/goad/tasks/{taskId}/link-instance:
+    post:
+      tags:
+        - GOAD
+      summary: Attach a task to a GOAD instance
+      operationId: linkGoadTaskInstance
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                instanceId:
+                  type: string
+              required:
+                - instanceId
+      responses:
+        '200':
+          description: Linked.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  taskId:
+                    type: string
+                  instanceId:
+                    type: string
+                required:
+                  - ok
+                  - taskId
+                  - instanceId
+        '400':
+          description: '`instanceId` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access the task or the instance.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
           description: Task not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/goad/tasks/events:
+    get:
+      tags:
+        - GOAD
+      summary: Task status events (SSE)
+      operationId: streamGoadTaskEvents
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: '`data: [TASK_UPDATED] <taskId> <status>` for each change to a task the caller can
+            access.'
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          description: No session. The body is one SSE `[ERROR]` line.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+
+  /api/goad/by-range:
+    get:
+      tags:
+        - GOAD
+      summary: Find the GOAD instance linked to a range
+      operationId: getGoadInstanceByRange
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: rangeId
+          in: query
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      responses:
+        '200':
+          description: Instance id, or null when none is linked. The workspace of a Hot Clone source range
+            is returned to admins only.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  instanceId:
+                    type:
+                      - string
+                      - 'null'
+                required:
+                  - instanceId
+        '400':
+          description: '`rangeId` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          description: The GOAD host could not be read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/goad/deploy-handoff:
+    post:
+      tags:
+        - GOAD
+      summary: Register a deploy before it starts
+      description: Lets the server link the range and apply firewall rules after GOAD finishes, even if
+        the browser is closed.
+      operationId: createDeployHandoff
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rangeId:
+                  type: string
+                instanceId:
+                  type: string
+                networkRules:
+                  type: string
+                  description: JSON text of the `network` block.
+              required:
+                - rangeId
+      responses:
+        '200':
+          description: Handoff stored.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  handoffId:
+                    type: string
+                required:
+                  - handoffId
+        '400':
+          description: '`rangeId` is missing, or the instance id or network rules are invalid.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The caller cannot access the range or the instance.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    patch:
+      tags:
+        - GOAD
+      summary: Link a handoff to its GOAD task
+      operationId: linkDeployHandoff
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                handoffId:
+                  type: string
+                taskId:
+                  type: string
+              required:
+                - handoffId
+                - taskId
+      responses:
+        '200':
+          description: Linked.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                required:
+                  - ok
+        '400':
+          description: '`handoffId` or `taskId` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: The handoff or task does not exist, or belongs to someone else.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/goad/preview-config:
+    post:
+      tags:
+        - GOAD
+      summary: Render the configuration a GOAD deploy would write
+      description: Does not create a workspace.
+      operationId: previewGoadConfig
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                lab:
+                  type: string
+                extensions:
+                  type: array
+                  items:
+                    type: string
+                provider:
+                  type: string
+                  description: Default `ludus`.
+                ipRange:
+                  type: string
+                rangeId:
+                  type: string
+              required:
+                - lab
+                - extensions
+      responses:
+        '200':
+          description: Rendered configuration.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  yaml:
+                    type: string
+                required:
+                  - ok
+                  - yaml
+        '400':
+          description: '`lab` or `extensions` is missing, or a name is not a catalog name.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          description: Rendering failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: GOAD is not configured, or the session has no SSH password.
           content:
             application/json:
               schema:
@@ -4597,6 +7617,56 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           description: Admin privileges required (blocked while impersonating).
+
+  /api/hotclone/sources/discovered:
+    get:
+      tags: [Hot Clones]
+      summary: List Hot Clone source ranges on the Ludus server that this LUX does not list
+      description: Reads `HC*` ranges of the `hotclone` user and the GOAD workspaces on the host. Another LUX, or an earlier install, built them.
+      operationId: listDiscoveredHotcloneSources
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: "`sources`, each with range ID, label, kind, GOAD lab and extensions, VM counts, and `reason` (why it cannot be added, or null). Null is provisional: POST also compares the config with the blueprints and checks the VMs."
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required.
+        '502':
+          description: Ludus could not list ranges or users.
+    post:
+      tags: [Hot Clones]
+      summary: Add one of those ranges as a Hot Clone source
+      description: Adds an unpublished source and runs the readiness check. The range itself is not changed, and a later Delete removes only the LUX entry.
+      operationId: addDiscoveredHotcloneSource
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rangeId:
+                  type: string
+              required: [rangeId]
+      responses:
+        '201':
+          description: The added `source`.
+        '400':
+          description: Not a Hot Clone source range ID.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required (blocked while impersonating).
+        '404':
+          description: Ludus lists no such range for the `hotclone` user.
+        '409':
+          description: Already a source here, or the range cannot be added. `error` says why.
+        '502':
+          description: Ludus could not list ranges or users.
 
   /api/hotclone/sources/candidates:
     get:
@@ -4963,3 +8033,838 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           description: Job not found or not visible to caller.
+
+  /api/about:
+    get:
+      tags:
+        - Health
+      summary: Package name, version, and dependencies
+      description: No authentication required.
+      operationId: getAbout
+      security: []
+      responses:
+        '200':
+          description: Package information.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  version:
+                    type: string
+                  description:
+                    type: string
+                  license:
+                    type: string
+                  dependencies:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                required:
+                  - name
+                  - version
+                  - description
+                  - license
+                  - dependencies
+        '500':
+          description: package.json could not be read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/ansible/galaxy/search:
+    get:
+      tags:
+        - Templates
+      summary: Search Ansible Galaxy
+      description: Limited per user by `GALAXY_SEARCH_RATE_LIMIT_MAX` and `GALAXY_SEARCH_RATE_LIMIT_WINDOW_MS`.
+      operationId: searchGalaxy
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: type
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - role
+              - collection
+          description: Default `role`.
+      responses:
+        '200':
+          description: Matches. Empty when `q` is shorter than two characters.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name:
+                          type: string
+                        version:
+                          type: string
+                        type:
+                          type: string
+                          enum:
+                            - role
+                            - collection
+                        description:
+                          type: string
+                        downloadCount:
+                          type: integer
+                      required:
+                        - name
+                        - type
+                required:
+                  - items
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          description: Rate limited. See `Retry-After`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: Galaxy could not be searched.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/blueprints/delete:
+    post:
+      tags:
+        - Sources
+      summary: Delete a blueprint
+      operationId: deleteBlueprint
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                blueprintId:
+                  type: string
+                aliasIds:
+                  type: array
+                  items:
+                    type: string
+                  description: Other ids of the same blueprint to delete.
+              required:
+                - blueprintId
+      responses:
+        '200':
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  message:
+                    type: string
+                  attempts:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                required:
+                  - ok
+                  - message
+                  - attempts
+        '400':
+          description: '`blueprintId` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Only the owner or an admin can delete this blueprint.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No attempt succeeded. The Ludus status is passed through when there is one.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/blueprints/import-from-source:
+    post:
+      tags:
+        - Sources
+      summary: Install blueprints from a git source
+      description: An admin's install is shared with every user. Other users install for themselves.
+      operationId: importBlueprints
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                blueprints:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    properties:
+                      name:
+                        type: string
+                      gitUrl:
+                        type: string
+                        description: HTTPS repository URL. Unsafe or non-git URLs are refused.
+                      sourceId:
+                        type: string
+                      ref:
+                        type: string
+                      path:
+                        type: string
+                      apiBase:
+                        type: string
+                    required:
+                      - name
+              required:
+                - blueprints
+      responses:
+        '200':
+          description: One result per blueprint. A failed install is reported here, not as an HTTP error.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name:
+                          type: string
+                        success:
+                          type: boolean
+                        blueprintID:
+                          type: string
+                        message:
+                          type: string
+                      required:
+                        - name
+                        - success
+                        - message
+                required:
+                  - results
+        '400':
+          description: No blueprints, an invalid name, or an unsafe `gitUrl` or `apiBase`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/blueprints/share:
+    post:
+      tags:
+        - Sources
+      summary: Share a blueprint with users or groups
+      operationId: shareBlueprint
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                blueprintId:
+                  type: string
+                userIDs:
+                  type: array
+                  items:
+                    type: string
+                groupNames:
+                  type: array
+                  items:
+                    type: string
+              required:
+                - blueprintId
+      responses:
+        '200':
+          description: Share result.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  success:
+                    type: array
+                    items: {}
+                  errors:
+                    type: array
+                    items: {}
+                  userShare: {}
+                  groupShare: {}
+                  httpError:
+                    type: string
+                required:
+                  - ok
+        '400':
+          description: '`blueprintId` is missing, or no user or group was selected.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Ludus refused the share.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The share failed. The Ludus status is passed through when there is one.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/blueprints/sources:
+    get:
+      tags:
+        - Sources
+      summary: List blueprints in a git source
+      operationId: listRepositoryBlueprints
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: source
+          in: query
+          required: false
+          schema:
+            type: string
+          description: '`badsectorlabs` (default), `registered` with `sourceId`, or any other value with
+            `repoUrl`.'
+        - name: sourceId
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: repoUrl
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Folder in the repository. Default `blueprints`.
+        - name: ref
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Default `main`.
+      responses:
+        '200':
+          description: Blueprints in the source.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  blueprints:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  catalogSource:
+                    type: string
+                    enum:
+                      - ludus
+                      - github
+                  registeredSourceId:
+                    type: string
+                required:
+                  - blueprints
+                  - catalogSource
+        '400':
+          description: The source is unknown or `repoUrl` is not allowed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '502':
+          description: The repository could not be read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/changelog:
+    get:
+      tags:
+        - Health
+      summary: Changelog text
+      description: No authentication required.
+      operationId: getChangelog
+      security: []
+      responses:
+        '200':
+          description: CHANGELOG.md as plain text.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '404':
+          description: Changelog not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/profile/avatar:
+    get:
+      tags:
+        - Users
+      summary: Get an avatar
+      operationId: getAvatar
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: u
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Another user. Defaults to the caller.
+      responses:
+        '200':
+          description: Image.
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/webp:
+              schema:
+                type: string
+                format: binary
+            image/gif:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid username.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No avatar.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      tags:
+        - Users
+      summary: Upload your avatar
+      operationId: uploadAvatar
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                avatar:
+                  type: string
+                  format: binary
+              required:
+                - avatar
+      responses:
+        '200':
+          description: Stored.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                required:
+                  - ok
+        '400':
+          description: No file, or the body is not multipart.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          description: Larger than 4 MB.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '415':
+          description: Not a JPEG, PNG, WebP, or GIF.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      tags:
+        - Users
+      summary: Remove your avatar
+      operationId: deleteAvatar
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Removed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                required:
+                  - ok
+        '400':
+          description: Invalid session username.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/profile/change-password:
+    post:
+      tags:
+        - Users
+      summary: Change your own password
+      description: The current password is always checked, against the session or over SSH. The session
+        keeps working with the new password.
+      operationId: changeOwnPassword
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                currentPassword:
+                  type: string
+                  format: password
+                newPassword:
+                  type: string
+                  format: password
+              required:
+                - currentPassword
+                - newPassword
+      responses:
+        '200':
+          description: Changed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                required:
+                  - success
+        '400':
+          description: A field is missing, the new password is shorter than 8 characters, or it contains
+            a newline or null byte.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Not signed in, or the current password is wrong.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The host refused the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Host SSH is not configured, or the current password could not be checked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/session/selected-range:
+    post:
+      tags:
+        - Auth
+      summary: Remember the selected range
+      operationId: rememberSelectedRange
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rangeId:
+                  type:
+                    - string
+                    - 'null'
+                  description: Null or empty clears the selection.
+      responses:
+        '200':
+          description: Cookie set or cleared.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                required:
+                  - ok
+        '400':
+          description: Invalid `rangeId`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/ssh/prune-known-hosts:
+    post:
+      tags:
+        - Range
+      summary: Remove hosts from known_hosts on the LUX server
+      operationId: pruneKnownHosts
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                hosts:
+                  type: array
+                  maxItems: 500
+                  items:
+                    type: string
+              required:
+                - hosts
+      responses:
+        '200':
+          description: Result.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  attempted:
+                    type: integer
+                  succeeded:
+                    type: integer
+                required:
+                  - ok
+                  - attempted
+                  - succeeded
+        '400':
+          description: '`hosts` is not an array or has more than 500 entries.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/vm-operation-log:
+    get:
+      tags:
+        - Range
+      summary: List VM destroy and extension removal records
+      description: Non-admins see only their own rows.
+      operationId: listVmOperations
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: rangeId
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: instanceId
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: username
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Admins only.
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      responses:
+        '200':
+          description: Newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/VmOperation'
+                required:
+                  - entries
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          description: The log could not be read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      tags:
+        - Range
+      summary: Record a VM destroy or extension removal
+      operationId: recordVmOperation
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/impersonateAs'
+        - $ref: '#/components/parameters/impersonateApikey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                kind:
+                  type: string
+                  enum:
+                    - destroy_vm
+                    - remove_extension
+                rangeId:
+                  type: string
+                instanceId:
+                  type: string
+                vmId:
+                  type: integer
+                vmName:
+                  type: string
+                extensionName:
+                  type: string
+                status:
+                  type: string
+                  enum:
+                    - ok
+                    - error
+                detail:
+                  type: string
+              required:
+                - kind
+      responses:
+        '200':
+          description: Recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                required:
+                  - ok
+        '400':
+          description: '`kind` is unknown or the body is not JSON.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          description: The row could not be written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'

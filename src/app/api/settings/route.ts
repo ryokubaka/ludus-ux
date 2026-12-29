@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { requireSession } from "@/lib/session/require-session"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { getSettings, updateSettings, type RuntimeSettings } from "@/lib/settings/settings-store"
-import { isLudusRootApiKeyEnvOverrideActive } from "@/lib/users/resolve-root-api-key"
+import { savedRootApiKeyOverridesEnv } from "@/lib/users/resolve-root-api-key"
 import { invalidateCatalogCache } from "@/lib/goad/goad-ssh"
 import { clientIpFromRequest } from "@/lib/session/security-audit-log"
 import { logAppEvent } from "@/lib/logs/app-log"
@@ -30,7 +30,7 @@ export async function GET(request: NextRequest) {
     NextResponse.json(
       toPublicSettings(settings, {
         isAdmin,
-        rootApiKeyOverriddenByEnv: isLudusRootApiKeyEnvOverrideActive(),
+        rootApiKeyOverridesEnv: savedRootApiKeyOverridesEnv(settings.rootApiKey),
       }),
     ),
     gate.session,
@@ -111,7 +111,7 @@ export async function POST(request: NextRequest) {
   const response = NextResponse.json(
     toPublicSettings(updated, {
       isAdmin: true,
-      rootApiKeyOverriddenByEnv: isLudusRootApiKeyEnvOverrideActive(),
+      rootApiKeyOverridesEnv: savedRootApiKeyOverridesEnv(updated.rootApiKey),
     }),
   )
   return finishAdminResponse(response, admin)

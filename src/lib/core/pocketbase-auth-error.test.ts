@@ -7,7 +7,7 @@ import {
 
 describe("explainPocketBaseAuthFailure", () => {
   it("names an empty key and a rejected superuser password separately", () => {
-    expect(explainPocketBaseAuthFailure([], false)).toMatch(/LUDUS_ROOT_API_KEY is empty/)
+    expect(explainPocketBaseAuthFailure([], false)).toMatch(/no ROOT API key/)
     expect(
       explainPocketBaseAuthFailure(
         [
@@ -16,7 +16,7 @@ describe("explainPocketBaseAuthFailure", () => {
         ],
         true,
       ),
-    ).toMatch(/rejected LUDUS_ROOT_API_KEY/)
+    ).toMatch(/rejected the ROOT API key/)
   })
 
   it("names a certificate failure instead of the API key", () => {

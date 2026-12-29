@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server"
 import { randomUUID } from "crypto"
-import { resolveLudushoundSession } from "@/lib/ludushound/ludushound-session"
+import {
+  requireLudushoundSession,
+  resolveLudushoundSession,
+} from "@/lib/ludushound/ludushound-session"
+import { liveSessionIsAdmin } from "@/lib/session/session-admin-check"
 import {
   buildLudushoundBinary,
   ensureLudushoundWorkspace,
@@ -16,6 +20,7 @@ import {
 } from "@/lib/templates/ludushound-templates"
 import { assertLudushoundTemplatesReady } from "@/lib/templates/ludushound-template-assert"
 import {
+  isValidLudushoundWorkspaceId,
   validateLudushoundArgs,
   type LudushoundGenerateArgs,
   DEFAULT_NEO4J_PASS,
@@ -44,17 +49,39 @@ type GenerateBody = {
 }
 
 export async function POST(request: NextRequest) {
-  const ctx = await resolveLudushoundSession(request)
-  if (!ctx) {
-    return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
+  const gate = await requireLudushoundSession(request)
+  if (!gate.ok) return gate.response
+  try {
+    return await generate(request, gate.ctx)
+  } catch (err) {
+    // SSH and workspace failures carry the reason; a bare 500 hides it.
+    logLuxRouteAction(request, gate.ctx.session, { outcome: "failure", detail: "generate failed" })
+    return NextResponse.json({ error: (err as Error).message || "LudusHound generate failed" }, { status: 500 })
   }
+}
 
+type LudushoundContext = NonNullable<Awaited<ReturnType<typeof resolveLudushoundSession>>>
+
+async function generate(request: NextRequest, ctx: LudushoundContext): Promise<NextResponse> {
   const body = (await request.json().catch(() => null)) as GenerateBody | null
   if (!body || !body.mode) {
     return NextResponse.json({ error: "mode is required" }, { status: 400 })
   }
 
+  let workspaceId: string
+  if (body.workspaceId !== undefined && body.workspaceId !== "") {
+    if (typeof body.workspaceId !== "string" || !isValidLudushoundWorkspaceId(body.workspaceId.trim())) {
+      return NextResponse.json({ error: "Invalid workspaceId" }, { status: 400 })
+    }
+    workspaceId = body.workspaceId.trim()
+  } else {
+    workspaceId = `lh-${randomUUID().slice(0, 8)}`
+  }
+
   const probe = await probeLudushoundHost(ctx.creds)
+  if (probe.error) {
+    return NextResponse.json({ error: `Could not check the Ludus host: ${probe.error}` }, { status: 502 })
+  }
   if (!probe.repoPresent) {
     return NextResponse.json(
       { error: `Clone LudusHound to ${probe.ludushoundPath} first.` },
@@ -62,19 +89,27 @@ export async function POST(request: NextRequest) {
     )
   }
   if (!probe.binaryPresent) {
-    const built = await buildLudushoundBinary(undefined)
+    // Building LudusHound installs Go and writes under /opt on the host — admin only.
+    const isAdmin = await liveSessionIsAdmin(ctx.session)
+    if (!isAdmin) {
+      logLuxRouteAction(request, ctx.session, { outcome: "failure", detail: "binary missing (admin required)" })
+      return NextResponse.json(
+        {
+          error:
+            "LudusHound is not built on the host yet. Ask an administrator to install Go and build LudusHound first.",
+        },
+        { status: 403 },
+      )
+    }
+    const built = await buildLudushoundBinary()
     if (!built.ok) {
       return NextResponse.json({ error: built.error || "Failed to build LudusHound" }, { status: 500 })
     }
   }
 
-  const workspaceId = (body.workspaceId || `lh-${randomUUID().slice(0, 8)}`).replace(
-    /[^a-zA-Z0-9._-]/g,
-    "",
-  )
-  const wsDir = await ensureLudushoundWorkspace(workspaceId, ctx.creds)
+  const wsDir = await ensureLudushoundWorkspace(workspaceId, ctx)
   if (body.rangeId?.trim()) {
-    await writeLudushoundRangeId(workspaceId, body.rangeId.trim(), ctx.creds)
+    await writeLudushoundRangeId(workspaceId, body.rangeId.trim(), ctx)
   }
 
   const output = `${wsDir}/out/LudusHound.yml`
@@ -89,7 +124,7 @@ export async function POST(request: NextRequest) {
       )
     }
     const attackPath = `${wsDir}/uploads/attackpath.json`
-    await writeRemoteTextFile(attackPath, body.attackPathContent, ctx.creds)
+    await writeRemoteTextFile(attackPath, body.attackPathContent, ctx)
     args = {
       mode: "attackpath",
       attackPath,
@@ -105,7 +140,7 @@ export async function POST(request: NextRequest) {
       )
     }
     const filesMapJson = `${wsDir}/uploads/filesMap.json`
-    await writeRemoteTextFile(filesMapJson, body.filesMapJsonContent, ctx.creds)
+    await writeRemoteTextFile(filesMapJson, body.filesMapJsonContent, ctx)
     args = {
       mode: "full",
       source: "filesmap",
@@ -135,7 +170,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: validation }, { status: 400 })
   }
 
-  const result = await runLudushoundGenerate(args, ctx.creds)
+  const result = await runLudushoundGenerate(args, wsDir, ctx)
   if (!result.ok) {
     logLuxRouteAction(request, ctx.session, { outcome: "failure", detail: "generate failed" })
     return NextResponse.json(
@@ -150,7 +185,7 @@ export async function POST(request: NextRequest) {
     )
   }
 
-  const yamlText = await readRemoteTextFile(output, ctx.creds)
+  const yamlText = await readRemoteTextFile(output, ctx)
   if (!yamlText.trim()) {
     return NextResponse.json(
       { error: "LudusHound produced an empty YAML file", stdout: result.stdout, workspaceId },
@@ -188,7 +223,7 @@ export async function POST(request: NextRequest) {
 
 /** Optional: fetch templates inventory for client-side chips without generate. */
 export async function GET(request: NextRequest) {
-  const ctx = await resolveLudushoundSession(request)
+  const ctx = await resolveLudushoundSession(request, { requireSshCreds: false })
   if (!ctx) {
     return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
   }

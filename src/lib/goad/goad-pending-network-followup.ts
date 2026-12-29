@@ -11,12 +11,14 @@ export function goadTaskShouldApplyPendingNetwork(exitCode: number | null): bool
 
 /**
  * Skip `tags=network` when the range config already matches the snapshot
- * (for example an empty `rules: []` that GOAD just wrote).
+ * (for example an empty `rules: []` that GOAD just wrote) and the deploy that
+ * wrote it ran the `network` tag. Saved rules alone have not reached the router.
  */
 export function shouldStartPendingNetworkDeploy(
   yaml: string | null | undefined,
   snapshot: NetworkSnapshot,
+  deployCoversNetwork: boolean,
 ): boolean {
-  if (typeof yaml === "string" && yaml.length > 0 && networkSectionEqual(yaml, snapshot)) return false
+  if (deployCoversNetwork && typeof yaml === "string" && yaml.length > 0 && networkSectionEqual(yaml, snapshot)) return false
   return true
 }

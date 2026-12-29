@@ -163,51 +163,49 @@ export async function POST(request: NextRequest) {
 
 
   if (manualApiKey) {
-
-    const saveResult = await saveApiKeyToBashrc(username, password, manualApiKey)
-
-    if (!saveResult.success) {
-
-      logSecurityAudit("login", "failure", { user: username, ip, reason: "api_key_save" })
-
+    const trimmedApiKey = typeof manualApiKey === "string" ? manualApiKey.trim() : ""
+    if (!trimmedApiKey || /[\s\r\n\0]/.test(trimmedApiKey)) {
+      logSecurityAudit("login", "failure", { user: username, ip, reason: "invalid_api_key_format" })
       return NextResponse.json(
-
-        { error: safeClientError(saveResult.message, "Failed to save API key") },
-
-        { status: 500 },
-
+        { error: "API key is invalid — please check it and try again" },
+        { status: 400, headers: { "Cache-Control": "no-store" } },
       )
-
     }
 
-    const ludusCheck = await checkLudusUser(manualApiKey, username)
-
+    // Validate the API key against Ludus BEFORE writing anything to ~/.bashrc.
+    const ludusCheck = await checkLudusUser(trimmedApiKey, username)
     if (!ludusCheck.ok) {
-
       if (ludusCheck.kind === "unreachable") {
-
-        return NextResponse.json({ error: ludusCheck.message }, { status: 503 })
-
+        return NextResponse.json(
+          { error: ludusCheck.message },
+          { status: 503, headers: { "Cache-Control": "no-store" } },
+        )
       }
-
       logSecurityAudit("login", "failure", { user: username, ip, reason: "invalid_api_key" })
-
-      return NextResponse.json({ error: "API key is invalid — please check it and try again" }, { status: 401 })
-
+      return NextResponse.json(
+        { error: "API key is invalid — please check it and try again" },
+        { status: 401, headers: { "Cache-Control": "no-store" } },
+      )
     }
 
-    const response = NextResponse.json({ success: true, isAdmin: ludusCheck.isAdmin, username })
+    const saveResult = await saveApiKeyToBashrc(username, password, trimmedApiKey)
+    if (!saveResult.success) {
+      logSecurityAudit("login", "failure", { user: username, ip, reason: "api_key_save" })
+      return NextResponse.json(
+        { error: safeClientError(saveResult.message, "Failed to save API key") },
+        { status: 500, headers: { "Cache-Control": "no-store" } },
+      )
+    }
 
-    return finishLogin(
-
-      response,
-
-      { username, apiKey: manualApiKey, isAdmin: ludusCheck.isAdmin, sshPassword: password },
-
-      ip,
-
+    const response = NextResponse.json(
+      { success: true, isAdmin: ludusCheck.isAdmin, username },
+      { headers: { "Cache-Control": "no-store" } },
     )
-
+    return finishLogin(
+      response,
+      { username, apiKey: trimmedApiKey, isAdmin: ludusCheck.isAdmin, sshPassword: password },
+      ip,
+    )
   }
 
 

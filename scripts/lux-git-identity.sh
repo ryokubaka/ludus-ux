@@ -1,4 +1,5 @@
 # Shared by scripts/upgrade.sh and the About release lookup.
+# shellcheck shell=sh
 # POSIX sh. Source it; do not execute it.
 #
 # Docker Desktop bind mounts are owned by root and mode 777, so OpenSSH
@@ -170,52 +171,171 @@ lux_stage_ssh_home() {
   printf '%s' "$_stage"
 }
 
+# Uid that must run git in the current directory. A repository's config and
+# attributes can name programs to run, so root never runs git in a checkout
+# that belongs to someone else. Prints "unknown" when the owner cannot be read.
+lux_repo_owner_uid() {
+  for _p in . .git .git/config; do
+    [ -e "$_p" ] || continue
+    _u=$(stat -c %u "$_p" 2>/dev/null || stat -f %u "$_p" 2>/dev/null) || _u=unknown
+    if [ "$_u" != "0" ]; then
+      printf '%s' "$_u"
+      return 0
+    fi
+  done
+  printf 0
+}
+
+# lux_is_docker_desktop_path <physical path> [mounts file]
+# Docker Desktop shares the computer's files with its VM. The owner shown there
+# is made up, and whoever uses that computer already controls the VM. The VM
+# keeps the shares in two directories only root can create, and on Windows also
+# at /mnt/<drive>, where the filesystem type tells it from an ordinary disk.
+lux_is_docker_desktop_path() {
+  case "$1" in
+    /run/desktop/mnt/host/?*|/host_mnt/?*) return 0 ;;
+    /mnt/[A-Za-z]/?*) ;;
+    *) return 1 ;;
+  esac
+  _drive=${1#/mnt/}
+  awk -v m="/mnt/${_drive%%/*}" \
+    '$2 == m { t = $3 } END { exit !(t == "9p" || t == "drvfs") }' \
+    "${2:-/proc/mounts}" 2>/dev/null
+}
+
+# How this shell may run a command for the owner of the current directory:
+# direct, runuser, setpriv, desktop, or none.
+lux_owner_mode() {
+  if [ "$(id -u)" -ne 0 ]; then
+    printf direct
+    return 0
+  fi
+  _uid=$(lux_repo_owner_uid)
+  case "$_uid" in
+    0) printf direct; return 0 ;;
+    ''|*[!0-9]*) printf none; return 0 ;;
+  esac
+  if [ -n "$(getent passwd "$_uid" 2>/dev/null || true)" ] && command -v runuser >/dev/null 2>&1; then
+    printf runuser
+  elif setpriv --reuid="$_uid" --regid="$_uid" --clear-groups true 2>/dev/null; then
+    printf setpriv
+  elif lux_is_docker_desktop_path "$(pwd -P)"; then
+    printf desktop
+  else
+    printf none
+  fi
+}
+
+# Fails with the reason when root has no way to act as the checkout owner.
+lux_require_owner() {
+  [ "$(lux_owner_mode)" = "none" ] || return 0
+  echo "Error: this checkout belongs to uid $(lux_repo_owner_uid), and root cannot run git as that account here. Install util-linux (runuser or setpriv) on the Docker host, or run scripts/upgrade.sh as that account." >&2
+  return 1
+}
+
+# Run a command as the checkout owner when this shell is root and the checkout
+# is not. Anyone else runs it directly. Never falls back to root.
+lux_as_owner() {
+  _mode=$(lux_owner_mode)
+  case "$_mode" in
+    direct|desktop)
+      "$@"
+      return $?
+      ;;
+  esac
+  lux_require_owner || return 126
+  _uid=$(lux_repo_owner_uid)
+  if [ "$_mode" = "runuser" ]; then
+    _entry=$(getent passwd "$_uid")
+    _home=$(printf '%s' "$_entry" | cut -d: -f6)
+    runuser -u "${_entry%%:*}" -- env HOME="${_home:-/nonexistent}" "$@"
+    return $?
+  fi
+  setpriv --reuid="$_uid" --regid="$_uid" --clear-groups env HOME=/nonexistent "$@"
+}
+
+# Older releases ran git as root here and left files the owner cannot replace.
+# Hand back what git owns: the contents of .git, and the files and directories
+# in the current commit. An untracked file is never touched. The commit is
+# data from the owner, so runtime directories and files only root can read stay
+# out even when it lists them. chown runs inside each file's own directory, so
+# a path component swapped for a link cannot redirect it.
+lux_restore_checkout_owner() {
+  case "$(lux_owner_mode)" in
+    runuser|setpriv) ;;
+    *) return 0 ;;
+  esac
+  _uid=$(lux_repo_owner_uid)
+  find .git -xdev -user 0 \( -type d -o -links 1 \) -execdir chown -h "$_uid" '{}' + 2>/dev/null || true
+  _tracked=$(mktemp) || return 0
+  # One path per line. A name with a line break in it is left alone.
+  lux_as_owner git ls-tree -rtz --full-tree --name-only HEAD 2>/dev/null | tr '\n\000' '\001\n' > "$_tracked" || true
+  if [ -s "$_tracked" ]; then
+    _top=$(pwd -P)
+    [ "$(stat -c %u .)" != "0" ] || chown -h "$_uid" . || true
+    # shellcheck disable=SC2016
+    find . -xdev -mindepth 1 \
+      \( -path ./.git -o -path ./data -o -path ./ssh -o -path ./node_modules -o -path ./.next \
+         -o -path ./docker/nginx/certificates -o -path './.env' -o -path './.env.local' \) -prune \
+      -o -user 0 \( -type d -o -type l -o -links 1 -perm -004 \) -execdir sh -c '
+        top=$1 tracked=$2 uid=$3
+        shift 3
+        here=$(pwd -P)
+        case "$here" in
+          "$top") rel="" ;;
+          "$top"/*) rel="${here#"$top"/}/" ;;
+          *) exit 0 ;;
+        esac
+        for name in "$@"; do
+          name=${name#./}
+          if grep -qxF -e "$rel$name" "$tracked"; then chown -h "$uid" "./$name"; fi
+        done' sh "$_top" "$_tracked" "$_uid" '{}' + 2>/dev/null || true
+  fi
+  rm -f "$_tracked"
+}
+
 # lux_run_git <remote-url> -- <command...>
-# Restores nothing global: HOME and GIT_SSH_COMMAND are set only for the command.
+# For commands that contact the remote. Runs as the checkout owner and finds an
+# SSH key for them. Restores nothing global: HOME and GIT_SSH_COMMAND are set
+# only for the command.
 lux_run_git() {
   _url=$1
   shift
   [ "${1:-}" = "--" ] && shift
   _host=$(lux_git_ssh_host "$_url")
-  _repo_uid=$(stat -c %u . 2>/dev/null || echo 0)
-  if [ "$(id -u)" -eq 0 ] && [ "$_repo_uid" != "0" ] && command -v runuser >/dev/null 2>&1; then
-    _home=$(getent passwd "$_repo_uid" | awk -F: '{print $6}')
-    _user=$(getent passwd "$_repo_uid" | awk -F: '{print $1}')
-    if [ -n "$_home" ] && [ -n "$_user" ] && lux_profile_has_key "$_home"; then
+  _owner=0
+  [ "$(id -u)" -eq 0 ] && _owner=$(lux_repo_owner_uid)
+  _entry=""
+  [ "$_owner" = "0" ] || _entry=$(getent passwd "$_owner" 2>/dev/null || true)
+  if [ -n "$_entry" ]; then
+    _home=$(printf '%s' "$_entry" | cut -d: -f6)
+    if [ -n "$_home" ] && lux_profile_has_key "$_home"; then
       _ssh="ssh -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new"
       if [ -f "$_home/.ssh/config" ]; then
         _ssh="$_ssh -F $(lux_git_shell_quote "$_home/.ssh/config")"
       fi
-      if runuser -u "$_user" -- env HOME="$_home" GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$_ssh" "$@"; then
-        return 0
-      else
-        return $?
-      fi
+      lux_as_owner env GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$_ssh" "$@"
+      return $?
     fi
   fi
   _profile=""
   if [ -n "$_host" ]; then
     _profile=$(lux_ssh_profile_for_host "$_host" || true)
   fi
-  if [ -z "$_profile" ]; then
-    if GIT_TERMINAL_PROMPT=0 "$@"; then
-      return 0
-    else
-      return $?
-    fi
+  _stage=""
+  if [ -n "$_profile" ]; then
+    _stage=$(lux_stage_ssh_home "$_profile") || _stage=""
   fi
-  _stage=$(lux_stage_ssh_home "$_profile") || {
-    if GIT_TERMINAL_PROMPT=0 "$@"; then
-      return 0
-    else
-      return $?
-    fi
-  }
+  if [ -z "$_stage" ]; then
+    lux_as_owner env GIT_TERMINAL_PROMPT=0 "$@"
+    return $?
+  fi
   _ssh="ssh -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new"
   if [ -f "$_stage/.ssh/config" ]; then
     _ssh="$_ssh -F $(lux_git_shell_quote "$_stage/.ssh/config")"
   fi
-  if env HOME="$_stage" GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$_ssh" "$@"; then
+  [ "$_owner" = "0" ] || chown -R "$_owner" "$_stage" 2>/dev/null || true
+  if lux_as_owner env HOME="$_stage" GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$_ssh" "$@"; then
     _rc=0
   else
     _rc=$?

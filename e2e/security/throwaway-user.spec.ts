@@ -77,8 +77,40 @@ test("admin routes refuse a non-admin", async () => {
     ["POST change-password", user.post("/api/users/change-password", { data: { userId: nobody, newPassword: "x" } })],
     ["POST user-role", user.post("/api/admin/user-role", { data: { userId: nobody, isAdmin: true } })],
     ["GET all users", user.get("/api/proxy/user/all", { headers: adminProxyHeaders })],
+    ["POST impersonate", user.post("/api/auth/impersonate", { data: { username: nobody, apiKey: randomPassword() } })],
+    ["GET lux-host", user.get("/api/settings/lux-host")],
+    ["GET lux-host-command", user.get("/api/settings/lux-host-command")],
+    ["POST install-lux-host", user.post("/api/settings/install-lux-host", { data: {} })],
+    ["POST ludushound install-go", user.post("/api/ludushound/install-go", { data: {} })],
+    ["POST ludushound clone-repo", user.post("/api/ludushound/clone-repo", { data: {} })],
+    ["POST ludushound install-collection", user.post("/api/ludushound/install-collection", { data: {} })],
+    ["POST convert-to-template", user.post("/api/templates/convert-to-template", { data: { name: "luxsec-no-such-guest" } })],
+    ["GET hotclone plugin", user.get("/api/hotclone/plugin")],
+    ["GET hotclone sources", user.get("/api/hotclone/sources")],
+    ["POST hotclone sources", user.post("/api/hotclone/sources", { data: {} })],
+    ["GET hotclone candidates", user.get("/api/hotclone/sources/candidates")],
   ]
   for (const [what, call] of calls) expectDenied((await call).status(), what)
+
+  const source = `/api/hotclone/sources/${randomId("luxsecsynthetic")}`
+  expectDenied((await user.get(source)).status(), "read hotclone source")
+  expectDenied((await user.patch(source, { data: { published: true } })).status(), "publish hotclone source")
+  expectDenied((await user.delete(source)).status(), "delete hotclone source")
+  expectDenied((await user.post(`${source}/actions`, { data: { action: "stop" } })).status(), "hotclone source action")
+})
+
+test("a range the user cannot access is off limits", async () => {
+  // No such range exists, so a missing check still reaches no real lab.
+  const rangeId = randomId("luxsecsynthetic")
+  const instanceIds = [randomId("luxsecsynthetic")]
+  const calls: Array<[string, Promise<{ status(): number }>]> = [
+    ["abort", user.post("/api/range/abort", { data: { rangeId } })],
+    ["force-state", user.post("/api/range/force-state", { data: { rangeId } })],
+    ["reconcile-pb", user.post("/api/range/reconcile-pb", { data: { rangeId } })],
+    ["allowed-domains", user.get(`/api/range/allowed-domains?rangeId=${rangeId}`)],
+    ["set-range", user.post("/api/goad/instances/set-range", { data: { rangeId, instanceIds } })],
+  ]
+  for (const [what, call] of calls) expectDenied((await call).status(), what, [403])
 })
 
 test("a GET to revoke does not log out a live session", async () => {

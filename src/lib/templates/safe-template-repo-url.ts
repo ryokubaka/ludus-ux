@@ -162,6 +162,8 @@ export function readCappedBody(body: Readable, maxBytes: number): Promise<Buffer
   })
 }
 
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
+
 function abortError(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new DOMException("The operation was aborted.", "AbortError")
 }
@@ -203,6 +205,7 @@ export function pinnedRepoRequest(
         headers,
       },
       (res) => {
+        res.on("error", fail)
         readCappedBody(res, limits.maxBytes).then(
           (body) => {
             if (settled) return
@@ -216,10 +219,16 @@ export function pinnedRepoRequest(
                 responseHeaders.set(key, value)
               }
             }
-            resolve(new Response(body, {
-              status: res.statusCode ?? 0,
-              headers: responseHeaders,
-            }))
+            const status = res.statusCode ?? 0
+            const responseBody = NULL_BODY_STATUSES.has(status) ? null : body
+            try {
+              resolve(new Response(responseBody, {
+                status,
+                headers: responseHeaders,
+              }))
+            } catch (err) {
+              reject(err)
+            }
           },
           fail,
         )

@@ -3,6 +3,7 @@
  * (shared by API route and server-side post-GOAD workflow).
  */
 
+import { randomUUID } from "crypto"
 import fs from "fs"
 import path from "path"
 
@@ -43,6 +44,28 @@ export type PendingNetworkEnvelope = {
   snapshot: Record<string, unknown>
   savedAt?: number
   username?: string
+}
+
+/** Names the newest rules an instance was given. It stays after they were claimed. */
+function generationPath(instanceId: string): string {
+  return `${pendingNetworkJsonPath(instanceId)}.generation`
+}
+
+/** Older rules that are still held somewhere can no longer be put back after this. */
+export function startPendingNetworkGeneration(instanceId: string): string {
+  const generation = randomUUID()
+  fs.mkdirSync(pendingNetworkDir(), { recursive: true })
+  fs.writeFileSync(generationPath(instanceId), generation, "utf8")
+  return generation
+}
+
+/** Read this right after a claim, and hand it back with the rules if they could not be applied. */
+export function pendingNetworkGeneration(instanceId: string): string {
+  try {
+    return fs.readFileSync(generationPath(instanceId), "utf8")
+  } catch {
+    return startPendingNetworkGeneration(instanceId)
+  }
 }
 
 export function readPendingNetworkEnvelope(instanceId: string): PendingNetworkEnvelope | null {
@@ -91,7 +114,7 @@ export function writePendingNetworkSnapshot(
   username: string,
 ): void {
   const filePath = pendingNetworkJsonPath(instanceId)
-  fs.mkdirSync(pendingNetworkDir(), { recursive: true })
+  startPendingNetworkGeneration(instanceId)
   // Path is one instance-id segment. The body is that lab's network rules.
   fs.writeFileSync(
     filePath,
@@ -106,27 +129,70 @@ export function writePendingNetworkSnapshot(
 }
 
 /**
- * Read wizard snapshot from disk and delete the file (single consumer).
- * Trusted server workflow only. HTTP routes must check the owner first.
- * @returns snapshot object, or null if missing / invalid / unreadable
+ * Puts claimed rules back after they could not be applied. False when newer rules arrived since,
+ * whether those are still waiting or already applied.
  */
-export function readUnlinkPendingNetworkSnapshot(instanceId: string): Record<string, unknown> | null {
-  const envelope = readPendingNetworkEnvelope(instanceId)
-  const filePath = pendingNetworkJsonPath(instanceId)
-  if (!envelope) {
-    if (fs.existsSync(filePath)) {
-      try {
-        fs.unlinkSync(filePath)
-      } catch {
-        /* ignore */
-      }
+export function returnPendingNetworkSnapshot(
+  instanceId: string,
+  snapshot: Record<string, unknown>,
+  username: string,
+  generation: string,
+): boolean {
+  if (pendingNetworkGeneration(instanceId) !== generation) return false
+  writePendingNetworkSnapshot(instanceId, JSON.stringify(snapshot), username)
+  return true
+}
+
+function parsePendingNetworkEnvelopeFile(filePath: string): PendingNetworkEnvelope | null {
+  try {
+    const data = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
+      snapshot?: unknown
+      savedAt?: number
+      username?: unknown
     }
+    const snap = data?.snapshot
+    if (!snap || typeof snap !== "object" || Array.isArray(snap)) return null
+    return {
+      snapshot: snap as Record<string, unknown>,
+      savedAt: typeof data.savedAt === "number" ? data.savedAt : undefined,
+      username: typeof data.username === "string" ? data.username : undefined,
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Atomically claim and remove the pending-network envelope for `instanceId`
+ * by renaming `{instanceId}.json` to a unique `.claiming-<id>` path.
+ * Only one concurrent consumer wins; losers see ENOENT and return null.
+ */
+export function claimPendingNetworkEnvelope(instanceId: string): PendingNetworkEnvelope | null {
+  const filePath = pendingNetworkJsonPath(instanceId)
+  const claimingPath = `${filePath}.claiming-${process.pid}-${randomUUID()}`
+  try {
+    fs.renameSync(filePath, claimingPath)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code
+    if (code === "ENOENT") return null
     return null
   }
   try {
-    fs.unlinkSync(filePath)
-  } catch {
-    /* the reader still returns the snapshot; a second consumer sees a miss */
+    return parsePendingNetworkEnvelopeFile(claimingPath)
+  } finally {
+    try {
+      fs.unlinkSync(claimingPath)
+    } catch {
+      /* ignore cleanup error */
+    }
   }
-  return envelope.snapshot
+}
+
+/**
+ * Read wizard snapshot from disk and delete the file atomically (single consumer).
+ * Trusted server workflow only. HTTP routes must check the owner first.
+ * @returns snapshot object, or null if missing / invalid / unreadable / already claimed
+ */
+export function readUnlinkPendingNetworkSnapshot(instanceId: string): Record<string, unknown> | null {
+  return claimPendingNetworkEnvelope(instanceId)?.snapshot ?? null
 }

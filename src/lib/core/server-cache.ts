@@ -96,7 +96,6 @@ export class TtlCache<T> {
     const work = (async (): Promise<{ value: T; stale: boolean }> => {
       try {
         const data = await fetcher()
-        if (!opts?.cacheable || opts.cacheable(data)) this.set(key, data)
         return { value: data, stale: false }
       } catch (err) {
         if (opts?.staleOnError && entry) return { value: entry.data, stale: true }
@@ -106,11 +105,16 @@ export class TtlCache<T> {
     this.inflight.set(key, work)
     try {
       const outcome = await work
+      // An invalidation while this ran means the answer may predate the mutation.
+      const current = this.inflight.get(key) === work
+      if (current && !outcome.stale && (!opts?.cacheable || opts.cacheable(outcome.value))) {
+        this.set(key, outcome.value)
+      }
       const status: TtlCacheResolveStatus = outcome.stale ? "stale" : "miss"
       recordCacheAccess("ttl", status)
       return { value: outcome.value, status, fetchMs: performance.now() - start }
     } finally {
-      this.inflight.delete(key)
+      if (this.inflight.get(key) === work) this.inflight.delete(key)
     }
   }
 
@@ -137,8 +141,13 @@ export class TtlCache<T> {
   }
 
   invalidate(key?: string): void {
-    if (key !== undefined) this.entries.delete(key)
-    else this.entries.clear()
+    if (key !== undefined) {
+      this.entries.delete(key)
+      this.inflight.delete(key)
+    } else {
+      this.entries.clear()
+      this.inflight.clear()
+    }
   }
 
   get size(): number {
@@ -167,7 +176,7 @@ const SWEEP_INTERVAL_MS = 60_000
 
 export class SWRCache<T> {
   private readonly entries = new Map<string, Entry<T>>()
-  private readonly inflight = new Set<string>()
+  private readonly inflight = new Map<string, Promise<T>>()
   private readonly ttl: number
   private readonly maxEntries: number
   private readonly staleRetentionMs: number
@@ -211,7 +220,7 @@ export class SWRCache<T> {
    * Blocking-on-cold-start read.
    *   - Fresh cache  → return data immediately
    *   - Stale cache  → return data immediately + background revalidate
-   *   - No cache     → await fetcher (only blocks on the very first request)
+   *   - No cache     → share in-flight fetch or await a new fetcher call
    */
   async get(key: string, fetcher: () => Promise<T>): Promise<T> {
     const entry = this.entries.get(key)
@@ -229,19 +238,24 @@ export class SWRCache<T> {
       return entry.data
     }
 
-    // Cold start: must fetch and wait
+    // Cold start: deduplicate concurrent requests by sharing the in-flight promise
+    const pending = this.inflight.get(key)
+    if (pending) {
+      recordCacheAccess("swr", "shared")
+      return pending
+    }
+
     recordCacheAccess("swr", "miss")
-    const data = await fetcher()
-    this.set(key, data)
-    this.inflight.delete(key)
-    return data
+    return this.startFetch(key, fetcher)
   }
 
   invalidate(key?: string): void {
     if (key !== undefined) {
       this.entries.delete(key)
+      this.inflight.delete(key)
     } else {
       this.entries.clear()
+      this.inflight.clear()
     }
   }
 
@@ -281,12 +295,22 @@ export class SWRCache<T> {
     }
   }
 
+  private startFetch(key: string, fetcher: () => Promise<T>): Promise<T> {
+    const work: Promise<T> = fetcher()
+      .then((data) => {
+        // An invalidation while this ran means the answer may predate the mutation.
+        if (this.inflight.get(key) === work) this.set(key, data)
+        return data
+      })
+      .finally(() => {
+        if (this.inflight.get(key) === work) this.inflight.delete(key)
+      })
+    this.inflight.set(key, work)
+    return work
+  }
+
   private revalidate(key: string, fetcher: () => Promise<T>): void {
     if (this.inflight.has(key)) return
-    this.inflight.add(key)
-    fetcher()
-      .then((data) => this.set(key, data))
-      .catch(() => { /* leave stale entry in place */ })
-      .finally(() => this.inflight.delete(key))
+    void this.startFetch(key, fetcher).catch(() => { /* leave stale entry in place */ })
   }
 }

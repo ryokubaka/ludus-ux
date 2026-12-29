@@ -26,6 +26,8 @@ const LogViewer = dynamic(() => import("@/components/range/log-viewer").then((m)
 })
 import { PaginatedLogHistoryList } from "@/components/range/log-history-list"
 import { timeAgo, cn, downloadTextFile, extractArray, getRangeStateBadge } from "@/lib/core/utils"
+import { useDeployHistoryLog } from "@/components/range/use-deploy-history-log"
+import { useVisibleInterval } from "@/lib/ui/use-visible-interval"
 import { VmOperationLogList } from "@/components/range/vm-operation-log-list"
 import {
   Server,
@@ -79,18 +81,15 @@ import { ConfirmBar } from "@/components/ui/confirm-bar"
 import { queryKeys } from "@/lib/ui/query-keys"
 import { isLudusAwaitResponseTimeoutMessage, tryToastLudusSlowHttpError } from "@/lib/ludus/ludus-timeout-ui"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
+import { useScopeGeneration } from "@/hooks/use-scope-generation"
 import { STALE } from "@/lib/ui/query-client"
-import { omitBlankLogLines } from "@/lib/logs/log-line-timestamp"
-import { stampHistoryWithRecordedClock } from "@/lib/logs/deploy-log-clock"
-import { splitLogText } from "@/lib/logs/strip-ansi"
-import { fetchGoadTaskLogLines, fetchGoadTasksForInstance } from "@/lib/goad/goad-task-lines"
+import { fetchGoadTasksForInstance } from "@/lib/goad/goad-task-lines"
 import { fetchDeployElapsedAnchorMs } from "@/lib/range/range-deploy-elapsed-anchor"
 import {
   clearRangeAborting,
   isRangeAborting,
 } from "@/lib/range/range-aborting"
 import { useAbortRange } from "@/lib/ui/use-abort-range"
-import { IMPERSONATION_CHANGED_EVENT } from "@/lib/session/impersonation-context"
 import {
   pickNetworkFollowupDeployRow,
   isDeployHistoryRunning,
@@ -127,12 +126,18 @@ type DashboardRangeSnapshot = RangeObject & {
 /** Re-open inventory for the same range without waiting on Ludus again. */
 const INVENTORY_CACHE_MS = 3 * 60 * 1000
 
-export function DashboardPageClient({
-  initialHostResources = false,
-}: {
+interface DashboardProps {
   /** True when SSR prefetched a host snapshot, so hydration can render it safely. */
   initialHostResources?: boolean
-}) {
+}
+
+/** Dialogs, inventory text, and deploy state belong to one user, so another identity gets a new page. */
+export function DashboardPageClient(props: DashboardProps) {
+  const { id } = useScopeGeneration()
+  return <DashboardPage key={id} {...props} />
+}
+
+function DashboardPage({ initialHostResources = false }: DashboardProps) {
   const { toast } = useToast()
   const router = useRouter()
   const queryClient = useQueryClient()
@@ -164,11 +169,6 @@ export function DashboardPageClient({
   const [inventoryDialog, setInventoryDialog] = useState<{ rangeId: string; label: string; text: string } | null>(null)
   const [inventoryLoading, setInventoryLoading] = useState(false)
   const inventoryCacheRef = useRef(new Map<string, { text: string; at: number }>())
-  useEffect(() => {
-    const clearInv = () => inventoryCacheRef.current.clear()
-    window.addEventListener(IMPERSONATION_CHANGED_EVENT, clearInv)
-    return () => window.removeEventListener(IMPERSONATION_CHANGED_EVENT, clearInv)
-  }, [])
   const [deletingRangeId, setDeletingRangeId] = useState<string | null>(null)
   const [destroyingAllVmsRangeId, setDestroyingAllVmsRangeId] = useState<string | null>(null)
   const [powerAllPending, setPowerAllPending] = useState<"on" | "off" | "restart" | null>(null)
@@ -190,10 +190,7 @@ export function DashboardPageClient({
   void abortingTick
   const [openingVm, setOpeningVm] = useState<string | null>(null)
   const [deployHistoryOpen, setDeployHistoryOpen] = useState(false)
-  const [deployHistorySelectedId, setDeployHistorySelectedId] = useState<string | null>(null)
   const [vmOperationLogOpen, setVmOperationLogOpen] = useState(false)
-  const [deployHistoryLines, setDeployHistoryLines] = useState<string[]>([])
-  const [deployHistoryDetailLoading, setDeployHistoryDetailLoading] = useState(false)
 
   // ── Deploy log stream ───────────────────────────────────────────────────────
   const {
@@ -208,6 +205,12 @@ export function DashboardPageClient({
     refreshRangeStateFromServer,
   } = useDeployLogContext()
 
+  /** Range on screen now, for work that finishes after an await. */
+  const selectedRangeIdRef = useRef(selectedRangeId)
+  useEffect(() => {
+    selectedRangeIdRef.current = selectedRangeId
+  }, [selectedRangeId])
+
   const deployLogRefreshLock = useRef(false)
   const [deployLogRefreshBusy, setDeployLogRefreshBusy] = useState(false)
   const handleRefreshDeployLogs = useCallback(() => {
@@ -219,6 +222,7 @@ export function DashboardPageClient({
     void (async () => {
       try {
         const anchor = await fetchDeployElapsedAnchorMs((id) => ludusApi.getRangeLogHistory(id), rid)
+        if (selectedRangeIdRef.current?.trim() !== rid) return
         startStreaming(rid, {
           snapshotStart: false,
           ...(anchor != null ? { deployElapsedAnchorMs: anchor } : {}),
@@ -375,7 +379,7 @@ export function DashboardPageClient({
     },
     select: (data) => ludusVersionText(data),
     staleTime: STALE.realtime,
-    refetchInterval: 30_000,
+    refetchInterval: 60_000,
     refetchIntervalInBackground: false,
   })
 
@@ -386,8 +390,8 @@ export function DashboardPageClient({
       if (!res.ok) return null
       return (await res.json()) as { latestStable?: string | null; updateAvailable?: boolean }
     },
-    staleTime: 60_000,
-    refetchInterval: 60_000,
+    staleTime: 10 * 60_000,
+    refetchInterval: 10 * 60_000,
     refetchIntervalInBackground: false,
   })
 
@@ -400,7 +404,15 @@ export function DashboardPageClient({
       },
     enabled: !rangeCtxLoading && !hasNoRanges && !!selectedRangeId,
     staleTime: STALE.short,
-    refetchInterval: 15_000,
+    // The 15 s status poll already notices a new deploy; keep this one slow until then.
+    refetchInterval: (q) => {
+      const rows = Array.isArray(q.state.data) ? q.state.data : []
+      const busy =
+        rows.some((e) => isDeployHistoryRunning(e.status || "")) ||
+        ["DEPLOYING", "WAITING"].includes((visibleRangeData?.rangeState ?? "").toString().toUpperCase())
+      return busy ? 15_000 : 60_000
+    },
+    refetchIntervalInBackground: false,
   })
 
   /** True when Ludus or deploy history suggests work in flight — keep polling GOAD tasks even if the last /tasks fetch had no "running" row yet (race / gap between installs). */
@@ -497,63 +509,17 @@ export function DashboardPageClient({
     return () => window.removeEventListener("vm-operation-log-updated", handler)
   }, [queryClient, selectedRangeId, scopeTag])
 
-  const clearDeployHistorySelection = useCallback(() => {
-    setDeployHistorySelectedId(null)
-    setDeployHistoryLines([])
-  }, [])
-
-  const handleSelectDeployHistory = useCallback(
-    async (logId: string) => {
-      setDeployHistoryOpen(true)
-      setDeployHistorySelectedId(logId)
-      setDeployHistoryLines([])
-      setDeployHistoryDetailLoading(true)
-      const tasks = goadTasksForRange ?? []
-      const row = correlateHistoryEntries(deployHistoryEntries, tasks).find(
-        (c) => c.deployEntry?.id === logId || c.mergedBatchDeploys?.some((d) => d.id === logId),
-      )
-      const deployIds =
-        row?.mergedBatchDeploys && row.mergedBatchDeploys.length > 0
-          ? [...row.mergedBatchDeploys]
-              .sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime())
-              .map((d) => d.id)
-          : [logId]
-      const lines: string[] = []
-      for (const id of deployIds) {
-        const result = await ludusApi.getRangeLogHistoryById(id, selectedRangeId ?? undefined)
-        if (result.data?.result) {
-          if (deployIds.length > 1) lines.push(`--- Ludus range deploy ${id} ---`)
-          const raw = omitBlankLogLines(splitLogText(result.data.result))
-          lines.push(
-            ...(await stampHistoryWithRecordedClock(
-              selectedRangeId ?? "",
-              raw,
-              result.data.start,
-              result.data.end,
-            )),
-          )
-        } else if (result.error && deployIds.length === 1) {
-          toast({ variant: "destructive", title: "Failed to load log", description: result.error })
-        }
-      }
-      if (row?.goadTask) {
-        const goadLines = await fetchGoadTaskLogLines(row.goadTask.id, getImpersonationHeaders())
-        if (goadLines.length > 0) {
-          if (lines.length > 0) lines.push("")
-          lines.push("--- GOAD ---")
-          lines.push(...goadLines)
-        }
-      }
-      setDeployHistoryLines(lines)
-      setDeployHistoryDetailLoading(false)
-    },
-    [selectedRangeId, toast, deployHistoryEntries, goadTasksForRange],
-  )
+  const {
+    selectedId: deployHistorySelectedId,
+    lines: deployHistoryLines,
+    loading: deployHistoryDetailLoading,
+    select: handleSelectDeployHistory,
+    clear: clearDeployHistorySelection,
+  } = useDeployHistoryLog(selectedRangeId, deployHistoryEntries, goadTasksForRange)
 
   useEffect(() => {
     setDeployHistoryOpen(false)
-    clearDeployHistorySelection()
-  }, [selectedRangeId, clearDeployHistorySelection])
+  }, [selectedRangeId])
 
   // ── Reset stream state on range change ─────────────────────────────────────
   useEffect(() => {
@@ -596,6 +562,7 @@ export function DashboardPageClient({
   useEffect(() => {
     if (!visibleRangeData || isPlaceholderData || rangeCtxLoading || hasNoRanges) return
     const deployingLike = deployLive
+    let cancelled = false
     // Suppress auto-restart of "Deploying…" + deploy-log stream during the
     // post-abort grace window. Ludus takes several seconds (sometimes longer)
     // to flip rangeState out of DEPLOYING after accepting an abort; without
@@ -609,6 +576,7 @@ export function DashboardPageClient({
         if (rid) {
           void (async () => {
             const anchor = await fetchDeployElapsedAnchorMs((id) => ludusApi.getRangeLogHistory(id), rid)
+            if (cancelled) return
             startStreaming(rid, {
               snapshotStart: false,
               ...(anchor != null ? { deployElapsedAnchorMs: anchor } : {}),
@@ -626,6 +594,7 @@ export function DashboardPageClient({
       // unable to fire setDeploying(false).
       setDeploying(false)
     }
+    return () => { cancelled = true }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRangeId, rangeCtxLoading, rangeDataId, rangeStateForStream, deployLive, isStreaming])
 
@@ -643,16 +612,19 @@ export function DashboardPageClient({
   // Poll rangeStatus aggressively during the aborting grace window so the
   // "Aborting…" label flips to the final state as soon as Ludus catches up,
   // instead of waiting up to 15s for the normal refetchInterval.
-  useEffect(() => {
-    if (!aborting || !selectedRangeId) return
-    const id = setInterval(() => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.rangeStatus(scopeTag, selectedRangeId) })
-    }, 2000)
-    return () => clearInterval(id)
-  }, [aborting, selectedRangeId, queryClient, scopeTag])
+  useVisibleInterval(
+    () => queryClient.invalidateQueries({ queryKey: queryKeys.rangeStatus(scopeTag, selectedRangeId) }),
+    aborting && selectedRangeId ? 2000 : null,
+  )
 
   // ── Stream completion → refresh data and hide logs ─────────────────────────
+  const hideLogsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // A pane opened for the next range must not close on the previous range's timer.
+  useEffect(() => () => {
+    if (hideLogsTimerRef.current) clearTimeout(hideLogsTimerRef.current)
+  }, [selectedRangeId])
   useEffect(() => {
+    if (hideLogsTimerRef.current) clearTimeout(hideLogsTimerRef.current)
     if (isStreaming || deployLive) return
     // streamRangeState is set when the SSE server sends [DONE] with the final
     // state. If the stream ended via [ERROR] line or a network onerror it stays
@@ -663,7 +635,7 @@ export function DashboardPageClient({
       queryClient.invalidateQueries({ queryKey: queryKeys.rangeStatus(scopeTag, selectedRangeId) })
       queryClient.invalidateQueries({ queryKey: queryKeys.rangeLogHistory(scopeTag, selectedRangeId) })
       queryClient.invalidateQueries({ queryKey: queryKeys.rangeLogEnrichment(scopeTag, selectedRangeId) })
-      setTimeout(() => setShowLogs(false), 5000)
+      hideLogsTimerRef.current = setTimeout(() => setShowLogs(false), 5000)
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isStreaming, streamRangeState, deployLive])
@@ -685,6 +657,7 @@ export function DashboardPageClient({
       setManualDashboardRefresh(false)
     }
   }, [refreshRanges, refetchRangeStatus])
+  const handleVmTableRefresh = useCallback(() => void handleRefreshDashboard(), [handleRefreshDashboard])
 
   // ── Deploy actions ──────────────────────────────────────────────────────────
   const doDeploy = async () => {
@@ -722,10 +695,14 @@ export function DashboardPageClient({
       }
     }
 
-    clearLogs()
-    setShowLogs(true)
-    setDeploying(true)
+    // The confirmed range still deploys after a switch; only its log pane is skipped.
+    if (selectedRangeIdRef.current === selectedRangeId) {
+      clearLogs()
+      setShowLogs(true)
+      setDeploying(true)
+    }
     const result = await ludusApi.deployRange(undefined, undefined, selectedRangeId ?? undefined)
+    const stillSelected = selectedRangeIdRef.current === selectedRangeId
     if (result.error) {
       if (
         tryToastLudusSlowHttpError({
@@ -733,7 +710,7 @@ export function DashboardPageClient({
           error: result.error,
           slowTitle: "Slow response from Ludus",
           onSlow: () => {
-            setDeploying(false)
+            if (stillSelected) setDeploying(false)
             void queryClient.invalidateQueries({ queryKey: queryKeys.rangeStatus(scopeTag, selectedRangeId) })
             void refreshRanges()
           },
@@ -742,11 +719,11 @@ export function DashboardPageClient({
         return
       }
       toast({ variant: "destructive", title: "Deploy failed", description: result.error })
-      setDeploying(false)
+      if (stillSelected) setDeploying(false)
       return
     }
     toast({ title: "Deploy started" })
-    startStreaming(selectedRangeId ?? undefined, { snapshotStart: true })
+    if (stillSelected) startStreaming(selectedRangeId ?? undefined, { snapshotStart: true })
   }
   const handleDeploy = () => confirm("Start range deployment?", doDeploy)
 
@@ -1111,10 +1088,10 @@ export function DashboardPageClient({
   }
 
   // ── Console actions ─────────────────────────────────────────────────────────
-  const vmName = (vm: VMObject) => vm.name || `vm-${vm.ID}`
-  const vmId = (vm: VMObject) => vm.proxmoxID || vm.ID
+  const vmName = useCallback((vm: VMObject) => vm.name || `vm-${vm.ID}`, [])
+  const vmId = useCallback((vm: VMObject) => vm.proxmoxID || vm.ID, [])
 
-  const handleDownloadVv = async (vm: VMObject) => {
+  const handleDownloadVv = useCallback(async (vm: VMObject) => {
     const name = vmName(vm)
     const id = vmId(vm)
     if (!id) { toast({ variant: "destructive", title: "No VM ID" }); return }
@@ -1137,21 +1114,21 @@ export function DashboardPageClient({
     } finally {
       setDownloadingVm(null)
     }
-  }
+  }, [toast, vmId, vmName])
 
-  const handleOpenBrowser = (vm: VMObject) => {
+  const handleOpenBrowser = useCallback((vm: VMObject) => {
     const name = vmName(vm)
     const id = vmId(vm)
     if (!id) { toast({ variant: "destructive", title: "No VM ID" }); return }
     router.push(`/console?vmId=${id}&vmName=${encodeURIComponent(name)}`)
-  }
+  }, [router, toast, vmId, vmName])
 
-  const handleOpenBrowserNewWindow = (vm: VMObject) => {
+  const handleOpenBrowserNewWindow = useCallback((vm: VMObject) => {
     const name = vmName(vm)
     const id = vmId(vm)
     if (!id) { toast({ variant: "destructive", title: "No VM ID" }); return }
     window.open(`/console?vmId=${id}&vmName=${encodeURIComponent(name)}`, "_blank", "noopener,noreferrer")
-  }
+  }, [toast, vmId, vmName])
 
   // ── Derived values ──────────────────────────────────────────────────────────
   const primaryRange = visibleRangeData ?? null
@@ -2018,7 +1995,7 @@ export function DashboardPageClient({
                     errorMessage={vmTableError}
                     onRetry={() => void refetchRangeStatus()}
                     unconfirmedVmKeys={unconfirmedVmKeys}
-                    onRefresh={() => void handleRefreshDashboard()}
+                    onRefresh={handleVmTableRefresh}
                     onDownloadVv={handleDownloadVv}
                     onOpenBrowser={handleOpenBrowser}
                     onOpenBrowserNewWindow={handleOpenBrowserNewWindow}

@@ -317,6 +317,45 @@ describe("syncLuxHostFromSavedSettings & installLuxHostFromSavedSettings", () =>
     expect(fail.error).not.toContain("user-pass")
   })
 
+  it("persists a newly generated update key immediately after root install even if non-root verify fails", async () => {
+    settingsMock.mockReturnValue(baseSettings({ proxmoxSshUser: "alice", proxmoxSshPassword: "user-pass" }))
+    getKeyMock.mockReturnValue("")
+    pveSsh
+      .mockResolvedValueOnce("") // root install succeeds and writes /etc/lux-host.update-key
+      .mockResolvedValueOnce("1000") // non-root verify fails
+    accountSsh.mockResolvedValueOnce({
+      code: 0,
+      stderr: "",
+      stdout: `uid=1000\nuser=alice\nbinary=yes\nsudo_all=no\nsudo_helper=no\nupdate_key_host=yes\n`,
+    })
+
+    const res = await installLuxHostFromSavedSettings("root-secret")
+    expect(res.ok).toBe(false)
+    expect(res.error).toMatch(/did not return uid 0/)
+    expect(setKeyMock).toHaveBeenCalledTimes(1)
+    expect(setKeyMock.mock.calls[0][0]).toMatch(/^[0-9a-f]{64}$/)
+    expect(resetSyncMock).toHaveBeenCalledTimes(1)
+    expect(invalidatePluginMock).toHaveBeenCalledTimes(1)
+
+    vi.clearAllMocks()
+    settingsMock.mockReturnValue(baseSettings({ proxmoxSshUser: "alice", proxmoxSshPassword: "user-pass" }))
+    getKeyMock.mockReturnValue("")
+    pveSsh
+      .mockResolvedValueOnce("") // root install succeeds
+      .mockRejectedValueOnce(new Error("verify SSH timed out")) // non-root verify throws
+    accountSsh.mockResolvedValueOnce({
+      code: 0,
+      stderr: "",
+      stdout: `uid=1000\nuser=alice\nbinary=yes\nsudo_all=no\nsudo_helper=no\nupdate_key_host=yes\n`,
+    })
+
+    const thrown = await installLuxHostFromSavedSettings("root-secret")
+    expect(thrown.ok).toBe(false)
+    expect(thrown.error).toContain("verify SSH timed out")
+    expect(setKeyMock).toHaveBeenCalledTimes(1)
+    expect(setKeyMock.mock.calls[0][0]).toMatch(/^[0-9a-f]{64}$/)
+  })
+
   it("returns sshOk=false status when SSH connection fails instead of throwing", async () => {
     accountSsh.mockRejectedValueOnce(new Error("ECONNREFUSED"))
     const status = await getLuxHostStatus()

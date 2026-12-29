@@ -11,6 +11,7 @@ import { requireAdmin } from "@/lib/session/require-admin"
 import { requireProxmoxSsh } from "@/lib/ssh/root-ssh-auth"
 import { getProxmoxNodeMetricsSample } from "@/lib/proxmox/proxmox-node-metrics-cache"
 import { applyServerTiming } from "@/lib/lux/apply-server-timing"
+import { logAndSafeError } from "@/lib/ui/safe-client-error"
 
 export const maxDuration = 60
 
@@ -46,7 +47,7 @@ export async function GET(req: NextRequest) {
       total: performance.now() - requestStart,
     })
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
+    const message = logAndSafeError("settings/proxmox-node-metrics", err, "Could not read Proxmox node metrics")
     return applyServerTiming(NextResponse.json({ error: message }, { status: 500 }), {
       auth: authMs,
       ssh: performance.now() - requestStart - authMs,

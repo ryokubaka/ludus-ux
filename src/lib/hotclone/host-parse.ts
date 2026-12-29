@@ -433,6 +433,8 @@ export function parseTargetProbe(stdout: string): HotcloneTargetProbe {
   return {
     poolExists: kv.pool === "yes",
     poolVms,
+    ...(kv.pool_read === "ok" || kv.pool_read === "failed" ? { poolRead: kv.pool_read } : {}),
+    ...(toInt(kv.pool_other) != null ? { otherMembers: toInt(kv.pool_other)! } : {}),
     bridgeVmbr: kv.bridge_vmbr === "yes",
     bridgeSdn: kv.bridge_sdn === "yes",
     memAvailableMb: toInt(kv.mem_available_mb) ?? 0,
@@ -455,7 +457,7 @@ export function parseCloneStart(stdout: string): { vmids: number[] } {
   return { vmids: vmids as number[] }
 }
 
-const HOST_JOB_STATES = new Set<HotcloneHostJobState>(["waiting", "running", "done", "missing"])
+const HOST_JOB_STATES = new Set<HotcloneHostJobState>(["starting", "waiting", "running", "done", "missing"])
 
 /** `hotclone-clone-status`: header, a line `---`, then the log chunk from the offset. */
 export function parseCloneStatus(stdout: string): {
@@ -466,11 +468,15 @@ export function parseCloneStatus(stdout: string): {
 } {
   const split = splitHeader(stdout)
   if (!split) throw shapeError("hotclone-clone-status", "no --- line")
-  const state = split.header.state as HotcloneHostJobState
+  // `unknown` is the host's own "cannot tell".
+  let state = (split.header.state === "unknown" ? "starting" : split.header.state) as HotcloneHostJobState
   if (!HOST_JOB_STATES.has(state)) throw shapeError("hotclone-clone-status", `state=${split.header.state ?? ""}`)
   const bytes = toInt(split.header.bytes)
   if (bytes == null || bytes < 0) throw shapeError("hotclone-clone-status", `bytes=${split.header.bytes ?? ""}`)
-  return { state, rc: toInt(split.header.rc), bytes, chunk: split.body }
+  const rc = toInt(split.header.rc)
+  // A helper before v20 also answers `missing`, or `done` with rc 137, for a job that is still starting.
+  if (split.header.startup !== "tracked" && (state === "missing" || (state === "done" && rc === 137))) state = "starting"
+  return { state, rc: state === "starting" ? null : rc, bytes, chunk: split.body }
 }
 
 function numberOrNull(v: unknown): number | null {
@@ -613,7 +619,7 @@ export function parseSourceGc(stdout: string): { freedBytes: number; removed: nu
 }
 
 /** `hotclone cleanup --json` rows, passed through by `hotclone-cleanup`. */
-export function parseCleanup(stdout: string): Array<{ vmid: number; status: string }> {
+export function parseCleanup(stdout: string): Array<{ vmid: number; status: string; error?: string }> {
   let data: unknown
   try {
     data = JSON.parse(stdout.trim())
@@ -625,7 +631,7 @@ export function parseCleanup(stdout: string): Array<{ vmid: number; status: stri
     if (!isObj(raw) || typeof raw.vmid !== "number" || typeof raw.status !== "string") {
       throw shapeError("hotclone-cleanup", `row ${i}`)
     }
-    return { vmid: raw.vmid, status: raw.status }
+    return { vmid: raw.vmid, status: raw.status, ...(typeof raw.error === "string" && raw.error ? { error: raw.error } : {}) }
   })
 }
 

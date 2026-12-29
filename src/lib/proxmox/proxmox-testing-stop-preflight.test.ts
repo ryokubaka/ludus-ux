@@ -1,4 +1,39 @@
-import { describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+
+const mocks = vi.hoisted(() => ({
+  ludusRequest: vi.fn(),
+  sshExec: vi.fn(),
+  resolveTestingStopEfiCache: vi.fn(),
+  setTestingStopEfiCache: vi.fn(),
+  clearTestingStopEfiCache: vi.fn(),
+  requireProxmoxSsh: vi.fn(() => ({
+    ok: true as const,
+    creds: { sshHost: "10.0.0.1", sshPort: 22, sshUser: "root", sshPass: "" },
+  })),
+}))
+
+vi.mock("@/lib/ludus/ludus-client", () => ({
+  ludusRequest: mocks.ludusRequest,
+}))
+
+vi.mock("@/lib/ssh/proxmox-ssh", () => ({
+  sshExec: mocks.sshExec,
+}))
+
+vi.mock("@/lib/ssh/root-ssh-auth", () => ({
+  requireProxmoxSsh: mocks.requireProxmoxSsh,
+}))
+
+vi.mock("@/lib/testing/testing-stop-efi-cache", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/testing/testing-stop-efi-cache")>()
+  return {
+    ...actual,
+    resolveTestingStopEfiCache: mocks.resolveTestingStopEfiCache,
+    setTestingStopEfiCache: mocks.setTestingStopEfiCache,
+    clearTestingStopEfiCache: mocks.clearTestingStopEfiCache,
+  }
+})
+
 import {
   LUDUS_TESTING_CLEAN_SNAPSHOT,
   buildQmConfigShell,
@@ -7,7 +42,9 @@ import {
   buildTestingStopVmRollbackShell,
   efiDiskNeedsMsCert2023,
   formatTestingStopEfiShutdownNotice,
+  listTestingStopEfiEnrollCandidates,
   parseClusterVmidNodeMap,
+  runTestingStartEfiEnrollPreflight,
 } from "@/lib/proxmox/proxmox-testing-stop-preflight"
 
 describe("parseClusterVmidNodeMap", () => {
@@ -130,5 +167,54 @@ describe("fingerprintRangeVmids / vmFingerprintGainedVms", () => {
     expect(vmFingerprintGainedVms("100,217", "100")).toBe(false)
     expect(vmFingerprintGainedVms("100,217", "")).toBe(false)
     expect(vmFingerprintGainedVms("100,217", "100,217,300")).toBe(true)
+  })
+})
+
+describe("cross-tenant range access isolation", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.resolveTestingStopEfiCache.mockReturnValue({
+      candidates: [{ vmid: 217, name: "VICTIM-DC01", node: "pve1" }],
+      vmFingerprint: "217",
+      staleFingerprint: false,
+    })
+  })
+
+  it("fails closed without reading SQLite cache or Proxmox SSH when Ludus denies range access", async () => {
+    mocks.ludusRequest.mockResolvedValue({ status: 403, error: "Forbidden" })
+    const res = await listTestingStopEfiEnrollCandidates({
+      rangeId: "victim-range",
+      apiKey: "attacker-key",
+    })
+    expect(res.ok).toBe(false)
+    expect(res.candidates).toEqual([])
+    expect(mocks.resolveTestingStopEfiCache).not.toHaveBeenCalled()
+    expect(mocks.sshExec).not.toHaveBeenCalled()
+  })
+
+  it("fails closed when Ludus returns a different rangeID than requested", async () => {
+    mocks.ludusRequest.mockResolvedValue({
+      status: 200,
+      data: { rangeID: "attacker-range", VMs: [{ proxmoxID: 101, name: "ATK-VM" }] },
+    })
+    const res = await listTestingStopEfiEnrollCandidates({
+      rangeId: "victim-range",
+      apiKey: "attacker-key",
+    })
+    expect(res.ok).toBe(false)
+    expect(res.candidates).toEqual([])
+    expect(mocks.resolveTestingStopEfiCache).not.toHaveBeenCalled()
+    expect(mocks.sshExec).not.toHaveBeenCalled()
+  })
+
+  it("aborts testing start preflight as fatal when Ludus denies range access", async () => {
+    mocks.ludusRequest.mockResolvedValue({ status: 404, error: "Range not found" })
+    const res = await runTestingStartEfiEnrollPreflight({
+      rangeId: "victim-range",
+      apiKey: "attacker-key",
+    })
+    expect(res.fatal).toBe(true)
+    expect(res.attempted).toBe(false)
+    expect(mocks.sshExec).not.toHaveBeenCalled()
   })
 })

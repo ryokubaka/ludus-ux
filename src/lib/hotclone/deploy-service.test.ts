@@ -18,10 +18,13 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 const m = vi.hoisted(() => ({
   calls: [] as string[],
+  targetConfigYaml: "previous: config\n",
+  onDeploy: null as null | (() => void),
   fail: {} as Record<string, unknown>,
   plugin: { ready: true, installed: true, needsRepair: false, version: "0.1.0", problem: null as string | null },
   usable: true,
   rangeExists: false,
+  neverCreated: false,
   rangeNumber: 28,
   settle: "SUCCESS" as string,
   targetRange: {
@@ -29,6 +32,7 @@ const m = vi.hoisted(() => ({
     rangeState: "SUCCESS",
     testingEnabled: false,
     VMs: [] as Array<{ name: string }>,
+    description: "",
     numberOfVMs: 0 as number | undefined,
   },
   keepProbeVmsAfterDelete: false,
@@ -37,7 +41,7 @@ const m = vi.hoisted(() => ({
   sourceVmStatus: {} as Record<number, string>,
   targetVmStatus: "running",
   sourceSnapshots: [] as string[],
-  probe: { poolExists: true, poolVms: [] as Array<{ name: string; vmid: number }>, bridgeVmbr: true, bridgeSdn: false, memAvailableMb: 64000, node: "ludus" },
+  probe: { poolExists: true, poolVms: [] as Array<{ name: string; vmid: number }>, bridgeVmbr: true, bridgeSdn: false, memAvailableMb: 64000, node: "ludus", poolRead: "ok" as "ok" | "failed", otherMembers: 0 },
   draft: null as HotclonePlanDraft | null,
   cloneUuids: [] as string[],
   cloneVmids: [800001, 800002],
@@ -54,6 +58,9 @@ const m = vi.hoisted(() => ({
   /** Queue of address sets per `guestAddresses` call. Empty → target addresses. */
   addressScript: [] as Array<"target" | "source" | "silent">,
   cleanupBusy: 0,
+  jobKept: [] as Array<{ vmid: number; reason: string }>,
+  helperOutdated: false,
+  targetFactVms: null as HotcloneVmFacts[] | null,
   healBusy: 0,
   appLog: [] as Array<{ event: string; level?: string }>,
 }))
@@ -87,7 +94,7 @@ function sourceFacts(): HotcloneHostFacts {
 function targetFacts(rangeId: string): HotcloneHostFacts {
   return {
     node: "ludus", rangeId, pool: rangeId,
-    vms: m.cloneVmids.map((vmid, i) => vm(vmid, `${rangeId}-vm${i}`, "l26", { status: m.targetVmStatus as HotcloneVmFacts["status"] })),
+    vms: m.targetFactVms ?? m.cloneVmids.map((vmid, i) => vm(vmid, `${rangeId}-vm${i}`, "l26", { status: m.targetVmStatus as HotcloneVmFacts["status"] })),
     storage: [], memAvailableMb: 64000, collectedAt: 1,
   }
 }
@@ -161,6 +168,19 @@ vi.mock("@/lib/hotclone/host-ops", () => ({
       const set = new Set(vmids)
       m.probe = { ...m.probe, poolVms: m.probe.poolVms.filter((v) => !set.has(v.vmid)) }
     }),
+    jobCleanup: vi.fn(async (_uuid: string, rangeId: string) => {
+      const { HotcloneError } = await import("@/lib/hotclone/errors")
+      if (m.helperOutdated) throw new HotcloneError("helper_outdated", "old helper")
+      const kept = new Set(m.jobKept.map((v) => v.vmid))
+      const vmids = m.cloneVmids.filter((v) => !kept.has(v))
+      m.calls.push(`cleanup:${rangeId}:${vmids.join(",")}`)
+      if (m.cleanupBusy > 0) {
+        m.cleanupBusy--
+        throw new HotcloneError("plugin_busy", "busy")
+      }
+      boom("cleanup")
+      return { removed: vmids, kept: m.jobKept }
+    }),
     guestReboot: vi.fn(async (_r: string, vmid: number) => {
       m.calls.push(`guestReboot:${vmid}`)
       const at = m.cloneVmids.indexOf(vmid)
@@ -199,14 +219,17 @@ vi.mock("@/lib/hotclone/host-ops", () => ({
   },
 }))
 vi.mock("@/lib/hotclone/ludus-range", () => ({
-  createRangeForOwner: vi.fn(async (args: { rangeId: string; ownerHint: string }) => {
+  createRangeForOwner: vi.fn(async (args: { rangeId: string; ownerHint: string; description?: string }) => {
     m.calls.push(`createRange:${args.rangeId}:${args.ownerHint}`)
     boom("createRange")
+    m.rangeExists = true
+    m.targetRange = { ...m.targetRange, rangeNumber: m.rangeNumber, description: args.description ?? "" }
     return { userId: "U1", rangeNumber: m.rangeNumber }
   }),
   getRange: vi.fn(async (_k: string, rangeId: string) => {
     m.calls.push(`getRange:${rangeId}`)
     boom("getRange")
+    if (m.neverCreated) throw Object.assign(new Error("not found"), { notFound: true })
     const done = m.calls.some((c) => c.startsWith("wait:"))
     return {
       ...m.targetRange,
@@ -217,14 +240,16 @@ vi.mock("@/lib/hotclone/ludus-range", () => ({
   isLudusNotFound: (err: unknown) => Boolean((err as { notFound?: boolean })?.notFound),
   getRangeConfigYaml: vi.fn(async () => {
     boom("getRangeConfigYaml")
-    return "previous: config\n"
+    return m.targetConfigYaml
   }),
   putRangeConfigYaml: vi.fn(async (_k: string, rangeId: string, yaml: string) => {
     m.calls.push(yaml === "previous: config\n" ? `restoreConfig:${rangeId}` : `putConfig:${rangeId}`)
     boom("putConfig")
+    m.targetConfigYaml = yaml
   }),
   deployRange: vi.fn(async (_k: string, rangeId: string, tags: string | null) => {
     m.calls.push(`deploy:${rangeId}:${tags}`)
+    m.onDeploy?.()
     boom("deploy")
     if (tags === "network") {
       m.probe = { ...m.probe, bridgeVmbr: true }
@@ -236,11 +261,13 @@ vi.mock("@/lib/hotclone/ludus-range", () => ({
     return m.settle
   }),
   readRangeLogsTail: vi.fn(async () => ({ lines: [], summary: null })),
-  deleteRangeAndWait: vi.fn(async (_k: string, rangeId: string) => {
+  deleteRangeAndWait: vi.fn(async (_k: string, rangeId: string, opts: { confirm: (range: unknown) => Promise<void> }) => {
+    await opts.confirm(m.targetRange)
     m.calls.push(`deleteRange:${rangeId}`)
     boom("deleteRange")
   }),
-  deleteRangeVmsAndWait: vi.fn(async (_k: string, rangeId: string) => {
+  deleteRangeVmsAndWait: vi.fn(async (_k: string, rangeId: string, opts: { confirm: (range: unknown) => Promise<void> }) => {
+    await opts.confirm(m.targetRange)
     m.calls.push(`deleteRangeVms:${rangeId}`)
     boom("deleteRangeVms")
     if (!m.keepProbeVmsAfterDelete) {
@@ -314,6 +341,7 @@ vi.mock("@/lib/logs/app-log", () => ({
 }))
 
 import { resetRateLimit } from "@/lib/core/rate-limit"
+import { destroyGateTiming } from "@/lib/hotclone/destroy-gate"
 import { resetDbForTests } from "@/lib/core/db"
 import type { HotcloneCaller } from "@/lib/hotclone/access"
 import {
@@ -351,6 +379,9 @@ const bob: HotcloneCaller = { actorUsername: "bob", ownerUsername: "bob", apiKey
 const admin: HotcloneCaller = { actorUsername: "admin", ownerUsername: "admin", apiKey: KEY, isAdmin: true, impersonating: false, linuxUser: "admin" }
 
 beforeEach(() => {
+  destroyGateTiming.readRetryMs = 1
+  m.targetConfigYaml = "previous: config\n"
+  m.onDeploy = null
   resetDbForTests()
   resetJobLogStateForTests()
   resetJobRunnerForTests()
@@ -359,16 +390,16 @@ beforeEach(() => {
   dirs.push(dir)
   process.env.DATA_DIR = dir
   Object.assign(m, {
-    calls: [], fail: {}, usable: true, rangeExists: false, rangeNumber: TGT_N, settle: "SUCCESS", verifyVmCount: 3,
+    calls: [], fail: {}, usable: true, rangeExists: false, neverCreated: false, rangeNumber: TGT_N, settle: "SUCCESS", verifyVmCount: 3,
     sourceVmStatus: {}, targetVmStatus: "running", sourceSnapshots: [], draft: null, cloneUuids: [], cloneVmids: [800001, 800002],
     cloneRc: 0, cloneOk: true, cloneRunningPolls: 1, cloneMissing: false, cloneStatusError: 0, onClonePoll: null, clonePolls: 0,
-    macMismatch: 0, readdressExit: 0, cleanupExit: 0, addressScript: [], cleanupBusy: 0, healBusy: 0, appLog: [],
+    macMismatch: 0, readdressExit: 0, cleanupExit: 0, addressScript: [], cleanupBusy: 0, jobKept: [], helperOutdated: false, targetFactVms: null, healBusy: 0, appLog: [],
   })
   m.plugin = { ready: true, installed: true, needsRepair: false, version: "0.1.0", problem: null }
-  m.targetRange = { rangeNumber: TGT_N, rangeState: "SUCCESS", testingEnabled: false, VMs: [], numberOfVMs: 0 }
+  m.targetRange = { rangeNumber: TGT_N, rangeState: "SUCCESS", testingEnabled: false, VMs: [], numberOfVMs: 0, description: "" }
   m.keepProbeVmsAfterDelete = false
   m.dropBridgeOnDelete = false
-  m.probe = { poolExists: true, poolVms: [], bridgeVmbr: true, bridgeSdn: false, memAvailableMb: 64000, node: "ludus" }
+  m.probe = { poolExists: true, poolVms: [], bridgeVmbr: true, bridgeSdn: false, memAvailableMb: 64000, node: "ludus", poolRead: "ok", otherMembers: 0 }
   Object.assign(deployServiceTiming, {
     clonePollMs: 1, cloneMaxMs: 5_000, clonePollErrorLimit: 3, hostJobWaitMs: 2_000, hostJobPollMs: 1, busyRetryMs: 1, busyMaxMs: 2_000,
     readdressAttempts: 2, readdressRetryMs: 1, gateAttempts: 2, gateRetryMs: 1, cleanupAttempts: 2, cleanupRetryMs: 1,
@@ -476,6 +507,8 @@ function resumableJob(sourceId: string, step: HotcloneDeployStep, opts: { apiKey
     ...opts.state,
   }
   saveJobState<HotcloneDeployState>(job.id, () => state)
+  m.rangeExists = true
+  m.targetRange = { ...m.targetRange, description: `[lux-job:${job.id}]` }
   updateJob(job.id, { status: "running", startedAt: 1 })
   return job.id
 }
@@ -523,9 +556,18 @@ describe("startHotcloneDeploy preflight", () => {
     await expectCode(startHotcloneDeploy(bob, newRequest(id)), "source_not_found")
   })
 
-  it("refuses an unpublished source for a non-admin and takes it for an admin", async () => {
+  it("refuses an unpublished source for a non-admin or impersonating admin and takes it for a direct admin", async () => {
     const id = makeSource("blueprint", { published: false })
     await expectCode(startHotcloneDeploy(bob, newRequest(id)), "source_not_published")
+    const impAdmin: HotcloneCaller = {
+      actorUsername: "admin",
+      ownerUsername: "bob",
+      apiKey: KEY,
+      isAdmin: true,
+      impersonating: true,
+      linuxUser: "bob",
+    }
+    await expectCode(startHotcloneDeploy(impAdmin, newRequest(id)), "source_not_published")
     const started = await startHotcloneDeploy(admin, newRequest(id))
     await waitForRunningJobs()
     expect(getJob(started.jobId)!.status).toBe("succeeded")
@@ -548,6 +590,7 @@ describe("startHotcloneDeploy preflight", () => {
     m.rangeExists = true
     await expectCode(startHotcloneDeploy(bob, newRequest(id)), "target_exists")
     m.rangeExists = false
+  m.neverCreated = false
     await expectCode(startHotcloneDeploy(bob, newRequest(id, { target: { mode: "existing", rangeId: SRC } })), "target_invalid")
     m.targetRange = { ...m.targetRange, VMs: [], numberOfVMs: 0, rangeState: "DEPLOYING" }
     await expectCode(startHotcloneDeploy(bob, newRequest(id, { target: { mode: "existing", rangeId: TGT } })), "target_busy")
@@ -607,6 +650,30 @@ describe("startHotcloneDeploy preflight", () => {
     expect(indexOfCall(`cleanup:${TGT}:800099`)).toBeLessThan(indexOfCall(`cloneStart:`))
   })
 
+  it.each([
+    ["the range has another number", () => { m.targetRange = { ...m.targetRange, rangeNumber: 77 } }],
+    ["the user no longer owns it", () => { m.fail.verifyOwnedTargetRange = new HotcloneError("target_invalid", "not yours") }],
+  ])("keeps the VMs of an existing range when, at the delete, %s", async (_why, change) => {
+    m.probe = { ...m.probe, poolVms: [{ name: `${TGT}-old-ws1`, vmid: 301 }] }
+    const { hostOps } = await import("@/lib/hotclone/host-ops")
+    vi.mocked(hostOps.targetProbe).mockImplementationOnce(async () => {
+      const seen = m.probe
+      change()
+      return seen
+    })
+    const job = await deploy(makeSource(), bob, { target: { mode: "existing", rangeId: TGT } })
+    expect(job.step).toBe("probe_target")
+    expect(m.calls.some((c) => c.startsWith("deleteRangeVms:") || c.startsWith("cleanup:") || c.startsWith("cloneStart"))).toBe(false)
+    if (m.targetRange.rangeNumber === 77) expect(rollbackCalls()).toEqual([])
+  })
+
+  it("does not clone into a pool the host could not read", async () => {
+    m.probe = { ...m.probe, poolRead: "failed" }
+    const job = await deploy(makeSource())
+    expect(job).toMatchObject({ step: "probe_target", errorCode: "host_op_failed", status: "rollback_failed" })
+    expect(m.calls.some((c) => c.startsWith("cloneStart") || c.startsWith("deleteRange"))).toBe(false)
+  })
+
   it("fails with target_not_empty and restores config if non-band VMs remain after teardown on an existing range", async () => {
     const id = makeSource()
     m.targetRange = { ...m.targetRange, VMs: [{ name: `${TGT}-stuck` }], numberOfVMs: 1 }
@@ -620,6 +687,9 @@ describe("startHotcloneDeploy preflight", () => {
   it("answers target_busy for a second active job on the same range", async () => {
     const id = makeSource()
     m.cloneRunningPolls = 50
+    // The range is not created yet when the second request checks it.
+    const { rangeExists } = await import("@/lib/hotclone/ludus-range")
+    vi.mocked(rangeExists).mockResolvedValueOnce(false).mockResolvedValueOnce(false)
     const first = await startHotcloneDeploy(bob, newRequest(id))
     await expect(startHotcloneDeploy(bob, newRequest(id))).rejects.toMatchObject({ code: "target_busy" })
     await waitForRunningJobs()
@@ -712,10 +782,9 @@ describe("deploy job: a failure at each step runs the rollback for the state rea
   const DEL = `deleteRange:${TGT}`
   const UNREG = "unregisterGoad:7be04d-goad-mini-ludus:uuid"
   const cases: Array<{ step: HotcloneDeployStep; kind?: "goad"; inject: () => void; code: string; rollback: string[]; waitsForHost?: boolean }> = [
-    { step: "create_range", inject: () => (m.fail.createRange = new HotcloneError("ludus_error", "Ludus could not create the range")), code: "ludus_error", rollback: [] },
+    { step: "create_range", inject: () => { m.neverCreated = true; m.fail.createRange = new HotcloneError("ludus_error", "Ludus could not create the range") }, code: "ludus_error", rollback: [] },
     { step: "create_range", inject: () => (m.rangeNumber = 300), code: "target_invalid", rollback: [DEL] },
     { step: "set_config", inject: () => (m.fail.putConfig = new HotcloneError("ludus_error", "Ludus could not save the config")), code: "ludus_error", rollback: [DEL] },
-    { step: "probe_target", inject: () => (m.probe = { ...m.probe, poolVms: [{ name: `${TGT}-ws1`, vmid: 300 }] }), code: "target_not_empty", rollback: [DEL] },
     { step: "probe_target", inject: () => (m.probe = { ...m.probe, memAvailableMb: 8192 + 2047 }), code: "insufficient_memory", rollback: [DEL] },
     { step: "acquire_source", inject: () => (m.sourceSnapshots = ["before-test"]), code: "source_not_ready", rollback: [DEL] },
     { step: "clone", inject: () => { m.cloneOk = false; m.cloneRc = 4 }, code: "clone_failed", rollback: [CLEAN, DEL], waitsForHost: true },
@@ -764,6 +833,79 @@ describe("deploy job: a failure at each step runs the rollback for the state rea
     expect(rollbackCalls()).toEqual([`cleanup:${TGT}:800001,800002`, `restoreConfig:${TGT}`])
   })
 
+  it("leaves a config alone that someone changed after this job uploaded its own", async () => {
+    m.onDeploy = () => { m.targetConfigYaml = "edited: true\n" }
+    m.settle = "ERROR"
+    const job = await deploy(makeSource(), bob, { target: { mode: "existing", rangeId: TGT } })
+    expect(job.status).toBe("rollback_failed")
+    expect(job.error).toContain(`the previous config of range ${TGT}`)
+    expect(m.targetConfigYaml).toBe("edited: true\n")
+  })
+
+  it.each([
+    ["the user no longer owns it", () => { m.fail.verifyOwnedTargetRange = new HotcloneError("target_invalid", "not yours") }],
+    ["it has another number", () => { m.targetRange = { ...m.targetRange, rangeNumber: 77 } }],
+    ["its config was edited after the upload started", () => { m.targetConfigYaml = "edited: true\n" }],
+  ])("a resumed job does not write to an existing range when %s", async (_why, change) => {
+    resumableJob(makeSource(), "set_config", {
+      mode: "existing",
+      state: { createdRange: undefined, prevConfigYaml: "previous: config\n", installedConfigYaml: "installed: config\n" },
+    })
+    change()
+    const before = m.targetConfigYaml
+    await resume()
+    expect(m.calls.some((c) => c.startsWith("putConfig:") || c.startsWith("restoreConfig:"))).toBe(false)
+    expect(m.targetConfigYaml).toBe(before)
+  })
+
+  it.each(["probe_target", "clone", "reboot_linux", "ludus_network"] as const)("a job resumed at %s stops when the existing range was given away", async (at) => {
+    resumableJob(makeSource(), at, { mode: "existing", state: { createdRange: undefined, prevConfigYaml: "previous: config\n", installedConfigYaml: "x: 1\n" } })
+    m.targetConfigYaml = "x: 1\n"
+    m.fail.verifyOwnedTargetRange = new HotcloneError("target_invalid", "not yours")
+    await resume()
+    expect(m.calls.some((c) => /^(cloneStart|deploy:|restoreConfig:|putConfig:|deleteRange)/.test(c))).toBe(false)
+  })
+
+  it.each(["probe_target", "clone", "ludus_network"] as const)("a job resumed at %s stops when the owner put another lab in the range", async (at) => {
+    const jobId = resumableJob(makeSource(), at, { mode: "existing", state: { createdRange: undefined, prevConfigYaml: "previous: config\n", installedConfigYaml: "x: 1\n" } })
+    m.targetConfigYaml = "new: lab\n"
+    if (at === "probe_target") m.probe = { ...m.probe, poolVms: [{ vmid: 234, name: `${TGT}-newlab` }] as typeof m.probe.poolVms }
+    await resume()
+    expect(m.calls.some((c) => /^(cloneStart|deploy:|restoreConfig:|putConfig:|deleteRange|deleteVms)/.test(c))).toBe(false)
+    expect(m.calls.some((c) => c.includes("234"))).toBe(false)
+    expect(m.targetConfigYaml).toBe("new: lab\n")
+    expect(getJob(jobId)!.error).toContain("changed after this job started")
+  })
+
+  it("a job resumed at probe_target goes on when its own config is still there", async () => {
+    const jobId = resumableJob(makeSource(), "probe_target", { mode: "existing", state: { createdRange: undefined, prevConfigYaml: "previous: config\n", installedConfigYaml: "x: 1\n" } })
+    m.targetConfigYaml = "x: 1\n"
+    await resume()
+    expect(getJob(jobId)!.status).toBe("succeeded")
+  })
+
+  it("a job resumed before its upload does not replace an edit made since it read the config", async () => {
+    resumableJob(makeSource(), "set_config", { mode: "existing", state: { createdRange: undefined, prevConfigYaml: "previous: config\n" } })
+    m.targetConfigYaml = "edited: true\n"
+    await resume()
+    expect(m.targetConfigYaml).toBe("edited: true\n")
+  })
+
+  it("does not restore the config of a range that was given away", async () => {
+    m.onDeploy = () => { m.fail.verifyOwnedTargetRange = new HotcloneError("target_invalid", "not yours") }
+    m.settle = "ERROR"
+    const job = await deploy(makeSource(), bob, { target: { mode: "existing", rangeId: TGT } })
+    expect(job.status).toBe("rollback_failed")
+    expect(rollbackCalls().some((c) => c.startsWith("restoreConfig:"))).toBe(false)
+  })
+
+  it("a rollback resumed after it deleted the range leaves the new range with that ID alone", async () => {
+    const jobId = resumableJob(makeSource(), "ludus_network", { state: { rangeRemovedAt: 5, rangeMarkerSeen: false, createdRangeName: "Lab 7" } })
+    updateJob(jobId, { status: "rolling_back", error: "x", errorCode: "ludus_deploy_failed" })
+    await resume()
+    expect(m.calls.some((c) => c.startsWith("deleteRange:"))).toBe(false)
+  })
+
   it("keeps going when one rollback action fails and ends rollback_failed naming what is left", async () => {
     const id = makeSource("goad")
     m.targetVmStatus = "stopped"
@@ -777,6 +919,56 @@ describe("deploy job: a failure at each step runs the rollback for the state rea
     expect(m.appLog).toContainEqual({ event: "hotclone_rollback_failed", level: "warn" })
   })
 
+  it("leaves the new range when its pool holds a VM the job did not make", async () => {
+    m.probe = { ...m.probe, poolVms: [{ name: `${TGT}-ws1`, vmid: 300 }] }
+    const job = await deploy(makeSource())
+    expect(job).toMatchObject({ status: "rollback_failed", errorCode: "target_not_empty" })
+    expect(job.error).toContain(`${TGT}-ws1 (300)`)
+    expect(rollbackCalls()).toEqual([])
+  })
+
+  it("names a VM that reused a VMID of the job and does not remove it", async () => {
+    m.settle = "ERROR"
+    m.jobKept = [{ vmid: 800002, reason: "its name is not the one this job set" }]
+    const job = await deploy(makeSource())
+    expect(job.status).toBe("rollback_failed")
+    expect(job.error).toContain("VM 800002")
+    expect(m.calls).toContain(`cleanup:${TGT}:800001`)
+  })
+
+  it("never deletes a range that replaced the one the job created", async () => {
+    const jobId = resumableJob(makeSource(), "ludus_network", { state: { rangeMarkerSeen: true } })
+    m.settle = "ERROR"
+    m.targetRange = { ...m.targetRange, description: "someone else's lab" }
+    await resume()
+    expect(getJob(jobId)!.status).toBe("rollback_failed")
+    expect(getJob(jobId)!.error).toContain(`range ${TGT}`)
+    expect(m.calls.some((c) => c.startsWith("deleteRange:"))).toBe(false)
+  })
+
+  it("does not resume past completed steps in a range it cannot prove", async () => {
+    const jobId = resumableJob(makeSource(), "ludus_network", { state: { rangeMarkerSeen: false, createdRangeName: "Lab 7" } })
+    m.targetRange = { ...m.targetRange, description: "" }
+    await resume()
+    expect(getJob(jobId)).toMatchObject({ status: "rollback_failed", errorCode: "target_exists" })
+    expect(m.calls.some((c) => /^(deploy:|deleteRange:|guest)/.test(c))).toBe(false)
+    // The job's own VMs are proven by the host plan, so they still go.
+    expect(m.calls).toContain(`cleanup:${TGT}:800001,800002`)
+  })
+
+  it("records what the rollback left, and a new deploy waits until the host job is over", async () => {
+    m.settle = "ERROR"
+    m.jobKept = [{ vmid: 800002, reason: "its name is not the one this job set" }]
+    const id = makeSource()
+    const job = await deploy(id)
+    const state = getJobInternal(job.id)!.state as HotcloneDeployState
+    expect(state.hostJobEndedAt).toBeTypeOf("number")
+    expect(state.rollbackVms).toEqual([{ vmid: 800002, name: expect.stringContaining(TGT) }])
+    saveJobState<HotcloneDeployState>(job.id, (s) => ({ ...s, hostJobEndedAt: undefined }))
+    m.cloneStatusError = 1
+    await expect(deploy(id)).rejects.toMatchObject({ code: "target_busy" })
+  })
+
   it("retries the cleanup while the host answers plugin_busy", async () => {
     const id = makeSource()
     m.settle = "ERROR"
@@ -786,13 +978,20 @@ describe("deploy job: a failure at each step runs the rollback for the state rea
     expect(m.calls.filter((c) => c.startsWith("cleanup:")).length).toBe(4)
   })
 
-  it("never passes a VMID below 800000 to cleanup", async () => {
+  it("with an older helper, removes only the VMs whose name and MACs match the job record", async () => {
     const id = makeSource()
-    const jobId = resumableJob(id, "ludus_network", { state: { targetVmids: [101, 103, 800001, 900000, 800002] } })
+    const jobId = resumableJob(id, "ludus_network")
     m.settle = "ERROR"
+    m.helperOutdated = true
+    m.targetFactVms = [
+      vm(800001, `${TGT}-DC01`, "win10", { nics: [nic("vmbr1028", "BC:24:11:AA:00:01")] }),
+      vm(800002, `${TGT}-elk`, "l26", { nics: [nic("vmbr1028", "BC:24:11:FF:FF:FF")] }),
+      vm(800009, `${TGT}-other`, "l26"),
+    ]
     await resume()
-    expect(getJob(jobId)!.status).toBe("rolled_back")
-    expect(m.calls.filter((c) => c.startsWith("cleanup:"))).toEqual([`cleanup:${TGT}:800001,800002`])
+    expect(getJob(jobId)!.status).toBe("rollback_failed")
+    expect(getJob(jobId)!.error).toContain("VM 800002")
+    expect(m.calls.filter((c) => c.startsWith("cleanup:"))).toEqual([`cleanup:${TGT}:800001`])
   })
 })
 
@@ -923,10 +1122,26 @@ describe("deploy job: cancel", () => {
     const job = getJob(jobId)!
     expect(job.status).toBe("rollback_failed")
     expect(job.error).toContain("still running")
-    expect(m.calls.some((c) => c.startsWith("cleanup:"))).toBe(false)
+    expect(job.error).toContain(`range ${TGT}`)
+    // The host job may still write to the range: no VM, range, or config change.
+    expect(rollbackCalls()).toEqual([])
   })
 
-  it("recovers the VMIDs from the host result when cloneStart never answered", async () => {
+  it("does not restore the config of an existing range while the host job may still run", async () => {
+    const jobId = resumableJob(makeSource(), "clone", {
+      mode: "existing",
+      state: { createdRange: false, prevConfigYaml: "previous: config\n", hostJobUuid: "11111111-2222-4333-8444-555555555555", cloneDone: false },
+    })
+    updateJob(jobId, { status: "rolling_back", error: "boom", errorCode: "clone_failed" })
+    m.cloneRunningPolls = 1_000_000
+    deployServiceTiming.hostJobWaitMs = 20
+    await resume()
+    expect(getJob(jobId)!.status).toBe("rollback_failed")
+    expect(getJob(jobId)!.error).toContain("previous config")
+    expect(rollbackCalls()).toEqual([])
+  })
+
+  it("removes the VMs of the host job when cloneStart never answered", async () => {
     const id = makeSource()
     const jobId = resumableJob(id, "clone", { state: { hostJobUuid: "11111111-2222-4333-8444-555555555555", cloneDone: false } })
     updateJob(jobId, { status: "rolling_back", error: "lux-host hotclone-clone-start did not finish", errorCode: "host_timeout" })
@@ -972,16 +1187,17 @@ describe("deploy job: restart resume", () => {
     expect(m.cloneUuids[0]).not.toBe(stale)
   })
 
-  it("fails and rolls back when the host job is gone after its VMIDs were recorded", async () => {
+  it("removes nothing it cannot match when the host job is gone after its VMIDs were recorded", async () => {
     const id = makeSource()
     const jobId = resumableJob(id, "clone", {
       state: { hostJobUuid: "11111111-2222-4333-8444-555555555555", targetVmids: [800001, 800002], cloneDone: false },
     })
     m.cloneMissing = true
     await resume()
-    expect(getJob(jobId)).toMatchObject({ status: "rolled_back", errorCode: "clone_failed" })
+    expect(getJob(jobId)).toMatchObject({ status: "rollback_failed", errorCode: "clone_failed" })
+    expect(getJob(jobId)!.error).toContain("800001, 800002")
     expect(m.calls.some((c) => c.startsWith("cloneStart"))).toBe(false)
-    expect(rollbackCalls()).toEqual([`cleanup:${TGT}:800001,800002`, `deleteRange:${TGT}`])
+    expect(rollbackCalls()).toEqual([`deleteRange:${TGT}`])
   })
 
   it("adopts a range a restart left half-created instead of failing on target_exists", async () => {
@@ -992,6 +1208,24 @@ describe("deploy job: restart resume", () => {
     expect(getJob(jobId)!.status).toBe("succeeded")
     expect(m.calls.some((c) => c.startsWith("createRange"))).toBe(false)
     expect((getJobInternal(jobId)!.state as HotcloneDeployState).createdRange).toBe(true)
+  })
+
+  it("does not re-create a range when restart occurred after createdRange was saved but before completedSteps persisted", async () => {
+    const id = makeSource()
+    const jobId = resumableJob(id, "create_range", { state: { createdRange: true, createRangeStartedAt: 5, targetRangeNumber: TGT_N } })
+    await resume()
+    expect(getJob(jobId)!.status).toBe("succeeded")
+    expect(m.calls.some((c) => c.startsWith("createRange"))).toBe(false)
+  })
+
+  it("deletes a half-created range during rollback when createRangeStartedAt is set and the range exists in Ludus", async () => {
+    const id = makeSource()
+    const jobId = resumableJob(id, "create_range", { state: { createdRange: false, createRangeStartedAt: 5, targetRangeNumber: undefined } })
+    updateJob(jobId, { status: "rolling_back", error: "assign failed", errorCode: "ludus_error" })
+    m.rangeExists = true
+    await resume()
+    expect(getJob(jobId)).toMatchObject({ status: "rolled_back", errorCode: "ludus_error" })
+    expect(rollbackCalls()).toEqual([`deleteRange:${TGT}`])
   })
 
   it("ends rollback_failed naming the range when the stored API key is gone", async () => {

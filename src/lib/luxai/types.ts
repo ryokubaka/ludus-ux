@@ -62,7 +62,7 @@ export interface LuxaiSessionSummary {
   updatedAt: number
   archived: boolean
   /** Latest run on this chat, when one exists. */
-  runStatus: "running" | "paused" | "done" | "stopped" | null
+  runStatus: "running" | "paused" | "done" | "stopped" | "failed" | null
 }
 
 export interface LuxaiMessageView {
@@ -106,7 +106,7 @@ export interface LuxaiChoice {
   /** When set, the form is these fields. `options` stays for a checklist-only question. */
   fields?: LuxaiChoiceField[]
 }
-export type LuxaiChangeStatus = "pending" | "applying" | "applied" | "reverted" | "rejected"
+export type LuxaiChangeStatus = "pending" | "applying" | "applied" | "reverting" | "reverted" | "rejected"
 
 export interface LuxaiChangeView {
   id: string

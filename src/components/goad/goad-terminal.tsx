@@ -8,7 +8,10 @@ import { LOG_PANE_WALL_CLOCK_CLASS } from "@/lib/logs/log-line-timestamp"
 import { parseLogLine, LOG_VIRTUALIZE_THRESHOLD, type ParsedLogLine } from "@/lib/logs/log-line-render"
 import { stripAnsi } from "@/lib/logs/strip-ansi"
 import { fetchGoadTaskLogLines } from "@/lib/goad/goad-task-lines"
+import { newGoadRunRequestId, recoverGoadTaskId, requestGoadTaskStop } from "@/components/goad/goad-stop-request"
+import { waitForGoadTaskExit } from "@/lib/goad/goad-task-exit-poll"
 import { appendStreamLines } from "@/lib/logs/log-buffer"
+import { readSseLines, sseDataPayload } from "@/lib/logs/sse-lines"
 import { usePauseAwareLines } from "@/components/range/use-pause-aware-lines"
 import { useLogSearch } from "@/components/range/use-log-search"
 import { useResizableHeight } from "@/components/range/use-resizable-height"
@@ -355,6 +358,19 @@ export function GoadTerminal({ lines, onClear, onRefresh, refreshLoading, classN
 
 // ── useGoadStream ─────────────────────────────────────────────────────────────
 
+interface GoadStreamConnection {
+  controller: AbortController
+  taskId: string | null
+  /** Started by `run()`: the caller awaits the exit code and does follow-up work. */
+  isRun: boolean
+  /** The exit was reported, so there is nothing left to follow. */
+  settled: boolean
+  /** Names a `run()` to the server until its task id arrives. Null for a resumed task. */
+  requestId: string | null
+  /** LUX messages the task file does not contain. Kept below its lines. */
+  notices: string[]
+}
+
 export type UseGoadStreamOptions = {
   /** Same headers as other LUX API calls (e.g. impersonation) — required for GET /tasks/:id + resume SSE. */
   getExtraHeaders?: () => Record<string, string>
@@ -372,192 +388,192 @@ export function useGoadStream(options?: UseGoadStreamOptions) {
   const [isRunning, setIsRunning] = useState(false)
   const [exitCode, setExitCode] = useState<number | null>(null)
   const [taskId, setTaskId] = useState<string | null>(null)
-  const abortRef = useRef<AbortController | null>(null)
+  /** Connection that owns this hook's state. Null after clear() or unmount. */
+  const connectionRef = useRef<GoadStreamConnection | null>(null)
   const filePollRef = useRef<ReturnType<typeof setInterval> | null>(null)
   /** Bumps when the polled task changes so a late read of an older task cannot replace the new log. */
   const filePollGenRef = useRef(0)
-  /** Task id for the active /api/goad/execute or …/stream connection — used to backfill exitCode from SQLite. */
-  const streamTaskIdRef = useRef<string | null>(null)
   const getExtraHeadersRef = useRef(options?.getExtraHeaders)
   getExtraHeadersRef.current = options?.getExtraHeaders
 
-  const startFilePoll = useCallback((taskIdToPoll: string) => {
+  const stopFilePoll = useCallback(() => {
+    filePollGenRef.current++
     if (filePollRef.current) {
       clearInterval(filePollRef.current)
       filePollRef.current = null
     }
-    const gen = ++filePollGenRef.current
-    const pull = async () => {
-      const next = await fetchGoadTaskLogLines(taskIdToPoll, getExtraHeadersRef.current?.() ?? {})
-      if (filePollGenRef.current !== gen || next.length === 0) return
-      setLines((prev) => (next.length >= prev.length ? next : prev))
-    }
-    void pull()
-    filePollRef.current = setInterval(() => {
-      void pull()
-    }, 2000)
   }, [])
+
+  const pullTaskFile = useCallback(async (taskIdToPull: string) => {
+    const gen = filePollGenRef.current
+    const next = await fetchGoadTaskLogLines(taskIdToPull, getExtraHeadersRef.current?.() ?? {}).catch(() => [])
+    if (filePollGenRef.current !== gen || next.length === 0) return
+    const shown = [...next, ...(connectionRef.current?.notices ?? [])]
+    setLines((prev) => (shown.length >= prev.length ? shown : prev))
+  }, [])
+
+  const startFilePoll = useCallback((taskIdToPoll: string) => {
+    stopFilePoll()
+    void pullTaskFile(taskIdToPoll)
+    filePollRef.current = setInterval(() => {
+      void pullTaskFile(taskIdToPoll)
+    }, 2000)
+  }, [pullTaskFile, stopFilePoll])
+
+  /**
+   * Drop the current connection without touching the server task. A `run()`
+   * whose task id has not arrived yet stays open until it does: its caller
+   * still needs the exit code.
+   */
+  const releaseConnection = useCallback(() => {
+    const previous = connectionRef.current
+    connectionRef.current = null
+    stopFilePoll()
+    if (previous && (!previous.isRun || previous.taskId)) previous.controller.abort()
+  }, [stopFilePoll])
 
   const connectToStream = useCallback(async (
     url: string,
     fetchOptions: RequestInit,
-    captureTaskId: boolean
+    source: { taskId: string } | { requestId: string },
   ): Promise<number | null> => {
-    if (filePollRef.current) {
-      clearInterval(filePollRef.current)
-      filePollRef.current = null
+    releaseConnection()
+    const resumeTaskId = "taskId" in source ? source.taskId : null
+    const connection: GoadStreamConnection = {
+      controller: new AbortController(),
+      taskId: resumeTaskId,
+      isRun: resumeTaskId === null,
+      settled: false,
+      requestId: "requestId" in source ? source.requestId : null,
+      notices: [],
     }
+    connectionRef.current = connection
+    const isCurrent = () => connectionRef.current === connection
+    const { signal } = connection.controller
+
+    setTaskId(resumeTaskId)
     setLines([])
     setExitCode(null)
     setIsRunning(true)
     let streamExit: number | null = null
-    if (captureTaskId) {
-      streamTaskIdRef.current = null
-    }
 
-    const extra = getExtraHeadersRef.current?.() ?? {}
     const merged = new Headers()
-    for (const [k, v] of Object.entries(extra)) {
+    for (const [k, v] of Object.entries(getExtraHeadersRef.current?.() ?? {})) {
       if (v) merged.set(k, v)
     }
     if (fetchOptions.headers) {
-      const inner = new Headers(fetchOptions.headers as HeadersInit)
-      inner.forEach((v, k) => merged.set(k, v))
+      new Headers(fetchOptions.headers).forEach((v, k) => merged.set(k, v))
     }
 
-    const taskFromUrl = url.match(/\/api\/goad\/tasks\/([^/]+)\/stream/)?.[1]
-    if (taskFromUrl) startFilePoll(taskFromUrl)
+    if (resumeTaskId) startFilePoll(resumeTaskId)
+
+    const dispatchPayload = (line: string) => {
+      // Capture task ID emitted by the execute route
+      if (connection.isRun && line.startsWith("[TASKID] ")) {
+        const tid = line.slice(9).trim()
+        connection.taskId = tid
+        if (isCurrent()) {
+          setTaskId(tid)
+          startFilePoll(tid)
+        } else {
+          connection.controller.abort()
+        }
+        return // hide [TASKID] lines from display
+      }
+      if (line.startsWith("[EXIT] ")) {
+        const matched = line.match(/code (-?\d+)/)?.[1]
+        const code = matched == null ? Number.NaN : parseInt(matched, 10)
+        streamExit = Number.isNaN(code) ? null : code
+      }
+      // The task file poll owns the pane. A buffered stream would append the same lines later.
+      if (!isCurrent() || filePollRef.current) return
+      setLines((prev) => appendStreamLines(prev, line))
+    }
 
     try {
       const response = await fetch(url, {
         ...fetchOptions,
         headers: merged,
         credentials: "include",
+        signal,
       })
       if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`)
-
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      /** Accumulate bytes until SSE double-newline so chunk splits never drop `data:` lines. */
-      let sseCarry = ""
-
-      const dispatchPayload = (line: string) => {
-        // Capture task ID emitted by the execute route
-        if (captureTaskId && line.startsWith("[TASKID] ")) {
-          const tid = line.slice(9).trim()
-          streamTaskIdRef.current = tid
-          setTaskId(tid)
-          startFilePoll(tid)
-          return // hide [TASKID] lines from display
+      await readSseLines(response.body, (batch) => {
+        for (const raw of batch) {
+          const payload = sseDataPayload(raw)
+          if (payload !== null) dispatchPayload(payload)
         }
-        if (line.startsWith("[EXIT] ")) {
-          const matched = line.match(/code (-?\d+)/)?.[1]
-          const code = matched == null ? Number.NaN : parseInt(matched, 10)
-          streamExit = Number.isNaN(code) ? null : code
-          if (streamExit !== null) setExitCode(streamExit)
-        }
-        // The task file poll owns the pane. A buffered stream would append the same lines later.
-        if (filePollRef.current) return
-        setLines((prev) => appendStreamLines(prev, line))
-      }
-
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) {
-          sseCarry += decoder.decode()
-          if (sseCarry.includes("\n\n")) {
-            const tailBlocks = sseCarry.split("\n\n")
-            sseCarry = tailBlocks.pop() ?? ""
-            for (const block of tailBlocks) {
-              for (const raw of block.split("\n")) {
-                if (raw.startsWith("data: ")) dispatchPayload(raw.slice(6))
-                else if (raw.startsWith("data:")) dispatchPayload(raw.slice(5))
-              }
-            }
-          }
-          // Trailing fragment after final chunk often has no closing "\n\n" — still dispatch.
-          if (sseCarry.trim()) {
-            for (const raw of sseCarry.split("\n")) {
-              const t = raw.trim()
-              if (!t) continue
-              if (t.startsWith("data: ")) dispatchPayload(t.slice(6))
-              else if (t.startsWith("data:")) dispatchPayload(t.slice(5))
-            }
-          }
-          break
-        }
-
-        sseCarry += decoder.decode(value, { stream: true })
-        const blocks = sseCarry.split("\n\n")
-        sseCarry = blocks.pop() ?? ""
-        for (const block of blocks) {
-          for (const raw of block.split("\n")) {
-            if (raw.startsWith("data: ")) dispatchPayload(raw.slice(6))
-            else if (raw.startsWith("data:")) dispatchPayload(raw.slice(5))
-          }
-        }
-      }
+      })
     } catch (err) {
-      if ((err as Error).name !== "AbortError") {
+      if (!signal.aborted && isCurrent()) {
         setLines((prev) => appendStreamLines(prev, `[ERROR] ${(err as Error).message}`))
       }
-    } finally {
-      setIsRunning(false)
-      if (streamExit === null && streamTaskIdRef.current) {
-        // SSE can end while the server task is still running (proxy idle cut,
-        // tab churn). Poll until terminal — do NOT return null early or callers
-        // treat `null !== 0` as failure and toast while Ludus is still deploying.
-        const tid = streamTaskIdRef.current
-        const ex = getExtraHeadersRef.current?.() ?? {}
-        const deadline = Date.now() + 24 * 60 * 60 * 1000
-        while (Date.now() < deadline) {
-          try {
-            const res = await fetch(`/api/goad/tasks/${encodeURIComponent(tid)}`, {
-              credentials: "include",
-              headers: { ...ex },
-            })
-            if (res.ok) {
-              const task = (await res.json()) as { status?: string; exitCode?: number }
-              if (task.status === "running") {
-                await new Promise((r) => setTimeout(r, 3_000))
-                continue
-              }
-              if (typeof task.exitCode === "number") {
-                streamExit = task.exitCode
-                setExitCode(task.exitCode)
-              } else {
-                streamExit = task.status === "success" || task.status === "completed" ? 0 : 1
-                setExitCode(streamExit)
-              }
-              break
-            }
-          } catch {
-            /* ignore one poll */
-          }
-          await new Promise((r) => setTimeout(r, 3_000))
+    }
+
+    // The connection can break before [TASKID] while the server goes on to
+    // create the task.
+    if (connection.requestId && !connection.taskId && !signal.aborted) {
+      const recovered = await recoverGoadTaskId({
+        requestId: connection.requestId,
+        headers: () => getExtraHeadersRef.current?.() ?? {},
+        cancelled: () => signal.aborted,
+      })
+      if (recovered && !signal.aborted) {
+        connection.taskId = recovered
+        if (isCurrent()) {
+          setTaskId(recovered)
+          startFilePoll(recovered)
         }
       }
     }
-    if (filePollRef.current) {
-      clearInterval(filePollRef.current)
-      filePollRef.current = null
+
+    if (streamExit === null && connection.taskId && (connection.isRun || isCurrent())) {
+      // SSE can end while the server task is still running (proxy idle cut,
+      // stop(), navigation). Callers of run() restore range config after the
+      // exit, so that wait continues without the pane; a resumed viewer does not.
+      streamExit = await waitForGoadTaskExit({
+        taskId: connection.taskId,
+        headers: () => getExtraHeadersRef.current?.() ?? {},
+        intervalMs: () => (isCurrent() ? 3_000 : 10_000),
+        cancelled: () => !connection.isRun && !isCurrent(),
+      })
+    }
+
+    if (isCurrent()) {
+      if (filePollRef.current) {
+        clearInterval(filePollRef.current)
+        filePollRef.current = null
+      }
+      // Lines written after the last interval tick.
+      if (connection.taskId) await pullTaskFile(connection.taskId)
+    }
+    if (isCurrent()) {
+      connection.settled = true
+      if (streamExit !== null) setExitCode(streamExit)
+      setIsRunning(false)
     }
     return streamExit
-  }, [startFilePoll])
+  }, [pullTaskFile, releaseConnection, startFilePoll])
 
-  const resumeTask = useCallback(async (tid: string) => {
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-    streamTaskIdRef.current = tid
-    setTaskId(tid)
+  const resumeTask = useCallback(
+    (tid: string) => connectToStream(`/api/goad/tasks/${encodeURIComponent(tid)}/stream`, {}, { taskId: tid }),
+    [connectToStream],
+  )
 
-    return connectToStream(
-      `/api/goad/tasks/${tid}/stream`,
-      { signal: controller.signal },
-      false
-    )
-  }, [connectToStream])
+  // Next keeps a page's state while it is hidden and runs effect cleanups on the
+  // way out. Close the connection there, and follow the same task again if the
+  // page comes back.
+  const resumeOnShowRef = useRef<string | null>(null)
+  useEffect(() => {
+    const tid = resumeOnShowRef.current
+    resumeOnShowRef.current = null
+    if (tid) void resumeTask(tid)
+    return () => {
+      const connection = connectionRef.current
+      resumeOnShowRef.current = connection && !connection.settled ? connection.taskId : null
+      releaseConnection()
+    }
+  }, [releaseConnection, resumeTask])
 
   const run = useCallback(async (
     args: string,
@@ -576,11 +592,7 @@ export function useGoadStream(options?: UseGoadStreamOptions) {
     /** Ask the server to run this install as the dedicated hotclone user. */
     hotcloneOperator?: boolean,
   ) => {
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-    setTaskId(null)
-
+    const requestId = newGoadRunRequestId()
     return connectToStream(
       "/api/goad/execute",
       {
@@ -588,6 +600,7 @@ export function useGoadStream(options?: UseGoadStreamOptions) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           args,
+          requestId,
           instanceId,
           impersonateAs,
           rangeId,
@@ -596,43 +609,45 @@ export function useGoadStream(options?: UseGoadStreamOptions) {
           ...(ludusOnlyRoles && ludusOnlyRoles.length > 0 ? { ludusOnlyRoles } : {}),
           ...(hotcloneOperator ? { hotcloneOperator: true } : {}),
         }),
-        signal: controller.signal,
       },
-      true
+      { requestId },
     )
   }, [connectToStream])
 
-  const stop = useCallback(async (opts?: { asError?: boolean }) => {
-    // Capture current taskId before any state updates
-    const tid = taskId
-    if (tid) {
-      // Ask the server to kill the SSH/ansible process. This works even when
-      // the original SSE connection (execute route) has already disconnected,
-      // e.g. after sign-out/back-in + resume.
-      try {
-        const extra = getExtraHeadersRef.current?.() ?? {}
-        await fetch(`/api/goad/tasks/${tid}/stop`, {
-          method: "POST",
-          credentials: "include",
-          headers: { "Content-Type": "application/json", ...extra },
-          body: JSON.stringify({ asError: opts?.asError === true }),
-        })
-      } catch {
-        // Best-effort; continue to tear down the client side regardless
-      }
+  /** Resolves false when the server did not accept the stop. The task is then still followed. */
+  const stop = useCallback(async (opts?: { asError?: boolean }): Promise<boolean> => {
+    // Read the live connection: `taskId` state can lag behind a run that just started.
+    const connection = connectionRef.current
+    if (!connection) {
+      setIsRunning(false)
+      return true
     }
-    abortRef.current?.abort()
+    // The server kills the SSH/ansible process, also when the original SSE
+    // connection is gone (e.g. after sign-out/back-in + resume).
+    const result = await requestGoadTaskStop({
+      id: connection.taskId ?? connection.requestId ?? "",
+      asError: opts?.asError === true,
+      headers: getExtraHeadersRef.current?.() ?? {},
+    })
+    if (!result.ok) {
+      const notice = `[ERROR] LUX could not stop this task: ${result.error}. It may still be running.`
+      connection.notices.push(notice)
+      if (connectionRef.current === connection) setLines((prev) => [...prev, notice])
+      return false
+    }
+    if (connectionRef.current !== connection) return true
+    connection.controller.abort()
     setIsRunning(false)
-  }, [taskId])
+    return true
+  }, [])
 
   const clear = useCallback(() => {
-    abortRef.current?.abort()
-    streamTaskIdRef.current = null
+    releaseConnection()
     setLines([])
     setExitCode(null)
     setTaskId(null)
     setIsRunning(false)
-  }, [])
+  }, [releaseConnection])
 
   return { lines, isRunning, exitCode, taskId, run, resumeTask, stop, clear }
 }

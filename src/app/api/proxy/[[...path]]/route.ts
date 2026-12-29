@@ -35,6 +35,104 @@ import {
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"])
 
+function decodeSegmentTwice(segment: string): string | null {
+  let current = segment
+  for (let i = 0; i < 2; i++) {
+    try {
+      const next = decodeURIComponent(current)
+      if (next === current) break
+      current = next
+    } catch {
+      return null
+    }
+  }
+  return current
+}
+
+function isValidProxySegment(segment: string, allowEncodedSlash: boolean): boolean {
+  if (!segment || segment === "." || segment === "..") return false
+  if (/[\\\0\r\n?#]/.test(segment)) return false
+  if (/%5c|%00|%0d|%0a|%3f|%23/i.test(segment)) return false
+  if (!allowEncodedSlash && /%2f/i.test(segment)) return false
+
+  const decoded = decodeSegmentTwice(segment)
+  if (decoded === null || !decoded) return false
+  if (decoded === "." || decoded === "..") return false
+  if (/[\\\0\r\n?#]/.test(decoded)) return false
+
+  if (allowEncodedSlash) {
+    const parts = decoded.split("/")
+    if (parts.some((p) => !p || p === "." || p === "..")) return false
+  } else if (decoded.includes("/")) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Validate raw pathname + catch-all segments before forwarding to Ludus so callers
+ * cannot use dot-segments, encoded traversal, backslashes, double slashes, or an
+ * explicit `/api/v2/...` prefix to bypass proxy guards, SDN hooks, or cache invalidation.
+ */
+function validateAndNormalizeProxyPath(
+  request: NextRequest,
+  segments: string[],
+): { ok: true; path: string } | { ok: false; error: string } {
+  const pathname = request.nextUrl.pathname
+  const proxyPrefix = "/api/proxy"
+  const rawTail = pathname.startsWith(proxyPrefix) ? pathname.slice(proxyPrefix.length) : pathname
+
+  if (/[\\\0\r\n?#]/.test(rawTail) || /%5c|%00|%0d|%0a|%3f|%23/i.test(rawTail)) {
+    return { ok: false, error: "Invalid proxy path" }
+  }
+  if (rawTail.includes("//")) {
+    return { ok: false, error: "Invalid proxy path" }
+  }
+
+  const isBlueprintsRoute = segments[0]?.toLowerCase() === "blueprints"
+  if (rawTail && rawTail !== "/") {
+    const trimmedTail = rawTail.startsWith("/") ? rawTail.slice(1) : rawTail
+    const rawParts = trimmedTail.endsWith("/") ? trimmedTail.slice(0, -1).split("/") : trimmedTail.split("/")
+    for (let i = 0; i < rawParts.length; i++) {
+      const allowSlash = isBlueprintsRoute && i > 0
+      if (!isValidProxySegment(rawParts[i], allowSlash)) {
+        return { ok: false, error: "Invalid proxy path" }
+      }
+    }
+  }
+
+  for (let i = 0; i < segments.length; i++) {
+    const allowSlash = isBlueprintsRoute && i > 0
+    if (!isValidProxySegment(segments[i], allowSlash)) {
+      return { ok: false, error: "Invalid proxy path" }
+    }
+  }
+
+  // Reject raw /api/v2 prefixes that would bypass path-based proxy guards while
+  // ludusRequest skips prepending /api/v2.
+  if (
+    segments[0]?.toLowerCase() === "api" &&
+    (segments.length === 1 || segments[1]?.toLowerCase() === "v2")
+  ) {
+    return { ok: false, error: "Invalid proxy path" }
+  }
+
+  const normalized = normalizeLudusProxyPath(segments)
+  const lowerNormalized = normalized.toLowerCase()
+  if (
+    !normalized.startsWith("/") ||
+    normalized.includes("//") ||
+    normalized.includes("\\") ||
+    /(?:^|\/)\.\.?(?:\/|$)/.test(normalized) ||
+    lowerNormalized === "/api/v2" ||
+    lowerNormalized.startsWith("/api/v2/")
+  ) {
+    return { ok: false, error: "Invalid proxy path" }
+  }
+
+  return { ok: true, path: normalized }
+}
+
 /** Parse the request body for mutating methods; returns undefined for GET/HEAD. */
 async function parseRequestBody(request: NextRequest): Promise<unknown> {
   if (!["POST", "PUT", "PATCH", "DELETE"].includes(request.method)) return undefined
@@ -84,7 +182,14 @@ async function handler(
 
   const { path: pathSegments } = await params
   const segments = pathSegments || []
-  const path = normalizeLudusProxyPath(segments)
+  const normalized = validateAndNormalizeProxyPath(request, segments)
+  if (!normalized.ok) {
+    const response = NextResponse.json({ error: normalized.error }, { status: 400 })
+    const header = serverTimingHeader({ ...timings, total: performance.now() - requestStart })
+    if (header) response.headers.set("Server-Timing", header)
+    return response
+  }
+  const path = normalized.path
 
   const queryString = request.nextUrl.searchParams.toString()
   const fullPath = queryString ? `${path}?${queryString}` : path
@@ -190,7 +295,7 @@ async function handler(
         useAdmin && isConnectionError
           // Returned as JSON, never rendered as HTML.
           // nosemgrep: javascript.express.security.injection.raw-html-format.raw-html-format
-          ? `${result.error} — admin API refused the connection. A default Ludus install listens on 127.0.0.1:8081 only. Set Settings → Admin API URL to https://127.0.0.1:18081 (LUX forwards that to the server over host SSH). Host SSH must succeed. Use https://<ludus-host>:8081 only after the server accepts connections on that address from this container.`
+          ? `${result.error} — LUX could not reach the admin API. A default Ludus install listens on 127.0.0.1:8081 only. Set Settings → Admin API URL to https://127.0.0.1:18081 (LUX forwards that to the server over host SSH). Host SSH must succeed. Use https://<ludus-host>:8081 only after the server accepts connections on that address from this container.`
           : result.error
       if (MUTATING_METHODS.has(request.method)) {
         const username = effectiveUsernameFromRequest(request, session)

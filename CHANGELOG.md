@@ -20,6 +20,7 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 ## Unreleased
 
 - [Add] **Cyber training exercise** — Run multi-team red/blue/white cyber training exercises in LUX with brokered per-cell VM access, server-enforced view-only white-cell consoles, per-slot Caldera manual-approval orchestration and kill switch, out-of-band Proxmox QEMU guest-agent automatic grading and scoring, versioned YAML scenarios, session clock, white-cell injects, after-action reports, and a token/cap/unplug gateway inbox.
+- [Improve] **Settings layout** — Move GOAD and LudusHound installation paths out of Auth alongside their integration toggles under a dedicated **Deploy & Integrations** tab, move the Ludus installation path under General → Ludus Server, and arrange deployment behavior toggles in a compact two-column grid.
 
 ## [1.8.0] - 2026-12-27
 

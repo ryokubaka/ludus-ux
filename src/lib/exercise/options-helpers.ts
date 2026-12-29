@@ -8,6 +8,26 @@ export interface ExerciseBlueprintOption {
   recommended: boolean
 }
 
+export interface ExerciseHotcloneSourceOption {
+  id: string
+  kind: "blueprint" | "goad"
+  label: string
+  blueprintId: string | null
+  goadLab: string | null
+  goadExtensions: string[]
+  vmCount: number
+  ramMb: number
+  published: boolean
+  recommended: boolean
+}
+
+export interface ExerciseHotcloneOptions {
+  pluginReady: boolean
+  pluginProblem: string | null
+  recommendedSourceId: string | null
+  sources: ExerciseHotcloneSourceOption[]
+}
+
 export interface ExerciseUserOption {
   username: string
   displayName: string
@@ -62,6 +82,7 @@ export interface ExercisePreflightStatus {
   proxmoxServiceCredsReady: boolean
   proxmoxServiceError: string | null
   trainingBlueprintInstalled: boolean
+  hotcloneReady: boolean
   nonAdminUsersCount: number
 }
 
@@ -70,6 +91,7 @@ export interface ExerciseSetupOptions {
   recommendedBlueprintId: string | null
   users: ExerciseUserOption[]
   blueprints: ExerciseBlueprintOption[]
+  hotclone: ExerciseHotcloneOptions
   existingRanges: ExerciseExistingRangeOption[]
   usedRangeIds: string[]
   scenarios: ExerciseScenarioSummary[]
@@ -135,7 +157,7 @@ export function isHotcloneRangeId(rangeId: string): boolean {
 }
 
 /**
- * Score how well an installed Ludus blueprint matches a CPT training range.
+ * Score how well an installed Ludus blueprint matches a cyber exercise training range.
  * Higher score sorts first; >= 50 marks the blueprint as `recommended`.
  */
 export function scoreExerciseBlueprint(bp: { id: string; name?: string; description?: string }): number {
@@ -144,8 +166,8 @@ export function scoreExerciseBlueprint(bp: { id: string; name?: string; descript
   const desc = (bp.description || "").toLowerCase()
   let score = 0
   if (id.endsWith("/training-range") || id === "training-range") score += 100
-  if (id.includes("training-range") || id.includes("cpt")) score += 60
-  if (name.includes("cyber training") || name.includes("training exercise")) score += 50
+  if (id.includes("training-range") || id.includes("exercise-range")) score += 60
+  if (name.includes("cyber training") || name.includes("training exercise") || name.includes("cyber exercise")) score += 50
   if (name.includes("training") || name.includes("exercise")) score += 25
   if (desc.includes("caldera") || desc.includes("blue team") || desc.includes("ot")) score += 15
   return score
@@ -177,19 +199,67 @@ export function rankExerciseBlueprints(
 }
 
 /**
- * Generate a collision-free Ludus range ID (`CPT1`, `CPT2`, ...) respecting
+ * Rank ready Hot Clone sources so sources built from a training/exercise
+ * blueprint appear first, followed by published sources alphabetically.
+ */
+export function rankExerciseHotcloneSources(
+  items: Array<{
+    id: string
+    kind: "blueprint" | "goad"
+    label: string
+    blueprintId: string | null
+    goadLab: string | null
+    goadExtensions: string[]
+    vmCount: number
+    ramMb: number
+    published: boolean
+  }>,
+): ExerciseHotcloneSourceOption[] {
+  const scored = items
+    .filter((item) => item.id && item.id.trim().length > 0)
+    .map((item) => {
+      const bpScore =
+        item.kind === "blueprint"
+          ? scoreExerciseBlueprint({ id: item.blueprintId || "", name: item.label })
+          : 0
+      const score = bpScore + (item.published ? 10 : 0)
+      return {
+        score,
+        option: {
+          id: item.id.trim(),
+          kind: item.kind,
+          label: item.label.trim() || item.id.trim(),
+          blueprintId: item.blueprintId,
+          goadLab: item.goadLab,
+          goadExtensions: [...item.goadExtensions],
+          vmCount: item.vmCount,
+          ramMb: item.ramMb,
+          published: item.published,
+          recommended: bpScore >= 50,
+        },
+      }
+    })
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score
+    return a.option.label.localeCompare(b.option.label)
+  })
+  return scored.map((entry) => entry.option)
+}
+
+/**
+ * Generate a collision-free Ludus range ID (`EX1`, `EX2`, ...) respecting
  * all existing Ludus ranges and already-assigned exercise slots.
  */
 export function generateNextRangeId(
   usedRangeIds: Iterable<string>,
-  prefix = "CPT",
+  prefix = "EX",
   startNumber = 1,
 ): string {
   const normalizedPrefix =
     prefix
       .toUpperCase()
       .replace(/[^A-Z0-9]/g, "")
-      .slice(0, 6) || "CPT"
+      .slice(0, 6) || "EX"
   const taken = new Set<string>()
   for (const id of usedRangeIds) {
     const clean = id.trim().toUpperCase()
@@ -210,7 +280,7 @@ export function generateNextRangeId(
 export function generateRangeIdBatch(
   count: number,
   usedRangeIds: Iterable<string>,
-  prefix = "CPT",
+  prefix = "EX",
 ): string[] {
   const taken = new Set<string>()
   for (const id of usedRangeIds) {
@@ -240,13 +310,13 @@ export function suggestExerciseName(existingNames: Iterable<string>, now = new D
   }
   const month = now.toLocaleString("en-US", { month: "short", timeZone: "UTC" })
   const year = now.getUTCFullYear()
-  const base = `CPT Exercise — ${month} ${year}`
+  const base = `Cyber Exercise — ${month} ${year}`
   if (!taken.has(base.toLowerCase())) return base
   for (let i = 2; i < 100; i++) {
-    const candidate = `CPT Exercise #${i} — ${month} ${year}`
+    const candidate = `Cyber Exercise #${i} — ${month} ${year}`
     if (!taken.has(candidate.toLowerCase())) return candidate
   }
-  return `CPT Exercise — ${year}-${String(now.getUTCMonth() + 1).padStart(2, "0")}-${String(now.getUTCDate()).padStart(2, "0")}`
+  return `Cyber Exercise — ${year}-${String(now.getUTCMonth() + 1).padStart(2, "0")}-${String(now.getUTCDate()).padStart(2, "0")}`
 }
 
 /**

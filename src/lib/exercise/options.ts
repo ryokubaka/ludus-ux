@@ -4,6 +4,8 @@ import { getAdminData } from "@/lib/admin/admin-data"
 import { consolidateBlueprintList } from "@/lib/blueprints/blueprint-list-consolidate"
 import { normalizeBlueprintList } from "@/lib/blueprints/blueprint-list-normalize"
 import { getDb } from "@/lib/core/db"
+import { getPluginStatus } from "@/lib/hotclone/plugin-service"
+import { getReadyCatalog } from "@/lib/hotclone/source-service"
 import { isLudusRangeRouterVmName } from "@/lib/ludus/ludus-range-router-vm"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { listExerciseScenarios } from "@/lib/exercise/gateway-store"
@@ -12,9 +14,11 @@ import {
   isHotcloneRangeId,
   isInternalExerciseSystemUser,
   rankExerciseBlueprints,
+  rankExerciseHotcloneSources,
   suggestExerciseName,
   type ExerciseBlueprintOption,
   type ExerciseExistingRangeOption,
+  type ExerciseHotcloneOptions,
   type ExerciseScenarioSummary,
   type ExerciseSetupOptions,
   type ExerciseUserOption,
@@ -78,10 +82,11 @@ function summarizeScenario(raw: {
 
 /**
  * Assemble live autopopulation options for the Exercise Setup Wizard and
- * Slots & Cells management panels from Ludus, SQLite, and LUX settings.
+ * Slots & Cells management panels from Ludus, Hot Clone, SQLite, and LUX settings.
  */
 export async function loadExerciseSetupOptions(opts: {
   isAdmin: boolean
+  actorUsername?: string
   fallbackAdminApiKey?: string
 }): Promise<ExerciseSetupOptions> {
   const existingExercises = listExerciseRecords()
@@ -104,8 +109,16 @@ export async function loadExerciseSetupOptions(opts: {
   const usedRangeIds = new Set<string>(attachedSlotsByRange.keys())
   const hcRanges = hotcloneRangeIdSet()
 
+  let hotclone: ExerciseHotcloneOptions = {
+    pluginReady: false,
+    pluginProblem: null,
+    recommendedSourceId: null,
+    sources: [],
+  }
+
   if (serviceApiKey) {
-    const [adminData, bpRes] = await Promise.all([
+    const actorUser = (opts.actorUsername || "admin").trim() || "admin"
+    const [adminData, bpRes, hcPlugin, hcCatalog] = await Promise.all([
       getAdminData(serviceApiKey).catch(() => null),
       opts.isAdmin
         ? ludusRequest<unknown>("/blueprints", { apiKey: serviceApiKey }).catch(() => ({
@@ -113,6 +126,17 @@ export async function loadExerciseSetupOptions(opts: {
             error: "unavailable",
           }))
         : Promise.resolve({ data: null, error: null }),
+      opts.isAdmin ? getPluginStatus().catch(() => null) : Promise.resolve(null),
+      opts.isAdmin
+        ? getReadyCatalog({
+            actorUsername: actorUser,
+            ownerUsername: actorUser,
+            apiKey: serviceApiKey,
+            isAdmin: true,
+            impersonating: false,
+            linuxUser: actorUser,
+          }).catch(() => null)
+        : Promise.resolve(null),
     ])
 
     if (adminData) {
@@ -128,7 +152,6 @@ export async function loadExerciseSetupOptions(opts: {
           }
         })
         .sort((a, b) => {
-          // Put non-admin exercise participants first, then admins alphabetically
           if (a.isAdmin !== b.isAdmin) return a.isAdmin ? 1 : -1
           return a.username.localeCompare(b.username)
         })
@@ -148,7 +171,10 @@ export async function loadExerciseSetupOptions(opts: {
             })
             .map((v) => {
               const name = (v.name || v.vmName || "").trim()
-              const rawIp = typeof v.ip === "string" && v.ip.trim() && v.ip.trim().toLowerCase() !== "null" ? v.ip.trim() : null
+              const rawIp =
+                typeof v.ip === "string" && v.ip.trim() && v.ip.trim().toLowerCase() !== "null"
+                  ? v.ip.trim()
+                  : null
               const info = classifyLudusVmForExercise({ name, ip: rawIp ?? undefined })
               return {
                 proxmoxId: Number(v.proxmoxID),
@@ -194,6 +220,19 @@ export async function loadExerciseSetupOptions(opts: {
         })),
       )
     }
+
+    if (opts.isAdmin) {
+      const rankedSources = hcCatalog ? rankExerciseHotcloneSources(hcCatalog.items) : []
+      const pluginReady = Boolean(hcPlugin?.ready ?? hcCatalog?.pluginReady)
+      hotclone = {
+        pluginReady,
+        pluginProblem: pluginReady
+          ? null
+          : hcPlugin?.problem || "Hot Clone is not ready on the Ludus host yet.",
+        recommendedSourceId: rankedSources[0]?.id ?? null,
+        sources: rankedSources,
+      }
+    }
   }
 
   let proxmoxServiceCredsReady = false
@@ -214,6 +253,7 @@ export async function loadExerciseSetupOptions(opts: {
     recommendedBlueprintId: recommendedBlueprint?.id ?? null,
     users,
     blueprints,
+    hotclone,
     existingRanges,
     usedRangeIds: [...usedRangeIds].sort(),
     scenarios,
@@ -232,6 +272,7 @@ export async function loadExerciseSetupOptions(opts: {
       proxmoxServiceCredsReady,
       proxmoxServiceError,
       trainingBlueprintInstalled: blueprints.some((b) => b.recommended),
+      hotcloneReady: hotclone.pluginReady && hotclone.sources.length > 0,
       nonAdminUsersCount: users.filter((u) => !u.isAdmin).length,
     },
   }

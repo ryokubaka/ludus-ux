@@ -6,6 +6,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Flame,
   Loader2,
   RefreshCw,
   Server,
@@ -49,7 +50,7 @@ const CHECK_INTERVAL_PRESETS = [
   { value: 300, label: "Every 5 minutes" },
 ] as const
 
-type RangeMode = "new" | "existing"
+type RangeMode = "hotclone" | "new" | "existing"
 
 interface DraftSlot {
   name: string
@@ -70,9 +71,10 @@ export interface ExerciseWizardCreatedResult {
   slotResults?: Array<{
     slotId: string
     rangeId: string
-    action: "provision" | "sync_vms" | "none"
+    action: "provision" | "hotclone" | "sync_vms" | "none"
     ok: boolean
     syncedCount?: number
+    hotcloneJobId?: string
     error?: string
   }>
 }
@@ -123,14 +125,21 @@ export function ExerciseSetupWizard({
   )
 
   // Step 2: Blue Team Ranges
-  const [rangeMode, setRangeMode] = useState<RangeMode>(() =>
-    options.blueprints.length > 0 || availableExistingRanges.length === 0 ? "new" : "existing",
-  )
+  const hotcloneAvailable = options.hotclone.pluginReady && options.hotclone.sources.length > 0
+  const hotcloneHasRecommended = hotcloneAvailable && options.hotclone.sources.some((s) => s.recommended)
+  const [rangeMode, setRangeMode] = useState<RangeMode>(() => {
+    if (hotcloneHasRecommended) return "hotclone"
+    if (options.blueprints.length > 0 || availableExistingRanges.length === 0) return "new"
+    return "existing"
+  })
   const [blueprintId, setBlueprintId] = useState<string>(
     () => options.recommendedBlueprintId || options.blueprints[0]?.id || options.builtInDefaultScenario.blueprint,
   )
+  const [hotcloneSourceId, setHotcloneSourceId] = useState<string>(
+    () => options.hotclone.recommendedSourceId || options.hotclone.sources[0]?.id || "",
+  )
   const [slots, setSlots] = useState<DraftSlot[]>(() => {
-    const firstRangeId = generateNextRangeId(options.usedRangeIds, "CPT", 1)
+    const firstRangeId = generateNextRangeId(options.usedRangeIds, "EX", 1)
     return [
       {
         name: "Blue Team 1",
@@ -217,7 +226,7 @@ export function ExerciseSetupWizard({
         })),
       )
     } else {
-      const ids = generateRangeIdBatch(Math.max(1, slots.length), options.usedRangeIds, "CPT")
+      const ids = generateRangeIdBatch(Math.max(1, slots.length), options.usedRangeIds, "EX")
       setSlots(
         ids.map((rid, idx) => ({
           name: slots[idx]?.name || `Blue Team ${idx + 1}`,
@@ -245,13 +254,13 @@ export function ExerciseSetupWizard({
         return prev.slice(0, clamped)
       }
       const next = [...prev]
-      if (rangeMode === "new") {
+      if (rangeMode !== "existing") {
         const used = new Set<string>([
           ...options.usedRangeIds.map((u) => u.toUpperCase()),
           ...next.map((s) => s.rangeId.trim().toUpperCase()),
         ])
         for (let i = prev.length; i < clamped; i++) {
-          const rid = generateNextRangeId(used, "CPT", i + 1)
+          const rid = generateNextRangeId(used, "EX", i + 1)
           used.add(rid.toUpperCase())
           next.push({
             name: `Blue Team ${i + 1}`,
@@ -292,7 +301,7 @@ export function ExerciseSetupWizard({
     const current = slots[index]?.rangeId || ""
     const numMatch = current.match(/(\d+)$/)
     const startFrom = numMatch ? Number(numMatch[1]) + 1 : index + 2
-    const nextId = generateNextRangeId(used, "CPT", startFrom)
+    const nextId = generateNextRangeId(used, "EX", startFrom)
     updateSlot(index, { rangeId: nextId })
   }
 
@@ -330,6 +339,9 @@ export function ExerciseSetupWizard({
     if (rangeMode === "new" && !blueprintId.trim()) {
       return "Select a Ludus blueprint for the new blue-team ranges."
     }
+    if (rangeMode === "hotclone" && !hotcloneSourceId.trim()) {
+      return "Select a ready Hot Clone source."
+    }
     const seenNames = new Set<string>()
     const seenRanges = new Set<string>()
     const usedLookup = new Set(options.usedRangeIds.map((id) => id.toUpperCase()))
@@ -342,12 +354,12 @@ export function ExerciseSetupWizard({
       seenNames.add(n.toLowerCase())
       if (seenRanges.has(rid.toUpperCase())) return `Range "${rid}" is selected for more than one team.`
       seenRanges.add(rid.toUpperCase())
-      if (rangeMode === "new" && usedLookup.has(rid.toUpperCase())) {
+      if (rangeMode !== "existing" && usedLookup.has(rid.toUpperCase())) {
         return `Range ID "${rid}" already exists on Ludus. Click Regenerate to pick a free ID.`
       }
     }
     return null
-  }, [slots, rangeMode, blueprintId, options.usedRangeIds])
+  }, [slots, rangeMode, blueprintId, hotcloneSourceId, options.usedRangeIds])
 
   const canAdvanceFromStep = (s: number) => {
     if (s === 0) return !step0Error
@@ -358,6 +370,17 @@ export function ExerciseSetupWizard({
   const selectedBlueprint = useMemo(
     () => options.blueprints.find((b) => b.id === blueprintId) ?? null,
     [options.blueprints, blueprintId],
+  )
+  const selectedHotcloneSource = useMemo(
+    () => options.hotclone.sources.find((s) => s.id === hotcloneSourceId) ?? null,
+    [options.hotclone.sources, hotcloneSourceId],
+  )
+  const matchingHotcloneForBlueprint = useMemo(
+    () =>
+      hotcloneAvailable && blueprintId
+        ? options.hotclone.sources.find((s) => s.kind === "blueprint" && s.blueprintId === blueprintId) ?? null
+        : null,
+    [hotcloneAvailable, blueprintId, options.hotclone.sources],
   )
 
   async function handleSubmit(autoProvision: boolean) {
@@ -385,7 +408,13 @@ export function ExerciseSetupWizard({
           slots: slots.map((s) => ({
             name: s.name.trim(),
             rangeId: s.rangeId.trim(),
-            blueprintId: rangeMode === "new" ? blueprintId : undefined,
+            blueprintId:
+              rangeMode === "new"
+                ? blueprintId
+                : rangeMode === "hotclone"
+                  ? selectedHotcloneSource?.blueprintId || undefined
+                  : undefined,
+            hotcloneSourceId: rangeMode === "hotclone" ? hotcloneSourceId : null,
             calderaTransport: s.calderaTransport,
             calderaUrl: s.calderaUrl.trim() || null,
             calderaApiKey: s.calderaApiKey.trim() || null,
@@ -602,7 +631,36 @@ export function ExerciseSetupWizard({
         {/* ── STEP 2: BLUE TEAM RANGES & SLOTS ────────────────────────────────── */}
         {step === 1 && (
           <div className="space-y-5">
-            <div className="grid gap-3 md:grid-cols-2">
+            <div className="grid gap-3 md:grid-cols-3">
+              <button
+                type="button"
+                disabled={!hotcloneAvailable}
+                onClick={() => handleModeChange("hotclone")}
+                className={cn(
+                  "rounded-md border p-3.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-55",
+                  rangeMode === "hotclone"
+                    ? "border-primary bg-accent"
+                    : "border-border bg-card hover:bg-accent/40",
+                )}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2 text-sm font-medium">
+                    <Flame className="h-4 w-4 text-primary" />
+                    Deploy from Hot Clone
+                  </span>
+                  <Badge className={statusBadge(hotcloneAvailable ? "success" : "neutral")}>
+                    {hotcloneAvailable ? `${options.hotclone.sources.length} ready` : "Not ready"}
+                  </Badge>
+                </div>
+                <p className="mt-1.5 text-xs text-muted-foreground">
+                  {hotcloneAvailable
+                    ? "Instant clone from a warm Hot Clone source instead of waiting for full Ansible builds."
+                    : options.hotclone.pluginReady
+                      ? "No ready Hot Clone sources yet. Create one under Admin → Hot Clones."
+                      : options.hotclone.pluginProblem || "Enable Hot Clone under Admin → Hot Clones for instant deploys."}
+                </p>
+              </button>
+
               <button
                 type="button"
                 onClick={() => handleModeChange("new")}
@@ -616,9 +674,11 @@ export function ExerciseSetupWizard({
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-2 text-sm font-medium">
                     <Server className="h-4 w-4 text-primary" />
-                    Deploy new range(s) from Blueprint
+                    Deploy from Blueprint
                   </span>
-                  <Badge className={statusBadge("success")}>Recommended</Badge>
+                  {!hotcloneHasRecommended && (
+                    <Badge className={statusBadge("success")}>Recommended</Badge>
+                  )}
                 </div>
                 <p className="mt-1.5 text-xs text-muted-foreground">
                   Creates one isolated Ludus range per blue team from an installed blueprint using service credentials.
@@ -630,7 +690,7 @@ export function ExerciseSetupWizard({
                 disabled={availableExistingRanges.length === 0}
                 onClick={() => handleModeChange("existing")}
                 className={cn(
-                  "rounded-md border p-3.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                  "rounded-md border p-3.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-55",
                   rangeMode === "existing"
                     ? "border-primary bg-accent"
                     : "border-border bg-card hover:bg-accent/40",
@@ -639,7 +699,7 @@ export function ExerciseSetupWizard({
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-2 text-sm font-medium">
                     <Shield className="h-4 w-4 text-primary" />
-                    Attach existing Ludus range(s)
+                    Attach Existing Range
                   </span>
                   <Badge variant="outline">{availableExistingRanges.length} available</Badge>
                 </div>
@@ -650,6 +710,18 @@ export function ExerciseSetupWizard({
                 </p>
               </button>
             </div>
+
+            {!hotcloneAvailable && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+                <span>
+                  Want instant blue-team deploys? Configure a warm source in{" "}
+                  <Link href="/admin/hotclones" className="text-primary underline">
+                    Admin → Hot Clones
+                  </Link>
+                  .
+                </span>
+              </div>
+            )}
 
             <div className="grid gap-4 md:grid-cols-2">
               <div className="space-y-2">
@@ -673,23 +745,59 @@ export function ExerciseSetupWizard({
                 </div>
               </div>
 
+              {rangeMode === "hotclone" && (
+                <div className="space-y-2">
+                  <Label htmlFor="wiz-hotclone-source">Hot Clone source</Label>
+                  <select
+                    id="wiz-hotclone-source"
+                    className={SELECT_CLASS}
+                    value={hotcloneSourceId}
+                    onChange={(e) => setHotcloneSourceId(e.target.value)}
+                  >
+                    {options.hotclone.sources.map((src) => (
+                      <option key={src.id} value={src.id}>
+                        {src.recommended ? "★ " : ""}
+                        {src.label} ({src.vmCount} VMs · {Math.round(src.ramMb / 1024)} GB RAM · {src.kind})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {rangeMode === "new" && (
                 <div className="space-y-2">
                   <Label htmlFor="wiz-blueprint">Range blueprint</Label>
                   {options.blueprints.length > 0 ? (
-                    <select
-                      id="wiz-blueprint"
-                      className={SELECT_CLASS}
-                      value={blueprintId}
-                      onChange={(e) => setBlueprintId(e.target.value)}
-                    >
-                      {options.blueprints.map((bp) => (
-                        <option key={bp.id} value={bp.id}>
-                          {bp.recommended ? "★ " : ""}
-                          {bp.name} ({bp.id})
-                        </option>
-                      ))}
-                    </select>
+                    <>
+                      <select
+                        id="wiz-blueprint"
+                        className={SELECT_CLASS}
+                        value={blueprintId}
+                        onChange={(e) => setBlueprintId(e.target.value)}
+                      >
+                        {options.blueprints.map((bp) => (
+                          <option key={bp.id} value={bp.id}>
+                            {bp.recommended ? "★ " : ""}
+                            {bp.name} ({bp.id})
+                          </option>
+                        ))}
+                      </select>
+                      {matchingHotcloneForBlueprint && (
+                        <p className="text-xs text-muted-foreground">
+                          A ready Hot Clone source exists for this blueprint.{" "}
+                          <button
+                            type="button"
+                            className="text-primary underline"
+                            onClick={() => {
+                              setHotcloneSourceId(matchingHotcloneForBlueprint.id)
+                              handleModeChange("hotclone")
+                            }}
+                          >
+                            Switch to Hot Clone
+                          </button>
+                        </p>
+                      )}
+                    </>
                   ) : (
                     <div className={cn("rounded-md border px-3 py-2 text-xs text-foreground", statusSurface("warning"))}>
                       No blueprints found on Ludus. Install the training blueprint under{" "}
@@ -727,7 +835,7 @@ export function ExerciseSetupWizard({
                 <div className="hidden grid-cols-12 gap-3 border-b border-border bg-muted/30 px-3 py-2 text-xs font-medium text-muted-foreground sm:grid">
                   <div className="col-span-4">Team name</div>
                   <div className="col-span-4">
-                    {rangeMode === "new" ? "Ludus range ID (auto-assigned)" : "Existing Ludus range"}
+                    {rangeMode === "existing" ? "Existing Ludus range" : "Ludus range ID (auto-assigned)"}
                   </div>
                   <div className="col-span-4">Caldera transport</div>
                 </div>
@@ -746,7 +854,7 @@ export function ExerciseSetupWizard({
                         </div>
 
                         <div className="sm:col-span-4">
-                          {rangeMode === "new" ? (
+                          {rangeMode !== "existing" ? (
                             <div className="flex items-center gap-1.5">
                               <Input
                                 aria-label={`Team ${idx + 1} range ID`}
@@ -1063,6 +1171,14 @@ export function ExerciseSetupWizard({
                       </dd>
                     </div>
                   )}
+                  {rangeMode === "hotclone" && (
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-muted-foreground">Hot Clone source</dt>
+                      <dd className="truncate font-mono text-xs" title={hotcloneSourceId}>
+                        {selectedHotcloneSource?.label || hotcloneSourceId}
+                      </dd>
+                    </div>
+                  )}
                 </dl>
               </div>
 
@@ -1139,8 +1255,12 @@ export function ExerciseSetupWizard({
                         <Badge variant="outline" className="font-mono">
                           {slot.rangeId}
                         </Badge>
-                        <Badge className={statusBadge(rangeMode === "new" ? "info" : "neutral")}>
-                          {rangeMode === "new" ? "Deploy new range" : "Attach existing range"}
+                        <Badge className={statusBadge(rangeMode === "hotclone" ? "success" : rangeMode === "new" ? "info" : "neutral")}>
+                          {rangeMode === "hotclone"
+                            ? "Hot Clone deploy"
+                            : rangeMode === "new"
+                              ? "Blueprint deploy"
+                              : "Attach existing range"}
                         </Badge>
                         <Badge variant="secondary">{slot.calderaTransport}</Badge>
                       </div>
@@ -1222,7 +1342,11 @@ export function ExerciseSetupWizard({
                   onClick={() => void handleSubmit(true)}
                 >
                   {submitting === "deploy" && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
-                  {rangeMode === "new" ? "Create Exercise & Deploy Ranges" : "Create Exercise & Sync VMs"}
+                  {rangeMode === "hotclone"
+                    ? "Create Exercise & Hot Clone Ranges"
+                    : rangeMode === "new"
+                      ? "Create Exercise & Deploy Ranges"
+                      : "Create Exercise & Sync VMs"}
                 </Button>
               </>
             )}

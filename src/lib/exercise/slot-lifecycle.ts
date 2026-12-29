@@ -12,6 +12,7 @@ import {
 import { ludusCallerFromGetUser } from "@/lib/ludus/ludus-user-from-profile"
 import { setOwnership } from "@/lib/range/range-ownership-store"
 import { substituteRangeIdInConfig } from "@/lib/templates/range-config-templates"
+import { startHotcloneDeploy } from "@/lib/hotclone/deploy-service"
 import { getRange, rangeExists } from "@/lib/hotclone/ludus-range"
 import { resolveExerciseLudusApiKey, resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import { calderaKillAllOperations } from "@/lib/exercise/caldera-client"
@@ -159,12 +160,20 @@ export async function syncSlotVmsFromLudus(
 
 /**
  * Provision or redeploy a slot's Ludus range using the service/admin account
- * (never owned by cell users) from `slot.blueprintId`.
+ * (never owned by cell users) — via Hot Clone when `slot.hotcloneSourceId` is
+ * set, otherwise from `slot.blueprintId`.
  */
 export async function provisionExerciseSlotRange(
   slot: ExerciseSlot,
   fallbackAdminKey?: string,
-): Promise<{ slot: ExerciseSlot; created: boolean; blueprintApplied: boolean; deployStarted: boolean }> {
+  actorUsername = "admin",
+): Promise<{
+  slot: ExerciseSlot
+  created: boolean
+  blueprintApplied: boolean
+  deployStarted: boolean
+  hotcloneJobId?: string
+}> {
   const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
   if (!apiKey) {
     throw new Error("No service or admin Ludus API key is configured.")
@@ -176,6 +185,47 @@ export async function provisionExerciseSlotRange(
   let deployStarted = false
 
   try {
+    if (slot.hotcloneSourceId) {
+      const exists = await rangeExists(apiKey, slot.rangeId)
+      const who = await ludusRequest<unknown>("/user", { apiKey }).catch(() => ({ data: null }))
+      const callerInfo = who.data ? ludusCallerFromGetUser(who.data, "") : null
+      const ownerUsername = callerInfo?.userId || actorUsername.trim() || "admin"
+      const started = await startHotcloneDeploy(
+        {
+          actorUsername: actorUsername.trim() || ownerUsername,
+          ownerUsername,
+          apiKey,
+          isAdmin: true,
+          impersonating: false,
+          linuxUser: ownerUsername,
+        },
+        {
+          sourceId: slot.hotcloneSourceId,
+          entry: "exercise",
+          target: exists
+            ? { mode: "existing", rangeId: slot.rangeId }
+            : {
+                mode: "new",
+                rangeId: slot.rangeId,
+                name: `Exercise Slot: ${slot.name}`.slice(0, 64),
+                description: `LUX brokered cyber exercise slot (${slot.exerciseId})`,
+              },
+        },
+      )
+      const updated = updateExerciseSlot(slot.id, {
+        status: "provisioning",
+        hotcloneJobId: started.jobId,
+        lastError: null,
+      })
+      return {
+        slot: updated,
+        created: !exists,
+        blueprintApplied: false,
+        deployStarted: true,
+        hotcloneJobId: started.jobId,
+      }
+    }
+
     const exists = await rangeExists(apiKey, slot.rangeId)
     if (!exists) {
       const who = await ludusRequest<unknown>("/user", { apiKey })

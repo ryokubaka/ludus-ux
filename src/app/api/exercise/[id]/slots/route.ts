@@ -20,6 +20,7 @@ export async function POST(
     name?: unknown
     rangeId?: unknown
     blueprintId?: unknown
+    hotcloneSourceId?: unknown
     cleanSnapshotName?: unknown
     calderaUrl?: unknown
     calderaApiKey?: unknown
@@ -33,6 +34,7 @@ export async function POST(
       name: typeof body.name === "string" ? body.name : "",
       rangeId: typeof body.rangeId === "string" ? body.rangeId : "",
       blueprintId: typeof body.blueprintId === "string" ? body.blueprintId : undefined,
+      hotcloneSourceId: typeof body.hotcloneSourceId === "string" && body.hotcloneSourceId.trim() ? body.hotcloneSourceId.trim() : null,
       cleanSnapshotName: typeof body.cleanSnapshotName === "string" ? body.cleanSnapshotName : undefined,
       calderaUrl: typeof body.calderaUrl === "string" ? body.calderaUrl : null,
       calderaApiKey: typeof body.calderaApiKey === "string" ? body.calderaApiKey : null,

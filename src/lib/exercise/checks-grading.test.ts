@@ -125,17 +125,17 @@ describe("Out-of-band QEMU guest-agent checks and scoring", () => {
 
   it("sweeps sent effects via mocked guest-agent, computes per-team scores, ignores blue candidate alerts, and renders AAR", async () => {
     const ex = createExerciseRecord({
-      name: "CPT Assessment",
-      rangeId: "CPT1",
+      name: "Cyber Assessment",
+      rangeId: "EX1",
       initialSlotName: "Blue Team 1",
       startingScore: 100,
       createdBy: "admin",
     })
     const slot1 = listExerciseSlots(ex.id)[0]!
-    const slot2 = createExerciseSlot({ exerciseId: ex.id, name: "Blue Team 2", rangeId: "CPT2" })
+    const slot2 = createExerciseSlot({ exerciseId: ex.id, name: "Blue Team 2", rangeId: "EX2" })
 
-    upsertExerciseVm({ exerciseId: ex.id, slotId: slot1.id, proxmoxId: 301, name: "CPT1-dc01", cell: "blue", os: "windows" })
-    upsertExerciseVm({ exerciseId: ex.id, slotId: slot2.id, proxmoxId: 401, name: "CPT2-dc01", cell: "blue", os: "windows" })
+    upsertExerciseVm({ exerciseId: ex.id, slotId: slot1.id, proxmoxId: 301, name: "EX1-dc01", cell: "blue", os: "windows" })
+    upsertExerciseVm({ exerciseId: ex.id, slotId: slot2.id, proxmoxId: 401, name: "EX2-dc01", cell: "blue", os: "windows" })
 
     const fx1 = chooseExerciseEffect({
       exerciseId: ex.id,
@@ -199,13 +199,13 @@ describe("Out-of-band QEMU guest-agent checks and scoring", () => {
     expect(team2.currentScore).toBe(85) // 100 - 15
 
     const md = renderExerciseReportMarkdown(ex.id)!
-    expect(md).toContain("After-Action Report: CPT Assessment")
+    expect(md).toContain("After-Action Report: Cyber Assessment")
     expect(md).toContain("Blue Team 1")
     expect(md).toContain("Blue Team 2")
     expect(md).toContain("Informational — Not Used for Red Ground Truth")
 
     const html = renderExerciseReportHtml(ex.id)!
     expect(html).toContain("<!doctype html>")
-    expect(html).toContain("CPT Assessment")
+    expect(html).toContain("Cyber Assessment")
   })
 })

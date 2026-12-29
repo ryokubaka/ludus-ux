@@ -131,10 +131,11 @@ export function ExercisePageClient() {
   const [clockDisplayMs, setClockDisplayMs] = useState(0)
 
   // Add slot form (autopopulated)
-  const [slotMode, setSlotMode] = useState<"new" | "existing">("new")
+  const [slotMode, setSlotMode] = useState<"hotclone" | "new" | "existing">("new")
   const [slotName, setSlotName] = useState("")
   const [slotRangeId, setSlotRangeId] = useState("")
   const [slotBlueprint, setSlotBlueprint] = useState("")
+  const [slotHotcloneSourceId, setSlotHotcloneSourceId] = useState("")
   const [slotCalderaUrl, setSlotCalderaUrl] = useState("")
   const [slotCalderaKey, setSlotCalderaKey] = useState("")
   const [slotCalderaTransport, setSlotCalderaTransport] = useState<ExerciseCalderaTransport>("direct")
@@ -365,10 +366,14 @@ export function ExercisePageClient() {
     setParamValue(selectedCatalogItem.defaultParams[firstParamKey] || "")
   }, [catalogId, firstParamKey, selectedCatalogItem])
 
-  // Autopopulate Add Slot defaults (team name, unique range ID, recommended blueprint)
+  // Autopopulate Add Slot defaults (team name, unique range ID, recommended blueprint / Hot Clone source)
   const availableExistingRanges = useMemo(
     () => (setupOptions?.existingRanges || []).filter((r) => !r.alreadyAttached),
     [setupOptions?.existingRanges],
+  )
+  const hotcloneSources = useMemo(
+    () => (setupOptions?.hotclone?.pluginReady ? setupOptions.hotclone.sources : []),
+    [setupOptions?.hotclone],
   )
 
   const allUsedRangeIds = useMemo(() => {
@@ -388,10 +393,15 @@ export function ExercisePageClient() {
     } else if (!slotBlueprint && setupOptions.blueprints[0]?.id) {
       setSlotBlueprint(setupOptions.blueprints[0].id)
     }
-    if (slotMode === "new") {
+    if (!slotHotcloneSourceId && setupOptions.hotclone?.recommendedSourceId) {
+      setSlotHotcloneSourceId(setupOptions.hotclone.recommendedSourceId)
+    } else if (!slotHotcloneSourceId && hotcloneSources[0]?.id) {
+      setSlotHotcloneSourceId(hotcloneSources[0].id)
+    }
+    if (slotMode !== "existing") {
       setSlotRangeId((cur) => {
         if (cur && !allUsedRangeIds.includes(cur.toUpperCase())) return cur
-        return generateNextRangeId(allUsedRangeIds, "CPT", nextNum)
+        return generateNextRangeId(allUsedRangeIds, "EX", nextNum)
       })
     } else {
       setSlotRangeId((cur) => {
@@ -399,7 +409,7 @@ export function ExercisePageClient() {
         return availableExistingRanges[0]?.rangeId || ""
       })
     }
-  }, [view, setupOptions, slotMode, slotBlueprint, allUsedRangeIds, availableExistingRanges])
+  }, [view, setupOptions, slotMode, slotBlueprint, slotHotcloneSourceId, hotcloneSources, allUsedRangeIds, availableExistingRanges])
 
   // Autopopulate Assign User dropdown (exclude users already in this exercise)
   const unassignedUsersForExercise = useMemo(() => {
@@ -478,10 +488,12 @@ export function ExercisePageClient() {
           .join("; ")}`,
       )
     } else if (results.length > 0) {
+      const hotcloned = results.filter((r) => r.action === "hotclone").length
       const deployed = results.filter((r) => r.action === "provision").length
       const synced = results.filter((r) => r.action === "sync_vms").length
       const parts: string[] = []
-      if (deployed > 0) parts.push(`deployment started for ${deployed} range(s)`)
+      if (hotcloned > 0) parts.push(`Hot Clone started for ${hotcloned} range(s)`)
+      if (deployed > 0) parts.push(`blueprint deployment started for ${deployed} range(s)`)
       if (synced > 0) parts.push(`synced VMs for ${synced} existing range(s)`)
       setNotice(`Exercise "${result.exercise.name}" created — ${parts.join(", ")}.`)
     } else {
@@ -524,13 +536,20 @@ export function ExercisePageClient() {
   async function addSlot() {
     if (!selectedId) return
     await runAction("add-slot", async () => {
+      const chosenHc = hotcloneSources.find((s) => s.id === slotHotcloneSourceId)
       const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/slots`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name: slotName,
           rangeId: slotRangeId,
-          blueprintId: slotMode === "new" ? slotBlueprint : undefined,
+          blueprintId:
+            slotMode === "new"
+              ? slotBlueprint
+              : slotMode === "hotclone"
+                ? chosenHc?.blueprintId || undefined
+                : undefined,
+          hotcloneSourceId: slotMode === "hotclone" ? slotHotcloneSourceId : null,
           calderaUrl: slotCalderaUrl.trim() || null,
           calderaApiKey: slotCalderaKey.trim() || null,
           calderaTransport: slotCalderaTransport,
@@ -562,7 +581,11 @@ export function ExercisePageClient() {
           body: JSON.stringify({ action }),
         },
       )
-      const data = (await res.json().catch(() => ({}))) as { synced?: unknown[]; error?: string }
+      const data = (await res.json().catch(() => ({}))) as {
+        synced?: unknown[]
+        hotcloneJobId?: string
+        error?: string
+      }
       if (!res.ok) {
         setError(data.error || `Slot ${action} failed.`)
         return
@@ -572,7 +595,9 @@ export function ExercisePageClient() {
         action === "sync_vms"
           ? `Synced ${data.synced?.length ?? 0} VMs from Ludus.`
           : action === "provision"
-            ? "Ludus range deploy started for this slot."
+            ? data.hotcloneJobId
+              ? `Hot Clone deploy queued (job ${data.hotcloneJobId}).`
+              : "Ludus blueprint deploy started for this slot."
             : action === "clean_snapshot"
               ? "Clean baseline snapshot captured."
               : "Slot rolled back to clean baseline snapshot.",
@@ -1663,13 +1688,25 @@ export function ExercisePageClient() {
                       <Button
                         type="button"
                         size="sm"
+                        variant={slotMode === "hotclone" ? "default" : "outline"}
+                        disabled={hotcloneSources.length === 0}
+                        onClick={() => {
+                          setSlotMode("hotclone")
+                          setSlotRangeId(generateNextRangeId(allUsedRangeIds, "EX", view.slots.length + 1))
+                        }}
+                      >
+                        New from Hot Clone ({hotcloneSources.length} ready)
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
                         variant={slotMode === "new" ? "default" : "outline"}
                         onClick={() => {
                           setSlotMode("new")
-                          setSlotRangeId(generateNextRangeId(allUsedRangeIds, "CPT", view.slots.length + 1))
+                          setSlotRangeId(generateNextRangeId(allUsedRangeIds, "EX", view.slots.length + 1))
                         }}
                       >
-                        New range from blueprint
+                        New from Blueprint
                       </Button>
                       <Button
                         type="button"
@@ -1697,9 +1734,9 @@ export function ExercisePageClient() {
 
                       <div className="space-y-2">
                         <Label htmlFor="slot-range">
-                          {slotMode === "new" ? "Range ID (auto-assigned)" : "Existing Ludus range"}
+                          {slotMode === "existing" ? "Existing Ludus range" : "Range ID (auto-assigned)"}
                         </Label>
-                        {slotMode === "new" ? (
+                        {slotMode !== "existing" ? (
                           <div className="flex gap-1.5">
                             <Input
                               id="slot-range"
@@ -1716,7 +1753,7 @@ export function ExercisePageClient() {
                                 setSlotRangeId(
                                   generateNextRangeId(
                                     [...allUsedRangeIds, slotRangeId],
-                                    "CPT",
+                                    "EX",
                                     view.slots.length + 2,
                                   ),
                                 )
@@ -1740,6 +1777,25 @@ export function ExercisePageClient() {
                           </select>
                         )}
                       </div>
+
+                      {slotMode === "hotclone" && (
+                        <div className="space-y-2">
+                          <Label htmlFor="slot-hc-source">Hot Clone source</Label>
+                          <select
+                            id="slot-hc-source"
+                            className={SELECT_CLASS}
+                            value={slotHotcloneSourceId}
+                            onChange={(e) => setSlotHotcloneSourceId(e.target.value)}
+                          >
+                            {hotcloneSources.map((src) => (
+                              <option key={src.id} value={src.id}>
+                                {src.recommended ? "★ " : ""}
+                                {src.label} ({src.vmCount} VMs)
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
 
                       {slotMode === "new" && (
                         <div className="space-y-2">
@@ -1828,12 +1884,15 @@ export function ExercisePageClient() {
                                 <Badge variant="outline" className="font-mono">
                                   {slot.rangeId}
                                 </Badge>
+                                <Badge className={statusBadge(slot.hotcloneSourceId ? "success" : "neutral")}>
+                                  {slot.hotcloneSourceId ? "Hot Clone" : "Blueprint"}
+                                </Badge>
                                 <Badge variant="secondary">{slot.calderaTransport}</Badge>
                                 {slot.calderaUrl && <span className="font-mono text-xs text-muted-foreground">{slot.calderaUrl}</span>}
                               </div>
                               <div className="flex flex-wrap gap-1.5">
                                 <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void slotLifecycle(slot.id, "provision")}>
-                                  Build / deploy
+                                  {slot.hotcloneSourceId ? "Hot Clone deploy" : "Build / deploy"}
                                 </Button>
                                 <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void slotLifecycle(slot.id, "sync_vms")}>
                                   Sync VMs

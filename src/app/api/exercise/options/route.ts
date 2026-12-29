@@ -29,6 +29,7 @@ export async function GET(request: NextRequest) {
 
   const options = await loadExerciseSetupOptions({
     isAdmin: actor.isAdmin,
+    actorUsername: actor.username,
     fallbackAdminApiKey: actor.isAdmin ? gate.session.apiKey : undefined,
   })
   return NextResponse.json(options)

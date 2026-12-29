@@ -30,6 +30,7 @@ export async function PATCH(
   const body = await parseJsonBody<{
     name?: unknown
     blueprintId?: unknown
+    hotcloneSourceId?: unknown
     cleanSnapshotName?: unknown
     calderaUrl?: unknown
     calderaApiKey?: unknown
@@ -42,6 +43,12 @@ export async function PATCH(
     const updated = updateExerciseSlot(slotId, {
       name: typeof body.name === "string" ? body.name : undefined,
       blueprintId: typeof body.blueprintId === "string" ? body.blueprintId : undefined,
+      hotcloneSourceId:
+        body.hotcloneSourceId === null
+          ? null
+          : typeof body.hotcloneSourceId === "string"
+            ? body.hotcloneSourceId.trim() || null
+            : undefined,
       cleanSnapshotName: typeof body.cleanSnapshotName === "string" ? body.cleanSnapshotName : undefined,
       calderaUrl:
         body.calderaUrl === null ? null : typeof body.calderaUrl === "string" ? body.calderaUrl : undefined,
@@ -91,8 +98,10 @@ export async function POST(
       return finishAdminResponse(NextResponse.json(result), admin)
     }
     if (action === "provision") {
-      const result = await provisionExerciseSlotRange(slot, fallbackKey)
-      logLuxRouteAction(request, admin.session, { detail: `slot=${slotId} provision` })
+      const result = await provisionExerciseSlotRange(slot, fallbackKey, admin.session.username)
+      logLuxRouteAction(request, admin.session, {
+        detail: `slot=${slotId} provision${result.hotcloneJobId ? ` hotclone_job=${result.hotcloneJobId}` : ""}`,
+      })
       return finishAdminResponse(NextResponse.json(result), admin)
     }
     if (action === "clean_snapshot") {

@@ -45,7 +45,7 @@ export const HOTCLONE_SOURCE_DELETE_STEPS = [
 ] as const
 export type HotcloneSourceDeleteStep = (typeof HOTCLONE_SOURCE_DELETE_STEPS)[number]
 
-export type HotcloneEntryPoint = "blueprints" | "range-new" | "goad-new" | "range-builder" | "admin" | "hotclone-ready"
+export type HotcloneEntryPoint = "blueprints" | "range-new" | "goad-new" | "range-builder" | "admin" | "hotclone-ready" | "exercise"
 
 // ── Plugin ───────────────────────────────────────────────────────────────────
 export interface HotcloneStorageInfo {

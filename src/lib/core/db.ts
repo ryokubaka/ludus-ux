@@ -1043,6 +1043,17 @@ function runMigrations(db: BetterSqlite3.Database): void {
           ON exercise_candidate_alerts(slot_id, observed_at DESC);
       `)
     },
+
+    // v27 — Exercise slots: optional Hot Clone source + active Hot Clone job tracking.
+    (db) => {
+      const cols = db.prepare("PRAGMA table_info(exercise_slots)").all() as Array<{ name: string }>
+      if (!cols.some((c) => c.name === "hotclone_source_id")) {
+        db.exec(`ALTER TABLE exercise_slots ADD COLUMN hotclone_source_id TEXT`)
+      }
+      if (!cols.some((c) => c.name === "hotclone_job_id")) {
+        db.exec(`ALTER TABLE exercise_slots ADD COLUMN hotclone_job_id TEXT`)
+      }
+    },
   ]
 
   for (let v = current; v < migrations.length; v++) {

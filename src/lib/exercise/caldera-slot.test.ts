@@ -42,35 +42,35 @@ afterAll(() => {
 
 describe("Slot VM classification and per-slot Caldera connector", () => {
   it("classifies training-range VMs accurately by VLAN and role", () => {
-    expect(classifyLudusVmForExercise({ name: "CPT1-caldera", ip: "10.2.99.10" })).toEqual({
+    expect(classifyLudusVmForExercise({ name: "EX1-caldera", ip: "10.2.99.10" })).toEqual({
       cell: "red",
       zone: "red",
       os: "linux",
       roleTag: "caldera",
       vlan: 99,
     })
-    expect(classifyLudusVmForExercise({ name: "CPT1-kali01", ip: "10.2.99.1" })).toEqual({
+    expect(classifyLudusVmForExercise({ name: "EX1-kali01", ip: "10.2.99.1" })).toEqual({
       cell: "red",
       zone: "red",
       os: "linux",
       roleTag: "kali",
       vlan: 99,
     })
-    expect(classifyLudusVmForExercise({ name: "CPT1-dc01", ip: "10.2.10.10" })).toEqual({
+    expect(classifyLudusVmForExercise({ name: "EX1-dc01", ip: "10.2.10.10" })).toEqual({
       cell: "blue",
       zone: "it",
       os: "windows",
       roleTag: "dc",
       vlan: 10,
     })
-    expect(classifyLudusVmForExercise({ name: "CPT1-so", ip: "10.2.20.20" })).toEqual({
+    expect(classifyLudusVmForExercise({ name: "EX1-so", ip: "10.2.20.20" })).toEqual({
       cell: "blue",
       zone: "soc",
       os: "linux",
       roleTag: "so",
       vlan: 20,
     })
-    expect(classifyLudusVmForExercise({ name: "CPT1-plc", ip: "10.2.40.20" })).toEqual({
+    expect(classifyLudusVmForExercise({ name: "EX1-plc", ip: "10.2.40.20" })).toEqual({
       cell: "blue",
       zone: "ot",
       os: "linux",

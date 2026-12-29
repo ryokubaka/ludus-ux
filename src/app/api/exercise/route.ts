@@ -22,6 +22,7 @@ interface WizardSlotInput {
   name?: unknown
   rangeId?: unknown
   blueprintId?: unknown
+  hotcloneSourceId?: unknown
   calderaTransport?: unknown
   calderaUrl?: unknown
   calderaApiKey?: unknown
@@ -90,19 +91,28 @@ export async function POST(request: NextRequest) {
     })
     createdExerciseId = exercise.id
 
-    const createdSlots: Array<{ slot: ExerciseSlot; mode: "new" | "existing" }> = []
+    const createdSlots: Array<{ slot: ExerciseSlot; mode: "new" | "hotclone" | "existing" }> = []
     for (const s of rawSlots) {
       const slotName = typeof s.name === "string" ? s.name.trim() : ""
       const slotRangeId = typeof s.rangeId === "string" ? s.rangeId.trim() : ""
       if (!slotName || !slotRangeId) {
         throw new Error("Each blue-team slot requires both a team name and a range ID.")
       }
-      const mode: "new" | "existing" = s.mode === "existing" ? "existing" : "new"
+      const mode: "new" | "hotclone" | "existing" =
+        s.mode === "existing" ? "existing" : s.mode === "hotclone" ? "hotclone" : "new"
+      const hotcloneSourceId =
+        typeof s.hotcloneSourceId === "string" && s.hotcloneSourceId.trim()
+          ? s.hotcloneSourceId.trim()
+          : null
+      if (mode === "hotclone" && !hotcloneSourceId) {
+        throw new Error(`Select a Hot Clone source for ${slotName}.`)
+      }
       const slot = createExerciseSlot({
         exerciseId: exercise.id,
         name: slotName,
         rangeId: slotRangeId,
         blueprintId: typeof s.blueprintId === "string" && s.blueprintId.trim() ? s.blueprintId.trim() : undefined,
+        hotcloneSourceId: mode === "hotclone" ? hotcloneSourceId : null,
         calderaTransport: isExerciseCalderaTransport(s.calderaTransport) ? s.calderaTransport : "direct",
         calderaUrl: typeof s.calderaUrl === "string" && s.calderaUrl.trim() ? s.calderaUrl.trim() : null,
         calderaApiKey: typeof s.calderaApiKey === "string" && s.calderaApiKey.trim() ? s.calderaApiKey.trim() : null,
@@ -127,9 +137,10 @@ export async function POST(request: NextRequest) {
     const slotResults: Array<{
       slotId: string
       rangeId: string
-      action: "provision" | "sync_vms" | "none"
+      action: "provision" | "hotclone" | "sync_vms" | "none"
       ok: boolean
       syncedCount?: number
+      hotcloneJobId?: string
       error?: string
     }> = []
 
@@ -156,18 +167,23 @@ export async function POST(request: NextRequest) {
           }
         } else {
           try {
-            await provisionExerciseSlotRange(entry.slot, admin.session.apiKey)
+            const res = await provisionExerciseSlotRange(
+              entry.slot,
+              admin.session.apiKey,
+              admin.session.username,
+            )
             slotResults.push({
               slotId: entry.slot.id,
               rangeId: entry.slot.rangeId,
-              action: "provision",
+              action: entry.mode === "hotclone" ? "hotclone" : "provision",
               ok: true,
+              hotcloneJobId: res.hotcloneJobId,
             })
           } catch (err) {
             slotResults.push({
               slotId: entry.slot.id,
               rangeId: entry.slot.rangeId,
-              action: "provision",
+              action: entry.mode === "hotclone" ? "hotclone" : "provision",
               ok: false,
               error: err instanceof Error ? err.message : "Could not deploy slot range.",
             })

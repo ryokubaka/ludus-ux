@@ -114,6 +114,8 @@ export type ExerciseSlot = {
   rangeId: string
   rangeNumber: number | null
   blueprintId: string
+  hotcloneSourceId: string | null
+  hotcloneJobId: string | null
   cleanSnapshotName: string
   calderaUrl: string | null
   calderaHasApiKey: boolean

@@ -73,6 +73,8 @@ type SlotRow = {
   range_id: string
   range_number: number | null
   blueprint_id: string
+  hotclone_source_id: string | null
+  hotclone_job_id: string | null
   clean_snapshot_name: string
   caldera_url: string | null
   caldera_api_key_enc: string | null
@@ -230,6 +232,8 @@ function asSlot(row: SlotRow): ExerciseSlot {
     rangeId: row.range_id,
     rangeNumber: row.range_number,
     blueprintId: row.blueprint_id,
+    hotcloneSourceId: row.hotclone_source_id ?? null,
+    hotcloneJobId: row.hotclone_job_id ?? null,
     cleanSnapshotName: row.clean_snapshot_name,
     calderaUrl: row.caldera_url,
     calderaHasApiKey: !!row.caldera_api_key_enc,
@@ -676,6 +680,8 @@ export function createExerciseSlot(input: {
   rangeId: string
   rangeNumber?: number | null
   blueprintId?: string
+  hotcloneSourceId?: string | null
+  hotcloneJobId?: string | null
   cleanSnapshotName?: string
   calderaUrl?: string | null
   calderaApiKey?: string | null
@@ -706,10 +712,11 @@ export function createExerciseSlot(input: {
   getDb()
     .prepare(
       `INSERT INTO exercise_slots (
-         id, exercise_id, name, range_id, range_number, blueprint_id, clean_snapshot_name,
+         id, exercise_id, name, range_id, range_number, blueprint_id,
+         hotclone_source_id, hotclone_job_id, clean_snapshot_name,
          caldera_url, caldera_api_key_enc, caldera_transport, caldera_vm_proxmox_id,
          status, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       id,
@@ -718,6 +725,8 @@ export function createExerciseSlot(input: {
       rangeId,
       input.rangeNumber ?? null,
       (input.blueprintId || "ryokubaka-ludus-source-meow/training-range").trim(),
+      input.hotcloneSourceId?.trim() || null,
+      input.hotcloneJobId?.trim() || null,
       (input.cleanSnapshotName || "exercise_clean_snapshot").trim(),
       input.calderaUrl?.trim() || null,
       apiKeyEnc,
@@ -742,6 +751,8 @@ export function updateExerciseSlot(
     name?: string
     rangeNumber?: number | null
     blueprintId?: string
+    hotcloneSourceId?: string | null
+    hotcloneJobId?: string | null
     cleanSnapshotName?: string
     calderaUrl?: string | null
     calderaApiKey?: string | null
@@ -769,6 +780,8 @@ export function updateExerciseSlot(
        name = ?,
        range_number = ?,
        blueprint_id = ?,
+       hotclone_source_id = ?,
+       hotclone_job_id = ?,
        clean_snapshot_name = ?,
        caldera_url = ?,
        caldera_api_key_enc = ?,
@@ -782,6 +795,8 @@ export function updateExerciseSlot(
     patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
     patch.rangeNumber !== undefined ? patch.rangeNumber : existing.rangeNumber,
     patch.blueprintId !== undefined ? patch.blueprintId.trim() || existing.blueprintId : existing.blueprintId,
+    patch.hotcloneSourceId !== undefined ? patch.hotcloneSourceId?.trim() || null : existing.hotcloneSourceId,
+    patch.hotcloneJobId !== undefined ? patch.hotcloneJobId?.trim() || null : existing.hotcloneJobId,
     patch.cleanSnapshotName !== undefined
       ? patch.cleanSnapshotName.trim() || existing.cleanSnapshotName
       : existing.cleanSnapshotName,

@@ -143,6 +143,7 @@ const ENTRY_POINTS: ReadonlySet<HotcloneEntryPoint> = new Set([
   "range-builder",
   "admin",
   "hotclone-ready",
+  "exercise",
 ])
 const EXISTING_RANGE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const IN_FLIGHT = new Set(["DEPLOYING", "WAITING"])

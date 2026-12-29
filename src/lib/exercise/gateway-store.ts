@@ -280,7 +280,9 @@ export function scenarioReviewDenial(input: {
 
 export function seedDefaultTrainingScenario(createdBy: string): ExerciseScenarioRecord {
   const existing = getDb()
-    .prepare("SELECT * FROM exercise_scenarios WHERE slug = 'it-ot-cyber-defense-exercise' ORDER BY version DESC LIMIT 1")
+    .prepare(
+      "SELECT * FROM exercise_scenarios WHERE slug = 'it-ot-cyber-defense-exercise' AND status = 'approved' ORDER BY version DESC LIMIT 1",
+    )
     .get() as ScenarioRow | undefined
   if (existing) return asScenario(existing)
   return createExerciseScenarioVersion({

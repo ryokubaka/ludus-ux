@@ -2,9 +2,37 @@ import { NextRequest, NextResponse } from "next/server"
 import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { requireAdmin, finishAdminResponse } from "@/lib/session/require-admin"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { createExerciseRecord } from "@/lib/exercise/store"
+import { seedDefaultTrainingScenario } from "@/lib/exercise/gateway-store"
+import { provisionExerciseSlotRange, syncSlotVmsFromLudus } from "@/lib/exercise/slot-lifecycle"
+import {
+  createExerciseRecord,
+  createExerciseSlot,
+  deleteExerciseRecord,
+  setExerciseMember,
+} from "@/lib/exercise/store"
+import {
+  isExerciseCalderaTransport,
+  isExerciseCell,
+  type ExerciseSlot,
+} from "@/lib/exercise/types"
 import { exercisesForActor } from "@/lib/exercise/view"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
+
+interface WizardSlotInput {
+  name?: unknown
+  rangeId?: unknown
+  blueprintId?: unknown
+  calderaTransport?: unknown
+  calderaUrl?: unknown
+  calderaApiKey?: unknown
+  mode?: unknown
+}
+
+interface WizardMemberInput {
+  username?: unknown
+  cell?: unknown
+  slotIndex?: unknown
+}
 
 export async function GET(request: NextRequest) {
   const gate = await requireSession(request)
@@ -22,25 +50,152 @@ export async function POST(request: NextRequest) {
     rangeId?: unknown
     initialSlotName?: unknown
     scenarioId?: unknown
+    seedDefaultScenario?: unknown
     startingScore?: unknown
     checkIntervalSeconds?: unknown
+    slots?: unknown
+    members?: unknown
+    autoProvision?: unknown
   }>(request)
+
   const name = typeof body.name === "string" ? body.name : ""
   const rangeId = typeof body.rangeId === "string" ? body.rangeId : ""
+  const rawSlots = Array.isArray(body.slots) ? (body.slots as WizardSlotInput[]) : []
+  const rawMembers = Array.isArray(body.members) ? (body.members as WizardMemberInput[]) : []
+  const autoProvision = body.autoProvision === true
+
+  let createdExerciseId: string | null = null
   try {
+    let resolvedScenarioId =
+      typeof body.scenarioId === "string" && body.scenarioId.trim() ? body.scenarioId.trim() : null
+
+    if (!resolvedScenarioId && body.seedDefaultScenario === true) {
+      const seeded = seedDefaultTrainingScenario(admin.session.username)
+      resolvedScenarioId = seeded.id
+    }
+
     const exercise = createExerciseRecord({
       name,
       description: typeof body.description === "string" ? body.description : "",
-      rangeId: rangeId || undefined,
-      initialSlotName: typeof body.initialSlotName === "string" ? body.initialSlotName : undefined,
-      scenarioId: typeof body.scenarioId === "string" && body.scenarioId.trim() ? body.scenarioId.trim() : null,
+      rangeId: rawSlots.length === 0 ? rangeId || undefined : undefined,
+      initialSlotName:
+        rawSlots.length === 0 && typeof body.initialSlotName === "string"
+          ? body.initialSlotName
+          : undefined,
+      scenarioId: resolvedScenarioId,
       startingScore: body.startingScore != null ? Number(body.startingScore) : undefined,
-      checkIntervalSeconds: body.checkIntervalSeconds != null ? Number(body.checkIntervalSeconds) : undefined,
+      checkIntervalSeconds:
+        body.checkIntervalSeconds != null ? Number(body.checkIntervalSeconds) : undefined,
       createdBy: admin.session.username,
     })
-    logLuxRouteAction(request, admin.session, { detail: `exercise=${exercise.id} name=${exercise.name}` })
-    return finishAdminResponse(NextResponse.json({ exercise }), admin)
+    createdExerciseId = exercise.id
+
+    const createdSlots: Array<{ slot: ExerciseSlot; mode: "new" | "existing" }> = []
+    for (const s of rawSlots) {
+      const slotName = typeof s.name === "string" ? s.name.trim() : ""
+      const slotRangeId = typeof s.rangeId === "string" ? s.rangeId.trim() : ""
+      if (!slotName || !slotRangeId) {
+        throw new Error("Each blue-team slot requires both a team name and a range ID.")
+      }
+      const mode: "new" | "existing" = s.mode === "existing" ? "existing" : "new"
+      const slot = createExerciseSlot({
+        exerciseId: exercise.id,
+        name: slotName,
+        rangeId: slotRangeId,
+        blueprintId: typeof s.blueprintId === "string" && s.blueprintId.trim() ? s.blueprintId.trim() : undefined,
+        calderaTransport: isExerciseCalderaTransport(s.calderaTransport) ? s.calderaTransport : "direct",
+        calderaUrl: typeof s.calderaUrl === "string" && s.calderaUrl.trim() ? s.calderaUrl.trim() : null,
+        calderaApiKey: typeof s.calderaApiKey === "string" && s.calderaApiKey.trim() ? s.calderaApiKey.trim() : null,
+      })
+      createdSlots.push({ slot, mode })
+    }
+
+    const assignedMembers = []
+    for (const m of rawMembers) {
+      const username = typeof m.username === "string" ? m.username.trim() : ""
+      if (!username || !isExerciseCell(m.cell)) continue
+      let slotId: string | null = null
+      if (m.cell === "blue") {
+        const idx = typeof m.slotIndex === "number" ? m.slotIndex : 0
+        slotId = createdSlots[idx]?.slot.id ?? createdSlots[0]?.slot.id ?? null
+      } else if (typeof m.slotIndex === "number" && createdSlots[m.slotIndex]) {
+        slotId = createdSlots[m.slotIndex]!.slot.id
+      }
+      assignedMembers.push(setExerciseMember(exercise.id, username, m.cell, slotId))
+    }
+
+    const slotResults: Array<{
+      slotId: string
+      rangeId: string
+      action: "provision" | "sync_vms" | "none"
+      ok: boolean
+      syncedCount?: number
+      error?: string
+    }> = []
+
+    if (autoProvision && createdSlots.length > 0) {
+      for (const entry of createdSlots) {
+        if (entry.mode === "existing") {
+          try {
+            const sync = await syncSlotVmsFromLudus(entry.slot, admin.session.apiKey)
+            slotResults.push({
+              slotId: entry.slot.id,
+              rangeId: entry.slot.rangeId,
+              action: "sync_vms",
+              ok: true,
+              syncedCount: sync.synced.length,
+            })
+          } catch (err) {
+            slotResults.push({
+              slotId: entry.slot.id,
+              rangeId: entry.slot.rangeId,
+              action: "sync_vms",
+              ok: false,
+              error: err instanceof Error ? err.message : "Could not sync VMs.",
+            })
+          }
+        } else {
+          try {
+            await provisionExerciseSlotRange(entry.slot, admin.session.apiKey)
+            slotResults.push({
+              slotId: entry.slot.id,
+              rangeId: entry.slot.rangeId,
+              action: "provision",
+              ok: true,
+            })
+          } catch (err) {
+            slotResults.push({
+              slotId: entry.slot.id,
+              rangeId: entry.slot.rangeId,
+              action: "provision",
+              ok: false,
+              error: err instanceof Error ? err.message : "Could not deploy slot range.",
+            })
+          }
+        }
+      }
+    }
+
+    logLuxRouteAction(request, admin.session, {
+      detail: `exercise=${exercise.id} name=${exercise.name} slots=${createdSlots.length} members=${assignedMembers.length}`,
+    })
+    return finishAdminResponse(
+      NextResponse.json({
+        exercise,
+        slots: createdSlots.map((c) => c.slot),
+        members: assignedMembers,
+        slotResults,
+      }),
+      admin,
+    )
   } catch (err) {
+    if (createdExerciseId) {
+      try {
+        deleteExerciseRecord(createdExerciseId)
+      } catch {
+        // best-effort rollback
+      }
+    }
     const message = err instanceof Error ? err.message : "Could not create the exercise."
     logLuxRouteAction(request, admin.session, { outcome: "failure", detail: message })
     return finishAdminResponse(NextResponse.json({ error: message }, { status: 400 }), admin)

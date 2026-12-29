@@ -2700,6 +2700,13 @@ paths:
       operationId: getExerciseMe
       security:
         - sessionCookie: []
+  /api/exercise/options:
+    get:
+      tags: [Range]
+      summary: Autopopulated setup options (Ludus users, blueprints, eligible ranges, scenarios, inject presets, and pre-flight status)
+      operationId: getExerciseSetupOptions
+      security:
+        - sessionCookie: []
   /api/exercise/scenarios:
     get:
       tags: [Range]

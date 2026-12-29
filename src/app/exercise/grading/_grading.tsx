@@ -1,13 +1,14 @@
 "use client"
 
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import Link from "next/link"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
-import { statusBadge } from "@/lib/ui/status-colors"
+import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
+import { cn } from "@/lib/core/utils"
 import type {
   ExerciseCandidateAlert,
   ExerciseCheckRun,
@@ -16,6 +17,7 @@ import type {
   ExerciseGradeStatus,
   ExerciseRecord,
   ExerciseSlot,
+  ExerciseVm,
   SlotScoreSummary,
 } from "@/lib/exercise/types"
 
@@ -23,12 +25,16 @@ type ExerciseView = {
   exercise: ExerciseRecord & { elapsedMs: number }
   canSeeGrading: boolean
   slots: ExerciseSlot[]
+  vms: ExerciseVm[]
   effects: ExerciseEffect[]
   grades: ExerciseGrade[]
   scoreboard: SlotScoreSummary[]
   checkRuns: ExerciseCheckRun[]
   candidateAlerts: ExerciseCandidateAlert[]
 }
+
+const SELECT_CLASS =
+  "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
 
 function formatMs(ms: number | null): string {
   if (ms == null) return "—"
@@ -47,10 +53,12 @@ export function ExerciseGradingPageClient() {
   const [runningChecks, setRunningChecks] = useState(false)
   const [noteByEffect, setNoteByEffect] = useState<Record<string, string>>({})
 
-  // Candidate alert manual log
+  // Candidate alert manual log (autopopulated slot + blue host selector)
   const [alertSlotId, setAlertSlotId] = useState("")
-  const [alertTitle, setAlertTitle] = useState("")
   const [alertSource, setAlertSource] = useState("security_onion")
+  const [alertHost, setAlertHost] = useState("")
+  const [alertSeverity, setAlertSeverity] = useState<"low" | "medium" | "high" | "critical">("medium")
+  const [alertTitle, setAlertTitle] = useState("")
 
   const loadList = useCallback(async () => {
     const res = await fetch("/api/exercise")
@@ -89,6 +97,18 @@ export function ExerciseGradingPageClient() {
   useEffect(() => {
     void loadView(selectedId)
   }, [loadView, selectedId])
+
+  const blueHostsForAlertSlot = useMemo(() => {
+    if (!view || !alertSlotId) return []
+    return view.vms.filter((v) => v.slotId === alertSlotId && v.cell === "blue")
+  }, [view, alertSlotId])
+
+  useEffect(() => {
+    setAlertHost((cur) => {
+      if (cur && blueHostsForAlertSlot.some((v) => v.name === cur)) return cur
+      return blueHostsForAlertSlot[0]?.name || ""
+    })
+  }, [blueHostsForAlertSlot])
 
   async function runGuestChecks(slotId?: string) {
     if (!selectedId) return
@@ -141,7 +161,13 @@ export function ExerciseGradingPageClient() {
     const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/alerts`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slotId: alertSlotId, source: alertSource, title: alertTitle }),
+      body: JSON.stringify({
+        slotId: alertSlotId,
+        source: alertSource,
+        severity: alertSeverity,
+        host: alertHost || null,
+        title: alertTitle,
+      }),
     })
     if (!res.ok) {
       const d = (await res.json().catch(() => ({}))) as { error?: string }
@@ -158,12 +184,12 @@ export function ExerciseGradingPageClient() {
   return (
     <div className="space-y-6">
       {error && (
-        <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+        <div className={cn("rounded-md border px-3 py-2 text-sm text-foreground", statusSurface("error"))}>
           {error}
         </div>
       )}
       {notice && (
-        <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-400">
+        <div className={cn("rounded-md border px-3 py-2 text-sm text-foreground", statusSurface("success"))}>
           {notice}
         </div>
       )}
@@ -176,7 +202,7 @@ export function ExerciseGradingPageClient() {
             <Label htmlFor="exercise-grade-exercise">Exercise</Label>
             <select
               id="exercise-grade-exercise"
-              className="flex h-10 w-full min-w-[260px] max-w-md rounded-md border border-input bg-background px-3 py-2 text-sm"
+              className={cn(SELECT_CLASS, "min-w-[260px] max-w-md")}
               value={selectedId}
               onChange={(e) => setSelectedId(e.target.value)}
             >
@@ -351,35 +377,73 @@ export function ExerciseGradingPageClient() {
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="flex flex-wrap items-end gap-2">
+              <div className="grid gap-3 md:grid-cols-6">
                 <select
-                  className="h-9 rounded-md border border-input bg-background px-2 text-sm"
+                  aria-label="Alert team slot"
+                  className="h-9 rounded-md border border-input bg-background px-2 text-sm disabled:opacity-50"
+                  disabled={view.slots.length === 0}
                   value={alertSlotId}
                   onChange={(e) => setAlertSlotId(e.target.value)}
                 >
-                  {view.slots.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name}
-                    </option>
-                  ))}
+                  {view.slots.length === 0 ? (
+                    <option value="">No team slots yet</option>
+                  ) : (
+                    view.slots.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))
+                  )}
                 </select>
                 <select
+                  aria-label="Alert source"
                   className="h-9 rounded-md border border-input bg-background px-2 text-sm"
                   value={alertSource}
                   onChange={(e) => setAlertSource(e.target.value)}
                 >
                   <option value="security_onion">Security Onion</option>
                   <option value="velociraptor">Velociraptor</option>
+                  <option value="sysmon">Sysmon</option>
                   <option value="manual">Manual observation</option>
                 </select>
+                <select
+                  aria-label="Alert host"
+                  className="h-9 rounded-md border border-input bg-background px-2 text-sm"
+                  disabled={blueHostsForAlertSlot.length === 0}
+                  value={alertHost}
+                  onChange={(e) => setAlertHost(e.target.value)}
+                >
+                  {blueHostsForAlertSlot.length === 0 ? (
+                    <option value="">Any host</option>
+                  ) : (
+                    blueHostsForAlertSlot.map((v) => (
+                      <option key={v.proxmoxId} value={v.name}>
+                        {v.name}
+                      </option>
+                    ))
+                  )}
+                </select>
+                <select
+                  aria-label="Alert severity"
+                  className="h-9 rounded-md border border-input bg-background px-2 text-sm"
+                  value={alertSeverity}
+                  onChange={(e) => setAlertSeverity(e.target.value as "low" | "medium" | "high" | "critical")}
+                >
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                  <option value="critical">Critical</option>
+                </select>
                 <Input
-                  className="h-9 max-w-sm"
+                  className="h-9 md:col-span-2"
                   placeholder="Observed blue-side alert or hunt finding"
                   value={alertTitle}
                   onChange={(e) => setAlertTitle(e.target.value)}
                 />
-                <Button type="button" size="sm" variant="outline" onClick={() => void logCandidateAlert()}>
-                  Record alert
+              </div>
+              <div className="flex justify-end">
+                <Button type="button" size="sm" variant="outline" disabled={!alertSlotId || !alertTitle.trim()} onClick={() => void logCandidateAlert()}>
+                  Record candidate alert
                 </Button>
               </div>
               {view.candidateAlerts.length === 0 ? (
@@ -389,6 +453,8 @@ export function ExerciseGradingPageClient() {
                   {view.candidateAlerts.map((a) => (
                     <li key={a.id} className="flex flex-wrap items-center gap-2 rounded border border-border px-2.5 py-1.5">
                       <Badge variant="outline">{a.source}</Badge>
+                      <Badge variant="secondary">{a.severity}</Badge>
+                      {a.host && <span className="font-mono text-xs text-muted-foreground">{a.host}</span>}
                       <span>{a.title}</span>
                     </li>
                   ))}

@@ -1,8 +1,17 @@
 import "server-only"
 
 import type { RangeObject, VMObject } from "@/lib/core/types"
+import { bustAdminCache } from "@/lib/admin/admin-data"
+import { ludusBlueprintApiPath } from "@/lib/ludus/ludus-blueprint-proxy-path"
 import { isLudusRangeRouterVmName } from "@/lib/ludus/ludus-range-router-vm"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
+import {
+  ludusSnapshotByNameBody,
+  ludusSnapshotCreateBody,
+} from "@/lib/ludus/ludus-snapshot-payload"
+import { ludusCallerFromGetUser } from "@/lib/ludus/ludus-user-from-profile"
+import { setOwnership } from "@/lib/range/range-ownership-store"
+import { substituteRangeIdInConfig } from "@/lib/templates/range-config-templates"
 import { getRange, rangeExists } from "@/lib/hotclone/ludus-range"
 import { resolveExerciseLudusApiKey, resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import { calderaKillAllOperations } from "@/lib/exercise/caldera-client"
@@ -110,14 +119,18 @@ export async function syncSlotVmsFromLudus(
     const proxmoxId = Number(raw.proxmoxID ?? ext.vmid)
     if (!Number.isInteger(proxmoxId) || proxmoxId <= 0) continue
 
-    const info = classifyLudusVmForExercise({ name, ip: raw.ip, os: ext.os })
+    const rawIp =
+      typeof raw.ip === "string" && raw.ip.trim() && raw.ip.trim().toLowerCase() !== "null"
+        ? raw.ip.trim()
+        : null
+    const info = classifyLudusVmForExercise({ name, ip: rawIp ?? undefined, os: ext.os })
     const saved = upsertExerciseVm({
       exerciseId: slot.exerciseId,
       slotId: slot.id,
       proxmoxId,
       ludusId: typeof raw.ID === "number" ? raw.ID : null,
       name,
-      ip: raw.ip || null,
+      ip: rawIp,
       vlan: info.vlan,
       os: info.os,
       zone: info.zone,
@@ -165,34 +178,76 @@ export async function provisionExerciseSlotRange(
   try {
     const exists = await rangeExists(apiKey, slot.rangeId)
     if (!exists) {
+      const who = await ludusRequest<unknown>("/user", { apiKey })
+      const caller = who.data ? ludusCallerFromGetUser(who.data, "") : null
+      const createBody: Record<string, unknown> = {
+        rangeID: slot.rangeId,
+        name: `Exercise Slot: ${slot.name}`,
+        description: `LUX brokered cyber exercise slot (${slot.exerciseId})`,
+      }
+      if (caller?.userId) {
+        createBody.userID = [caller.userId]
+      }
       const res = await ludusRequest("/ranges/create", {
         method: "POST",
         apiKey,
         useAdminEndpoint: true,
-        body: {
-          rangeID: slot.rangeId,
-          name: `Exercise Slot: ${slot.name}`,
-          description: `LUX brokered cyber exercise slot (${slot.exerciseId})`,
-        },
+        body: createBody,
       })
       if (res.error && res.status !== 409) {
         throw new Error(`Could not create Ludus range ${slot.rangeId}: ${res.error}`)
+      }
+      if (caller?.userId) {
+        await ludusRequest(
+          `/ranges/assign/${encodeURIComponent(caller.userId)}/${encodeURIComponent(slot.rangeId)}`,
+          { method: "POST", apiKey },
+        ).catch(() => null)
+        setOwnership(slot.rangeId, caller.userId, caller.userId)
+        bustAdminCache()
       }
       created = true
     }
 
     if (slot.blueprintId) {
-      const apply = await ludusRequest("/blueprints/apply", {
+      const applyPath = `${ludusBlueprintApiPath(slot.blueprintId, "apply")}?rangeID=${encodeURIComponent(slot.rangeId)}`
+      const apply = await ludusRequest(applyPath, {
         method: "POST",
         apiKey,
-        body: {
-          blueprintID: slot.blueprintId,
-          rangeID: slot.rangeId,
-        },
         timeout: 60_000,
       })
       if (apply.error) {
-        throw new Error(`Could not apply blueprint ${slot.blueprintId}: ${apply.error}`)
+        const isNotFound = apply.status === 404 || /\b404\b/i.test(apply.error)
+        if (!isNotFound) {
+          throw new Error(`Could not apply blueprint ${slot.blueprintId}: ${apply.error}`)
+        }
+        // Fallback for older Ludus servers without /blueprints/{id}/apply:
+        // fetch blueprint YAML, substitute {{ range_id }}, and upload to /range/config.
+        const cfgRes = await ludusRequest<{ result?: string } | string>(
+          ludusBlueprintApiPath(slot.blueprintId, "config"),
+          { apiKey, timeout: 30_000 },
+        )
+        const rawYaml =
+          typeof cfgRes.data === "string"
+            ? cfgRes.data
+            : typeof cfgRes.data?.result === "string"
+              ? cfgRes.data.result
+              : ""
+        if (cfgRes.error || !rawYaml.trim()) {
+          throw new Error(`Could not apply blueprint ${slot.blueprintId}: ${apply.error}`)
+        }
+        const resolvedYaml = substituteRangeIdInConfig(rawYaml, slot.rangeId)
+        const formData = new FormData()
+        formData.append("file", new Blob([resolvedYaml], { type: "application/x-yaml" }), "range-config.yml")
+        formData.append("force", "true")
+        const upload = await ludusRequest(`/range/config?rangeID=${encodeURIComponent(slot.rangeId)}`, {
+          method: "PUT",
+          apiKey,
+          body: formData,
+          timeout: 60_000,
+        })
+        if (upload.error) {
+          throw new Error(`Could not upload blueprint config for ${slot.rangeId}: ${upload.error}`)
+        }
       }
       blueprintApplied = true
     }
@@ -236,12 +291,12 @@ export async function snapshotExerciseSlotClean(
   const res = await ludusRequest(`/snapshots/create?rangeID=${encodeURIComponent(slot.rangeId)}`, {
     method: "POST",
     apiKey,
-    body: {
-      name: slot.cleanSnapshotName,
+    body: ludusSnapshotCreateBody({
+      snapshotName: slot.cleanSnapshotName,
       description: `LUX exercise clean baseline (${slot.name})`,
       vmids,
       includeRAM: false,
-    },
+    }),
     timeout: 120_000,
   })
   if (res.error) {
@@ -280,10 +335,10 @@ export async function resetExerciseSlotToClean(
   const res = await ludusRequest(`/snapshots/rollback?rangeID=${encodeURIComponent(slot.rangeId)}`, {
     method: "POST",
     apiKey,
-    body: {
-      name: slot.cleanSnapshotName,
+    body: ludusSnapshotByNameBody({
+      snapshotName: slot.cleanSnapshotName,
       vmids,
-    },
+    }),
     timeout: 120_000,
   })
   if (res.error) {

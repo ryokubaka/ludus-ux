@@ -1,0 +1,273 @@
+import type { ExerciseCatalogItem, ExerciseInjectAudience } from "@/lib/exercise/types"
+
+export interface ExerciseBlueprintOption {
+  id: string
+  name: string
+  description: string
+  sourceId: string | null
+  recommended: boolean
+}
+
+export interface ExerciseUserOption {
+  username: string
+  displayName: string
+  isAdmin: boolean
+}
+
+export interface ExerciseExistingRangeVmOption {
+  proxmoxId: number
+  name: string
+  ip: string | null
+  cell: "blue" | "red"
+  zone: string
+  roleTag: string | null
+}
+
+export interface ExerciseExistingRangeOption {
+  rangeId: string
+  name: string
+  rangeNumber: number
+  rangeState: string
+  vmCount: number
+  owner: string | null
+  alreadyAttached: boolean
+  attachedSlotName: string | null
+  vms: ExerciseExistingRangeVmOption[]
+}
+
+export interface ExerciseScenarioSummary {
+  id: string
+  slug: string
+  name: string
+  version: number
+  status: string
+  description: string
+  blueprint: string
+  startingScore: number
+  checkIntervalSeconds: number
+  effectCount: number
+  injectCount: number
+}
+
+export interface ExerciseInjectTemplate {
+  id: string
+  label: string
+  title: string
+  audience: ExerciseInjectAudience
+  body: string
+}
+
+export interface ExercisePreflightStatus {
+  ludusServiceKeyReady: boolean
+  proxmoxServiceCredsReady: boolean
+  proxmoxServiceError: string | null
+  trainingBlueprintInstalled: boolean
+  nonAdminUsersCount: number
+}
+
+export interface ExerciseSetupOptions {
+  suggestedExerciseName: string
+  recommendedBlueprintId: string | null
+  users: ExerciseUserOption[]
+  blueprints: ExerciseBlueprintOption[]
+  existingRanges: ExerciseExistingRangeOption[]
+  usedRangeIds: string[]
+  scenarios: ExerciseScenarioSummary[]
+  builtInDefaultScenario: {
+    name: string
+    description: string
+    blueprint: string
+    startingScore: number
+    checkIntervalSeconds: number
+    effectCount: number
+    injectCount: number
+  }
+  injectTemplates: ExerciseInjectTemplate[]
+  preflight: ExercisePreflightStatus
+}
+
+export const EXERCISE_INJECT_TEMPLATES: ExerciseInjectTemplate[] = [
+  {
+    id: "siem-escalation",
+    label: "SIEM Alert Escalation",
+    title: "SOC Escalation — Suspicious Host Activity",
+    audience: "blue",
+    body: "Operations reports unusual administrative authentication and process execution on the Windows domain segment. Triage alerts in Security Onion / Velociraptor, confirm scope, and contain any unauthorized access.",
+  },
+  {
+    id: "ot-anomaly",
+    label: "OT Operator Anomaly Report",
+    title: "Plant Operator Report — Process Setpoint Drift",
+    audience: "blue",
+    body: "A plant operator noticed unexpected setpoint behavior on the OT control loop. Investigate HMI and PLC communications without taking the process offline unnecessarily.",
+  },
+  {
+    id: "exec-sitrep",
+    label: "Executive SITREP Request",
+    title: "Leadership Request — 15-Minute Situation Report",
+    audience: "blue",
+    body: "Mission leadership requests a concise situation report within 15 minutes covering confirmed affected hosts, active containment actions, and current operational impact.",
+  },
+  {
+    id: "red-window-open",
+    label: "Red Cell Operations Window",
+    title: "Phase Transition — Red Operations Authorized",
+    audience: "red",
+    body: "Exercise Control authorizes the next adversary phase. Queue target effects in LUX for White Cell approval prior to execution.",
+  },
+  {
+    id: "all-pause-notice",
+    label: "All-Hands Safety / Comms Check",
+    title: "Exercise Control — Communications & Scope Check",
+    audience: "all",
+    body: "All cells: verify console access, confirm team communications channels are active, and acknowledge this inject when ready to proceed.",
+  },
+]
+
+const INTERNAL_SERVICE_USERNAMES = new Set(["hotclone"])
+
+export function isInternalExerciseSystemUser(username: string): boolean {
+  return INTERNAL_SERVICE_USERNAMES.has(username.trim().toLowerCase())
+}
+
+export function isHotcloneRangeId(rangeId: string): boolean {
+  return /^HC[A-Z0-9]{4,}$/i.test(rangeId.trim())
+}
+
+/**
+ * Score how well an installed Ludus blueprint matches a CPT training range.
+ * Higher score sorts first; >= 50 marks the blueprint as `recommended`.
+ */
+export function scoreExerciseBlueprint(bp: { id: string; name?: string; description?: string }): number {
+  const id = bp.id.toLowerCase()
+  const name = (bp.name || "").toLowerCase()
+  const desc = (bp.description || "").toLowerCase()
+  let score = 0
+  if (id.endsWith("/training-range") || id === "training-range") score += 100
+  if (id.includes("training-range") || id.includes("cpt")) score += 60
+  if (name.includes("cyber training") || name.includes("training exercise")) score += 50
+  if (name.includes("training") || name.includes("exercise")) score += 25
+  if (desc.includes("caldera") || desc.includes("blue team") || desc.includes("ot")) score += 15
+  return score
+}
+
+export function rankExerciseBlueprints(
+  items: Array<{ id: string; name?: string; description?: string; sourceID?: string }>,
+): ExerciseBlueprintOption[] {
+  const scored = items
+    .filter((item) => item.id && item.id.trim().length > 0)
+    .map((item) => {
+      const score = scoreExerciseBlueprint(item)
+      return {
+        score,
+        option: {
+          id: item.id.trim(),
+          name: (item.name || item.id).trim(),
+          description: (item.description || "").trim(),
+          sourceId: item.sourceID?.trim() || null,
+          recommended: score >= 50,
+        },
+      }
+    })
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score
+    return a.option.name.localeCompare(b.option.name)
+  })
+  return scored.map((entry) => entry.option)
+}
+
+/**
+ * Generate a collision-free Ludus range ID (`CPT1`, `CPT2`, ...) respecting
+ * all existing Ludus ranges and already-assigned exercise slots.
+ */
+export function generateNextRangeId(
+  usedRangeIds: Iterable<string>,
+  prefix = "CPT",
+  startNumber = 1,
+): string {
+  const normalizedPrefix =
+    prefix
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "")
+      .slice(0, 6) || "CPT"
+  const taken = new Set<string>()
+  for (const id of usedRangeIds) {
+    const clean = id.trim().toUpperCase()
+    if (clean) taken.add(clean)
+  }
+  let n = Math.max(1, startNumber)
+  while (n < 10_000) {
+    const candidate = `${normalizedPrefix}${n}`
+    if (!taken.has(candidate)) return candidate
+    n++
+  }
+  return `${normalizedPrefix}${Date.now().toString(36).slice(-4).toUpperCase()}`
+}
+
+/**
+ * Generate `count` distinct, collision-free range IDs in one pass.
+ */
+export function generateRangeIdBatch(
+  count: number,
+  usedRangeIds: Iterable<string>,
+  prefix = "CPT",
+): string[] {
+  const taken = new Set<string>()
+  for (const id of usedRangeIds) {
+    const clean = id.trim().toUpperCase()
+    if (clean) taken.add(clean)
+  }
+  const out: string[] = []
+  let cursor = 1
+  for (let i = 0; i < count; i++) {
+    const next = generateNextRangeId(taken, prefix, cursor)
+    out.push(next)
+    taken.add(next.toUpperCase())
+    const suffixNum = Number(next.replace(/^[A-Z]+/, ""))
+    cursor = Number.isFinite(suffixNum) && suffixNum >= cursor ? suffixNum + 1 : cursor + 1
+  }
+  return out
+}
+
+/**
+ * Suggest a clean, non-colliding exercise name for the current month/year.
+ */
+export function suggestExerciseName(existingNames: Iterable<string>, now = new Date()): string {
+  const taken = new Set<string>()
+  for (const n of existingNames) {
+    const clean = n.trim().toLowerCase()
+    if (clean) taken.add(clean)
+  }
+  const month = now.toLocaleString("en-US", { month: "short", timeZone: "UTC" })
+  const year = now.getUTCFullYear()
+  const base = `CPT Exercise — ${month} ${year}`
+  if (!taken.has(base.toLowerCase())) return base
+  for (let i = 2; i < 100; i++) {
+    const candidate = `CPT Exercise #${i} — ${month} ${year}`
+    if (!taken.has(candidate.toLowerCase())) return candidate
+  }
+  return `CPT Exercise — ${year}-${String(now.getUTCMonth() + 1).padStart(2, "0")}-${String(now.getUTCDate()).padStart(2, "0")}`
+}
+
+/**
+ * Pick the best default Blue Team target VM for a catalog effect based on `targetRoles`.
+ */
+export function pickDefaultTargetVmId(
+  effect: ExerciseCatalogItem | null,
+  targets: Array<{ proxmoxId: number; roleTag: string | null; zone: string; name: string }>,
+): number | null {
+  if (targets.length === 0) return null
+  if (effect?.targetRoles && effect.targetRoles.length > 0) {
+    for (const role of effect.targetRoles) {
+      const normalized = role.toLowerCase()
+      const byRole = targets.find((t) => (t.roleTag || "").toLowerCase() === normalized)
+      if (byRole) return byRole.proxmoxId
+    }
+    for (const role of effect.targetRoles) {
+      const normalized = role.toLowerCase()
+      const byName = targets.find((t) => t.name.toLowerCase().includes(normalized))
+      if (byName) return byName.proxmoxId
+    }
+  }
+  return targets[0]!.proxmoxId
+}

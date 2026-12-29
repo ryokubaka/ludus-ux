@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { requireSession } from "@/lib/session/require-session"
 import { isNumericId } from "@/lib/core/validate-id"
+import { getSettings } from "@/lib/settings/settings-store"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { denyExerciseConsoleIfNeeded } from "@/lib/exercise/guard"
 import { listConsoleVmsForActor } from "@/lib/exercise/view"
@@ -10,6 +11,9 @@ export async function GET(request: NextRequest) {
   if (!gate.ok) return gate.response
   const vmId = request.nextUrl.searchParams.get("vmId")
   if (!vmId) {
+    if (!getSettings().exerciseEnabled) {
+      return NextResponse.json({ vms: [] })
+    }
     const actor = await resolveExerciseActor(gate.session, request)
     return NextResponse.json({ vms: listConsoleVmsForActor(actor) })
   }

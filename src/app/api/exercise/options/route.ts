@@ -10,7 +10,8 @@ import { listExerciseMembershipsForUser } from "@/lib/exercise/store"
  *
  * Returns autopopulated Ludus users, installed blueprints (with training-range
  * prioritized), eligible existing ranges, collision-free range ID context,
- * scenarios, inject presets, and live pre-flight readiness checks.
+ * scenarios, inject presets, live host resources, per-blueprint RAM/CPU estimates,
+ * and live pre-flight readiness checks.
  */
 export async function GET(request: NextRequest) {
   const gate = await requireSession(request)

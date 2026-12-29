@@ -32,6 +32,10 @@ import {
   hasActiveFileStorage,
   sourceStatusFromReport,
 } from "@/lib/hotclone/compat"
+import {
+  checkHotcloneBlueprintDependencies,
+  installHotcloneBlueprintDependencies,
+} from "@/lib/hotclone/blueprint-deps"
 import { HOTCLONE_SOURCE_RANGE_ID, HOTCLONE_STATUS_TTL_MS } from "@/lib/hotclone/constants"
 import { ensureHotcloneOperator, HOTCLONE_USERNAME } from "@/lib/hotclone/hotclone-operator"
 import { hotcloneSourceRangeId, sourceKindFromRangeId } from "@/lib/hotclone/source-range-id"
@@ -1101,7 +1105,55 @@ async function sourceCreateJobHandler(ctx: HotcloneJobContext): Promise<void> {
     await ctx.step("set_config", 2, total, async () => {
       const source = requireSource(id)
       if (!source.configYaml) throw new HotcloneError("source_incompatible", "The source has no range config.")
-      await putRangeConfigYaml(ctx.apiKey(), source.rangeId, source.configYaml)
+      let configYaml = source.configYaml
+      if (source.kind === "blueprint") {
+        const depCheck = await checkHotcloneBlueprintDependencies({
+          blueprintId: source.blueprintId ?? "",
+          adminApiKey: ctx.assignApiKey() || undefined,
+          hotcloneApiKey: ctx.apiKey(),
+          configYaml,
+        })
+        const missingTemplates = depCheck.missing.filter((m) => m.kind === "template")
+        if (missingTemplates.length > 0) {
+          const detail = missingTemplates
+            .map((t) => `${t.name} (${t.templateStatus === "unbuilt" ? "not built" : "not added"})`)
+            .join(", ")
+          ctx.log(`Required Packer template(s) are not ready: ${detail}.`)
+          throw new HotcloneError(
+            "source_incompatible",
+            `Required Packer template(s) are not ready: ${detail}. Add and build them on the Templates page first.`,
+          )
+        }
+        const missingAnsible = depCheck.missing.filter((m) => m.kind !== "template")
+        if (missingAnsible.length > 0) {
+          ctx.log(
+            `Found ${missingAnsible.length} missing Ansible dependency item(s) for ${source.ownerUsername}: ${missingAnsible.map((m) => m.name).join(", ")}. Installing automatically…`,
+          )
+          const installed = await installHotcloneBlueprintDependencies({
+            blueprintId: source.blueprintId,
+            configYaml,
+            missing: missingAnsible,
+            adminApiKey: ctx.assignApiKey() || undefined,
+            hotcloneApiKey: ctx.apiKey(),
+            hotcloneUserId: source.ownerUserId,
+            hotcloneLinuxUser: source.ownerUsername,
+            log: ctx.log,
+          })
+          if (!installed.ok) {
+            const summary = installed.failed.map((f) => `${f.name}: ${f.error}`).join("; ")
+            throw new HotcloneError(
+              "source_incompatible",
+              `Could not install required Ansible dependencies for ${source.ownerUsername}: ${summary}`,
+            )
+          }
+          if (installed.rewrittenConfigYaml && installed.rewrittenConfigYaml !== configYaml) {
+            configYaml = installed.rewrittenConfigYaml
+            updateSource(id, { configYaml })
+            ctx.log("Adjusted range config role names to match installed Ansible roles.")
+          }
+        }
+      }
+      await putRangeConfigYaml(ctx.apiKey(), source.rangeId, configYaml)
       ctx.log("Saved the range config.")
     })
     await ctx.step("ludus_deploy", 3, total, async () => {

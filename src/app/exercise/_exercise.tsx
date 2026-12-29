@@ -1127,6 +1127,7 @@ export function ExercisePageClient() {
               slots={view.slots}
               vms={view.vms}
               members={view.members}
+              setupOptions={setupOptions}
               canManage={view.canManage}
               canManageClock={view.canManageClock}
               busy={busy}

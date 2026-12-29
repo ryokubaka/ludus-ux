@@ -1,7 +1,7 @@
 "use client"
 
 import { useState } from "react"
-import { useQueryClient } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Flame, Loader2 } from "lucide-react"
 import Link from "next/link"
 import { Button, type ButtonProps } from "@/components/ui/button"
@@ -18,6 +18,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { BlueprintDependenciesPanel } from "@/components/blueprints/blueprint-dependencies-panel"
+import { HostCapacityBanner } from "@/components/host-resources/host-capacity-banner"
 import { useShellSession } from "@/components/providers/shell-session-provider"
 import { useImpersonation } from "@/lib/session/impersonation-context"
 import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
@@ -25,6 +26,9 @@ import { ExistingRangePicker } from "@/components/hotclone/existing-range-picker
 import { createSource } from "@/lib/hotclone/client"
 import { sourceRangeTypeLabel } from "@/lib/hotclone/source-range-id"
 import { queryKeys } from "@/lib/ui/query-keys"
+import { STALE } from "@/lib/ui/query-client"
+import { ludusApi } from "@/lib/ui/api"
+import { estimateRangeConfigResources } from "@/lib/proxmox/host-capacity"
 import { useToast } from "@/hooks/use-toast"
 
 /** True for a signed-in admin who is not impersonating. Source changes are refused while impersonating. */
@@ -59,8 +63,22 @@ function BlueprintSourceDialog({
   const [existingRangeId, setExistingRangeId] = useState("")
   const [conversionEligible, setConversionEligible] = useState(false)
   const [depsReady, setDepsReady] = useState(false)
+  const [templatesReady, setTemplatesReady] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  const configQuery = useQuery({
+    queryKey: [...queryKeys.blueprintDetail(scopeTag, blueprintId), "hotclone-config"],
+    queryFn: async () => {
+      const res = await ludusApi.getBlueprintConfig(blueprintId)
+      if (res.error || !res.data) throw new Error(res.error || "The blueprint config could not be read.")
+      const raw = res.data as unknown
+      return typeof raw === "string" ? raw : ((raw as { result?: string }).result ?? "")
+    },
+    enabled: origin === "new" && !!blueprintId,
+    staleTime: STALE.long,
+  })
+  const blueprintResources = configQuery.data ? estimateRangeConfigResources(configQuery.data) : null
 
   const handleCreate = async () => {
     setSubmitting(true)
@@ -142,7 +160,13 @@ function BlueprintSourceDialog({
               onEligibleChange={setConversionEligible}
             />
           ) : (
-            <BlueprintDependenciesPanel blueprintId={blueprintId} onReadyChange={setDepsReady} compact />
+            <BlueprintDependenciesPanel
+              blueprintId={blueprintId}
+              targetAccount="hotclone"
+              onReadyChange={setDepsReady}
+              onTemplatesReadyChange={setTemplatesReady}
+              compact
+            />
           )}
           <label className="flex cursor-pointer items-start gap-3">
             <Checkbox className="mt-0.5" checked={publish} onCheckedChange={(v) => setPublish(v === true)} />
@@ -158,6 +182,14 @@ function BlueprintSourceDialog({
               ? `This full-clones the selected range into a fresh ${sourceRangeTypeLabel("blueprint")} source owned by hotclone and re-addresses its VMs. The original range is left untouched.`
               : `This creates a ${sourceRangeTypeLabel("blueprint")} source range (an ID like HCBP plus four characters), deploys the blueprint, and keeps it running.`}
           </p>
+          {origin === "new" && blueprintResources && blueprintResources.vmCount > 0 ? (
+            <HostCapacityBanner
+              requiredRamGb={blueprintResources.ramGb}
+              requiredCpus={blueprintResources.cpus}
+              vmCount={blueprintResources.vmCount}
+              label="Hot Clone source"
+            />
+          ) : null}
           {error && <p className="text-sm text-destructive">{error}</p>}
         </div>
         <DialogFooter>
@@ -166,10 +198,17 @@ function BlueprintSourceDialog({
           </Button>
           <Button
             onClick={() => void handleCreate()}
-            disabled={submitting || (origin === "new" ? !depsReady : !existingRangeId || !conversionEligible)}
+            disabled={
+              submitting ||
+              (origin === "new" ? !(depsReady || templatesReady) : !existingRangeId || !conversionEligible)
+            }
           >
             {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden />}
-            {origin === "existing" ? "Convert to source" : "Create source"}
+            {origin === "existing"
+              ? "Convert to source"
+              : !depsReady && templatesReady
+                ? "Install deps & create source"
+                : "Create source"}
           </Button>
         </DialogFooter>
       </DialogContent>

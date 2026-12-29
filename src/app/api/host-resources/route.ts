@@ -1,7 +1,7 @@
 /**
  * GET /api/host-resources
  *
- * Ludus host CPU and memory from Proxmox cluster resources (one pvesh call).
+ * Ludus host CPU, memory, disk, and VM counts from Proxmox cluster resources (one pvesh call).
  * Any signed-in session may read it. The dashboard polls this; snapshots are
  * served from a process-level cache and revalidated in the background so a
  * dashboard reload does not wait on SSH every time.

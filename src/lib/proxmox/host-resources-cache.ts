@@ -13,10 +13,19 @@
 import "server-only"
 
 import type { HostResourceNode, HostResourcesPayload, HostResourcesSnapshot } from "@/lib/proxmox/host-resources"
-import { parseClusterResourceNodes } from "@/lib/proxmox/proxmox-node-metrics-parse"
+import {
+  parseClusterResourceNodes,
+  parseClusterResourceSummary,
+  type ClusterResourceSummary,
+} from "@/lib/proxmox/proxmox-node-metrics-parse"
 import { requireProxmoxSsh } from "@/lib/ssh/root-ssh-auth"
 import { sshExec } from "@/lib/ssh/proxmox-ssh"
 import { recordCacheAccess } from "@/lib/core/cache-metrics"
+
+export type HostResourcesReadResult = {
+  nodes: HostResourceNode[]
+  summary?: ClusterResourceSummary | null
+}
 
 /** Re-read the host when the snapshot is older than this. */
 const REFRESH_MS = 15_000
@@ -48,7 +57,7 @@ export interface HostResourcesRead {
 }
 
 export function createHostResourcesCache(options: {
-  read: () => Promise<HostResourceNode[]>
+  read: () => Promise<HostResourceNode[] | HostResourcesReadResult>
   now?: () => number
   refreshMs?: number
   retryMs?: number
@@ -67,6 +76,7 @@ export function createHostResourcesCache(options: {
     return {
       capturedAt: snapshot.capturedAt,
       nodes: snapshot.nodes,
+      ...(snapshot.summary ? { summary: snapshot.summary } : {}),
       refreshing: inflight !== null,
       ...(lastError ? { error: lastError } : {}),
     }
@@ -81,8 +91,10 @@ export function createHostResourcesCache(options: {
     lastAttemptAt = at
     inflight = options
       .read()
-      .then((nodes) => {
-        snapshot = { capturedAt: now(), nodes }
+      .then((result) => {
+        const nodes = Array.isArray(result) ? result : result.nodes
+        const summary = Array.isArray(result) ? null : (result.summary ?? null)
+        snapshot = { capturedAt: now(), nodes, ...(summary ? { summary } : {}) }
         lastError = null
       })
       .catch((err) => {
@@ -137,7 +149,7 @@ export function createHostResourcesCache(options: {
   }
 }
 
-async function readHostResourcesFromHost(): Promise<HostResourceNode[]> {
+async function readHostResourcesFromHost(): Promise<HostResourcesReadResult> {
   const ssh = requireProxmoxSsh()
   if (!ssh.ok) throw new Error(ssh.error)
   const { sshHost, sshPort, sshUser, sshPass } = ssh.creds
@@ -154,7 +166,7 @@ async function readHostResourcesFromHost(): Promise<HostResourceNode[]> {
     .map(([name, sample]) => ({ name, ...sample }))
     .sort((a, b) => a.name.localeCompare(b.name))
   if (!nodes.length) throw new Error("No Proxmox nodes returned from pvesh")
-  return nodes
+  return { nodes, summary: parseClusterResourceSummary(resourcesJson) }
 }
 
 const hostResourcesCache = createHostResourcesCache({ read: readHostResourcesFromHost })

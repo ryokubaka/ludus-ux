@@ -6,6 +6,21 @@ export interface ExerciseBlueprintOption {
   description: string
   sourceId: string | null
   recommended: boolean
+  ramGb?: number
+  cpus?: number
+  vmCount?: number
+}
+
+export interface ExerciseHostResourcesSummary {
+  capturedAt: number
+  availableRamGb: number | null
+  totalRamGb: number | null
+  totalCpus: number | null
+  cpuPct: number | null
+  runningVms: number | null
+  totalVms: number | null
+  freeDiskGb: number | null
+  totalDiskGb: number | null
 }
 
 export interface ExerciseHotcloneSourceOption {
@@ -106,6 +121,7 @@ export interface ExerciseSetupOptions {
   }
   injectTemplates: ExerciseInjectTemplate[]
   preflight: ExercisePreflightStatus
+  hostResources?: ExerciseHostResourcesSummary | null
 }
 
 export const EXERCISE_INJECT_TEMPLATES: ExerciseInjectTemplate[] = [

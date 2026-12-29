@@ -18,6 +18,7 @@ import {
 import { User, Shield, LogOut, ChevronDown, Settings, Menu } from "lucide-react"
 import { useSidebar } from "@/lib/ui/sidebar-context"
 import { useShellSession } from "@/components/providers/shell-session-provider"
+import { HostResourcesPill } from "@/components/host-resources/host-resources-pill"
 import { fetchSharedSession } from "@/lib/session/session-fetch"
 import { cn } from "@/lib/core/utils"
 import { resolvePageInfo } from "@/lib/ui/page-titles"
@@ -106,6 +107,7 @@ export function Header() {
       </div>
 
       <div className="flex items-center gap-3">
+        {session ? <HostResourcesPill /> : null}
         {session && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>

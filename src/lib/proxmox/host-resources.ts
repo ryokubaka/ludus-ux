@@ -7,7 +7,7 @@
  * card can show "Updated", "Refreshing", or "Unavailable — last verified …".
  */
 
-import type { NodeResourceSample } from "@/lib/proxmox/proxmox-node-metrics-parse"
+import type { ClusterResourceSummary, NodeResourceSample } from "@/lib/proxmox/proxmox-node-metrics-parse"
 
 export interface HostResourceNode extends NodeResourceSample {
   name: string
@@ -17,6 +17,8 @@ export interface HostResourcesSnapshot {
   /** When `pvesh` produced this sample, in epoch milliseconds. */
   capturedAt: number
   nodes: HostResourceNode[]
+  /** VM counts and storage from the same `pvesh` payload, when parsed. */
+  summary?: ClusterResourceSummary | null
 }
 
 export interface HostResourcesPayload extends HostResourcesSnapshot {

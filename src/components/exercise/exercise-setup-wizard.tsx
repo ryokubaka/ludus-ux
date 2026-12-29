@@ -17,6 +17,7 @@ import {
   Plus,
   X,
 } from "lucide-react"
+import { HostCapacityBanner } from "@/components/host-resources/host-capacity-banner"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -382,6 +383,24 @@ export function ExerciseSetupWizard({
         : null,
     [hotcloneAvailable, blueprintId, options.hotclone.sources],
   )
+  const slotCapacity = useMemo(() => {
+    if (rangeMode === "existing") return null
+    if (rangeMode === "hotclone" && selectedHotcloneSource) {
+      return {
+        ramGb: selectedHotcloneSource.ramMb / 1024,
+        cpus: undefined as number | undefined,
+        vmCount: selectedHotcloneSource.vmCount,
+      }
+    }
+    if (rangeMode === "new" && selectedBlueprint?.ramGb != null) {
+      return {
+        ramGb: selectedBlueprint.ramGb,
+        cpus: selectedBlueprint.cpus,
+        vmCount: selectedBlueprint.vmCount,
+      }
+    }
+    return null
+  }, [rangeMode, selectedHotcloneSource, selectedBlueprint])
 
   async function handleSubmit(autoProvision: boolean) {
     if (step0Error || step1Error) {
@@ -942,6 +961,16 @@ export function ExerciseSetupWizard({
 
               {step1Error && <p className="text-sm text-destructive">{step1Error}</p>}
             </div>
+
+            {slotCapacity ? (
+              <HostCapacityBanner
+                requiredRamGb={slotCapacity.ramGb}
+                requiredCpus={slotCapacity.cpus}
+                vmCount={slotCapacity.vmCount}
+                multiplier={slots.length}
+                label={`${slots.length} blue-team range${slots.length === 1 ? "" : "s"}`}
+              />
+            ) : null}
           </div>
         )}
 
@@ -1293,6 +1322,16 @@ export function ExerciseSetupWizard({
                 </span>
               </div>
             </div>
+
+            {slotCapacity ? (
+              <HostCapacityBanner
+                requiredRamGb={slotCapacity.ramGb}
+                requiredCpus={slotCapacity.cpus}
+                vmCount={slotCapacity.vmCount}
+                multiplier={slots.length}
+                label={`${slots.length} blue-team range${slots.length === 1 ? "" : "s"}`}
+              />
+            ) : null}
           </div>
         )}
 

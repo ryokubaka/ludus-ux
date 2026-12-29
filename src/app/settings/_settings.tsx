@@ -59,6 +59,7 @@ interface Settings {
   ludusInstallPath: string
   goadEnabled: boolean
   ludushoundEnabled: boolean
+  exerciseEnabled: boolean
   ludusAnsibleVerbose: boolean
   ludusAnsibleSpeedups: boolean
   useLudusHostDns: boolean
@@ -653,6 +654,26 @@ function SettingsContent() {
                       placeholder="/opt/LudusHound"
                     />
                   </div>
+                </div>
+
+                <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-muted/20 p-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <Label htmlFor="toggle-exercise" className="text-sm font-medium cursor-pointer">
+                        Cyber Exercises
+                      </Label>
+                      <span className="text-xs text-muted-foreground font-normal">ENABLE_EXERCISE</span>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Show the Exercise and Grading tabs in the sidebar for multi-team red/blue/white exercises, per-slot Caldera orchestration, and out-of-band grading. Disabled by default.
+                    </p>
+                  </div>
+                  <Switch
+                    id="toggle-exercise"
+                    checked={draft?.exerciseEnabled ?? false}
+                    onCheckedChange={(v) => setDraft((d) => d ? { ...d, exerciseEnabled: v } : d)}
+                    disabled={!session?.isAdmin}
+                  />
                 </div>
               </div>
             </CardContent>

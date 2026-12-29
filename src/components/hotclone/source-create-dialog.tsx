@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import yaml from "js-yaml"
 import { Loader2 } from "lucide-react"
 import { BlueprintDependenciesPanel } from "@/components/blueprints/blueprint-dependencies-panel"
+import { HostCapacityBanner } from "@/components/host-resources/host-capacity-banner"
 import { ExistingRangePicker } from "@/components/hotclone/existing-range-picker"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -32,6 +33,7 @@ import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
 import { ludusApi } from "@/lib/ui/api"
 import { STALE } from "@/lib/ui/query-client"
 import { queryKeys } from "@/lib/ui/query-keys"
+import { estimateRangeConfigResources } from "@/lib/proxmox/host-capacity"
 
 export type SourceCreateType = "ludus" | "goad" | "existing"
 export type LudusSourceMethod = "blueprint" | "wizard"
@@ -105,6 +107,7 @@ function SourceCreateForm({
   const [label, setLabel] = useState("")
   const [publish, setPublish] = useState(true)
   const [depsReady, setDepsReady] = useState(false)
+  const [templatesReady, setTemplatesReady] = useState(false)
 
   const existingKind: HotcloneSourceKind | null =
     sourceType === "existing" ? (selectedCandidate?.detectedKind ?? null) : null
@@ -133,6 +136,7 @@ function SourceCreateForm({
     staleTime: STALE.long,
   })
   const ramGb = configQuery.data ? blueprintRamGb(configQuery.data) : null
+  const blueprintResources = configQuery.data ? estimateRangeConfigResources(configQuery.data) : null
 
   const create = useMutation({
     mutationFn: () => {
@@ -175,7 +179,7 @@ function SourceCreateForm({
   const canCreate =
     !create.isPending &&
     (isNewBlueprint
-      ? !!blueprintId && depsReady
+      ? !!blueprintId && (depsReady || templatesReady)
       : sourceType === "existing"
         ? !!existingRangeId &&
           conversionEligible &&
@@ -276,6 +280,7 @@ function SourceCreateForm({
                   onValueChange={(v) => {
                     setBlueprintId(v)
                     setDepsReady(false)
+                    setTemplatesReady(false)
                   }}
                   disabled={blueprintsQuery.isLoading}
                 >
@@ -319,7 +324,14 @@ function SourceCreateForm({
             </div>
 
             {isNewBlueprint && blueprintId ? (
-              <BlueprintDependenciesPanel key={blueprintId} blueprintId={blueprintId} onReadyChange={setDepsReady} compact />
+              <BlueprintDependenciesPanel
+                key={blueprintId}
+                blueprintId={blueprintId}
+                targetAccount="hotclone"
+                onReadyChange={setDepsReady}
+                onTemplatesReadyChange={setTemplatesReady}
+                compact
+              />
             ) : null}
 
             <label className="flex items-start gap-2">
@@ -341,6 +353,14 @@ function SourceCreateForm({
               : `This creates a ${sourceRangeTypeLabel("blueprint")} source range (an ID like HCBP plus four characters), deploys the blueprint, and keeps it running.`}
             {isNewBlueprint && ramGb !== null && ramGb > 0 ? ` It holds ${ramGb} GB of memory.` : ""}
           </p>
+          {isNewBlueprint && blueprintResources && blueprintResources.vmCount > 0 ? (
+            <HostCapacityBanner
+              requiredRamGb={blueprintResources.ramGb}
+              requiredCpus={blueprintResources.cpus}
+              vmCount={blueprintResources.vmCount}
+              label="Hot Clone source"
+            />
+          ) : null}
           {create.error ? <p className="text-sm text-destructive">{create.error.message}</p> : null}
         </div>
       ) : null}
@@ -372,7 +392,11 @@ function SourceCreateForm({
         ) : (
           <Button type="button" onClick={() => create.mutate()} disabled={!canCreate}>
             {create.isPending ? <Loader2 className="animate-spin" aria-hidden /> : null}
-            {sourceType === "existing" ? "Convert to source" : "Create source"}
+            {sourceType === "existing"
+              ? "Convert to source"
+              : isNewBlueprint && !depsReady && templatesReady
+                ? "Install deps & create source"
+                : "Create source"}
           </Button>
         )}
       </DialogFooter>

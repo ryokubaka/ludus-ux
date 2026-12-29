@@ -30,6 +30,32 @@ const m = vi.hoisted(() => ({
   efiStorage: "local" as string | null,
   convertEfiErr: null as string | null,
   hasFileStorage: true,
+  bpDepCheck: {
+    blueprintId: "bp-1",
+    targetUser: "hotclone",
+    required: [],
+    missing: [],
+    adminOnlyNames: [],
+    ready: true,
+    templatesReady: true,
+    detailAvailable: true,
+  } as {
+    blueprintId: string
+    targetUser: string
+    required: Array<{ kind: "role" | "collection" | "template"; name: string; templateStatus?: "absent" | "unbuilt" }>
+    missing: Array<{ kind: "role" | "collection" | "template"; name: string; templateStatus?: "absent" | "unbuilt" }>
+    adminOnlyNames: string[]
+    ready: boolean
+    templatesReady: boolean
+    detailAvailable: boolean
+  },
+  bpDepInstall: { ok: true, installed: [] as string[], failed: [] as Array<{ name: string; error: string }>, stillMissing: [] as unknown[] } as {
+    ok: boolean
+    installed: string[]
+    failed: Array<{ name: string; error: string }>
+    stillMissing: unknown[]
+    rewrittenConfigYaml?: string
+  },
 }))
 
 function facts(over: Partial<HotcloneHostFacts> = {}): HotcloneHostFacts {
@@ -50,6 +76,13 @@ function facts(over: Partial<HotcloneHostFacts> = {}): HotcloneHostFacts {
 }
 
 vi.mock("@/lib/hotclone/plugin-service", () => ({ getPluginStatus: vi.fn(async () => m.plugin) }))
+vi.mock("@/lib/hotclone/blueprint-deps", () => ({
+  checkHotcloneBlueprintDependencies: vi.fn(async () => m.bpDepCheck),
+  installHotcloneBlueprintDependencies: vi.fn(async () => {
+    m.calls.push("installBlueprintDeps")
+    return m.bpDepInstall
+  }),
+}))
 vi.mock("@/lib/hotclone/hotclone-operator", () => ({
   HOTCLONE_USERNAME: "hotclone",
   ensureHotcloneOperator: vi.fn(async () => ({ userId: "HC1", linuxUser: "hotclone", apiKey: "hotclone-key-123456" })),
@@ -239,6 +272,17 @@ beforeEach(() => {
   m.efiStorage = "local"
   m.convertEfiErr = null
   m.hasFileStorage = true
+  m.bpDepCheck = {
+    blueprintId: "bp-1",
+    targetUser: "hotclone",
+    required: [],
+    missing: [],
+    adminOnlyNames: [],
+    ready: true,
+    templatesReady: true,
+    detailAvailable: true,
+  }
+  m.bpDepInstall = { ok: true, installed: [], failed: [], stillMissing: [] }
   sourceServiceTiming.factsPollMs = 1
   registerSourceJobHandlers()
 })
@@ -362,6 +406,55 @@ describe("source_create (blueprint)", () => {
     m.plugin = { ready: false, version: null as unknown as string }
     await expect(createSource(admin, { kind: "blueprint", blueprintId: "bp-1" })).rejects.toMatchObject({ code: "plugin_not_installed" })
     expect(listJobs({})).toHaveLength(0)
+  })
+
+  it("auto-installs missing blueprint Ansible roles for hotclone before saving range config", async () => {
+    m.bpDepCheck = {
+      blueprintId: "bp-1",
+      targetUser: "hotclone",
+      required: [{ kind: "role", name: "ryokubaka.ludus_caldera_server" }],
+      missing: [{ kind: "role", name: "ryokubaka.ludus_caldera_server" }],
+      adminOnlyNames: ["ryokubaka.ludus_caldera_server"],
+      ready: false,
+      templatesReady: true,
+      detailAvailable: true,
+    }
+    m.bpDepInstall = {
+      ok: true,
+      installed: ["ryokubaka.ludus_caldera_server"],
+      failed: [],
+      stillMissing: [],
+    }
+
+    const { source, jobId } = await createSource(admin, { kind: "blueprint", blueprintId: "bp-1", publish: true })
+    await runJobs()
+
+    expect(getJob(jobId!)!.status).toBe("succeeded")
+    expect(m.calls.indexOf("installBlueprintDeps")).toBeGreaterThan(-1)
+    expect(m.calls.indexOf("installBlueprintDeps")).toBeLessThan(m.calls.indexOf(`putConfig:${source.rangeId}`))
+  })
+
+  it("fails set_config clearly when a required Packer template is missing or unbuilt", async () => {
+    m.bpDepCheck = {
+      blueprintId: "bp-1",
+      targetUser: "hotclone",
+      required: [{ kind: "template", name: "win11-25h2-x64-enterprise-template" }],
+      missing: [{ kind: "template", name: "win11-25h2-x64-enterprise-template", templateStatus: "unbuilt" }],
+      adminOnlyNames: [],
+      ready: false,
+      templatesReady: false,
+      detailAvailable: true,
+    }
+
+    const { source, jobId } = await createSource(admin, { kind: "blueprint", blueprintId: "bp-1" })
+    await runJobs()
+
+    expect(getJob(jobId!)).toMatchObject({
+      status: "failed",
+      errorCode: "source_incompatible",
+    })
+    expect(getJob(jobId!)!.error).toContain("win11-25h2-x64-enterprise-template (not built)")
+    expect(m.calls).not.toContain(`putConfig:${source.rangeId}`)
   })
 })
 

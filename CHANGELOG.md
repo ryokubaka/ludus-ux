@@ -19,7 +19,9 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 
 ## Unreleased
 
-- [Add] **Cyber training exercise** — Run multi-team red/blue/white cyber training exercises in LUX with brokered per-cell VM access, server-enforced view-only white-cell consoles, per-slot Caldera manual-approval orchestration and kill switch, out-of-band Proxmox QEMU guest-agent automatic grading and scoring, versioned YAML scenarios, session clock, white-cell injects, after-action reports, and a token/cap/unplug gateway inbox.
+- [Add] **Host resource awareness** — The header shows live Ludus host free RAM, CPU, and disk on every signed-in page. Deploy New Range, Hot Clone source creation, and exercise setup compare the range or slot RAM against that host sample before deploy.
+- [Add] **Cyber training exercise** — Opt-in module (disabled by default; enable via `ENABLE_EXERCISE=true` or **Settings → Deploy & Integrations**) to run multi-team red/blue/white cyber training exercises in LUX with brokered per-cell VM access, server-enforced view-only white-cell consoles, per-slot Caldera manual-approval orchestration and kill switch, out-of-band Proxmox QEMU guest-agent automatic grading and scoring, versioned YAML scenarios, session clock, white-cell injects, after-action reports, and a token/cap/unplug gateway inbox.
+- [Fix] **Hot Clone blueprint dependencies** — Check blueprint Ansible roles, collections, and Packer templates against the `hotclone` service account (flagging roles installed only on the admin's account), provide one-click global/`hotclone` installation in the Hot Clone source dialogs, automatically install missing Ansible roles and collections (including local roles from registered Ludus Sources) during blueprint source creation, and install source items globally for admin source installs.
 - [Improve] **Settings layout** — Move GOAD and LudusHound installation paths out of Auth alongside their integration toggles under a dedicated **Deploy & Integrations** tab, move the Ludus installation path under General → Ludus Server, and arrange deployment behavior toggles in a compact two-column grid.
 
 ## [1.8.0] - 2026-12-27

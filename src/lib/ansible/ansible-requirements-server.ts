@@ -19,6 +19,8 @@ function isAlreadyInstalledAnsible(error: string, status: number): boolean {
 export interface InstallAnsibleServerOptions {
   /** Ludus API force reinstall (fixes broken/partial collection trees on disk). */
   force?: boolean
+  /** Install globally for all Ludus users (requires an admin API key). */
+  global?: boolean
   /** Linux user whose ~/.ansible layout to repair after install (split ownership). */
   linuxUser?: string
 }
@@ -38,6 +40,7 @@ export async function installMissingAnsibleRequirementsServer(
   const installed: string[] = []
   const failed: { name: string; error: string }[] = []
   const force = options.force === true
+  const global = options.global === true
 
   for (const req of missing) {
     const res =
@@ -49,6 +52,7 @@ export async function installMissingAnsibleRequirementsServer(
               action: "install",
               ...(req.version ? { version: req.version } : {}),
               ...(force ? { force: true } : {}),
+              ...(global ? { global: true } : {}),
             },
             { apiKey },
           )
@@ -59,6 +63,7 @@ export async function installMissingAnsibleRequirementsServer(
               action: "install",
               ...(req.version ? { version: req.version } : {}),
               ...(force ? { force: true } : {}),
+              ...(global ? { global: true } : {}),
             },
             { apiKey },
           )

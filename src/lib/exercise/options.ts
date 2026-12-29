@@ -8,6 +8,10 @@ import { getPluginStatus } from "@/lib/hotclone/plugin-service"
 import { getReadyCatalog } from "@/lib/hotclone/source-service"
 import { isLudusRangeRouterVmName } from "@/lib/ludus/ludus-range-router-vm"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
+import { ludusBlueprintPath } from "@/lib/blueprints/blueprint-api-path"
+import { estimateRangeConfigResources } from "@/lib/proxmox/host-capacity"
+import { getHostResourcesPayload } from "@/lib/proxmox/host-resources-cache"
+import { consolidateNodeResources } from "@/lib/proxmox/proxmox-node-metrics-parse"
 import { listExerciseScenarios } from "@/lib/exercise/gateway-store"
 import {
   EXERCISE_INJECT_TEMPLATES,
@@ -18,11 +22,48 @@ import {
   suggestExerciseName,
   type ExerciseBlueprintOption,
   type ExerciseExistingRangeOption,
+  type ExerciseHostResourcesSummary,
   type ExerciseHotcloneOptions,
   type ExerciseScenarioSummary,
   type ExerciseSetupOptions,
   type ExerciseUserOption,
 } from "@/lib/exercise/options-helpers"
+
+function blueprintConfigYaml(data: unknown): string {
+  if (typeof data === "string") return data
+  const result = (data as { result?: unknown } | null | undefined)?.result
+  return typeof result === "string" ? result : ""
+}
+
+function bytesToGb(bytes: number | null | undefined): number | null {
+  if (bytes == null || !Number.isFinite(bytes)) return null
+  return bytes / 1024 ** 3
+}
+
+async function summarizeHostResources(): Promise<ExerciseHostResourcesSummary | null> {
+  try {
+    const payload = await getHostResourcesPayload()
+    if (!payload) return null
+    const cluster = consolidateNodeResources(payload.nodes)
+    const diskBytes = payload.summary?.diskBytes ?? cluster.diskBytes
+    const maxDiskBytes = payload.summary?.maxDiskBytes ?? cluster.maxDiskBytes
+    const totalDiskGb = bytesToGb(maxDiskBytes)
+    const usedDiskGb = bytesToGb(diskBytes)
+    return {
+      capturedAt: payload.capturedAt,
+      availableRamGb: bytesToGb(cluster.availableMemBytes),
+      totalRamGb: bytesToGb(cluster.maxMemBytes),
+      totalCpus: cluster.totalCpus,
+      cpuPct: cluster.cpuPct,
+      runningVms: payload.summary?.runningVms ?? null,
+      totalVms: payload.summary?.totalVms ?? null,
+      freeDiskGb: totalDiskGb != null && usedDiskGb != null ? Math.max(0, totalDiskGb - usedDiskGb) : null,
+      totalDiskGb,
+    }
+  } catch {
+    return null
+  }
+}
 import { DEFAULT_TRAINING_SCENARIO_YAML, parseScenarioYaml } from "@/lib/exercise/scenario"
 import { resolveExerciseLudusApiKey, resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import { classifyLudusVmForExercise } from "@/lib/exercise/slot-lifecycle"
@@ -219,6 +260,21 @@ export async function loadExerciseSetupOptions(opts: {
           sourceID: c.blueprint.sourceID,
         })),
       )
+      blueprints = await Promise.all(
+        blueprints.map(async (bp) => {
+          try {
+            const cfg = await ludusRequest<unknown>(ludusBlueprintPath(bp.id, "config"), {
+              apiKey: serviceApiKey,
+            })
+            const yamlText = blueprintConfigYaml(cfg.data)
+            const estimate = yamlText ? estimateRangeConfigResources(yamlText) : null
+            if (!estimate) return bp
+            return { ...bp, ramGb: estimate.ramGb, cpus: estimate.cpus, vmCount: estimate.vmCount }
+          } catch {
+            return bp
+          }
+        }),
+      )
     }
 
     if (opts.isAdmin) {
@@ -247,6 +303,7 @@ export async function loadExerciseSetupOptions(opts: {
   const parsedDefault = parseScenarioYaml(DEFAULT_TRAINING_SCENARIO_YAML)
   const scenarios = listExerciseScenarios().map(summarizeScenario)
   const recommendedBlueprint = blueprints.find((b) => b.recommended) ?? blueprints[0] ?? null
+  const hostResources = await summarizeHostResources()
 
   return {
     suggestedExerciseName,
@@ -275,5 +332,6 @@ export async function loadExerciseSetupOptions(opts: {
       hotcloneReady: hotclone.pluginReady && hotclone.sources.length > 0,
       nonAdminUsersCount: users.filter((u) => !u.isAdmin).length,
     },
+    hostResources,
   }
 }

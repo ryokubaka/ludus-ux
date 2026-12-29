@@ -123,4 +123,16 @@ describe("describeHostResourcesView", () => {
     expect(view.lastVerifiedAt).toBeNull()
     expect(view.state).toBe("fresh")
   })
+
+  it("classifies a snapshot that also carries a cluster summary", () => {
+    const view = describeHostResourcesView({
+      hasData: true,
+      capturedAt: NOW - 5_000,
+      now: NOW,
+      fetching: false,
+      refreshing: false,
+      error: null,
+    })
+    expect(view.state).toBe("fresh")
+  })
 })

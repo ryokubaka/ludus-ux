@@ -1,11 +1,13 @@
 "use client"
 
 import { CheckCircle2, Circle, Play, RefreshCw, Camera, Rocket, Users } from "lucide-react"
+import { HostCapacityBanner } from "@/components/host-resources/host-capacity-banner"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { statusBadge, statusText } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
+import type { ExerciseSetupOptions } from "@/lib/exercise/options-helpers"
 import type { ExerciseMember, ExerciseRecord, ExerciseSlot, ExerciseVm } from "@/lib/exercise/types"
 
 interface ExerciseLaunchChecklistProps {
@@ -13,6 +15,7 @@ interface ExerciseLaunchChecklistProps {
   slots: ExerciseSlot[]
   vms: ExerciseVm[]
   members: ExerciseMember[]
+  setupOptions?: ExerciseSetupOptions | null
   canManage: boolean
   canManageClock: boolean
   busy: string | null
@@ -28,6 +31,7 @@ export function ExerciseLaunchChecklist({
   slots,
   vms,
   members,
+  setupOptions,
   canManage,
   canManageClock,
   busy,
@@ -48,6 +52,18 @@ export function ExerciseLaunchChecklist({
   const whiteCount = members.filter((m) => m.cell === "white").length
   const hasMembers = members.length > 0
   const slotsReady = hasSlots && slots.every((s) => s.status === "ready" || s.status === "running")
+  const pendingSlots = slots.filter((s) => s.status !== "ready" && s.status !== "running")
+  const firstPending = pendingSlots[0] ?? slots[0] ?? null
+  const pendingBlueprint = firstPending
+    ? setupOptions?.blueprints.find((b) => b.id === firstPending.blueprintId) ?? null
+    : null
+  const pendingHotclone = firstPending?.hotcloneSourceId
+    ? setupOptions?.hotclone.sources.find((s) => s.id === firstPending.hotcloneSourceId) ?? null
+    : null
+  const slotRamGb = pendingHotclone ? pendingHotclone.ramMb / 1024 : pendingBlueprint?.ramGb
+  const slotCpus = pendingHotclone ? undefined : pendingBlueprint?.cpus
+  const slotVmCount = pendingHotclone ? pendingHotclone.vmCount : pendingBlueprint?.vmCount
+  const showCapacity = pendingSlots.length > 0 && slotRamGb != null && slotRamGb > 0
 
   // Highlight ONLY the single next recommended step as primary per docs/DESIGN.md
   const nextPrimaryStep = !hasSlots ? 1 : !hasVms ? 2 : !slotsReady ? 3 : !hasMembers ? 4 : 5
@@ -171,7 +187,16 @@ export function ExerciseLaunchChecklist({
           {completedCount} of {steps.length - 1} setup steps ready
         </Badge>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-3">
+        {showCapacity && slotRamGb != null ? (
+          <HostCapacityBanner
+            requiredRamGb={slotRamGb}
+            requiredCpus={slotCpus}
+            vmCount={slotVmCount}
+            multiplier={pendingSlots.length}
+            label={`${pendingSlots.length} range${pendingSlots.length === 1 ? "" : "s"} still to deploy`}
+          />
+        ) : null}
         <ol className="divide-y divide-border rounded-md border border-border">
           {steps.map((s) => (
             <li

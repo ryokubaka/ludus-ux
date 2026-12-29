@@ -49,6 +49,7 @@ const stored: RuntimeSettings = {
   ludusInstallPath: "/opt/ludus",
   goadEnabled: true,
   ludushoundEnabled: false,
+  exerciseEnabled: false,
   ludusAnsibleVerbose: true,
   ludusAnsibleSpeedups: true,
   useLudusHostDns: false,

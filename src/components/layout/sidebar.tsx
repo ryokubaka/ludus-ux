@@ -150,6 +150,7 @@ const GOAD_CACHE_KEY = "ludus-sidebar-goad-enabled"
 /** Window focus re-reads the nav flags at most this often. */
 const NAV_FLAGS_MIN_INTERVAL_MS = 60_000
 const LUDUSHOUND_CACHE_KEY = "ludus-sidebar-ludushound-enabled"
+const EXERCISE_ENABLED_CACHE_KEY = "ludus-sidebar-exercise-enabled"
 
 function navItemVisible(
   item: NavItem,
@@ -157,6 +158,7 @@ function navItemVisible(
     isAdmin: boolean
     goadEnabled: boolean
     ludushoundEnabled: boolean
+    exerciseEnabled: boolean
     sourcesSupported: boolean
     exerciseVisible: boolean
     exerciseGrading: boolean
@@ -166,8 +168,8 @@ function navItemVisible(
   if (item.goadOnly && !ctx.goadEnabled) return false
   if (item.ludushoundOnly && !ctx.ludushoundEnabled) return false
   if (item.ludusSources && !ctx.sourcesSupported) return false
-  if (item.exerciseOnly && !ctx.exerciseVisible) return false
-  if (item.exerciseGrading && !ctx.exerciseGrading) return false
+  if (item.exerciseOnly && (!ctx.exerciseEnabled || !ctx.exerciseVisible)) return false
+  if (item.exerciseGrading && (!ctx.exerciseEnabled || !ctx.exerciseGrading)) return false
   return true
 }
 
@@ -200,6 +202,7 @@ export function Sidebar() {
   const [isAdmin, setIsAdmin] = useState(() => !!shell?.isAdmin)
   const [goadEnabled, setGoadEnabled] = useState(true)
   const [ludushoundEnabled, setLudushoundEnabled] = useState(true)
+  const [exerciseEnabled, setExerciseEnabled] = useState(false)
   const [exerciseVisible, setExerciseVisible] = useState(false)
   const [exerciseGrading, setExerciseGrading] = useState(false)
   const [logoKey, setLogoKey] = useState(0)
@@ -277,8 +280,8 @@ export function Sidebar() {
   const ludusVersion = versionData ? (versionData.result || versionData.version || "") : ""
   const sourcesSupported = ludusVersion !== "" && ludusSupportsSources(ludusVersion)
   const navCtx = useMemo(
-    () => ({ isAdmin, goadEnabled, ludushoundEnabled, sourcesSupported, exerciseVisible, exerciseGrading }),
-    [isAdmin, goadEnabled, ludushoundEnabled, sourcesSupported, exerciseVisible, exerciseGrading],
+    () => ({ isAdmin, goadEnabled, ludushoundEnabled, exerciseEnabled, sourcesSupported, exerciseVisible, exerciseGrading }),
+    [isAdmin, goadEnabled, ludushoundEnabled, exerciseEnabled, sourcesSupported, exerciseVisible, exerciseGrading],
   )
 
   useEffect(() => {
@@ -303,16 +306,27 @@ export function Sidebar() {
 
   useEffect(() => {
     let cancelled = false
-    fetch("/api/exercise/me")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (cancelled || !data) return
-        setExerciseVisible(!!data.visible)
-        setExerciseGrading(!!data.canSeeGrading)
-      })
-      .catch(() => {})
+    const refreshExerciseAccess = () => {
+      fetch("/api/exercise/me")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (cancelled || !data) return
+          if (typeof data.enabled === "boolean") {
+            setExerciseEnabled(data.enabled)
+            try {
+              sessionStorage.setItem(EXERCISE_ENABLED_CACHE_KEY, String(data.enabled))
+            } catch { /* ignore */ }
+          }
+          setExerciseVisible(!!data.visible)
+          setExerciseGrading(!!data.canSeeGrading)
+        })
+        .catch(() => {})
+    }
+    refreshExerciseAccess()
+    window.addEventListener("lux-settings-updated", refreshExerciseAccess)
     return () => {
       cancelled = true
+      window.removeEventListener("lux-settings-updated", refreshExerciseAccess)
     }
   }, [shell?.username])
 
@@ -321,6 +335,8 @@ export function Sidebar() {
     if (cachedGoad !== null) setGoadEnabled(cachedGoad !== "false")
     const cachedLh = sessionStorage.getItem(LUDUSHOUND_CACHE_KEY)
     if (cachedLh !== null) setLudushoundEnabled(cachedLh !== "false")
+    const cachedExercise = sessionStorage.getItem(EXERCISE_ENABLED_CACHE_KEY)
+    if (cachedExercise !== null) setExerciseEnabled(cachedExercise === "true")
 
     let lastRefresh = 0
     const refreshNavFlags = () => {
@@ -335,6 +351,10 @@ export function Sidebar() {
           if (data && typeof data.ludushoundEnabled === "boolean") {
             setLudushoundEnabled(data.ludushoundEnabled)
             sessionStorage.setItem(LUDUSHOUND_CACHE_KEY, String(data.ludushoundEnabled))
+          }
+          if (data && typeof data.exerciseEnabled === "boolean") {
+            setExerciseEnabled(data.exerciseEnabled)
+            sessionStorage.setItem(EXERCISE_ENABLED_CACHE_KEY, String(data.exerciseEnabled))
           }
         })
         .catch(() => {})

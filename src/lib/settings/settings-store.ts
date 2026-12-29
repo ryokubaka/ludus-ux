@@ -40,6 +40,8 @@ export interface RuntimeSettings {
   goadEnabled: boolean
   /** Whether the LudusHound integration is shown in the UI. Defaults to true. */
   ludushoundEnabled: boolean
+  /** Whether the Cyber Exercises module is shown in the UI. Defaults to false. */
+  exerciseEnabled: boolean
   /**
    * Pass Ludus `--verbose-ansible` / API `verbose` on range deploy.
    * Default true. Stock Ludus ≤2.2.3 may ignore this and treat `force` as verbose.
@@ -117,6 +119,7 @@ function defaults(): RuntimeSettings {
     ludusInstallPath: ludusInstallPathFromEnv(),
     goadEnabled: process.env.ENABLE_GOAD !== "false",
     ludushoundEnabled: process.env.ENABLE_LUDUSHOUND !== "false",
+    exerciseEnabled: process.env.ENABLE_EXERCISE === "true",
     ludusAnsibleVerbose: process.env.LUDUS_ANSIBLE_VERBOSE !== "false",
     ludusAnsibleSpeedups: process.env.LUX_ANSIBLE_SPEEDUPS !== "false",
     useLudusHostDns: process.env.LUX_USE_LUDUS_HOST_DNS === "true",
@@ -144,6 +147,7 @@ const SETTINGS_KEYS: Array<keyof RuntimeSettings> = [
   "ludusInstallPath",
   "goadEnabled",
   "ludushoundEnabled",
+  "exerciseEnabled",
   "ludusAnsibleVerbose",
   "ludusAnsibleSpeedups",
   "useLudusHostDns",
@@ -204,7 +208,7 @@ function loadOverridesFromDb(): Partial<RuntimeSettings> {
         continue
       }
       // Coerce stored strings back to the right type
-      if (k === "goadEnabled" || k === "ludushoundEnabled" || k === "ludusAnsibleVerbose" || k === "ludusAnsibleSpeedups" || k === "useLudusHostDns" || k === "ignoreChocolateyChecksums") {
+      if (k === "goadEnabled" || k === "ludushoundEnabled" || k === "exerciseEnabled" || k === "ludusAnsibleVerbose" || k === "ludusAnsibleSpeedups" || k === "useLudusHostDns" || k === "ignoreChocolateyChecksums") {
         (result as Record<string, unknown>)[k] = decoded.value === "true"
       } else if (k === "sshPort") {
         const n = parseInt(decoded.value, 10)

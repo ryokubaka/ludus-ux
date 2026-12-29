@@ -1206,7 +1206,7 @@ paths:
       summary: Ludus host CPU and memory
       description: >
         Signed-in sessions. One Proxmox `pvesh /cluster/resources` read for node
-        CPU and memory. Snapshots are kept in a process-level cache and
+        CPU, memory, disk, VM counts, and VM-image storage. Snapshots are kept in a process-level cache and
         revalidated in the background; after the first read, requests return the
         last verified snapshot immediately with `capturedAt` and `refreshing`.
         `error` carries the last refresh failure while the previous snapshot is
@@ -1242,7 +1242,21 @@ paths:
                         memBytes: { type: [integer, 'null'] }
                         maxMemBytes: { type: [integer, 'null'] }
                         maxCpu: { type: [integer, 'null'] }
+                        diskBytes: { type: [integer, 'null'] }
+                        maxDiskBytes: { type: [integer, 'null'] }
+                        diskPct: { type: [number, 'null'] }
                       required: [name]
+                  summary:
+                    type: object
+                    description: Cluster VM counts and storage from the same `pvesh` payload.
+                    properties:
+                      runningVms: { type: integer }
+                      totalVms: { type: integer }
+                      allocatedMemBytes: { type: integer }
+                      allocatedCpus: { type: integer }
+                      diskBytes: { type: [integer, 'null'] }
+                      maxDiskBytes: { type: [integer, 'null'] }
+                      diskPct: { type: [number, 'null'] }
                 required: [capturedAt, refreshing, nodes]
         '401':
           $ref: '#/components/responses/Unauthorized'
@@ -2703,7 +2717,7 @@ paths:
   /api/exercise/options:
     get:
       tags: [Range]
-      summary: Autopopulated setup options (Ludus users, blueprints, eligible ranges, scenarios, inject presets, and pre-flight status)
+      summary: Autopopulated setup options (Ludus users, blueprints with RAM/CPU estimates, eligible ranges, scenarios, inject presets, live host resources, and pre-flight status)
       operationId: getExerciseSetupOptions
       security:
         - sessionCookie: []
@@ -7935,6 +7949,62 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           description: Admin privileges required.
+
+  /api/hotclone/sources/dependencies:
+    get:
+      tags: [Hot Clones]
+      summary: Check blueprint Ansible roles, collections, and Packer templates against the hotclone account
+      operationId: checkHotcloneBlueprintDependencies
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: blueprintId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Dependency check result for the hotclone service account, including items installed only on the admin account.
+        '400':
+          description: Missing or invalid `blueprintId` parameter.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required.
+        '404':
+          description: Blueprint is not available in the admin's Ludus account.
+    post:
+      tags: [Hot Clones]
+      summary: Install missing blueprint Ansible roles and collections globally or for hotclone
+      operationId: installHotcloneBlueprintDependencies
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [blueprintId]
+              properties:
+                blueprintId:
+                  type: string
+                missing:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        '200':
+          description: Installation result and refreshed dependency check for hotclone.
+        '400':
+          description: Missing or invalid `blueprintId`.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Admin privileges required (and not impersonating).
+        '404':
+          description: Blueprint is not available in the admin's Ludus account.
 
   /api/hotclone/sources/preflight:
     get:

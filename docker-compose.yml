@@ -50,6 +50,7 @@ services:
       - ENABLE_GOAD=${ENABLE_GOAD:-true}
       - LUX_USE_LUDUS_HOST_DNS=${LUX_USE_LUDUS_HOST_DNS:-false}
       - ENABLE_LUDUSHOUND=${ENABLE_LUDUSHOUND:-true}
+      - ENABLE_EXERCISE=${ENABLE_EXERCISE:-false}
       - LUDUS_ANSIBLE_VERBOSE=${LUDUS_ANSIBLE_VERBOSE:-true}
       # Exercise service credentials (see docs/environment.md). Empty uses the documented fallbacks.
       - LUX_EXERCISE_API_KEY=${LUX_EXERCISE_API_KEY:-}

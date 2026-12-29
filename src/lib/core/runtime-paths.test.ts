@@ -25,6 +25,7 @@ function mockSettings(overrides: Partial<RuntimeSettings>): void {
     ludusInstallPath: ludusInstallPathFromEnv(),
     goadEnabled: true,
     ludushoundEnabled: true,
+    exerciseEnabled: false,
     ludusAnsibleVerbose: true,
     ludusAnsibleSpeedups: true,
     useLudusHostDns: false,

@@ -1,16 +1,13 @@
 "use client"
 
 import { useEffect, useState, type ReactNode } from "react"
-import { useQuery } from "@tanstack/react-query"
 import { AlertTriangle, Cpu, Loader2, MemoryStick, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
-import { useEffectiveScopeTag } from "@/lib/session/effective-scope-context"
-import { queryKeys } from "@/lib/ui/query-keys"
+import { useHostResources } from "@/hooks/use-host-resources"
 import { consolidateNodeResources } from "@/lib/proxmox/proxmox-node-metrics-parse"
 import {
   describeHostResourcesView,
-  type HostResourcesPayload,
   type HostResourcesViewMeta,
 } from "@/lib/proxmox/host-resources"
 import { cn } from "@/lib/core/utils"
@@ -129,7 +126,6 @@ export function LudusHostResources({
    */
   initialHostResources?: boolean
 } = {}) {
-  const scopeTag = useEffectiveScopeTag()
   /** Null until mounted so SSR and hydration render the same deterministic text. */
   const [now, setNow] = useState<number | null>(null)
 
@@ -140,38 +136,7 @@ export function LudusHostResources({
     return () => window.clearInterval(id)
   }, [])
 
-  const { data, isFetching, error, refetch } = useQuery<HostResourcesPayload>({
-    queryKey: queryKeys.hostResources(scopeTag),
-    queryFn: async () => {
-      const res = await fetch("/api/host-resources", { cache: "no-store" })
-      const body = (await res.json().catch(() => null)) as
-        | (Partial<HostResourcesPayload> & { error?: string })
-        | null
-      if (!res.ok) {
-        throw new Error(
-          typeof body?.error === "string"
-            ? body.error
-            : `Host metrics request failed (HTTP ${res.status})`,
-        )
-      }
-      if (!body || !Array.isArray(body.nodes) || typeof body.capturedAt !== "number") {
-        throw new Error("Host metrics response was invalid")
-      }
-      return {
-        capturedAt: body.capturedAt,
-        nodes: body.nodes,
-        refreshing: body.refreshing === true,
-        ...(typeof body.error === "string" && body.error ? { error: body.error } : {}),
-      }
-    },
-    // Always revalidate on mount: a restored snapshot may be hours old, and the
-    // card labels it with its capturedAt timestamp while the refresh runs.
-    staleTime: 0,
-    refetchInterval: POLL_MS,
-    refetchIntervalInBackground: false,
-    refetchOnMount: "always",
-    refetchOnWindowFocus: true,
-  })
+  const { data, isFetching, error, refetch } = useHostResources({ refetchInterval: POLL_MS })
 
   const payload = data ?? null
   const nodes = payload?.nodes ?? []

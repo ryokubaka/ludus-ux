@@ -199,7 +199,6 @@ export function CalderaConnectorPanel({
   const [selectedAbilityId, setSelectedAbilityId] = useState("")
   const [selectedAgentPaw, setSelectedAgentPaw] = useState("")
   const [selectedOperationId, setSelectedOperationId] = useState<string>("")
-  const [showAllControlAgents, setShowAllControlAgents] = useState(false)
 
   // Queue filters (multi-team friendly!)
   const [queueSlotFilter, setQueueSlotFilter] = useState<string>("all")
@@ -288,16 +287,7 @@ export function CalderaConnectorPanel({
     setParamValue(selectedCatalogItem.defaultParams[firstParamKey] || "")
   }, [catalogId, firstParamKey, selectedCatalogItem])
 
-  // When using a shared Control Range Caldera, filter agents to this slot's group unless toggled
-  const visibleAgents = useMemo(() => {
-    const all = caldera?.agents || []
-    if (caldera?.source !== "control_range" || showAllControlAgents || !caldera.slotAgentGroup) {
-      return all
-    }
-    const expectedGroup = caldera.slotAgentGroup.toLowerCase()
-    const matching = all.filter((a) => (a.group || "").toLowerCase() === expectedGroup)
-    return matching.length > 0 ? matching : all
-  }, [caldera, showAllControlAgents])
+  const visibleAgents = useMemo(() => caldera?.agents || [], [caldera])
 
   useEffect(() => {
     if (!caldera?.adversaries?.length) return
@@ -795,15 +785,6 @@ export function CalderaConnectorPanel({
                     </span>
                   )}
                 </div>
-                {caldera.source === "control_range" && caldera.agents.length > 0 && (
-                  <button
-                    type="button"
-                    className="text-primary underline"
-                    onClick={() => setShowAllControlAgents((v) => !v)}
-                  >
-                    {showAllControlAgents ? `Filter to ${caldera.slotAgentGroup || "team"}` : "Show all control-range agents"}
-                  </button>
-                )}
               </div>
 
               {/* Connected Sandcat Agents */}
@@ -865,6 +846,7 @@ export function CalderaConnectorPanel({
                       id="caldera-op-group"
                       value={opGroupFilter}
                       onChange={(e) => setOpGroupFilter(e.target.value)}
+                      disabled={caldera.source === "control_range"}
                       placeholder="All groups"
                     />
                   </div>

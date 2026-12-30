@@ -130,6 +130,29 @@ export function resolveCalderaTargetForSlot(slot: ExerciseSlot): ResolvedCaldera
   return null
 }
 
+export function calderaSlotAgentGroup(slot: Pick<ExerciseSlot, "rangeId">): string {
+  return `${slot.rangeId.toLowerCase()}-blue`
+}
+
+function inAgentGroup(item: { group?: string }, group: string): boolean {
+  return (item.group || "").toLowerCase() === group
+}
+
+/** Agent group a slot is confined to on a shared Control Range Caldera; null when the slot has its own server. */
+function sharedCalderaGroupForSlot(slot: ExerciseSlot): string | null {
+  return resolveCalderaTargetForSlot(slot)?.source === "control_range" ? calderaSlotAgentGroup(slot) : null
+}
+
+function scopeSnapshotToSlot(slot: ExerciseSlot, snapshot: CalderaSlotSnapshot): CalderaSlotSnapshot {
+  const group = sharedCalderaGroupForSlot(slot)
+  if (!group) return snapshot
+  return {
+    ...snapshot,
+    agents: snapshot.agents.filter((agent) => inAgentGroup(agent, group)),
+    operations: snapshot.operations.filter((op) => inAgentGroup(op, group)),
+  }
+}
+
 export interface CalderaLinkOutput {
   ok: boolean
   stdout: string
@@ -484,7 +507,18 @@ export async function calderaListAbilities(slot: ExerciseSlot): Promise<CalderaR
 }
 
 export async function calderaListOperations(slot: ExerciseSlot): Promise<CalderaResponse<CalderaOperation[]>> {
-  return calderaRequest<CalderaOperation[]>(slot, "GET", "/api/v2/operations")
+  const res = await calderaRequest<CalderaOperation[]>(slot, "GET", "/api/v2/operations")
+  const group = sharedCalderaGroupForSlot(slot)
+  if (!group || !res.ok || !Array.isArray(res.data)) return res
+  return { ...res, data: res.data.filter((op) => inAgentGroup(op, group)) }
+}
+
+async function calderaOperationOutsideSlot(slot: ExerciseSlot, operationId: string): Promise<string | null> {
+  const group = sharedCalderaGroupForSlot(slot)
+  if (!group) return null
+  const op = await calderaGetOperation(slot, operationId)
+  if (!op.ok) return op.error || "Could not read Caldera operation."
+  return op.data && inAgentGroup(op.data, group) ? null : "That Caldera operation belongs to another team."
 }
 
 async function calderaFetchSlotSnapshotViaGuestAgent(
@@ -617,7 +651,7 @@ export async function calderaFetchSlotSnapshot(
   if (!opts?.bypassCache) {
     const cached = calderaSnapshotCache.get(cacheKey)
     if (cached && Date.now() - cached.at < CALDERA_SNAPSHOT_CACHE_TTL_MS) {
-      return cached.snapshot
+      return scopeSnapshotToSlot(slot, cached.snapshot)
     }
   }
 
@@ -643,7 +677,7 @@ export async function calderaFetchSlotSnapshot(
       calderaListAgents(slot),
       calderaListAdversaries(slot),
       calderaListAbilities(slot),
-      calderaListOperations(slot),
+      calderaRequest<CalderaOperation[]>(slot, "GET", "/api/v2/operations"),
     ])
     const firstErr =
       (!agentsRes.ok && agentsRes.error) ||
@@ -663,7 +697,7 @@ export async function calderaFetchSlotSnapshot(
   if (snapshot.reachable) {
     calderaSnapshotCache.set(cacheKey, { at: Date.now(), snapshot })
   }
-  return snapshot
+  return scopeSnapshotToSlot(slot, snapshot)
 }
 
 /**
@@ -675,6 +709,10 @@ export async function calderaGetLinkResult(
   operationId: string,
   linkId: string,
 ): Promise<CalderaLinkOutput> {
+  const outside = await calderaOperationOutsideSlot(slot, operationId)
+  if (outside) {
+    return { ok: false, stdout: "", stderr: "", exitCode: null, raw: "", error: outside }
+  }
   const res = await calderaRequest<{
     link?: { status?: number; output?: string }
     result?: string
@@ -755,7 +793,7 @@ export async function calderaCreateManualOperation(
   return calderaRequest<CalderaOperation>(slot, "POST", "/api/v2/operations", {
     name: input.name,
     adversary: { adversary_id: input.adversaryId },
-    group: input.group || "",
+    group: sharedCalderaGroupForSlot(slot) ?? input.group ?? "",
     autonomous: 0,
     state: "running",
     auto_close: false,
@@ -837,6 +875,8 @@ export async function calderaKillOperation(
   slot: ExerciseSlot,
   operationId: string,
 ): Promise<CalderaResponse<CalderaOperation>> {
+  const outside = await calderaOperationOutsideSlot(slot, operationId)
+  if (outside) return { ok: false, status: 403, error: outside }
   const res = await calderaRequest<CalderaOperation>(
     slot,
     "PATCH",

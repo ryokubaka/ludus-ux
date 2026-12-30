@@ -16,6 +16,7 @@ import {
   listExerciseCheckRuns,
   listExerciseGrades,
   listExerciseSlots,
+  setExerciseMember,
   updateExerciseInjectStatus,
   upsertExerciseVm,
 } from "@/lib/exercise/store"
@@ -39,17 +40,23 @@ afterAll(() => {
 })
 
 describe("Notification response times", () => {
-  it("counts delivered blue and all messages in scope, independently of score", () => {
+  it("counts delivered blue and all messages in scope and credits only acknowledgements by that team's blue members", () => {
     const ex = createExerciseRecord({ name: "Attendance", createdBy: "admin" })
     const a = createExerciseSlot({ exerciseId: ex.id, name: "A", rangeId: "AA1" })
     const b = createExerciseSlot({ exerciseId: ex.id, name: "B", rangeId: "BB1" })
     const base = { exerciseId: ex.id, createdBy: "white", title: "Check in", body: "Please confirm.", deliverImmediately: true }
     const shared = createExerciseInject({ ...base, audience: "all" })
     const specific = createExerciseInject({ ...base, slotId: a.id, audience: "blue" })
+    const exerciseWide = createExerciseInject({ ...base, audience: "blue" })
+    const members = [
+      { username: "blue1", cell: "blue" as const, slotId: a.id },
+      { username: "blue2", cell: "blue" as const, slotId: b.id },
+      { username: "white1", cell: "white" as const, slotId: a.id },
+    ]
     const injects = [
       { ...shared, deliveredAt: 0, acknowledgedAt: 0, acknowledgedBy: "blue2" },
-      { ...specific, deliveredAt: 2000, acknowledgedAt: 7000, acknowledgedBy: "blue1" },
-      createExerciseInject({ ...base, audience: "blue" }),
+      { ...specific, deliveredAt: 2000, acknowledgedAt: 7000, acknowledgedBy: "Blue1" },
+      { ...exerciseWide, deliveredAt: 0, acknowledgedAt: 1000, acknowledgedBy: "white1" },
       createExerciseInject({ ...base, audience: "red" }),
       createExerciseInject({ ...base, slotId: a.id, audience: "white" }),
       createExerciseInject({ ...base, audience: "all", deliverImmediately: false }),
@@ -58,11 +65,11 @@ describe("Notification response times", () => {
     expect(computeSlotScore(ex, a, [], [])).toMatchObject({
       notificationsDelivered: 0, notificationsAcknowledged: 0, notificationsPending: 0, meanTimeToAckMs: null,
     })
-    expect(computeSlotScore(ex, a, [], [], injects)).toMatchObject({
+    expect(computeSlotScore(ex, a, [], [], injects, members)).toMatchObject({
       currentScore: ex.startingScore, timeline: [], notificationsDelivered: 3,
-      notificationsAcknowledged: 2, notificationsPending: 1, meanTimeToAckMs: 2500,
+      notificationsAcknowledged: 1, notificationsPending: 2, meanTimeToAckMs: 5000,
     })
-    expect(computeSlotScore(ex, b, [], [], injects)).toMatchObject({
+    expect(computeSlotScore(ex, b, [], [], injects, members)).toMatchObject({
       notificationsDelivered: 2, notificationsAcknowledged: 1, notificationsPending: 1, meanTimeToAckMs: 0,
     })
   })
@@ -72,6 +79,7 @@ describe("Notification response times", () => {
     const inj = createExerciseInject({
       exerciseId: ex.id, audience: "blue", title: "Check | in", body: "<test>", createdBy: "white", deliverImmediately: true,
     })
+    setExerciseMember(ex.id, "blue1", "blue", listExerciseSlots(ex.id)[0]!.id)
     const ackTime = inj.deliveredAt! + 65_000
     const clock = vi.spyOn(Date, "now").mockReturnValue(ackTime)
     try {

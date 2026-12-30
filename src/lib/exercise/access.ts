@@ -57,7 +57,20 @@ export function canRescindInjectAck(
     (Boolean(inject.acknowledgedBy) && normalizeExerciseUsername(inject.acknowledgedBy) === normalizeExerciseUsername(username))
 }
 
-/** Whether an actor can see (and acknowledge) one inject. White, control, and admins see every inject. */
+/**
+ * Whether an actor may acknowledge one visible inject. Only the cell it was sent to
+ * responds; blue answers exercise-wide notifications so Grading credits the right team.
+ */
+export function canAcknowledgeInject(
+  isAdmin: boolean,
+  cell: ExerciseCell | null,
+  inject: Pick<ExerciseInject, "audience">,
+): boolean {
+  if (isAdmin || cell === null) return false
+  return inject.audience === cell || (inject.audience === "all" && cell === "blue")
+}
+
+/** Whether an actor can see one inject. White, control, and admins see every inject. */
 export function canSeeInject(
   isAdmin: boolean,
   cell: ExerciseCell | null,

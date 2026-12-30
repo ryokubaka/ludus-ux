@@ -187,6 +187,16 @@ describe("Exercise API routes: 2-stage approve/send, rescind ack, shared control
       deliverImmediately: true,
     })
 
+    for (const [username, isAdmin] of [["white1", false], ["admin", true]] as const) {
+      sessionState.username = username
+      sessionState.isAdmin = isAdmin
+      const denied = await patchInject(
+        jsonReq(`http://localhost/api/exercise/${ex.id}/injects`, "PATCH", { injectId: inj.id, action: "acknowledge" }),
+        { params: Promise.resolve({ id: ex.id }) },
+      )
+      expect(denied.status).toBe(403)
+    }
+
     sessionState.username = "blue1"
     sessionState.isAdmin = false
     const ackRes = await patchInject(
@@ -261,6 +271,7 @@ describe("Exercise API routes: 2-stage approve/send, rescind ack, shared control
             id: "op-99",
             name: "Manual",
             state: "running",
+            group: "ex3-blue",
             chain: [{ id: "lk-99", paw: "p1", status: -1, ability: { ability_id: "ab-99", name: "Host Enum", tactic: "discovery", technique_id: "T1082" } }],
           },
         ]),
@@ -292,6 +303,11 @@ describe("Exercise API routes: 2-stage approve/send, rescind ack, shared control
     fetchMock.mockResolvedValueOnce({
       ok: true,
       status: 200,
+      text: async () => JSON.stringify({ id: "op-99", group: "EX3-blue" }),
+    })
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
       text: async () => JSON.stringify({ link: { status: 0 }, result: payload }),
     })
     const outRes = await postCaldera(
@@ -308,5 +324,45 @@ describe("Exercise API routes: 2-stage approve/send, rescind ack, shared control
       stderr: "",
       exitCode: 0,
     })
+  })
+
+  it("confines slot Caldera actions on a shared Control Range server to that team's agent group", async () => {
+    const ex = createExerciseRecord({ name: "Shared Caldera", createdBy: "admin" })
+    updateExerciseSettings(ex.id, {
+      controlRangeId: "CTRL3",
+      controlCalderaUrl: "http://10.2.99.11:8888",
+      controlCalderaApiKey: "ctrl-secret-3",
+      controlCalderaTransport: "direct",
+    })
+    const slotA = createExerciseSlot({ exerciseId: ex.id, name: "Team A", rangeId: "EXA" })
+    createExerciseSlot({ exerciseId: ex.id, name: "Team B", rangeId: "EXB" })
+    const ops = [
+      { id: "op-a", state: "running", group: "exa-blue", chain: [{ id: "lk-a", paw: "pa", status: -1, ability: { ability_id: "ab-1", name: "Enum" } }] },
+      { id: "op-b", state: "running", group: "exb-blue", chain: [{ id: "lk-b", paw: "pb", status: -1, ability: { ability_id: "ab-1", name: "Enum" } }] },
+    ]
+    const patched: string[] = []
+    fetchMock.mockImplementation(async (url: string, init: { method: string }) => {
+      const path = new URL(url).pathname
+      if (init.method === "PATCH") patched.push(path)
+      const op = ops.find((o) => path === `/api/v2/operations/${o.id}`)
+      const data = path === "/api/v2/operations" ? ops : op ?? {}
+      return { ok: true, status: 200, text: async () => JSON.stringify(data) }
+    })
+    const params = { params: Promise.resolve({ id: ex.id, slotId: slotA.id }) }
+    const url = `http://localhost/api/exercise/${ex.id}/slots/${slotA.id}/caldera`
+
+    const sync = await postCaldera(jsonReq(url, "POST", { action: "sync_pending_links" }), params)
+    expect(sync.status).toBe(200)
+    const synced = (await sync.json()) as { imported: Array<{ calderaLinkId: string }> }
+    expect(synced.imported.map((fx) => fx.calderaLinkId)).toEqual(["lk-a"])
+
+    const killOther = await postCaldera(jsonReq(url, "POST", { action: "kill", operationId: "op-b" }), params)
+    expect(killOther.status).toBe(502)
+    expect(patched).toEqual([])
+
+    const killAll = await postCaldera(jsonReq(url, "POST", { action: "kill_all" }), params)
+    expect(killAll.status).toBe(200)
+    expect(await killAll.json()).toMatchObject({ killed: ["op-a"] })
+    expect(patched).toEqual(["/api/v2/operations/op-a"])
   })
 })

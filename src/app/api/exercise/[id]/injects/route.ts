@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { canManageClockAndInjects, canRescindInjectAck, canSeeInject, memberCanActOnSlot } from "@/lib/exercise/access"
+import { canAcknowledgeInject, canManageClockAndInjects, canRescindInjectAck, canSeeInject, memberCanActOnSlot } from "@/lib/exercise/access"
 import {
   createExerciseInject,
   getExerciseMember,
@@ -112,6 +112,9 @@ export async function PATCH(
   const target = listExerciseInjects(id).find((inj) => inj.id === injectId)
   if (!target || !canSeeInject(actor.isAdmin, member?.cell ?? null, member?.slotId ?? null, target)) {
     return NextResponse.json({ error: "Inject not found." }, { status: 404 })
+  }
+  if (action === "acknowledge" && !canAcknowledgeInject(actor.isAdmin, member?.cell ?? null, target)) {
+    return NextResponse.json({ error: "Only the notification's recipients can acknowledge it." }, { status: 403 })
   }
   if (action === "rescind_ack" && !canRescindInjectAck(actor.isAdmin, member?.cell ?? null, actor.username, target)) {
     return NextResponse.json({ error: "You cannot rescind this acknowledgement." }, { status: 403 })

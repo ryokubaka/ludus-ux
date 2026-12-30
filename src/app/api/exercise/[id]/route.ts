@@ -131,7 +131,7 @@ export async function PATCH(
             ? body.controlRangeId.trim() || null
             : undefined,
       controlCalderaUrl:
-        discovered?.calderaUrl !== undefined
+        discovered?.calderaUrl
           ? discovered.calderaUrl
           : body.controlCalderaUrl === null
             ? null
@@ -150,7 +150,7 @@ export async function PATCH(
         ? body.controlCalderaTransport
         : undefined,
       controlCalderaVmProxmoxId:
-        discovered?.calderaVmProxmoxId !== undefined
+        discovered?.calderaVmProxmoxId != null
           ? discovered.calderaVmProxmoxId
           : body.controlCalderaVmProxmoxId === null
             ? null

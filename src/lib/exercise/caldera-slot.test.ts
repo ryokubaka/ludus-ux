@@ -313,11 +313,16 @@ describe("Slot VM classification and per-slot Caldera connector", () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       status: 200,
+      text: async () => JSON.stringify({ id: "op-5", group: "blue1-blue" }),
+    })
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
       text: async () => JSON.stringify({ link: { status: 0 }, result: envelope }),
     })
     const out = await calderaGetLinkResult(blueOnlySlot, "op-5", "link-5")
     expect(out).toMatchObject({ ok: true, stdout: "uid=0(root)\n", stderr: "", exitCode: 0 })
-    expect((fetchMock.mock.calls[0]![0] as string)).toBe(
+    expect((fetchMock.mock.calls[1]![0] as string)).toBe(
       "http://10.1.99.10:8888/api/v2/operations/op-5/links/link-5/result",
     )
   })

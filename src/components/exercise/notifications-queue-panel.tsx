@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge"
 import { statusBadge, statusSurface, statusText } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
 import { formatActionDateTime, formatDurationShort } from "@/lib/exercise/format-time"
+import { canAcknowledgeInject } from "@/lib/exercise/access"
 import type {
   ExerciseCell,
   ExerciseInject,
@@ -407,7 +408,7 @@ export function NotificationsQueuePanel({
                             </Button>
                           </>
                         )}
-                        {needsAck && (
+                        {needsAck && canAcknowledgeInject(isAdmin, cell === "admin" ? null : cell, inj) && (
                           <Button
                             type="button"
                             size="sm"

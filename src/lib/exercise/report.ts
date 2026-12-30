@@ -8,6 +8,7 @@ import {
   listExerciseEffects,
   listExerciseGrades,
   listExerciseInjects,
+  listExerciseMembers,
   listExerciseSlots,
   listExerciseVms,
 } from "@/lib/exercise/store"
@@ -42,8 +43,9 @@ export function buildExerciseReportData(exerciseId: string) {
   const grades = listExerciseGrades(exerciseId)
   const checkRuns = listExerciseCheckRuns(exerciseId, 250)
   const injects = listExerciseInjects(exerciseId)
+  const members = listExerciseMembers(exerciseId)
   const candidateAlerts = listExerciseCandidateAlerts(exerciseId, undefined, 250)
-  const scoreboard = slots.map((slot) => computeSlotScore(exercise, slot, effects, grades, injects))
+  const scoreboard = slots.map((slot) => computeSlotScore(exercise, slot, effects, grades, injects, members))
   const elapsedMs = computeExerciseElapsedMs(exercise)
 
   return {

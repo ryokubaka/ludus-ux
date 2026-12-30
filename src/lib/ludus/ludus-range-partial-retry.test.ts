@@ -48,7 +48,7 @@ describe("shouldRetryPartialRangeVms", () => {
     expect(shouldRetryPartialRangeVms(payload)).toBe(false)
   })
 
-  it("skips retry during DESTROYING or NEVER DEPLOYED states", () => {
+  it("skips retry during DESTROYING, NEVER DEPLOYED, DEPLOYING, or ERROR states", () => {
     const base = {
       rangeID: "EX1",
       name: "EX1",
@@ -58,6 +58,8 @@ describe("shouldRetryPartialRangeVms", () => {
     }
     expect(shouldRetryPartialRangeVms({ ...base, rangeState: "DESTROYING" })).toBe(false)
     expect(shouldRetryPartialRangeVms({ ...base, rangeState: "NEVER DEPLOYED" })).toBe(false)
+    expect(shouldRetryPartialRangeVms({ ...base, rangeState: "DEPLOYING" })).toBe(false)
+    expect(shouldRetryPartialRangeVms({ ...base, rangeState: "ERROR" })).toBe(false)
   })
 })
 

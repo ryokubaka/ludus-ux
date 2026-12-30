@@ -76,14 +76,19 @@ export async function POST(
     return NextResponse.json({ error: "That slot is outside your exercise assignment." }, { status: 403 })
   }
 
+  const catalogId = typeof body.catalogId === "string" ? body.catalogId : ""
+  const directCalderaAbility = catalogId.startsWith("caldera:")
+  const mitreField = (value: unknown) =>
+    directCalderaAbility && typeof value === "string" ? value.trim().slice(0, 120) || null : null
+
   try {
     const effect = chooseExerciseEffect({
       exerciseId: id,
       slotId: member?.slotId ?? requestedSlotId,
-      catalogId: typeof body.catalogId === "string" ? body.catalogId : "",
+      catalogId,
       label: typeof body.label === "string" ? body.label : undefined,
-      mitreTactic: typeof body.mitreTactic === "string" ? body.mitreTactic.trim() || null : null,
-      mitreTechnique: typeof body.mitreTechnique === "string" ? body.mitreTechnique.trim() || null : null,
+      mitreTactic: mitreField(body.mitreTactic),
+      mitreTechnique: mitreField(body.mitreTechnique),
       chosenBy: actor.username,
       targetProxmoxId:
         body.targetProxmoxId == null || body.targetProxmoxId === ""

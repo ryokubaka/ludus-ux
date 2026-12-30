@@ -99,11 +99,12 @@ export function invalidateCalderaSlotSnapshotCache(slotId?: string): void {
   }
 }
 
+const CALDERA_SNAPSHOT_MAX_OPERATIONS = 25
+
 function normalizeAbilities(raw: unknown): CalderaAbility[] {
   if (!Array.isArray(raw)) return []
   return raw
     .filter((a): a is CalderaAbility => Boolean(a && typeof a === "object"))
-    .slice(0, 250)
     .map((a) => {
       const platforms = Array.isArray(a.platforms)
         ? a.platforms
@@ -482,13 +483,13 @@ async function calderaFetchSlotSnapshotViaGuestAgent(
     "s_op, ops_raw, e_op = fetch('/api/v2/operations')",
     "slim_abs = []",
     "if isinstance(abs_raw, list):",
-    "  for a in abs_raw[:250]:",
+    "  for a in abs_raw:",
     "    if not isinstance(a, dict): continue",
     "    plats = sorted({e.get('platform') for e in (a.get('executors') or []) if isinstance(e, dict) and e.get('platform')})",
     "    slim_abs.append({'ability_id': a.get('ability_id'), 'name': a.get('name'), 'tactic': a.get('tactic'), 'technique_id': a.get('technique_id'), 'technique_name': a.get('technique_name'), 'description': (a.get('description') or '')[:160], 'platforms': plats})",
     "slim_ops = []",
     "if isinstance(ops_raw, list):",
-    "  for o in ops_raw[:25]:",
+    `  for o in ops_raw[-${CALDERA_SNAPSHOT_MAX_OPERATIONS}:]:`,
     "    if not isinstance(o, dict): continue",
     "    chain = []",
     "    for lk in (o.get('chain') or [])[-40:]:",
@@ -596,7 +597,7 @@ export async function calderaFetchSlotSnapshot(
       agents: agentsRes.ok && Array.isArray(agentsRes.data) ? agentsRes.data : [],
       adversaries: advRes.ok && Array.isArray(advRes.data) ? advRes.data : [],
       abilities: abRes.ok ? normalizeAbilities(abRes.data) : [],
-      operations: opsRes.ok && Array.isArray(opsRes.data) ? opsRes.data : [],
+      operations: opsRes.ok && Array.isArray(opsRes.data) ? opsRes.data.slice(-CALDERA_SNAPSHOT_MAX_OPERATIONS) : [],
     }
   }
 

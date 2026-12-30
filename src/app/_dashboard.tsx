@@ -115,10 +115,13 @@ import {
 import { fetchPersistedRangeStatus } from "@/lib/ui/range-pb-status"
 import { mergePersistedRangeState } from "@/lib/ui/range-state-merge"
 
+const MAX_FAST_SHORT_VM_POLLS = 4
+
 /** Dashboard snapshot: Ludus live VMs plus PocketBase persisted fields. */
 type DashboardRangeSnapshot = RangeObject & {
   /** VM identity keys retained from a previous poll and not confirmed by the latest one. */
   __unconfirmedVmKeys?: string[]
+  __shortVmPolls?: number
   /** Store that supplied persisted fields in this snapshot. */
   __persistedStateSource?: "pocketbase" | "ludus" | "unknown"
 }
@@ -289,10 +292,15 @@ function DashboardPage({ initialHostResources = false }: DashboardProps) {
         rangeId: rid,
       })
 
+      const expectedVms =
+        typeof data.numberOfVMs === "number" && Number.isFinite(data.numberOfVMs) ? data.numberOfVMs : 0
+      const shortVmList = expectedVms > 0 && newVMs.length < expectedVms
+
       return {
         ...data,
         VMs: resolved.vms,
         __unconfirmedVmKeys: resolved.unconfirmedVmKeys,
+        __shortVmPolls: shortVmList ? (prev?.__shortVmPolls ?? 0) + 1 : 0,
         __persistedStateSource: "ludus" as const,
       }
     },
@@ -300,16 +308,13 @@ function DashboardPage({ initialHostResources = false }: DashboardProps) {
     staleTime: STALE.realtime,
     // Poll faster while Ludus reports fewer VMs than `numberOfVMs` or rows are unconfirmed,
     // so transient Proxmox inventory gaps self-heal in seconds instead of waiting 15s.
+    // A list that stays short for MAX_FAST_SHORT_VM_POLLS polls is authoritative.
     refetchInterval: (q) => {
       const snap = q.state.data
       if (!snap) return 15_000
-      const listed = snap.VMs?.length ?? 0
-      const expected =
-        typeof snap.numberOfVMs === "number" && Number.isFinite(snap.numberOfVMs) && snap.numberOfVMs > 0
-          ? snap.numberOfVMs
-          : 0
       const hasUnconfirmed = (snap.__unconfirmedVmKeys?.length ?? 0) > 0
-      if (hasUnconfirmed || (expected > 0 && listed < expected)) {
+      const shortPolls = snap.__shortVmPolls ?? 0
+      if (hasUnconfirmed || (shortPolls > 0 && shortPolls < MAX_FAST_SHORT_VM_POLLS)) {
         return 2_500
       }
       return 15_000

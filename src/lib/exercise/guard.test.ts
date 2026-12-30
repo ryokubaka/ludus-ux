@@ -120,6 +120,7 @@ describe("Exercise Ludus proxy guard (strict allowlist + zero over-blocking)", (
 
     const blueFiltered = filterExerciseRangePayload(actor("blue1"), "EX1", payload) as { VMs: Array<{ proxmoxID: number }> }
     expect(blueFiltered.VMs.map((v) => v.proxmoxID)).toEqual([101])
+    expect((blueFiltered as { numberOfVMs?: number }).numberOfVMs).toBe(1)
 
     const redFiltered = filterExerciseRangePayload(actor("red1"), "EX1", payload) as { VMs: Array<{ proxmoxID: number }> }
     expect(redFiltered.VMs.map((v) => v.proxmoxID)).toEqual([102])

@@ -1,7 +1,7 @@
 import type { RangeObject, VMObject } from "@/lib/core/types"
 import { dedupeVMs, mergeVmUnionPreferNext } from "@/lib/ui/dashboard-vm-merge"
 
-const SKIP_RETRY_STATES = new Set(["DESTROYING", "NEVER DEPLOYED"])
+const SKIP_RETRY_STATES = new Set(["DESTROYING", "NEVER DEPLOYED", "DEPLOYING", "ERROR"])
 
 function extractRangeVms(range: RangeObject): VMObject[] {
   const raw = range.VMs || (range as RangeObject & { vms?: VMObject[] }).vms

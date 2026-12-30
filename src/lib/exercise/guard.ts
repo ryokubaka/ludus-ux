@@ -98,7 +98,7 @@ export function filterExerciseRangePayload(actor: ExerciseActor, rangeId: string
   if (!slot || actor.isAdmin) return data
   const member = membershipFor(actor, slot.exerciseId)
   if (!data || typeof data !== "object") return data
-  const range = data as { VMs?: unknown; rangeID?: unknown }
+  const range = data as { VMs?: unknown; rangeID?: unknown; numberOfVMs?: unknown }
   if (!Array.isArray(range.VMs)) return data
   const mapped = listExerciseVms(slot.exerciseId, slot.id)
   const byProxmox = new Map(mapped.map((vm) => [vm.proxmoxId, vm]))
@@ -118,7 +118,7 @@ export function filterExerciseRangePayload(actor: ExerciseActor, rangeId: string
       vmSlotId: mappedVm?.slotId ?? slot.id,
     }).allowed
   })
-  return { ...range, VMs: vms }
+  return { ...range, VMs: vms, numberOfVMs: vms.length }
 }
 
 export function filterExerciseAccessibleRanges(actor: ExerciseActor, data: unknown): unknown {

@@ -9,6 +9,7 @@ import {
   type ExerciseVmAction,
 } from "@/lib/exercise/access"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
+import { getSettings } from "@/lib/settings/settings-store"
 import {
   getExerciseMember,
   getExerciseSlotByRangeId,
@@ -257,6 +258,14 @@ export async function denyExerciseConsoleIfNeeded(
 ): Promise<{ response: NextResponse | null; viewOnly: boolean; isExerciseVm: boolean; vm: ExerciseVm | null }> {
   const actor = await resolveExerciseActor(session, request)
   const vm = getExerciseVmByProxmoxId(proxmoxId)
+  if (vm && !actor.isAdmin && !getSettings().exerciseEnabled) {
+    return {
+      response: NextResponse.json({ error: "The exercise module is disabled." }, { status: 403 }),
+      viewOnly: false,
+      isExerciseVm: true,
+      vm,
+    }
+  }
   const decision = exerciseVmGuard(actor, vm, action === "console" ? "console" : "mutate")
   if (!decision.allowed) {
     return {

@@ -149,11 +149,20 @@ export async function syncSlotVmsFromLudus(
   const patch: Parameters<typeof updateExerciseSlot>[1] = { rangeNumber }
   if (slot.status !== "error") patch.lastError = null
   const hotcloneJob = slot.hotcloneJobId ? getJob(slot.hotcloneJobId) : null
-  const hotcloneActive = !!hotcloneJob && !isTerminalJobStatus(hotcloneJob.status)
-  if (rangeState === "SUCCESS" && slot.status === "provisioning" && !hotcloneActive) {
+  const hotcloneFailed =
+    !!hotcloneJob && isTerminalJobStatus(hotcloneJob.status) && hotcloneJob.status !== "succeeded"
+  if (slot.status === "provisioning" && hotcloneFailed) {
+    patch.status = "error"
+    patch.lastError = (hotcloneJob.error || "Hot Clone deploy did not succeed.").slice(0, 500)
+  } else if (
+    rangeState === "SUCCESS" &&
+    slot.status === "provisioning" &&
+    (!hotcloneJob || hotcloneJob.status === "succeeded")
+  ) {
     patch.status = "ready"
   } else if (rangeState === "ERROR" && slot.status === "provisioning") {
     patch.status = "error"
+    patch.lastError = "Ludus reports the range deploy failed."
   }
   if (calderaVm) {
     if (!slot.calderaVmProxmoxId) patch.calderaVmProxmoxId = calderaVm.proxmoxId
@@ -185,7 +194,7 @@ export async function provisionExerciseSlotRange(
     throw new Error("No service or admin Ludus API key is configured.")
   }
 
-  updateExerciseSlot(slot.id, { status: "provisioning", lastError: null })
+  updateExerciseSlot(slot.id, { status: "provisioning", hotcloneJobId: null, lastError: null })
   let created = false
   let blueprintApplied = false
   let deployStarted = false

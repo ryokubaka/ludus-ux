@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { authenticateGatewayToken, pullGatewayWork } from "@/lib/exercise/gateway-store"
 
 function bearerToken(request: NextRequest): string {
@@ -21,6 +22,8 @@ export async function POST(request: NextRequest) {
     }
     return NextResponse.json({ error: auth.error }, { status: 401 })
   }
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return disabled
   const work = pullGatewayWork(auth.gateway.id, 10)
   return NextResponse.json({
     gateway: {

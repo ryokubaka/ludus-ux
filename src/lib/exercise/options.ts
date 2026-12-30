@@ -160,7 +160,7 @@ export async function loadExerciseSetupOptions(opts: {
   if (serviceApiKey) {
     const actorUser = (opts.actorUsername || "admin").trim() || "admin"
     const [adminData, bpRes, hcPlugin, hcCatalog] = await Promise.all([
-      getAdminData(serviceApiKey).catch(() => null),
+      opts.isAdmin ? getAdminData(serviceApiKey).catch(() => null) : Promise.resolve(null),
       opts.isAdmin
         ? ludusRequest<unknown>("/blueprints", { apiKey: serviceApiKey }).catch(() => ({
             data: null,

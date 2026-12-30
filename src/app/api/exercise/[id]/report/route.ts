@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { canSeeGrading } from "@/lib/exercise/access"
@@ -16,6 +17,8 @@ export async function GET(
 ) {
   const gate = await requireSession(request)
   if (!gate.ok) return gate.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return disabled
   const { id } = await context.params
   const exercise = getExerciseRecord(id)
   if (!exercise) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })

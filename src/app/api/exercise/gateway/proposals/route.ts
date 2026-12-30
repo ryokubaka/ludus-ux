@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { authenticateGatewayToken, submitGatewayProposal } from "@/lib/exercise/gateway-store"
 import { isExerciseGatewayKind } from "@/lib/exercise/types"
 
@@ -23,6 +24,8 @@ export async function POST(request: NextRequest) {
     }
     return NextResponse.json({ error: auth.error }, { status: 401 })
   }
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return disabled
 
   let body: {
     exerciseId?: unknown

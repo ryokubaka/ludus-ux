@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
@@ -19,6 +20,8 @@ export async function GET(
 ) {
   const gate = await requireSession(request)
   if (!gate.ok) return gate.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return disabled
   const { id } = await context.params
   const actor = await resolveExerciseActor(gate.session, request)
   const view = exerciseView(actor, id)
@@ -32,6 +35,8 @@ export async function PATCH(
 ) {
   const gate = await requireSession(request)
   if (!gate.ok) return gate.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return disabled
   const { id } = await context.params
   if (!getExerciseRecord(id)) {
     return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
@@ -92,6 +97,8 @@ export async function DELETE(
 ) {
   const admin = await requireAdmin(request)
   if (!admin.ok) return admin.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return finishAdminResponse(disabled, admin)
   const { id } = await context.params
   const deleted = deleteExerciseRecord(id)
   if (!deleted) {

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { canControlExercise } from "@/lib/exercise/access"
@@ -22,6 +23,8 @@ function actorCanEditScenarios(isAdmin: boolean, username: string): boolean {
 export async function GET(request: NextRequest) {
   const gate = await requireSession(request)
   if (!gate.ok) return gate.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return disabled
   const actor = await resolveExerciseActor(gate.session, request)
   if (!actorCanEditScenarios(actor.isAdmin, actor.username)) {
     return NextResponse.json({ error: "Scenarios are restricted to exercise control and admins." }, { status: 403 })
@@ -35,6 +38,8 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   const gate = await requireSession(request)
   if (!gate.ok) return gate.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return disabled
   const actor = await resolveExerciseActor(gate.session, request)
   const body = await parseJsonBody<{
     action?: unknown

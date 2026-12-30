@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { canSeeGrading, memberCanActOnSlot } from "@/lib/exercise/access"
@@ -20,6 +21,8 @@ export async function GET(
 ) {
   const gate = await requireSession(request)
   if (!gate.ok) return gate.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return disabled
   const { id } = await context.params
   if (!getExerciseRecord(id)) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   const actor = await resolveExerciseActor(gate.session, request)
@@ -38,6 +41,8 @@ export async function POST(
 ) {
   const gate = await requireSession(request)
   if (!gate.ok) return gate.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return disabled
   const { id } = await context.params
   if (!getExerciseRecord(id)) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   const actor = await resolveExerciseActor(gate.session, request)

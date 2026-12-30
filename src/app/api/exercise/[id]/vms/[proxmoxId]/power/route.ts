@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { decideExerciseVmAccess } from "@/lib/exercise/access"
@@ -12,6 +13,8 @@ export async function POST(
 ) {
   const gate = await requireSession(request)
   if (!gate.ok) return gate.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return disabled
   const { id, proxmoxId: rawId } = await context.params
   const proxmoxId = Number(rawId)
   if (!Number.isInteger(proxmoxId) || proxmoxId <= 0) {

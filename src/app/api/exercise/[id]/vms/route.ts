@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { parseJsonBody } from "@/lib/session/require-session"
 import { isExerciseVmCell, isExerciseVmOs, isExerciseVmZone } from "@/lib/exercise/types"
@@ -11,6 +12,8 @@ export async function POST(
 ) {
   const admin = await requireAdmin(request)
   if (!admin.ok) return admin.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return finishAdminResponse(disabled, admin)
   const { id } = await context.params
   if (!getExerciseRecord(id)) {
     return finishAdminResponse(NextResponse.json({ error: "Exercise not found" }, { status: 404 }), admin)
@@ -58,6 +61,8 @@ export async function DELETE(
 ) {
   const admin = await requireAdmin(request)
   if (!admin.ok) return admin.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return finishAdminResponse(disabled, admin)
   const { id } = await context.params
   const proxmoxId = Number(request.nextUrl.searchParams.get("proxmoxId"))
   if (!Number.isInteger(proxmoxId)) {

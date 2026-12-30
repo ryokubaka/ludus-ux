@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { requireAdmin, finishAdminResponse } from "@/lib/session/require-admin"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
@@ -38,6 +39,8 @@ interface WizardMemberInput {
 export async function GET(request: NextRequest) {
   const gate = await requireSession(request)
   if (!gate.ok) return gate.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return disabled
   const actor = await resolveExerciseActor(gate.session, request)
   return NextResponse.json({ exercises: exercisesForActor(actor), isAdmin: actor.isAdmin })
 }
@@ -45,6 +48,8 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   const admin = await requireAdmin(request)
   if (!admin.ok) return admin.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return finishAdminResponse(disabled, admin)
   const body = await parseJsonBody<{
     name?: unknown
     description?: unknown

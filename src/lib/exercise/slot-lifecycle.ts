@@ -14,6 +14,8 @@ import { setOwnership } from "@/lib/range/range-ownership-store"
 import { substituteRangeIdInConfig } from "@/lib/templates/range-config-templates"
 import { startHotcloneDeploy } from "@/lib/hotclone/deploy-service"
 import { getRange, rangeExists } from "@/lib/hotclone/ludus-range"
+import { getJob } from "@/lib/hotclone/store"
+import { isTerminalJobStatus } from "@/lib/hotclone/job-stream-parse"
 import { resolveExerciseLudusApiKey, resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import { calderaKillAllOperations } from "@/lib/exercise/caldera-client"
 import {
@@ -144,11 +146,11 @@ export async function syncSlotVmsFromLudus(
     typeof range.rangeNumber === "number" && range.rangeNumber > 0 ? range.rangeNumber : slot.rangeNumber
 
   const rangeState = String(range.rangeState ?? "").toUpperCase()
-  const patch: Parameters<typeof updateExerciseSlot>[1] = {
-    rangeNumber,
-    lastError: null,
-  }
-  if (rangeState === "SUCCESS" && (slot.status === "provisioning" || slot.status === "error")) {
+  const patch: Parameters<typeof updateExerciseSlot>[1] = { rangeNumber }
+  if (slot.status !== "error") patch.lastError = null
+  const hotcloneJob = slot.hotcloneJobId ? getJob(slot.hotcloneJobId) : null
+  const hotcloneActive = !!hotcloneJob && !isTerminalJobStatus(hotcloneJob.status)
+  if (rangeState === "SUCCESS" && slot.status === "provisioning" && !hotcloneActive) {
     patch.status = "ready"
   } else if (rangeState === "ERROR" && slot.status === "provisioning") {
     patch.status = "error"

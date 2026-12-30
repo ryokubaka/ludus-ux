@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { parseJsonBody } from "@/lib/session/require-session"
 import {
@@ -21,6 +22,8 @@ export async function PATCH(
 ) {
   const admin = await requireAdmin(request)
   if (!admin.ok) return admin.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return finishAdminResponse(disabled, admin)
   const { id, slotId } = await context.params
   const slot = getExerciseSlot(slotId)
   if (!slot || slot.exerciseId !== id) {
@@ -81,6 +84,8 @@ export async function POST(
 ) {
   const admin = await requireAdmin(request)
   if (!admin.ok) return admin.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return finishAdminResponse(disabled, admin)
   const { id, slotId } = await context.params
   const slot = getExerciseSlot(slotId)
   if (!slot || slot.exerciseId !== id) {
@@ -131,6 +136,8 @@ export async function DELETE(
 ) {
   const admin = await requireAdmin(request)
   if (!admin.ok) return admin.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return finishAdminResponse(disabled, admin)
   const { id, slotId } = await context.params
   const slot = getExerciseSlot(slotId)
   if (!slot || slot.exerciseId !== id) {

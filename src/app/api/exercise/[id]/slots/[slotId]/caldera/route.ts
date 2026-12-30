@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { canChooseEffect, canKillCaldera, canSeeEffects, memberCanActOnSlot } from "@/lib/exercise/access"
@@ -26,6 +27,8 @@ export async function GET(
 ) {
   const gate = await requireSession(request)
   if (!gate.ok) return gate.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return disabled
   const { id, slotId } = await context.params
   const slot = getExerciseSlot(slotId)
   if (!slot || slot.exerciseId !== id) {
@@ -77,6 +80,8 @@ export async function POST(
 ) {
   const gate = await requireSession(request)
   if (!gate.ok) return gate.response
+  const disabled = exerciseDisabledResponse()
+  if (disabled) return disabled
   const { id, slotId } = await context.params
   const slot = getExerciseSlot(slotId)
   if (!slot || slot.exerciseId !== id) {

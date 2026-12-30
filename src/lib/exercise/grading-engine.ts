@@ -1,4 +1,5 @@
 import "server-only"
+import { getSettings } from "@/lib/settings/settings-store"
 
 import { buildGuestAgentCheckCommand, interpretGuestCheckResult } from "@/lib/exercise/checks"
 import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
@@ -277,6 +278,7 @@ function schedulerState(): SchedulerState {
 }
 
 async function schedulerTick(): Promise<void> {
+  if (!getSettings().exerciseEnabled) return
   const state = schedulerState()
   const now = Date.now()
   let exercises: ExerciseRecord[]

@@ -70,7 +70,7 @@ Credentials LUX uses to broker exercise ranges, so cell users need no Ludus or P
 | Variable | Description | Default |
 |---|---|---|
 | `ENABLE_LUDUSHOUND` | Show LudusHound in the UI (`false` to hide) | `true` |
-| `ENABLE_EXERCISE` | Enable the Cyber Training Exercise module (`Exercise` and `Grading` tabs in the sidebar). Also toggleable in **Settings → Deploy & Integrations**. When off, exercise API routes return 404 and scheduled grading and inject delivery pause. | `false` |
+| `ENABLE_EXERCISE` | Enable the Cyber Training Exercise module (`Exercise` and `Grading` tabs in the sidebar). Also toggleable in **Settings → Deploy & Integrations**. When off, exercise API routes return 404 (`/api/exercise/me` and the console VM list return empty), consoles on mapped exercise VMs are refused to non-admins, and scheduled grading and inject delivery pause. | `false` |
 | `SOURCE_AUTO_SYNC_ENABLED` | Periodically re-pull registered git Ludus sources (`false` to disable). Also syncs a source when its catalog is opened and last sync is older than the interval. | `true` |
 | `SOURCE_AUTO_SYNC_INTERVAL_MS` | Auto-sync interval / staleness threshold in milliseconds (minimum `60000`) | `300000` (5 min) |
 | `LUDUSHOUND_PATH` | Path to the cloned [LudusHound](https://github.com/bagelByt3s/LudusHound) repo on the Ludus server. Must be under `/opt`, outside `/opt/ludus` | `/opt/LudusHound` |

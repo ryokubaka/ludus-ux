@@ -2717,7 +2717,7 @@ paths:
   /api/exercise/options:
     get:
       tags: [Range]
-      summary: Autopopulated setup options (Ludus users, blueprints with RAM/CPU estimates, eligible ranges, scenarios, inject presets, live host resources, and pre-flight status)
+      summary: Autopopulated setup options for LUX admins and unscoped exercise control (Ludus users, blueprints, ranges, and Hot Clone sources are admin-only; scenarios, inject presets, live host resources, and pre-flight status)
       operationId: getExerciseSetupOptions
       security:
         - sessionCookie: []

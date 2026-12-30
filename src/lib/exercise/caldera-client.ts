@@ -263,6 +263,8 @@ async function calderaRequestViaGuestAgent<T>(
   const localUrl = `${baseUrl.protocol}//127.0.0.1:${port}${baseUrl.pathname.replace(/\/$/, "")}${path.startsWith("/") ? path : `/${path}`}`
 
   // Pass method, URL, API key, and JSON body via stdin so secrets never appear in argv.
+  // For `/api/v2/abilities`, project only summary fields inside the guest so large
+  // Atomic Red Team executor payloads do not exceed Proxmox guest-agent's 1 MiB stdout cap.
   const relayScript = [
     "import json, ssl, sys, urllib.request, urllib.error",
     "req_data = json.loads(sys.stdin.read())",
@@ -270,18 +272,30 @@ async function calderaRequestViaGuestAgent<T>(
     "headers = {'KEY': req_data['key'], 'Content-Type': 'application/json', 'Accept': 'application/json'}",
     "req = urllib.request.Request(req_data['url'], data=body_bytes, headers=headers, method=req_data['method'])",
     "ctx = ssl._create_unverified_context() if req_data['url'].startswith('https://') else None",
+    "def trim_body(text):",
+    "  if req_data.get('project') == 'abilities':",
+    "    try:",
+    "      items = json.loads(text)",
+    "      if isinstance(items, list):",
+    "        slim = [{'ability_id': a.get('ability_id'), 'name': a.get('name'), 'tactic': a.get('tactic'), 'technique_id': a.get('technique_id'), 'technique_name': a.get('technique_name'), 'description': (a.get('description') or '')[:160]} for a in items if isinstance(a, dict)]",
+    "        return json.dumps(slim)",
+    "    except Exception:",
+    "      pass",
+    "  return text",
     "try:",
     "  with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:",
-    "    print(json.dumps({'status': resp.status, 'body': resp.read().decode('utf-8', 'replace')}))",
+    "    print(json.dumps({'status': resp.status, 'body': trim_body(resp.read().decode('utf-8', 'replace'))}))",
     "except urllib.error.HTTPError as e:",
     "  print(json.dumps({'status': e.code, 'body': e.read().decode('utf-8', 'replace')}))",
   ].join("\n")
 
+  const cleanPath = path.startsWith("/") ? path : `/${path}`
   const inputData = JSON.stringify({
     url: localUrl,
     method,
     key: apiKey,
     body: body ?? null,
+    ...(cleanPath === "/api/v2/abilities" && method === "GET" ? { project: "abilities" } : {}),
   })
 
   const execRes = await proxmoxGuestExec(creds, slot.calderaVmProxmoxId, ["/usr/bin/python3", "-c", relayScript], {

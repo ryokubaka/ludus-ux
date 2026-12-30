@@ -62,14 +62,12 @@ export function classifyLudusVmForExercise(vm: {
 
   const rawOs = (vm.os || "").toLowerCase()
   let os: ExerciseVmOs = "unknown"
-  if (rawOs.includes("win") || /-(dc\d*|ws\d*|win\d*|analyst\d*)\b/.test(name)) os = "windows"
-  else if (
-    rawOs.includes("linux") ||
-    rawOs.includes("debian") ||
-    rawOs.includes("ubuntu") ||
-    rawOs.includes("kali") ||
-    /-(kali\d*|caldera|so\d*|velo|openvas|hmi|plc|sim)\b/.test(name)
-  ) {
+  if (rawOs.includes("win")) os = "windows"
+  else if (rawOs.includes("linux") || rawOs.includes("debian") || rawOs.includes("ubuntu") || rawOs.includes("kali")) {
+    os = "linux"
+  } else if (/-(dc\d*|ws\d*|win\d*)\b/.test(name)) {
+    os = "windows"
+  } else if (/-(kali\d*|caldera|so\d*|velo|openvas|hmi|plc|sim|target\d*)\b/.test(name)) {
     os = "linux"
   }
 
@@ -145,9 +143,15 @@ export async function syncSlotVmsFromLudus(
   const rangeNumber =
     typeof range.rangeNumber === "number" && range.rangeNumber > 0 ? range.rangeNumber : slot.rangeNumber
 
+  const rangeState = String(range.rangeState ?? "").toUpperCase()
   const patch: Parameters<typeof updateExerciseSlot>[1] = {
     rangeNumber,
     lastError: null,
+  }
+  if (rangeState === "SUCCESS" && (slot.status === "provisioning" || slot.status === "error")) {
+    patch.status = "ready"
+  } else if (rangeState === "ERROR" && slot.status === "provisioning") {
+    patch.status = "error"
   }
   if (calderaVm) {
     if (!slot.calderaVmProxmoxId) patch.calderaVmProxmoxId = calderaVm.proxmoxId

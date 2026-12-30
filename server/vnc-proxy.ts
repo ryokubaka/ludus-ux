@@ -4,6 +4,7 @@ import type { Duplex } from "stream"
 import { WebSocketServer, WebSocket } from "ws"
 import { requestOriginAllowed } from "@/lib/core/request-origin"
 import { consumeVncSession, type VncSession } from "@/lib/proxmox/vnc-token-store"
+import { RfbViewOnlyFilter } from "@/lib/proxmox/rfb-view-only-filter"
 import { proxmoxCreateVncProxy, proxmoxLogin } from "@/lib/proxmox/proxmox-http"
 import { isLudusTlsInsecure } from "@/lib/settings/tls-insecure-env"
 
@@ -135,12 +136,13 @@ export function handleVncProxy(clientWs: WebSocket, token: string): void {
     return
   }
 
-  const { pveHost, node, vmid } = session
-  console.log(`[VNC proxy] new session — host=${pveHost} node=${node ?? "?"} vmid=${vmid ?? "?"} canRefresh=${!!(session.pveUser && session.pvePassword && node && vmid)}`)
+  const { pveHost, node, vmid, viewOnly } = session
+  console.log(`[VNC proxy] new session — host=${pveHost} node=${node ?? "?"} vmid=${vmid ?? "?"} viewOnly=${!!viewOnly} canRefresh=${!!(session.pveUser && session.pvePassword && node && vmid)}`)
 
   let currentSession = session
   let upstreamWs: WebSocket | null = null
   let retryCount = 0
+  const rfbFilter = viewOnly ? new RfbViewOnlyFilter() : null
   // A client that leaves during a backoff or a ticket refresh must not get a
   // fresh upstream that nothing would ever close.
   const clientGone = () => clientWs.readyState !== WebSocket.OPEN
@@ -208,8 +210,28 @@ export function handleVncProxy(clientWs: WebSocket, token: string): void {
   }
 
   clientWs.on("message", (data, isBinary) => {
-    if (upstreamWs?.readyState === WebSocket.OPEN) {
+    if (upstreamWs?.readyState !== WebSocket.OPEN) return
+    if (!rfbFilter) {
       upstreamWs.send(data, { binary: isBinary })
+      return
+    }
+    const buf = Buffer.isBuffer(data)
+      ? data
+      : Array.isArray(data)
+        ? Buffer.concat(data)
+        : Buffer.from(data as ArrayBuffer)
+    const filtered = rfbFilter.push(buf)
+    for (const chunk of filtered.forward) {
+      if (upstreamWs.readyState === WebSocket.OPEN) {
+        upstreamWs.send(chunk, { binary: true })
+      }
+    }
+    if (filtered.fatalError) {
+      console.warn(`[VNC proxy] view-only RFB filter closed session vmid=${vmid ?? "?"}: ${filtered.fatalError}`)
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.close(4003, "View-only console rejected interactive/unsupported RFB message")
+      }
+      if (upstreamWs.readyState < 2) upstreamWs.close()
     }
   })
 

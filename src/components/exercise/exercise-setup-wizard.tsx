@@ -145,7 +145,7 @@ export function ExerciseSetupWizard({
       {
         name: "Blue Team 1",
         rangeId: firstRangeId,
-        calderaTransport: "direct",
+        calderaTransport: "guest_agent",
         calderaUrl: "",
         calderaApiKey: "",
       },
@@ -221,7 +221,7 @@ export function ExerciseSetupWizard({
         picked.map((r, idx) => ({
           name: slots[idx]?.name || `Blue Team ${idx + 1}`,
           rangeId: r.rangeId,
-          calderaTransport: slots[idx]?.calderaTransport || "direct",
+          calderaTransport: slots[idx]?.calderaTransport || "guest_agent",
           calderaUrl: "",
           calderaApiKey: "",
         })),
@@ -232,7 +232,7 @@ export function ExerciseSetupWizard({
         ids.map((rid, idx) => ({
           name: slots[idx]?.name || `Blue Team ${idx + 1}`,
           rangeId: rid,
-          calderaTransport: slots[idx]?.calderaTransport || "direct",
+          calderaTransport: slots[idx]?.calderaTransport || "guest_agent",
           calderaUrl: "",
           calderaApiKey: "",
         })),
@@ -266,7 +266,7 @@ export function ExerciseSetupWizard({
           next.push({
             name: `Blue Team ${i + 1}`,
             rangeId: rid,
-            calderaTransport: "direct",
+            calderaTransport: "guest_agent",
             calderaUrl: "",
             calderaApiKey: "",
           })
@@ -280,7 +280,7 @@ export function ExerciseSetupWizard({
           next.push({
             name: `Blue Team ${i + 1}`,
             rangeId: candidate.rangeId,
-            calderaTransport: "direct",
+            calderaTransport: "guest_agent",
             calderaUrl: "",
             calderaApiKey: "",
           })

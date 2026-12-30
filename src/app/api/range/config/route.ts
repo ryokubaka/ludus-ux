@@ -6,9 +6,9 @@ import { getSettings } from "@/lib/settings/settings-store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
 import { sanitizeNetworkRulesYaml } from "@/lib/range/network-rules"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import { hotcloneRangeGuard } from "@/lib/hotclone/guard"
 import { listActiveJobs, listSources } from "@/lib/hotclone/store"
-import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 
 export const maxDuration = 120
 

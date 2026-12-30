@@ -41,7 +41,7 @@ export async function POST(
       cleanSnapshotName: typeof body.cleanSnapshotName === "string" ? body.cleanSnapshotName : undefined,
       calderaUrl: typeof body.calderaUrl === "string" ? body.calderaUrl : null,
       calderaApiKey: typeof body.calderaApiKey === "string" ? body.calderaApiKey : null,
-      calderaTransport: isExerciseCalderaTransport(body.calderaTransport) ? body.calderaTransport : "direct",
+      calderaTransport: isExerciseCalderaTransport(body.calderaTransport) ? body.calderaTransport : "guest_agent",
       calderaVmProxmoxId:
         body.calderaVmProxmoxId != null && body.calderaVmProxmoxId !== ""
           ? Number(body.calderaVmProxmoxId)

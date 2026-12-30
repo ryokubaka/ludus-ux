@@ -237,7 +237,7 @@ function asSlot(row: SlotRow): ExerciseSlot {
     cleanSnapshotName: row.clean_snapshot_name,
     calderaUrl: row.caldera_url,
     calderaHasApiKey: !!row.caldera_api_key_enc,
-    calderaTransport: isExerciseCalderaTransport(row.caldera_transport) ? row.caldera_transport : "direct",
+    calderaTransport: isExerciseCalderaTransport(row.caldera_transport) ? row.caldera_transport : "guest_agent",
     calderaVmProxmoxId: row.caldera_vm_proxmox_id,
     status: isExerciseSlotStatus(row.status) ? row.status : "ready",
     lastError: row.last_error,
@@ -705,7 +705,7 @@ export function createExerciseSlot(input: {
   const transport: ExerciseCalderaTransport =
     input.calderaTransport && isExerciseCalderaTransport(input.calderaTransport)
       ? input.calderaTransport
-      : "direct"
+      : "guest_agent"
   const status: ExerciseSlotStatus =
     input.status && isExerciseSlotStatus(input.status) ? input.status : "ready"
 

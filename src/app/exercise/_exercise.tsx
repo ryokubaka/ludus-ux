@@ -138,7 +138,7 @@ export function ExercisePageClient() {
   const [slotHotcloneSourceId, setSlotHotcloneSourceId] = useState("")
   const [slotCalderaUrl, setSlotCalderaUrl] = useState("")
   const [slotCalderaKey, setSlotCalderaKey] = useState("")
-  const [slotCalderaTransport, setSlotCalderaTransport] = useState<ExerciseCalderaTransport>("direct")
+  const [slotCalderaTransport, setSlotCalderaTransport] = useState<ExerciseCalderaTransport>("guest_agent")
   const [showSlotCalderaAdv, setShowSlotCalderaAdv] = useState(false)
 
   // Member & VM mapping forms (autopopulated from Ludus)
@@ -666,7 +666,7 @@ export function ExercisePageClient() {
         body: JSON.stringify({
           username: memberName,
           cell: memberCell,
-          slotId: memberCell === "blue" ? effectiveMemberSlotId || null : null,
+          slotId: effectiveMemberSlotId || null,
         }),
       })
       const data = (await res.json().catch(() => ({}))) as { error?: string }
@@ -1972,22 +1972,22 @@ export function ExercisePageClient() {
                       <Label htmlFor="exercise-member-slot">Team slot</Label>
                       <select
                         id="exercise-member-slot"
-                        disabled={Boolean(view.memberSlotId) || memberCell !== "blue"}
+                        disabled={Boolean(view.memberSlotId)}
                         className={SELECT_CLASS}
-                        value={memberCell === "blue" ? effectiveMemberSlotId : ""}
+                        value={effectiveMemberSlotId}
                         onChange={(e) => setMemberSlotId(e.target.value)}
                       >
                         {memberCell !== "blue" && !view.memberSlotId ? (
                           <option value="">All slots</option>
-                        ) : view.slots.length === 0 ? (
+                        ) : null}
+                        {memberCell === "blue" && view.slots.length === 0 ? (
                           <option value="">Add a blue-team slot first</option>
-                        ) : (
-                          view.slots.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              {s.name} ({s.rangeId})
-                            </option>
-                          ))
-                        )}
+                        ) : null}
+                        {view.slots.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name} ({s.rangeId})
+                          </option>
+                        ))}
                       </select>
                     </div>
                     <div className="flex items-end">

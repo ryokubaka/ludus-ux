@@ -118,7 +118,7 @@ export async function POST(request: NextRequest) {
         rangeId: slotRangeId,
         blueprintId: typeof s.blueprintId === "string" && s.blueprintId.trim() ? s.blueprintId.trim() : undefined,
         hotcloneSourceId: mode === "hotclone" ? hotcloneSourceId : null,
-        calderaTransport: isExerciseCalderaTransport(s.calderaTransport) ? s.calderaTransport : "direct",
+        calderaTransport: isExerciseCalderaTransport(s.calderaTransport) ? s.calderaTransport : "guest_agent",
         calderaUrl: typeof s.calderaUrl === "string" && s.calderaUrl.trim() ? s.calderaUrl.trim() : null,
         calderaApiKey: typeof s.calderaApiKey === "string" && s.calderaApiKey.trim() ? s.calderaApiKey.trim() : null,
       })

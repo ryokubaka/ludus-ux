@@ -2546,7 +2546,7 @@ paths:
         - sessionCookie: []
     patch:
       tags: [Range]
-      summary: Update exercise settings or control session clock
+      summary: Update exercise settings, shared Control Range Caldera connection, or control session clock
       operationId: updateExerciseRecord
       security:
         - sessionCookie: []
@@ -2591,7 +2591,7 @@ paths:
         - sessionCookie: []
     post:
       tags: [Range]
-      summary: Start manual Caldera operation, sync paused links, or kill operations
+      summary: Start manual Caldera operation, sync or import paused links, fetch link output, or kill operations
       operationId: runSlotCalderaAction
       security:
         - sessionCookie: []
@@ -2644,7 +2644,7 @@ paths:
   /api/exercise/{id}/effects/{effectId}:
     post:
       tags: [Range]
-      summary: Approve/dispatch, reject, send, or kill a red effect (white, control, admin)
+      summary: Approve/reject (white, control, admin), send/execute an approved effect (red, admin), or kill (white, control, admin)
       operationId: decideExerciseEffect
       security:
         - sessionCookie: []
@@ -2676,7 +2676,7 @@ paths:
         - sessionCookie: []
     patch:
       tags: [Range]
-      summary: Deliver, cancel, or acknowledge an inject
+      summary: Deliver, cancel, acknowledge, or rescind acknowledgement of a team notification
       operationId: updateExerciseInject
       security:
         - sessionCookie: []

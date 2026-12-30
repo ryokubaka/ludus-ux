@@ -24,7 +24,7 @@ import {
   upsertExerciseVm,
 } from "@/lib/exercise/store"
 import type { ExerciseSlot, ExerciseVm, ExerciseVmCell, ExerciseVmOs, ExerciseVmZone } from "@/lib/exercise/types"
-import { proxmoxVmPowerAction } from "@/lib/proxmox/proxmox-guest-agent"
+import { proxmoxGuestExec, proxmoxVmPowerAction } from "@/lib/proxmox/proxmox-guest-agent"
 
 export interface ClassifiedVm {
   cell: ExerciseVmCell
@@ -171,6 +171,84 @@ export async function syncSlotVmsFromLudus(
   updateExerciseSlot(slot.id, patch)
 
   return { synced, rangeNumber, calderaDetected: !!calderaVm }
+}
+
+/**
+ * Discover a Caldera server VM inside a dedicated shared Control Zone Ludus range
+ * (`training-control-zone`) and attempt to read its red API key via Proxmox guest-agent.
+ */
+export async function discoverControlRangeCaldera(
+  rangeId: string,
+  fallbackAdminKey?: string,
+): Promise<{
+  found: boolean
+  calderaUrl: string | null
+  calderaVmProxmoxId: number | null
+  calderaApiKey: string | null
+  vmName: string | null
+}> {
+  const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
+  if (!apiKey) {
+    throw new Error("No service or admin Ludus API key is configured to inspect the control range.")
+  }
+  const range: RangeObject = await getRange(apiKey, rangeId.trim())
+  const rawVms: VMObject[] = Array.isArray(range.VMs)
+    ? range.VMs
+    : Array.isArray(range.vms)
+      ? range.vms
+      : []
+
+  let calderaVm: { name: string; proxmoxId: number; ip: string | null } | null = null
+  for (const raw of rawVms) {
+    const ext = raw as VMObject & { vmid?: number }
+    const name = (raw.name || raw.vmName || "").trim()
+    if (!name || isLudusRangeRouterVmName(name)) continue
+    const proxmoxId = Number(raw.proxmoxID ?? ext.vmid)
+    if (!Number.isInteger(proxmoxId) || proxmoxId <= 0) continue
+    if (/caldera/i.test(name)) {
+      const rawIp =
+        typeof raw.ip === "string" && raw.ip.trim() && raw.ip.trim().toLowerCase() !== "null"
+          ? raw.ip.trim()
+          : null
+      calderaVm = { name, proxmoxId, ip: rawIp }
+      break
+    }
+  }
+  if (!calderaVm) {
+    return { found: false, calderaUrl: null, calderaVmProxmoxId: null, calderaApiKey: null, vmName: null }
+  }
+
+  let calderaApiKey: string | null = null
+  try {
+    const creds = resolveExerciseProxmoxCredentials()
+    const py = [
+      "import re, pathlib",
+      "for p in ['/opt/caldera/conf/local.yml', '/opt/caldera/conf/default.yml']:",
+      "  fp = pathlib.Path(p)",
+      "  if fp.exists():",
+      "    txt = fp.read_text('utf-8', 'ignore')",
+      "    m = re.search(r'^\\s*api_key_red\\s*:\\s*[\"\\']?([^\\s\"\\'#]+)', txt, re.M)",
+      "    if m:",
+      "      print(m.group(1))",
+      "      break",
+    ].join("\n")
+    const execRes = await proxmoxGuestExec(creds, calderaVm.proxmoxId, ["/usr/bin/python3", "-c", py], {
+      timeoutMs: 12_000,
+    })
+    if (execRes.ok && execRes.stdout.trim()) {
+      calderaApiKey = execRes.stdout.trim().split(/\s+/)[0] || null
+    }
+  } catch {
+    // Non-fatal: admin can still enter the API key manually
+  }
+
+  return {
+    found: true,
+    calderaUrl: calderaVm.ip ? `http://${calderaVm.ip}:8888` : null,
+    calderaVmProxmoxId: calderaVm.proxmoxId,
+    calderaApiKey,
+    vmName: calderaVm.name,
+  }
 }
 
 /**

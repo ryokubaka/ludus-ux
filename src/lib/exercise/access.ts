@@ -1,4 +1,11 @@
-import type { ExerciseCell, ExerciseEffectStatus, ExerciseInject, ExerciseMember, ExerciseVmCell } from "@/lib/exercise/types"
+import {
+  normalizeExerciseUsername,
+  type ExerciseCell,
+  type ExerciseEffectStatus,
+  type ExerciseInject,
+  type ExerciseMember,
+  type ExerciseVmCell,
+} from "@/lib/exercise/types"
 
 export type ExerciseVmAction = "list" | "console" | "power" | "mutate"
 
@@ -37,6 +44,17 @@ export function canRecordGrade(isAdmin: boolean, cell: ExerciseCell | null): boo
 
 export function canManageClockAndInjects(isAdmin: boolean, cell: ExerciseCell | null): boolean {
   return isAdmin || cell === "white" || cell === "control"
+}
+
+/** Call after checking visibility, including slot and audience. */
+export function canRescindInjectAck(
+  isAdmin: boolean,
+  cell: ExerciseCell | null,
+  username: string,
+  inject: Pick<ExerciseInject, "acknowledgedBy">,
+): boolean {
+  return canManageClockAndInjects(isAdmin, cell) ||
+    (Boolean(inject.acknowledgedBy) && normalizeExerciseUsername(inject.acknowledgedBy) === normalizeExerciseUsername(username))
 }
 
 /** Whether an actor can see (and acknowledge) one inject. White, control, and admins see every inject. */
@@ -89,6 +107,14 @@ export function canChooseEffect(isAdmin: boolean, cell: ExerciseCell | null): bo
 
 export function canApproveEffect(isAdmin: boolean, cell: ExerciseCell | null): boolean {
   return isAdmin || cell === "white" || cell === "control"
+}
+
+/**
+ * Executing/sending an already-approved effect is separated from approval:
+ * White Cell approves/rejects/kills only and never sends. Red Cell and LUX Admins send.
+ */
+export function canSendApprovedEffect(isAdmin: boolean, cell: ExerciseCell | null): boolean {
+  return isAdmin || cell === "red"
 }
 
 export function canKillCaldera(isAdmin: boolean, cell: ExerciseCell | null): boolean {

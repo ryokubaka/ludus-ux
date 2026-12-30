@@ -1,7 +1,9 @@
 import { mkdtempSync, rmSync } from "fs"
 import os from "os"
 import path from "path"
-import { afterAll, beforeEach, describe, expect, it } from "vitest"
+import { NextRequest } from "next/server"
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
+import { PATCH as patchInject } from "@/app/api/exercise/[id]/injects/route"
 import { resetDbForTests } from "@/lib/core/db"
 import {
   authenticateGatewayToken,
@@ -42,6 +44,18 @@ import {
 } from "@/lib/exercise/store"
 import { computeExerciseElapsedMs } from "@/lib/exercise/types"
 
+vi.mock("@/lib/session/require-session", () => ({
+  requireSession: async () => ({ ok: true, session: {} }),
+  parseJsonBody: (request: NextRequest) => request.json(),
+}))
+vi.mock("@/lib/exercise/enabled", () => ({ exerciseDisabledResponse: () => null }))
+vi.mock("@/lib/lux/lux-api-audit", () => ({ logLuxRouteAction: vi.fn() }))
+vi.mock("@/lib/exercise/actor", () => ({
+  resolveExerciseActor: async (_session: unknown, request: NextRequest) => ({
+    username: request.headers.get("x-test-user"), isAdmin: false, impersonating: false,
+  }),
+}))
+
 const prevData = process.env.DATA_DIR
 const dirs: string[] = []
 
@@ -71,6 +85,63 @@ function seed() {
 }
 
 describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway inbox", () => {
+  it("checks visibility before allowing a responder or manager to rescind through PATCH", async () => {
+    const { exercise, slot } = seed()
+    const other = createExerciseSlot({ exerciseId: exercise.id, name: "Other", rangeId: "EX2" })
+    setExerciseMember(exercise.id, "blue2", "blue", other.id)
+    setExerciseMember(exercise.id, "white2", "white", other.id)
+    const createAcknowledged = (slotId: string | null) => {
+      const inj = createExerciseInject({
+        exerciseId: exercise.id, slotId, audience: "blue", title: "Attendance",
+        body: "Confirm attendance.", createdBy: "white1", deliverImmediately: true,
+      })
+      return updateExerciseInjectStatus(exercise.id, inj.id, "acknowledge", "blue1")
+    }
+    const rescind = (username: string, injectId: string) => patchInject(
+      new NextRequest(`http://localhost/api/exercise/${exercise.id}/injects`, {
+        method: "PATCH", headers: { "x-test-user": username },
+        body: JSON.stringify({ action: "rescind_ack", injectId }),
+      }),
+      { params: Promise.resolve({ id: exercise.id }) },
+    )
+    const shared = createAcknowledged(null)
+    expect((await rescind("blue2", shared.id)).status).toBe(403)
+    const response = await rescind("blue1", shared.id)
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({
+      inject: { id: shared.id, status: "delivered", acknowledgedBy: null, acknowledgedAt: null },
+    })
+    const scoped = createAcknowledged(slot.id)
+    expect((await rescind("white2", scoped.id)).status).toBe(404)
+    expect((await rescind("white1", scoped.id)).status).toBe(200)
+    expect((await rescind("white1", scoped.id)).status).toBe(400)
+  })
+
+  it("clears only a current acknowledgement and keeps the original delivery time", () => {
+    const { exercise } = seed()
+    const { id } = createExerciseInject({
+      exerciseId: exercise.id, title: "Check in", body: "Confirm attendance.", audience: "blue", createdBy: "white1",
+    })
+    const rescind = () => updateExerciseInjectStatus(exercise.id, id, "rescind_ack", "white1")
+    expect(rescind).toThrow(/delivered/)
+    const delivered = updateExerciseInjectStatus(exercise.id, id, "deliver", "white1")
+    expect(rescind).toThrow(/acknowledgement/)
+    const first = updateExerciseInjectStatus(exercise.id, id, "acknowledge", "Blue1")
+    expect(updateExerciseInjectStatus(exercise.id, id, "acknowledge", "blue2")).toEqual(first)
+    expect(updateExerciseInjectStatus(exercise.id, id, "rescind_ack", "blue1", first)).toMatchObject({
+      acknowledgedBy: null, acknowledgedAt: null, status: "delivered", deliveredAt: delivered.deliveredAt,
+    })
+    expect(rescind).toThrow(/acknowledgement/)
+    const second = updateExerciseInjectStatus(exercise.id, id, "acknowledge", "blue2")
+    expect(() => updateExerciseInjectStatus(exercise.id, id, "rescind_ack", "blue1", first)).toThrow(/current/)
+    expect(listExerciseInjects(exercise.id)).toEqual([second])
+    expect(rescind().acknowledgedBy).toBeNull()
+    updateExerciseInjectStatus(exercise.id, id, "acknowledge", "blue1")
+    updateExerciseInjectStatus(exercise.id, id, "cancel", "white1")
+    expect(rescind).toThrow(/delivered/)
+    expect(updateExerciseInjectStatus(exercise.id, id, "deliver", "white1").acknowledgedAt).toBeNull()
+  })
+
   it("keeps a chosen effect pending and refuses to send it", () => {
     const { exercise, slot } = seed()
     const effect = chooseExerciseEffect({

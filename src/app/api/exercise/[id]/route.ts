@@ -11,6 +11,9 @@ import {
   updateExerciseLifecycle,
   updateExerciseSettings,
 } from "@/lib/exercise/store"
+import { discoverControlRangeCaldera } from "@/lib/exercise/slot-lifecycle"
+import { invalidateCalderaSlotSnapshotCache } from "@/lib/exercise/caldera-client"
+import { isExerciseCalderaTransport } from "@/lib/exercise/types"
 import { exerciseView } from "@/lib/exercise/view"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
@@ -52,6 +55,12 @@ export async function PATCH(
     scenarioId?: unknown
     startingScore?: unknown
     checkIntervalSeconds?: unknown
+    controlRangeId?: unknown
+    controlCalderaUrl?: unknown
+    controlCalderaApiKey?: unknown
+    controlCalderaTransport?: unknown
+    controlCalderaVmProxmoxId?: unknown
+    discoverControlCaldera?: unknown
   }>(request)
 
   try {
@@ -71,6 +80,39 @@ export async function PATCH(
     if (!canControlExercise(actor.isAdmin, cell) || !exerciseWide) {
       return NextResponse.json({ error: "Only exercise control or LUX admins can update exercise settings." }, { status: 403 })
     }
+    const touchesControlRange =
+      body.controlRangeId !== undefined ||
+      body.controlCalderaUrl !== undefined ||
+      body.controlCalderaApiKey !== undefined ||
+      body.controlCalderaTransport !== undefined ||
+      body.controlCalderaVmProxmoxId !== undefined ||
+      body.discoverControlCaldera === true
+
+    if (touchesControlRange && !actor.isAdmin) {
+      return NextResponse.json(
+        { error: "Only LUX admins can configure the shared Control Range Caldera connection." },
+        { status: 403 },
+      )
+    }
+
+    let discovered: Awaited<ReturnType<typeof discoverControlRangeCaldera>> | null = null
+    if (body.discoverControlCaldera === true) {
+      const targetRangeId =
+        typeof body.controlRangeId === "string" && body.controlRangeId.trim()
+          ? body.controlRangeId.trim()
+          : getExerciseRecord(id)?.controlRangeId || ""
+      if (!targetRangeId) {
+        return NextResponse.json({ error: "Select a Control Range ID first." }, { status: 400 })
+      }
+      discovered = await discoverControlRangeCaldera(targetRangeId, gate.session.apiKey)
+      if (!discovered.found) {
+        return NextResponse.json(
+          { error: `No Caldera VM found in range "${targetRangeId}". Deploy training-control-zone first.` },
+          { status: 404 },
+        )
+      }
+    }
+
     const exercise = updateExerciseSettings(id, {
       name: typeof body.name === "string" ? body.name : undefined,
       description: typeof body.description === "string" ? body.description : undefined,
@@ -82,9 +124,43 @@ export async function PATCH(
             : undefined,
       startingScore: body.startingScore != null ? Number(body.startingScore) : undefined,
       checkIntervalSeconds: body.checkIntervalSeconds != null ? Number(body.checkIntervalSeconds) : undefined,
+      controlRangeId:
+        body.controlRangeId === null
+          ? null
+          : typeof body.controlRangeId === "string"
+            ? body.controlRangeId.trim() || null
+            : undefined,
+      controlCalderaUrl:
+        discovered?.calderaUrl !== undefined
+          ? discovered.calderaUrl
+          : body.controlCalderaUrl === null
+            ? null
+            : typeof body.controlCalderaUrl === "string"
+              ? body.controlCalderaUrl.trim() || null
+              : undefined,
+      controlCalderaApiKey:
+        discovered?.calderaApiKey
+          ? discovered.calderaApiKey
+          : body.controlCalderaApiKey === null
+            ? null
+            : typeof body.controlCalderaApiKey === "string" && body.controlCalderaApiKey.trim()
+              ? body.controlCalderaApiKey.trim()
+              : undefined,
+      controlCalderaTransport: isExerciseCalderaTransport(body.controlCalderaTransport)
+        ? body.controlCalderaTransport
+        : undefined,
+      controlCalderaVmProxmoxId:
+        discovered?.calderaVmProxmoxId !== undefined
+          ? discovered.calderaVmProxmoxId
+          : body.controlCalderaVmProxmoxId === null
+            ? null
+            : body.controlCalderaVmProxmoxId != null && body.controlCalderaVmProxmoxId !== ""
+              ? Number(body.controlCalderaVmProxmoxId)
+              : undefined,
     })
+    if (touchesControlRange) invalidateCalderaSlotSnapshotCache(id)
     logLuxRouteAction(request, gate.session, { detail: `exercise=${id} updated` })
-    return NextResponse.json({ exercise })
+    return NextResponse.json({ exercise, discovered })
   } catch (err) {
     const message = err instanceof Error ? err.message : "Could not update exercise."
     return NextResponse.json({ error: message }, { status: 400 })

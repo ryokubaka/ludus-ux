@@ -11,10 +11,12 @@ import {
   canSeeEffects,
   canSeeGrading,
   canSeeInject,
+  canSendApprovedEffect,
   decideExerciseVmAccess,
   memberCanActOnSlot,
 } from "@/lib/exercise/access"
 import { EXERCISE_EFFECT_CATALOG } from "@/lib/exercise/catalog"
+import { getExerciseScenario } from "@/lib/exercise/gateway-store"
 import { computeExerciseScoreboard, ensureExerciseCheckScheduler } from "@/lib/exercise/grading-engine"
 import {
   getCatalogForExercise,
@@ -174,6 +176,7 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
   const showApprove = canApproveEffect(actor.isAdmin, cell)
 
   const scenarioCatalog = getCatalogForExercise(exercise.id)
+  const scenario = exercise.scenarioId ? getExerciseScenario(exercise.scenarioId) : null
   const activeCatalog = scenarioCatalog.length > 0 ? scenarioCatalog : EXERCISE_EFFECT_CATALOG
 
   const visibleInjects = listExerciseInjects(exercise.id).filter((inj) =>
@@ -183,17 +186,39 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
   const inScope = (row: { slotId: string | null }) => memberCanActOnSlot(actor.isAdmin, member, row.slotId)
   const effects = showEffects ? listExerciseEffects(exercise.id).filter(inScope) : []
 
+  const visibleExercise =
+    !actor.isAdmin && cell === "blue"
+      ? {
+          ...exercise,
+          controlRangeId: null,
+          controlCalderaUrl: null,
+          controlCalderaHasApiKey: false,
+          controlCalderaVmProxmoxId: null,
+          elapsedMs: computeExerciseElapsedMs(exercise),
+        }
+      : {
+          ...exercise,
+          elapsedMs: computeExerciseElapsedMs(exercise),
+        }
+
   return {
-    exercise: {
-      ...exercise,
-      elapsedMs: computeExerciseElapsedMs(exercise),
-    },
+    exercise: visibleExercise,
+    activeScenario: scenario ? {
+      id: scenario.id,
+      slug: scenario.slug,
+      name: scenario.name,
+      version: scenario.version,
+      status: scenario.status,
+      description: scenario.description,
+    } : null,
     cell: actor.isAdmin ? ("admin" as const) : cell,
+    username: actor.username,
     memberSlotId: member?.slotId ?? null,
     canManage: showManage,
     canControl: showControl,
     canChooseEffect: showChoose,
     canApproveEffect: showApprove,
+    canSendApprovedEffect: canSendApprovedEffect(actor.isAdmin, cell),
     canKillCaldera: canKillCaldera(actor.isAdmin, cell),
     canSeeEffects: showEffects,
     canSeeGrading: showGrading,

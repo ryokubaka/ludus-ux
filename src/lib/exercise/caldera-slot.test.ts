@@ -9,15 +9,18 @@ import {
   calderaCreateManualOperation,
   calderaDecideLink,
   calderaFetchSlotSnapshot,
+  calderaGetLinkResult,
   calderaKillOperation,
   dispatchApprovedEffectToCaldera,
   invalidateCalderaSlotSnapshotCache,
+  resolveCalderaTargetForSlot,
 } from "@/lib/exercise/caldera-client"
 import {
   chooseExerciseEffect,
   createExerciseRecord,
   createExerciseSlot,
   decideExerciseEffect,
+  updateExerciseSettings,
 } from "@/lib/exercise/store"
 
 const fetchMock = vi.fn()
@@ -280,6 +283,43 @@ describe("Slot VM classification and per-slot Caldera connector", () => {
     expect(added.data?.id).toBe("link-resolved")
     expect(fetchMock).toHaveBeenCalledTimes(3)
     expect(JSON.parse(String((fetchMock.mock.calls[2]![1] as RequestInit).body)).executor.name).toBe("sh")
+  })
+
+  it("falls back to the exercise shared Control Range Caldera and decodes base64 link results", async () => {
+    const ex = createExerciseRecord({ name: "Shared Control", createdBy: "admin" })
+    updateExerciseSettings(ex.id, {
+      controlRangeId: "CTRL1",
+      controlCalderaUrl: "http://10.1.99.10:8888",
+      controlCalderaApiKey: "shared-ctrl-secret",
+      controlCalderaTransport: "direct",
+      controlCalderaVmProxmoxId: 201,
+    })
+    const blueOnlySlot = createExerciseSlot({
+      exerciseId: ex.id,
+      name: "Blue Team 1",
+      rangeId: "BLUE1",
+    })
+
+    const resolved = resolveCalderaTargetForSlot(blueOnlySlot)
+    expect(resolved).toMatchObject({
+      source: "control_range",
+      url: "http://10.1.99.10:8888",
+      apiKey: "shared-ctrl-secret",
+      transport: "direct",
+      vmProxmoxId: 201,
+    })
+
+    const envelope = Buffer.from(JSON.stringify({ stdout: "uid=0(root)\n", stderr: "", exit_code: "0" })).toString("base64")
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ link: { status: 0 }, result: envelope }),
+    })
+    const out = await calderaGetLinkResult(blueOnlySlot, "op-5", "link-5")
+    expect(out).toMatchObject({ ok: true, stdout: "uid=0(root)\n", stderr: "", exitCode: 0 })
+    expect((fetchMock.mock.calls[0]![0] as string)).toBe(
+      "http://10.1.99.10:8888/api/v2/operations/op-5/links/link-5/result",
+    )
   })
 })
 

@@ -6,8 +6,12 @@ import { Client as SSHClient, type ConnectConfig } from "ssh2"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
 import { proxmoxGuestExec } from "@/lib/proxmox/proxmox-guest-agent"
 import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
-import { getExerciseSlotCalderaApiKey } from "@/lib/exercise/store"
-import type { ExerciseEffect, ExerciseSlot } from "@/lib/exercise/types"
+import {
+  getExerciseControlCalderaApiKey,
+  getExerciseRecord,
+  getExerciseSlotCalderaApiKey,
+} from "@/lib/exercise/store"
+import type { ExerciseCalderaTransport, ExerciseEffect, ExerciseSlot } from "@/lib/exercise/types"
 import { getSettings } from "@/lib/settings/settings-store"
 import { getSshKeyPassphrase, readPrivateKey } from "@/lib/ssh/root-ssh-auth"
 import { attachSshHostVerifier } from "@/lib/ssh/ssh-host-key"
@@ -81,21 +85,76 @@ export interface CalderaSlotSnapshot {
   operations: CalderaOperation[]
 }
 
+export interface ResolvedCalderaTarget {
+  source: "slot" | "control_range"
+  cacheKey: string
+  url: string
+  apiKey: string
+  transport: ExerciseCalderaTransport
+  vmProxmoxId: number | null
+}
+
+/**
+ * Resolve Caldera connection credentials for a blue-team slot:
+ * 1. Per-slot Caldera if the slot has its own URL and API key.
+ * 2. Otherwise the exercise's shared out-of-scope Control Range Caldera.
+ */
+export function resolveCalderaTargetForSlot(slot: ExerciseSlot): ResolvedCalderaTarget | null {
+  if (slot.calderaUrl && slot.calderaHasApiKey) {
+    const apiKey = getExerciseSlotCalderaApiKey(slot.id)
+    if (apiKey) {
+      return {
+        source: "slot",
+        cacheKey: `slot:${slot.id}::${slot.calderaTransport}::${slot.calderaUrl}::${slot.calderaVmProxmoxId ?? ""}`,
+        url: slot.calderaUrl,
+        apiKey,
+        transport: slot.calderaTransport,
+        vmProxmoxId: slot.calderaVmProxmoxId,
+      }
+    }
+  }
+  const ex = getExerciseRecord(slot.exerciseId)
+  if (ex?.controlCalderaUrl && ex.controlCalderaHasApiKey) {
+    const apiKey = getExerciseControlCalderaApiKey(ex.id)
+    if (apiKey) {
+      return {
+        source: "control_range",
+        cacheKey: `ctrl:${ex.id}::${ex.controlCalderaTransport}::${ex.controlCalderaUrl}::${ex.controlCalderaVmProxmoxId ?? ""}`,
+        url: ex.controlCalderaUrl,
+        apiKey,
+        transport: ex.controlCalderaTransport,
+        vmProxmoxId: ex.controlCalderaVmProxmoxId,
+      }
+    }
+  }
+  return null
+}
+
+export interface CalderaLinkOutput {
+  ok: boolean
+  stdout: string
+  stderr: string
+  exitCode: number | null
+  raw: string
+  error?: string
+}
+
 const CALDERA_SNAPSHOT_CACHE_TTL_MS = 5_000
 const calderaSnapshotCache = new Map<string, { at: number; snapshot: CalderaSlotSnapshot }>()
 
-function calderaSnapshotCacheKey(slot: ExerciseSlot): string {
-  return `${slot.id}::${slot.calderaTransport}::${slot.calderaUrl ?? ""}::${slot.calderaVmProxmoxId ?? ""}`
-}
-
-export function invalidateCalderaSlotSnapshotCache(slotId?: string): void {
-  if (!slotId) {
+export function invalidateCalderaSlotSnapshotCache(slotOrExerciseId?: string): void {
+  if (!slotOrExerciseId) {
     calderaSnapshotCache.clear()
     return
   }
-  const prefix = `${slotId}::`
   for (const key of calderaSnapshotCache.keys()) {
-    if (key.startsWith(prefix)) calderaSnapshotCache.delete(key)
+    if (
+      key.startsWith(`slot:${slotOrExerciseId}::`) ||
+      key.startsWith(`ctrl:${slotOrExerciseId}::`) ||
+      key.startsWith(`${slotOrExerciseId}::`)
+    ) {
+      calderaSnapshotCache.delete(key)
+    }
   }
 }
 
@@ -303,18 +362,18 @@ async function calderaRequestViaSshTunnel<T>(
 }
 
 async function calderaRequestViaGuestAgent<T>(
-  slot: ExerciseSlot,
+  vmProxmoxId: number | null,
   baseUrl: URL,
   apiKey: string,
   method: string,
   path: string,
   body?: unknown,
 ): Promise<CalderaResponse<T>> {
-  if (!slot.calderaVmProxmoxId) {
+  if (!vmProxmoxId) {
     return {
       ok: false,
       status: 0,
-      error: "Slot calderaVmProxmoxId is required for guest_agent Caldera transport.",
+      error: "Caldera VM Proxmox ID is required for guest_agent Caldera transport.",
     }
   }
   const creds = resolveExerciseProxmoxCredentials()
@@ -357,7 +416,7 @@ async function calderaRequestViaGuestAgent<T>(
     ...(cleanPath === "/api/v2/abilities" && method === "GET" ? { project: "abilities" } : {}),
   })
 
-  const execRes = await proxmoxGuestExec(creds, slot.calderaVmProxmoxId, ["/usr/bin/python3", "-c", relayScript], {
+  const execRes = await proxmoxGuestExec(creds, vmProxmoxId, ["/usr/bin/python3", "-c", relayScript], {
     inputData,
     timeoutMs: 25_000,
   })
@@ -391,24 +450,24 @@ export async function calderaRequest<T = unknown>(
   path: string,
   body?: unknown,
 ): Promise<CalderaResponse<T>> {
+  const target = resolveCalderaTargetForSlot(slot)
+  if (!target) {
+    return { ok: false, status: 0, error: "Caldera URL and API key are not configured for this slot or control range." }
+  }
   let baseUrl: URL
   try {
-    baseUrl = validateCalderaUrl(slot.calderaUrl)
+    baseUrl = validateCalderaUrl(target.url)
   } catch (err) {
     return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) }
   }
-  const apiKey = getExerciseSlotCalderaApiKey(slot.id)
-  if (!apiKey) {
-    return { ok: false, status: 0, error: "Caldera API key is not configured for this slot." }
-  }
 
-  switch (slot.calderaTransport) {
+  switch (target.transport) {
     case "ssh_tunnel":
-      return calderaRequestViaSshTunnel<T>(baseUrl, apiKey, method, path, body)
+      return calderaRequestViaSshTunnel<T>(baseUrl, target.apiKey, method, path, body)
     case "guest_agent":
-      return calderaRequestViaGuestAgent<T>(slot, baseUrl, apiKey, method, path, body)
+      return calderaRequestViaGuestAgent<T>(target.vmProxmoxId, baseUrl, target.apiKey, method, path, body)
     default:
-      return calderaRequestDirect<T>(baseUrl, apiKey, method, path, body)
+      return calderaRequestDirect<T>(baseUrl, target.apiKey, method, path, body)
   }
 }
 
@@ -429,14 +488,14 @@ export async function calderaListOperations(slot: ExerciseSlot): Promise<Caldera
 }
 
 async function calderaFetchSlotSnapshotViaGuestAgent(
-  slot: ExerciseSlot,
+  vmProxmoxId: number | null,
   baseUrl: URL,
   apiKey: string,
 ): Promise<CalderaSlotSnapshot> {
-  if (!slot.calderaVmProxmoxId) {
+  if (!vmProxmoxId) {
     return {
       reachable: false,
-      error: "Slot calderaVmProxmoxId is required for guest_agent Caldera transport.",
+      error: "Caldera VM Proxmox ID is required for guest_agent Caldera transport.",
       agents: [],
       adversaries: [],
       abilities: [],
@@ -503,7 +562,7 @@ async function calderaFetchSlotSnapshotViaGuestAgent(
     "print(json.dumps({'reachable': True, 'error': err, 'agents': agents if isinstance(agents, list) else [], 'adversaries': slim_advs, 'abilities': slim_abs, 'operations': slim_ops}))",
   ].join("\n")
 
-  const execRes = await proxmoxGuestExec(creds, slot.calderaVmProxmoxId, ["/usr/bin/python3", "-c", batchScript], {
+  const execRes = await proxmoxGuestExec(creds, vmProxmoxId, ["/usr/bin/python3", "-c", batchScript], {
     inputData: JSON.stringify({ base, key: apiKey }),
     timeoutMs: 25_000,
   })
@@ -543,7 +602,18 @@ export async function calderaFetchSlotSnapshot(
   slot: ExerciseSlot,
   opts?: { bypassCache?: boolean },
 ): Promise<CalderaSlotSnapshot> {
-  const cacheKey = calderaSnapshotCacheKey(slot)
+  const target = resolveCalderaTargetForSlot(slot)
+  if (!target) {
+    return {
+      reachable: false,
+      error: "Caldera URL and API key are not configured for this slot or control range.",
+      agents: [],
+      adversaries: [],
+      abilities: [],
+      operations: [],
+    }
+  }
+  const cacheKey = target.cacheKey
   if (!opts?.bypassCache) {
     const cached = calderaSnapshotCache.get(cacheKey)
     if (cached && Date.now() - cached.at < CALDERA_SNAPSHOT_CACHE_TTL_MS) {
@@ -553,7 +623,7 @@ export async function calderaFetchSlotSnapshot(
 
   let baseUrl: URL
   try {
-    baseUrl = validateCalderaUrl(slot.calderaUrl)
+    baseUrl = validateCalderaUrl(target.url)
   } catch (err) {
     return {
       reachable: false,
@@ -564,21 +634,10 @@ export async function calderaFetchSlotSnapshot(
       operations: [],
     }
   }
-  const apiKey = getExerciseSlotCalderaApiKey(slot.id)
-  if (!apiKey) {
-    return {
-      reachable: false,
-      error: "Caldera API key is not configured for this slot.",
-      agents: [],
-      adversaries: [],
-      abilities: [],
-      operations: [],
-    }
-  }
 
   let snapshot: CalderaSlotSnapshot
-  if (slot.calderaTransport === "guest_agent") {
-    snapshot = await calderaFetchSlotSnapshotViaGuestAgent(slot, baseUrl, apiKey)
+  if (target.transport === "guest_agent") {
+    snapshot = await calderaFetchSlotSnapshotViaGuestAgent(target.vmProxmoxId, baseUrl, target.apiKey)
   } else {
     const [agentsRes, advRes, abRes, opsRes] = await Promise.all([
       calderaListAgents(slot),
@@ -605,6 +664,77 @@ export async function calderaFetchSlotSnapshot(
     calderaSnapshotCache.set(cacheKey, { at: Date.now(), snapshot })
   }
   return snapshot
+}
+
+/**
+ * Fetch and decode execution output (`stdout`, `stderr`, `exit_code`) for an
+ * executed Caldera operation link (`GET /api/v2/operations/{op}/links/{link}/result`).
+ */
+export async function calderaGetLinkResult(
+  slot: ExerciseSlot,
+  operationId: string,
+  linkId: string,
+): Promise<CalderaLinkOutput> {
+  const res = await calderaRequest<{
+    link?: { status?: number; output?: string }
+    result?: string
+  }>(
+    slot,
+    "GET",
+    `/api/v2/operations/${encodeURIComponent(operationId)}/links/${encodeURIComponent(linkId)}/result`,
+  )
+  if (!res.ok) {
+    return {
+      ok: false,
+      stdout: "",
+      stderr: "",
+      exitCode: null,
+      raw: "",
+      error: res.error || "Could not fetch Caldera link result.",
+    }
+  }
+  const encoded = typeof res.data?.result === "string" ? res.data.result : ""
+  if (!encoded) {
+    return {
+      ok: true,
+      stdout: "",
+      stderr: "",
+      exitCode: typeof res.data?.link?.status === "number" ? res.data.link.status : null,
+      raw: "",
+    }
+  }
+  let decoded = encoded
+  try {
+    decoded = Buffer.from(encoded, "base64").toString("utf8")
+  } catch {
+    // keep raw string
+  }
+  const MAX_LEN = 65_536
+  try {
+    const parsed = JSON.parse(decoded) as { stdout?: unknown; stderr?: unknown; exit_code?: unknown }
+    if (parsed && typeof parsed === "object" && ("stdout" in parsed || "stderr" in parsed || "exit_code" in parsed)) {
+      const stdout = typeof parsed.stdout === "string" ? parsed.stdout.slice(0, MAX_LEN) : ""
+      const stderr = typeof parsed.stderr === "string" ? parsed.stderr.slice(0, MAX_LEN) : ""
+      const exitCode =
+        typeof parsed.exit_code === "number"
+          ? parsed.exit_code
+          : typeof parsed.exit_code === "string" && parsed.exit_code.trim() !== "" && Number.isFinite(Number(parsed.exit_code))
+            ? Number(parsed.exit_code)
+            : typeof res.data?.link?.status === "number"
+              ? res.data.link.status
+              : null
+      return { ok: true, stdout, stderr, exitCode, raw: decoded.slice(0, MAX_LEN) }
+    }
+  } catch {
+    // Plain text output rather than JSON envelope
+  }
+  return {
+    ok: true,
+    stdout: decoded.slice(0, MAX_LEN),
+    stderr: "",
+    exitCode: typeof res.data?.link?.status === "number" ? res.data.link.status : null,
+    raw: decoded.slice(0, MAX_LEN),
+  }
 }
 
 export async function calderaGetOperation(
@@ -754,7 +884,7 @@ export async function dispatchApprovedEffectToCaldera(
   calderaLinkId?: string
   error?: string
 }> {
-  if (!slot || !slot.calderaUrl || !slot.calderaHasApiKey) {
+  if (!slot || !resolveCalderaTargetForSlot(slot)) {
     return { dispatchedViaCaldera: false }
   }
 

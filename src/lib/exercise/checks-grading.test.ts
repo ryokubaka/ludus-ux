@@ -1,20 +1,22 @@
 import { mkdtempSync, rmSync } from "fs"
 import os from "os"
 import path from "path"
-import { afterAll, beforeEach, describe, expect, it } from "vitest"
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { resetDbForTests } from "@/lib/core/db"
 import { buildGuestAgentCheckCommand, interpretGuestCheckResult } from "@/lib/exercise/checks"
-import { computeExerciseScoreboard, runExerciseCheckSweep } from "@/lib/exercise/grading-engine"
+import { computeExerciseScoreboard, computeSlotScore, runExerciseCheckSweep } from "@/lib/exercise/grading-engine"
 import { renderExerciseReportHtml, renderExerciseReportMarkdown } from "@/lib/exercise/report"
 import {
   approveAndSendExerciseEffect,
   chooseExerciseEffect,
+  createExerciseInject,
   createExerciseRecord,
   createExerciseSlot,
   insertExerciseCandidateAlert,
   listExerciseCheckRuns,
   listExerciseGrades,
   listExerciseSlots,
+  updateExerciseInjectStatus,
   upsertExerciseVm,
 } from "@/lib/exercise/store"
 import type { ProxmoxGuestExecResult } from "@/lib/proxmox/proxmox-guest-agent"
@@ -34,6 +36,72 @@ afterAll(() => {
   if (prevData === undefined) delete process.env.DATA_DIR
   else process.env.DATA_DIR = prevData
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+})
+
+describe("Notification response times", () => {
+  it("counts delivered blue and all messages in scope, independently of score", () => {
+    const ex = createExerciseRecord({ name: "Attendance", createdBy: "admin" })
+    const a = createExerciseSlot({ exerciseId: ex.id, name: "A", rangeId: "AA1" })
+    const b = createExerciseSlot({ exerciseId: ex.id, name: "B", rangeId: "BB1" })
+    const base = { exerciseId: ex.id, createdBy: "white", title: "Check in", body: "Please confirm.", deliverImmediately: true }
+    const shared = createExerciseInject({ ...base, audience: "all" })
+    const specific = createExerciseInject({ ...base, slotId: a.id, audience: "blue" })
+    const injects = [
+      { ...shared, deliveredAt: 0, acknowledgedAt: 0, acknowledgedBy: "blue2" },
+      { ...specific, deliveredAt: 2000, acknowledgedAt: 7000, acknowledgedBy: "blue1" },
+      createExerciseInject({ ...base, audience: "blue" }),
+      createExerciseInject({ ...base, audience: "red" }),
+      createExerciseInject({ ...base, slotId: a.id, audience: "white" }),
+      createExerciseInject({ ...base, audience: "all", deliverImmediately: false }),
+      { ...shared, status: "cancelled" as const },
+    ]
+    expect(computeSlotScore(ex, a, [], [])).toMatchObject({
+      notificationsDelivered: 0, notificationsAcknowledged: 0, notificationsPending: 0, meanTimeToAckMs: null,
+    })
+    expect(computeSlotScore(ex, a, [], [], injects)).toMatchObject({
+      currentScore: ex.startingScore, timeline: [], notificationsDelivered: 3,
+      notificationsAcknowledged: 2, notificationsPending: 1, meanTimeToAckMs: 2500,
+    })
+    expect(computeSlotScore(ex, b, [], [], injects)).toMatchObject({
+      notificationsDelivered: 2, notificationsAcknowledged: 1, notificationsPending: 1, meanTimeToAckMs: 0,
+    })
+  })
+
+  it("shows sent and acknowledged timestamps in both reports and removes rescinded responses", () => {
+    const ex = createExerciseRecord({ name: "Meeting", rangeId: "MT1", createdBy: "admin" })
+    const inj = createExerciseInject({
+      exerciseId: ex.id, audience: "blue", title: "Check | in", body: "<test>", createdBy: "white", deliverImmediately: true,
+    })
+    const ackTime = inj.deliveredAt! + 65_000
+    const clock = vi.spyOn(Date, "now").mockReturnValue(ackTime)
+    try {
+      updateExerciseInjectStatus(ex.id, inj.id, "acknowledge", "blue1")
+    } finally {
+      clock.mockRestore()
+    }
+    expect(computeExerciseScoreboard(ex.id)[0]).toMatchObject({
+      notificationsDelivered: 1, notificationsAcknowledged: 1, notificationsPending: 0, meanTimeToAckMs: 65_000,
+    })
+    const md = renderExerciseReportMarkdown(ex.id)!
+    const html = renderExerciseReportHtml(ex.id)!
+    expect(md).toContain("## Team Notifications & Response Times")
+    expect(md).toContain("Check &#124; in")
+    expect(html).toContain("Team Notifications &amp; Response Times")
+    expect(html).toContain("&lt;test&gt;")
+    for (const report of [md, html]) {
+      expect(report).toContain("MTTA")
+      expect(report).toContain(new Date(inj.deliveredAt!).toISOString())
+      expect(report).toContain(new Date(ackTime).toISOString())
+      expect(report).toContain("1m 5s")
+      expect(report).toContain("blue1")
+    }
+    updateExerciseInjectStatus(ex.id, inj.id, "rescind_ack", "blue1")
+    expect(computeExerciseScoreboard(ex.id)[0]).toMatchObject({
+      notificationsDelivered: 1, notificationsAcknowledged: 0, notificationsPending: 1, meanTimeToAckMs: null,
+    })
+    expect(renderExerciseReportHtml(ex.id)).not.toContain("blue1")
+    expect(renderExerciseReportMarkdown(ex.id)).not.toContain("1m 5s")
+  })
 })
 
 describe("PowerShell check quoting", () => {

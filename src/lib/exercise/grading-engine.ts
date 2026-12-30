@@ -18,9 +18,11 @@ import {
 } from "@/lib/exercise/store"
 import {
   computeExerciseElapsedMs,
+  notificationAckLatencyMs,
   type ExerciseCheckRun,
   type ExerciseEffect,
   type ExerciseGrade,
+  type ExerciseInject,
   type ExerciseRecord,
   type ExerciseSlot,
   type SlotScoreSummary,
@@ -39,6 +41,7 @@ export function computeSlotScore(
   slot: Pick<ExerciseSlot, "id" | "name" | "rangeId">,
   effects: readonly ExerciseEffect[],
   grades: readonly ExerciseGrade[],
+  injects: readonly ExerciseInject[] = [],
 ): SlotScoreSummary {
   const sentEffects = effects
     .filter((fx) => fx.status === "sent" && fx.slotId === slot.id)
@@ -116,6 +119,14 @@ export function computeSlotScore(
       ? Math.round(remediationDurations.reduce((sum, v) => sum + v, 0) / remediationDurations.length)
       : null
 
+  // An exercise-wide notification has one shared acknowledgement across teams.
+  const notifications = injects.filter(
+    (inj) => inj.status === "delivered" && (inj.slotId === null || inj.slotId === slot.id) &&
+      (inj.audience === "blue" || inj.audience === "all"),
+  )
+  const acknowledged = notifications.filter((inj) => inj.acknowledgedAt != null)
+  const latencies = acknowledged.map(notificationAckLatencyMs).filter((ms) => ms !== null)
+
   return {
     slotId: slot.id,
     slotName: slot.name,
@@ -127,6 +138,12 @@ export function computeSlotScore(
     effectsBlocked,
     effectsUnknown,
     meanTimeToRemediateMs,
+    notificationsDelivered: notifications.length,
+    notificationsAcknowledged: acknowledged.length,
+    notificationsPending: notifications.length - acknowledged.length,
+    meanTimeToAckMs: latencies.length
+      ? Math.round(latencies.reduce((total, ms) => total + ms, 0) / latencies.length)
+      : null,
     timeline,
   }
 }
@@ -137,7 +154,8 @@ export function computeExerciseScoreboard(exerciseId: string): SlotScoreSummary[
   const slots = listExerciseSlots(exerciseId)
   const effects = listExerciseEffects(exerciseId)
   const grades = listExerciseGrades(exerciseId)
-  return slots.map((slot) => computeSlotScore(exercise, slot, effects, grades))
+  const injects = listExerciseInjects(exerciseId)
+  return slots.map((slot) => computeSlotScore(exercise, slot, effects, grades, injects))
 }
 
 export interface CheckSweepResult {

@@ -6,10 +6,12 @@ import { canChooseEffect, canKillCaldera, canSeeEffects, memberCanActOnSlot } fr
 import {
   calderaCreateManualOperation,
   calderaFetchSlotSnapshot,
+  calderaGetLinkResult,
   calderaKillAllOperations,
   calderaKillOperation,
   calderaListOperations,
   invalidateCalderaSlotSnapshotCache,
+  resolveCalderaTargetForSlot,
 } from "@/lib/exercise/caldera-client"
 import {
   chooseExerciseEffect,
@@ -39,9 +41,14 @@ export async function GET(
   if (!canSeeEffects(actor.isAdmin, cell) || !memberCanActOnSlot(actor.isAdmin, member, slotId)) {
     return NextResponse.json({ error: "Caldera is not available to this cell." }, { status: 403 })
   }
-  if (!slot.calderaUrl || !slot.calderaHasApiKey) {
+  const target = resolveCalderaTargetForSlot(slot)
+  if (!target) {
     return NextResponse.json({
       configured: false,
+      source: null,
+      calderaUrl: null,
+      calderaVmProxmoxId: null,
+      slotAgentGroup: `${slot.rangeId.toLowerCase()}-blue`,
       agents: [],
       adversaries: [],
       abilities: [],
@@ -54,6 +61,10 @@ export async function GET(
 
   return NextResponse.json({
     configured: true,
+    source: target.source,
+    calderaUrl: target.url,
+    calderaVmProxmoxId: target.vmProxmoxId,
+    slotAgentGroup: `${slot.rangeId.toLowerCase()}-blue`,
     reachable: snapshot.reachable,
     error: snapshot.error,
     agents: snapshot.agents,
@@ -85,11 +96,72 @@ export async function POST(
   const body = await parseJsonBody<{
     action?: unknown
     operationId?: unknown
+    linkId?: unknown
     adversaryId?: unknown
     name?: unknown
     group?: unknown
   }>(request)
   const action = typeof body.action === "string" ? body.action : ""
+
+  if (action === "link_result") {
+    if (!canSeeEffects(actor.isAdmin, cell)) {
+      return NextResponse.json({ error: "Not permitted." }, { status: 403 })
+    }
+    const operationId = typeof body.operationId === "string" ? body.operationId.trim() : ""
+    const linkId = typeof body.linkId === "string" ? body.linkId.trim() : ""
+    if (!operationId || !linkId) {
+      return NextResponse.json({ error: "operationId and linkId are required." }, { status: 400 })
+    }
+    const result = await calderaGetLinkResult(slot, operationId, linkId)
+    if (!result.ok) {
+      return NextResponse.json({ error: result.error || "Could not read Caldera link output." }, { status: 502 })
+    }
+    return NextResponse.json({
+      stdout: result.stdout,
+      stderr: result.stderr,
+      exitCode: result.exitCode,
+      raw: result.raw,
+    })
+  }
+
+  if (action === "import_link") {
+    if (!canChooseEffect(actor.isAdmin, cell)) {
+      return NextResponse.json({ error: "Only red cell or admins can queue Caldera steps for approval." }, { status: 403 })
+    }
+    const operationId = typeof body.operationId === "string" ? body.operationId.trim() : ""
+    const linkId = typeof body.linkId === "string" ? body.linkId.trim() : ""
+    if (!operationId || !linkId) {
+      return NextResponse.json({ error: "operationId and linkId are required." }, { status: 400 })
+    }
+    const existing = listExerciseEffects(id, slotId).find((fx) => fx.calderaLinkId === linkId)
+    if (existing) {
+      return NextResponse.json({ effect: existing, alreadyImported: true })
+    }
+    const ops = await calderaListOperations(slot)
+    if (!ops.ok || !Array.isArray(ops.data)) {
+      return NextResponse.json({ error: ops.error || "Could not fetch Caldera operations." }, { status: 502 })
+    }
+    const op = ops.data.find((o) => o.id === operationId)
+    const link = op?.chain?.find((l) => l.id === linkId)
+    if (!op || !link) {
+      return NextResponse.json({ error: "Caldera operation link not found." }, { status: 404 })
+    }
+    const fx = chooseExerciseEffect({
+      exerciseId: id,
+      slotId,
+      catalogId: `caldera:${link.ability?.ability_id || link.id}`,
+      label: link.ability?.name || `Caldera link ${link.id.slice(0, 8)}`,
+      mitreTactic: link.ability?.tactic || null,
+      mitreTechnique: link.ability?.technique_id || null,
+      chosenBy: actor.username,
+      calderaOperationId: op.id,
+      calderaLinkId: link.id,
+      calderaAbilityId: link.ability?.ability_id || null,
+      calderaAgentPaw: link.paw || null,
+    })
+    logLuxRouteAction(request, gate.session, { detail: `slot=${slotId} import_link=${link.id}` })
+    return NextResponse.json({ effect: fx, alreadyImported: false })
+  }
 
   if (action === "kill" || action === "kill_all") {
     if (!canKillCaldera(actor.isAdmin, cell)) {
@@ -98,6 +170,7 @@ export async function POST(
     if (action === "kill" && typeof body.operationId === "string" && body.operationId.trim()) {
       const res = await calderaKillOperation(slot, body.operationId.trim())
       invalidateCalderaSlotSnapshotCache(slotId)
+      invalidateCalderaSlotSnapshotCache(id)
       for (const fx of listExerciseEffects(id, slotId)) {
         if (fx.calderaOperationId === body.operationId.trim() && (fx.status === "pending" || fx.status === "approved")) {
           killExerciseEffect(fx.id, actor.username, "Caldera operation killed by white cell.")
@@ -109,6 +182,7 @@ export async function POST(
     }
     const res = await calderaKillAllOperations(slot)
     invalidateCalderaSlotSnapshotCache(slotId)
+    invalidateCalderaSlotSnapshotCache(id)
     for (const fx of listExerciseEffects(id, slotId)) {
       if (fx.status === "pending" || fx.status === "approved") {
         killExerciseEffect(fx.id, actor.username, "All Caldera operations killed by white cell.")
@@ -172,6 +246,7 @@ export async function POST(
       }
     }
     invalidateCalderaSlotSnapshotCache(slotId)
+    invalidateCalderaSlotSnapshotCache(id)
     return NextResponse.json({ operation: created.data, imported })
   }
 
@@ -214,7 +289,7 @@ export async function POST(
   }
 
   return NextResponse.json(
-    { error: "Action must be start_manual_operation, sync_pending_links, kill, or kill_all." },
+    { error: "Action must be start_manual_operation, sync_pending_links, import_link, link_result, kill, or kill_all." },
     { status: 400 },
   )
 }

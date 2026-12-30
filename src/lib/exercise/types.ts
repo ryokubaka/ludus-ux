@@ -102,6 +102,11 @@ export type ExerciseRecord = {
   clockRunning: boolean
   clockStartedAt: number | null
   clockElapsedMs: number
+  controlRangeId: string | null
+  controlCalderaUrl: string | null
+  controlCalderaHasApiKey: boolean
+  controlCalderaTransport: ExerciseCalderaTransport
+  controlCalderaVmProxmoxId: number | null
   createdBy: string
   createdAt: number
   updatedAt: number
@@ -173,7 +178,10 @@ export type ExerciseEffect = {
   status: ExerciseEffectStatus
   decidedBy: string | null
   decidedAt: number | null
+  sentBy: string | null
   sentAt: number | null
+  killedBy: string | null
+  killedAt: number | null
   errorMessage: string | null
 }
 
@@ -322,6 +330,10 @@ export type SlotScoreSummary = {
   effectsBlocked: number
   effectsUnknown: number
   meanTimeToRemediateMs: number | null
+  notificationsDelivered: number
+  notificationsAcknowledged: number
+  notificationsPending: number
+  meanTimeToAckMs: number | null
   timeline: Array<{
     timestamp: number
     score: number
@@ -387,6 +399,11 @@ export function isExerciseCheckKind(value: unknown): value is ExerciseCheckKind 
 
 export function normalizeExerciseUsername(username: string | null | undefined): string {
   return (username || "").trim().toLowerCase()
+}
+
+export function notificationAckLatencyMs({ deliveredAt, acknowledgedAt }: ExerciseInject): number | null {
+  if (deliveredAt == null || acknowledgedAt == null || acknowledgedAt < deliveredAt) return null
+  return acknowledgedAt - deliveredAt
 }
 
 export function computeExerciseElapsedMs(

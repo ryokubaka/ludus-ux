@@ -61,6 +61,11 @@ type ExerciseRow = {
   clock_running: number
   clock_started_at: number | null
   clock_elapsed_ms: number
+  control_range_id: string | null
+  control_caldera_url: string | null
+  control_caldera_api_key_enc: string | null
+  control_caldera_transport: string | null
+  control_caldera_vm_proxmox_id: number | null
   created_by: string
   created_at: number
   updated_at: number
@@ -131,7 +136,10 @@ type EffectRow = {
   status: string
   decided_by: string | null
   decided_at: number | null
+  sent_by: string | null
   sent_at: number | null
+  killed_by: string | null
+  killed_at: number | null
   error_message: string | null
 }
 
@@ -218,6 +226,13 @@ function asExercise(row: ExerciseRow): ExerciseRecord {
     clockRunning: row.clock_running === 1,
     clockStartedAt: row.clock_started_at,
     clockElapsedMs: row.clock_elapsed_ms ?? 0,
+    controlRangeId: row.control_range_id ?? null,
+    controlCalderaUrl: row.control_caldera_url ?? null,
+    controlCalderaHasApiKey: !!row.control_caldera_api_key_enc,
+    controlCalderaTransport: isExerciseCalderaTransport(row.control_caldera_transport)
+      ? row.control_caldera_transport
+      : "guest_agent",
+    controlCalderaVmProxmoxId: row.control_caldera_vm_proxmox_id ?? null,
     createdBy: row.created_by,
     createdAt: row.created_at,
     updatedAt: row.updated_at ?? row.created_at,
@@ -309,7 +324,10 @@ function asEffect(row: EffectRow): ExerciseEffect | null {
     status,
     decidedBy: row.decided_by,
     decidedAt: row.decided_at,
+    sentBy: row.sent_by ?? null,
     sentAt: row.sent_at,
+    killedBy: row.killed_by ?? null,
+    killedAt: row.killed_at ?? null,
     errorMessage: row.error_message,
   }
 }
@@ -474,6 +492,11 @@ export function createExerciseRecord(input: {
     clockRunning: false,
     clockStartedAt: null,
     clockElapsedMs: 0,
+    controlRangeId: null,
+    controlCalderaUrl: null,
+    controlCalderaHasApiKey: false,
+    controlCalderaTransport: "guest_agent",
+    controlCalderaVmProxmoxId: null,
     createdBy: normalizeExerciseUsername(input.createdBy),
     createdAt: now,
     updatedAt: now,
@@ -605,6 +628,18 @@ export function updateExerciseLifecycle(
   return getExerciseRecord(id)!
 }
 
+export function getExerciseControlCalderaApiKey(exerciseId: string): string | null {
+  const row = getDb()
+    .prepare("SELECT control_caldera_api_key_enc FROM exercises WHERE id = ?")
+    .get(exerciseId) as { control_caldera_api_key_enc: string | null } | undefined
+  if (!row?.control_caldera_api_key_enc) return null
+  try {
+    return decryptSettingsValueAtRest(row.control_caldera_api_key_enc, appSecret()) || null
+  } catch {
+    return null
+  }
+}
+
 export function updateExerciseSettings(
   id: string,
   patch: {
@@ -613,6 +648,11 @@ export function updateExerciseSettings(
     scenarioId?: string | null
     startingScore?: number
     checkIntervalSeconds?: number
+    controlRangeId?: string | null
+    controlCalderaUrl?: string | null
+    controlCalderaApiKey?: string | null
+    controlCalderaTransport?: ExerciseCalderaTransport
+    controlCalderaVmProxmoxId?: number | null
   },
 ): ExerciseRecord {
   const current = getExerciseRecord(id)
@@ -630,13 +670,50 @@ export function updateExerciseSettings(
     patch.checkIntervalSeconds !== undefined
       ? Math.max(15, Math.min(3600, Math.round(patch.checkIntervalSeconds)))
       : current.checkIntervalSeconds
+  const row = getDb()
+    .prepare("SELECT control_caldera_api_key_enc FROM exercises WHERE id = ?")
+    .get(id) as { control_caldera_api_key_enc: string | null }
+  let apiKeyEnc = row.control_caldera_api_key_enc
+  if (patch.controlCalderaApiKey !== undefined) {
+    apiKeyEnc =
+      patch.controlCalderaApiKey && patch.controlCalderaApiKey.trim()
+        ? encryptSettingsValueAtRest(patch.controlCalderaApiKey.trim(), appSecret())
+        : null
+  }
+  const controlRangeId =
+    patch.controlRangeId !== undefined ? patch.controlRangeId?.trim() || null : current.controlRangeId
+  const controlCalderaUrl =
+    patch.controlCalderaUrl !== undefined ? patch.controlCalderaUrl?.trim() || null : current.controlCalderaUrl
+  const controlCalderaTransport =
+    patch.controlCalderaTransport !== undefined && isExerciseCalderaTransport(patch.controlCalderaTransport)
+      ? patch.controlCalderaTransport
+      : current.controlCalderaTransport
+  const controlCalderaVmProxmoxId =
+    patch.controlCalderaVmProxmoxId !== undefined
+      ? patch.controlCalderaVmProxmoxId
+      : current.controlCalderaVmProxmoxId
   getDb()
     .prepare(
       `UPDATE exercises
-       SET name = ?, description = ?, scenario_id = ?, starting_score = ?, check_interval_s = ?, updated_at = ?
+       SET name = ?, description = ?, scenario_id = ?, starting_score = ?, check_interval_s = ?,
+           control_range_id = ?, control_caldera_url = ?, control_caldera_api_key_enc = ?,
+           control_caldera_transport = ?, control_caldera_vm_proxmox_id = ?, updated_at = ?
        WHERE id = ?`,
     )
-    .run(name, description, scenarioId, startingScore, checkIntervalSeconds, Date.now(), id)
+    .run(
+      name,
+      description,
+      scenarioId,
+      startingScore,
+      checkIntervalSeconds,
+      controlRangeId,
+      controlCalderaUrl,
+      apiKeyEnc,
+      controlCalderaTransport,
+      controlCalderaVmProxmoxId,
+      Date.now(),
+      id,
+    )
   return getExerciseRecord(id)!
 }
 
@@ -1134,7 +1211,10 @@ export function chooseExerciseEffect(input: {
     status: "pending",
     decidedBy: null,
     decidedAt: null,
+    sentBy: null,
     sentAt: null,
+    killedBy: null,
+    killedAt: null,
     errorMessage: null,
   }
 
@@ -1208,17 +1288,19 @@ export function markExerciseEffectFailed(effectId: string, errorMessage: string)
 export function killExerciseEffect(effectId: string, decidedBy: string, reason?: string): ExerciseEffect {
   const effect = getExerciseEffect(effectId)
   if (!effect) throw new Error("Effect not found.")
+  const actor = normalizeExerciseUsername(decidedBy)
+  const now = Date.now()
   if (effect.status === "sent") {
     getDb()
-      .prepare("UPDATE exercise_effects SET error_message = ? WHERE id = ?")
-      .run(reason?.slice(0, 500) ?? "Killed by white cell.", effectId)
+      .prepare("UPDATE exercise_effects SET killed_by = ?, killed_at = ?, error_message = ? WHERE id = ?")
+      .run(actor, now, reason?.slice(0, 500) ?? "Killed by white cell.", effectId)
     return getExerciseEffect(effectId)!
   }
   getDb()
     .prepare(
-      "UPDATE exercise_effects SET status = 'killed', decided_by = COALESCE(decided_by, ?), decided_at = COALESCE(decided_at, ?), error_message = ? WHERE id = ?",
+      "UPDATE exercise_effects SET status = 'killed', decided_by = COALESCE(decided_by, ?), decided_at = COALESCE(decided_at, ?), killed_by = ?, killed_at = ?, error_message = ? WHERE id = ?",
     )
-    .run(normalizeExerciseUsername(decidedBy), Date.now(), reason?.slice(0, 500) ?? "Killed by white cell.", effectId)
+    .run(actor, now, actor, now, reason?.slice(0, 500) ?? "Killed by white cell.", effectId)
   return getExerciseEffect(effectId)!
 }
 
@@ -1228,7 +1310,7 @@ export function killExerciseEffect(effectId: string, decidedBy: string, reason?:
  */
 export function sendExerciseEffect(
   effectId: string,
-  meta?: { calderaOperationId?: string | null; calderaLinkId?: string | null; note?: string },
+  meta?: { sentBy?: string | null; calderaOperationId?: string | null; calderaLinkId?: string | null; note?: string },
 ): ExerciseEffect {
   const effect = getExerciseEffect(effectId)
   if (!effect) throw new Error("Effect not found.")
@@ -1236,17 +1318,19 @@ export function sendExerciseEffect(
     throw new Error("An unapproved effect cannot be sent.")
   }
   const sentAt = Date.now()
+  const sentBy = meta?.sentBy ? normalizeExerciseUsername(meta.sentBy) : null
   getDb()
     .prepare(
       `UPDATE exercise_effects
        SET status = 'sent',
+           sent_by = COALESCE(?, sent_by),
            sent_at = ?,
            caldera_operation_id = COALESCE(?, caldera_operation_id),
            caldera_link_id = COALESCE(?, caldera_link_id),
            error_message = NULL
        WHERE id = ? AND status = 'approved'`,
     )
-    .run(sentAt, meta?.calderaOperationId ?? null, meta?.calderaLinkId ?? null, effect.id)
+    .run(sentBy, sentAt, meta?.calderaOperationId ?? null, meta?.calderaLinkId ?? null, effect.id)
   const sent = getExerciseEffect(effect.id)
   if (!sent || sent.status !== "sent") throw new Error("An unapproved effect cannot be sent.")
   const existing = getExerciseGradeForEffect(effect.id)
@@ -1483,8 +1567,9 @@ export function createExerciseInject(input: {
 export function updateExerciseInjectStatus(
   exerciseId: string,
   injectId: string,
-  action: "deliver" | "cancel" | "acknowledge",
+  action: "deliver" | "cancel" | "acknowledge" | "rescind_ack",
   username: string,
+  observedAck?: Pick<ExerciseInject, "acknowledgedBy" | "acknowledgedAt">,
 ): ExerciseInject {
   const row = getDb().prepare("SELECT * FROM exercise_injects WHERE id = ?").get(injectId) as InjectRow | undefined
   if (!row || row.exercise_id !== exerciseId) throw new Error("Inject not found.")
@@ -1492,15 +1577,25 @@ export function updateExerciseInjectStatus(
   const by = normalizeExerciseUsername(username)
   if (action === "deliver") {
     getDb()
-      .prepare("UPDATE exercise_injects SET status = 'delivered', delivered_at = ?, delivered_by = ? WHERE id = ?")
+      .prepare(`UPDATE exercise_injects SET status = 'delivered', delivered_at = ?, delivered_by = ?,
+                acknowledged_by = NULL, acknowledged_at = NULL WHERE id = ? AND status != 'delivered'`)
       .run(now, by, injectId)
   } else if (action === "cancel") {
     getDb().prepare("UPDATE exercise_injects SET status = 'cancelled' WHERE id = ?").run(injectId)
   } else if (action === "acknowledge") {
     if (row.status !== "delivered") throw new Error("Only delivered injects can be acknowledged.")
     getDb()
-      .prepare("UPDATE exercise_injects SET acknowledged_by = ?, acknowledged_at = ? WHERE id = ?")
+      .prepare(`UPDATE exercise_injects SET acknowledged_by = ?, acknowledged_at = ?
+                WHERE id = ? AND status = 'delivered' AND acknowledged_at IS NULL`)
       .run(by, now, injectId)
+  } else if (action === "rescind_ack") {
+    // Clear only the acknowledgement the caller was authorized to rescind.
+    const ack = observedAck ?? asInject(row)
+    const result = getDb()
+      .prepare(`UPDATE exercise_injects SET acknowledged_by = NULL, acknowledged_at = NULL
+                WHERE id = ? AND status = 'delivered' AND acknowledged_by = ? AND acknowledged_at = ?`)
+      .run(injectId, ack.acknowledgedBy, ack.acknowledgedAt)
+    if (!result.changes) throw new Error("Only a current acknowledgement on a delivered inject can be rescinded.")
   }
   const updated = getDb().prepare("SELECT * FROM exercise_injects WHERE id = ?").get(injectId) as InjectRow
   return asInject(updated)

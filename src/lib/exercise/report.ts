@@ -1,6 +1,6 @@
 import "server-only"
 
-import { computeExerciseScoreboard } from "@/lib/exercise/grading-engine"
+import { computeSlotScore } from "@/lib/exercise/grading-engine"
 import {
   getExerciseRecord,
   listExerciseCandidateAlerts,
@@ -11,7 +11,7 @@ import {
   listExerciseSlots,
   listExerciseVms,
 } from "@/lib/exercise/store"
-import { computeExerciseElapsedMs } from "@/lib/exercise/types"
+import { computeExerciseElapsedMs, notificationAckLatencyMs } from "@/lib/exercise/types"
 
 function formatDuration(ms: number | null): string {
   if (ms == null) return "—"
@@ -43,7 +43,7 @@ export function buildExerciseReportData(exerciseId: string) {
   const checkRuns = listExerciseCheckRuns(exerciseId, 250)
   const injects = listExerciseInjects(exerciseId)
   const candidateAlerts = listExerciseCandidateAlerts(exerciseId, undefined, 250)
-  const scoreboard = computeExerciseScoreboard(exerciseId)
+  const scoreboard = slots.map((slot) => computeSlotScore(exercise, slot, effects, grades, injects))
   const elapsedMs = computeExerciseElapsedMs(exercise)
 
   return {
@@ -72,6 +72,32 @@ export function buildExerciseReportData(exerciseId: string) {
     injects,
     candidateAlerts,
   }
+}
+
+function notificationTables(data: NonNullable<ReturnType<typeof buildExerciseReportData>>) {
+  const teams = new Map(data.slots.map((slot) => [slot.id, slot.name]))
+  const latency = (ms: number | null) => ms != null && ms < 1000 ? `${ms} ms` : formatDuration(ms)
+  return [
+    {
+      headers: ["Blue Team", "Delivered", "Acknowledged", "Pending", "Mean time to acknowledge (MTTA)"],
+      rows: data.scoreboard.map((score) => [
+        score.slotName, String(score.notificationsDelivered), String(score.notificationsAcknowledged),
+        String(score.notificationsPending), latency(score.meanTimeToAckMs),
+      ]),
+      empty: "No slots configured.",
+    },
+    {
+      headers: ["Team", "Audience", "Notification", "Message", "Sent at", "Acknowledged at", "Acknowledged by", "Ack latency"],
+      rows: data.injects.filter((inj) => inj.status === "delivered").map((inj) => [
+        inj.slotId ? teams.get(inj.slotId) ?? "—" : "Exercise-wide",
+        inj.audience, inj.title, inj.body,
+        inj.deliveredAt == null ? "—" : new Date(inj.deliveredAt).toISOString(),
+        inj.acknowledgedAt == null ? "Pending" : new Date(inj.acknowledgedAt).toISOString(),
+        inj.acknowledgedBy ?? "—", latency(notificationAckLatencyMs(inj)),
+      ]),
+      empty: "No notifications delivered.",
+    },
+  ]
 }
 
 export function renderExerciseReportMarkdown(exerciseId: string): string | null {
@@ -117,16 +143,18 @@ export function renderExerciseReportMarkdown(exerciseId: string): string | null 
     }
   }
 
-  lines.push("", "## Delivered Injects", "")
-  const delivered = data.injects.filter((inj) => inj.status === "delivered")
-  if (delivered.length === 0) {
-    lines.push("_No injects delivered._")
-  } else {
-    for (const inj of delivered) {
-      lines.push(
-        `- **${inj.title}** (${inj.audience}, delivered ${inj.deliveredAt ? new Date(inj.deliveredAt).toISOString() : "—"}): ${inj.body}`,
-      )
+  lines.push("", "## Team Notifications & Response Times", "")
+  for (const { headers, rows, empty } of notificationTables(data)) {
+    if (!rows.length) {
+      lines.push(`_${empty}_`, "")
+      continue
     }
+    lines.push(`| ${headers.join(" | ")} |`, `|${"---|".repeat(headers.length)}`)
+    for (const row of rows) {
+      const cells = row.map((value) => escapeHtml(value).replaceAll("|", "&#124;").replace(/\r\n?|\n/g, "<br>"))
+      lines.push(`| ${cells.join(" | ")} |`)
+    }
+    lines.push("")
   }
 
   lines.push("", "## Blue Candidate Alerts (Informational — Not Used for Red Ground Truth)", "")
@@ -146,6 +174,15 @@ export function renderExerciseReportHtml(exerciseId: string): string | null {
   if (!data) return null
   const gradeByEffect = new Map(data.grades.map((g) => [g.effectId, g]))
   const slotById = new Map(data.slots.map((s) => [s.id, s]))
+
+  const notifications = notificationTables(data).map(({ headers, rows, empty }) => {
+    if (!rows.length) return `<p>${escapeHtml(empty)}</p>`
+    const head = headers.map((header) => `<th>${escapeHtml(header)}</th>`).join("")
+    const body = rows.map((row) =>
+      `<tr>${row.map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`,
+    ).join("")
+    return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`
+  }).join("")
 
   const scoreRows = data.scoreboard
     .map(
@@ -174,6 +211,7 @@ export function renderExerciseReportHtml(exerciseId: string): string | null {
   table { width: 100%; border-collapse: collapse; margin: 1rem 0 2rem; font-size: 0.9rem; }
   th, td { border: 1px solid #e4e4e7; padding: 0.5rem 0.65rem; text-align: left; }
   th { background: #f4f4f5; }
+  .notifications td { overflow-wrap: anywhere; white-space: pre-line; }
   .meta { color: #52525b; font-size: 0.9rem; }
 </style>
 </head>
@@ -190,6 +228,8 @@ export function renderExerciseReportHtml(exerciseId: string): string | null {
     <thead><tr><th>Team</th><th>Effect</th><th>MITRE</th><th>Status</th><th>Source</th><th>Sent At</th></tr></thead>
     <tbody>${effectRows || '<tr><td colspan="6">No approved effects sent.</td></tr>'}</tbody>
   </table>
+  <h2>Team Notifications &amp; Response Times</h2>
+  <div class="notifications">${notifications}</div>
 </body>
 </html>`
 }

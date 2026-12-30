@@ -3,6 +3,8 @@ import os from "os"
 import path from "path"
 import { afterAll, beforeEach, describe, expect, it } from "vitest"
 import { resetDbForTests } from "@/lib/core/db"
+import { createExerciseScenarioVersion } from "@/lib/exercise/gateway-store"
+import { DEFAULT_TRAINING_SCENARIO_YAML } from "@/lib/exercise/scenario"
 import { chooseExerciseEffect, createExerciseRecord, createExerciseSlot, setExerciseMember } from "@/lib/exercise/store"
 import { exerciseView } from "@/lib/exercise/view"
 
@@ -26,6 +28,19 @@ afterAll(() => {
 const actor = (username: string) => ({ username, isAdmin: false, impersonating: false })
 
 describe("exerciseView slot visibility", () => {
+  it("returns only metadata for the assigned scenario version, or null without a scenario", () => {
+    const admin = { ...actor("admin"), isAdmin: true }
+    const unassigned = createExerciseRecord({ name: "No scenario", createdBy: "admin" })
+    expect(exerciseView(admin, unassigned.id)!.activeScenario).toBeNull()
+    const scenario = createExerciseScenarioVersion({
+      yamlContent: DEFAULT_TRAINING_SCENARIO_YAML, createdBy: "admin", status: "approved",
+    })
+    const ex = createExerciseRecord({ name: "Assigned", scenarioId: scenario.id, createdBy: "admin" })
+    setExerciseMember(ex.id, "blue1", "blue")
+    const { id, slug, name, version, status, description } = scenario
+    expect(exerciseView(actor("blue1"), ex.id)!.activeScenario).toEqual({ id, slug, name, version, status, description })
+  })
+
   it("never shows blue the red Caldera address, other teams' slots, or any slot when unassigned", () => {
     const ex = createExerciseRecord({ name: "Multi-team", createdBy: "admin" })
     // Blue member added before any slot exists keeps a null slot.

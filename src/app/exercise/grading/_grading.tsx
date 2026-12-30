@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
 import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
+import { formatActionDateTime } from "@/lib/exercise/format-time"
 import type {
   ExerciseCandidateAlert,
   ExerciseCheckRun,
@@ -258,6 +259,12 @@ export function ExerciseGradingPageClient() {
                     <Badge className={statusBadge("success")}>Blocked: {team.effectsBlocked}</Badge>
                   </div>
                   <p>Mean time to remediate (MTTR): <strong>{formatMs(team.meanTimeToRemediateMs)}</strong></p>
+                  <p>
+                    Notification response (MTTA):{" "}
+                    <strong>{formatMs(team.meanTimeToAckMs)}</strong>{" "}
+                    ({team.notificationsAcknowledged}/{team.notificationsDelivered} ack
+                    {team.notificationsPending > 0 ? `, ${team.notificationsPending} pending` : ""})
+                  </p>
                   <Button
                     type="button"
                     size="sm"
@@ -316,6 +323,7 @@ export function ExerciseGradingPageClient() {
                             </div>
                             <span className="text-xs text-muted-foreground">
                               -{effect.pointsPenalty} / +{effect.pointsRecovery} pts
+                              {effect.sentAt ? ` · Sent ${formatActionDateTime(effect.sentAt)}` : ""}
                             </span>
                           </div>
                           {grade?.lastOutput && (
@@ -359,7 +367,7 @@ export function ExerciseGradingPageClient() {
                   {view.checkRuns.slice(0, 25).map((run) => (
                     <li key={run.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-border px-2.5 py-1.5">
                       <span>
-                        {new Date(run.checkedAt).toLocaleTimeString()} · VM {run.targetProxmoxId ?? "?"} ·{" "}
+                        {formatActionDateTime(run.checkedAt)} · VM {run.targetProxmoxId ?? "?"} ·{" "}
                         <strong>{run.status}</strong> (exit {run.exitCode ?? "?"})
                       </span>
                       <span className="truncate text-muted-foreground">{run.outputSnippet || "—"}</span>

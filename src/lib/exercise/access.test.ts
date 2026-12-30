@@ -12,16 +12,29 @@ import {
   memberCanActOnSlot,
   canMutateExerciseRange,
   canRecordGrade,
+  canRescindInjectAck,
   canSeeEffects,
   canSeeExercise,
   canSeeGrading,
   canSeeWhiteViews,
+  canSendApprovedEffect,
   canSendEffect,
   canUseRangeTools,
   decideExerciseVmAccess,
 } from "@/lib/exercise/access"
 
 describe("Exercise cell and slot access", () => {
+  it("allows the original responder or an inject manager to rescind a visible acknowledgement", () => {
+    const inject = { acknowledgedBy: " Blue1 " }
+    expect(canRescindInjectAck(false, "blue", "BLUE1", inject)).toBe(true)
+    expect(canRescindInjectAck(false, "blue", "blue2", inject)).toBe(false)
+    expect(canRescindInjectAck(false, "red", "red1", inject)).toBe(false)
+    expect(canRescindInjectAck(false, "blue", "blue1", { acknowledgedBy: null })).toBe(false)
+    expect(canRescindInjectAck(false, "white", "white1", inject)).toBe(true)
+    expect(canRescindInjectAck(false, "control", "ctl1", inject)).toBe(true)
+    expect(canRescindInjectAck(true, null, "admin", inject)).toBe(true)
+  })
+
   it("lets a LUX admin see every VM and change it", () => {
     expect(
       decideExerciseVmAccess({ isAdmin: true, cell: null, vmCell: "red", action: "mutate", vmSlotId: "slot1" }),
@@ -243,5 +256,18 @@ describe("Exercise cell and slot access", () => {
     expect(canActExerciseWide(false, null)).toBe(false)
     expect(canActExerciseWide(false, { slotId: null })).toBe(true)
     expect(canActExerciseWide(false, { slotId: "slotA" })).toBe(false)
+  })
+
+  it("separates white-cell approval from red/admin execution", () => {
+    expect(canApproveEffect(false, "white")).toBe(true)
+    expect(canApproveEffect(false, "control")).toBe(true)
+    expect(canApproveEffect(true, null)).toBe(true)
+    expect(canApproveEffect(false, "red")).toBe(false)
+
+    expect(canSendApprovedEffect(false, "red")).toBe(true)
+    expect(canSendApprovedEffect(true, null)).toBe(true)
+    expect(canSendApprovedEffect(false, "white")).toBe(false)
+    expect(canSendApprovedEffect(false, "control")).toBe(false)
+    expect(canSendApprovedEffect(false, "blue")).toBe(false)
   })
 })

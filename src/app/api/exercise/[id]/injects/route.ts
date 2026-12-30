@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { canManageClockAndInjects, canSeeInject, memberCanActOnSlot } from "@/lib/exercise/access"
+import { canManageClockAndInjects, canRescindInjectAck, canSeeInject, memberCanActOnSlot } from "@/lib/exercise/access"
 import {
   createExerciseInject,
   getExerciseMember,
@@ -101,8 +101,8 @@ export async function PATCH(
   const body = await parseJsonBody<{ injectId?: unknown; action?: unknown }>(request)
   const injectId = typeof body.injectId === "string" ? body.injectId : ""
   const action = body.action
-  if (!injectId || (action !== "deliver" && action !== "cancel" && action !== "acknowledge")) {
-    return NextResponse.json({ error: "injectId and action (deliver, cancel, acknowledge) are required." }, { status: 400 })
+  if (!injectId || (action !== "deliver" && action !== "cancel" && action !== "acknowledge" && action !== "rescind_ack")) {
+    return NextResponse.json({ error: "injectId and action (deliver, cancel, acknowledge, rescind_ack) are required." }, { status: 400 })
   }
 
   if ((action === "deliver" || action === "cancel") && !canManageClockAndInjects(actor.isAdmin, member?.cell ?? null)) {
@@ -113,12 +113,15 @@ export async function PATCH(
   if (!target || !canSeeInject(actor.isAdmin, member?.cell ?? null, member?.slotId ?? null, target)) {
     return NextResponse.json({ error: "Inject not found." }, { status: 404 })
   }
-  if (action !== "acknowledge" && !memberCanActOnSlot(actor.isAdmin, member, target.slotId)) {
+  if (action === "rescind_ack" && !canRescindInjectAck(actor.isAdmin, member?.cell ?? null, actor.username, target)) {
+    return NextResponse.json({ error: "You cannot rescind this acknowledgement." }, { status: 403 })
+  }
+  if ((action === "deliver" || action === "cancel") && !memberCanActOnSlot(actor.isAdmin, member, target.slotId)) {
     return NextResponse.json({ error: "That inject is outside your exercise assignment." }, { status: 403 })
   }
 
   try {
-    const inject = updateExerciseInjectStatus(id, injectId, action, actor.username)
+    const inject = updateExerciseInjectStatus(id, injectId, action, actor.username, target)
     logLuxRouteAction(request, gate.session, { detail: `exercise=${id} inject=${injectId} action=${action}` })
     return NextResponse.json({ inject })
   } catch (err) {

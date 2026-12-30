@@ -1054,6 +1054,37 @@ function runMigrations(db: BetterSqlite3.Database): void {
         db.exec(`ALTER TABLE exercise_slots ADD COLUMN hotclone_job_id TEXT`)
       }
     },
+
+    // v28 — Exercise-level shared Control Range Caldera + effect sent_by / killed_by / killed_at audit fields.
+    (db) => {
+      const exCols = db.prepare("PRAGMA table_info(exercises)").all() as Array<{ name: string }>
+      if (!exCols.some((c) => c.name === "control_range_id")) {
+        db.exec(`ALTER TABLE exercises ADD COLUMN control_range_id TEXT`)
+      }
+      if (!exCols.some((c) => c.name === "control_caldera_url")) {
+        db.exec(`ALTER TABLE exercises ADD COLUMN control_caldera_url TEXT`)
+      }
+      if (!exCols.some((c) => c.name === "control_caldera_api_key_enc")) {
+        db.exec(`ALTER TABLE exercises ADD COLUMN control_caldera_api_key_enc TEXT`)
+      }
+      if (!exCols.some((c) => c.name === "control_caldera_transport")) {
+        db.exec(`ALTER TABLE exercises ADD COLUMN control_caldera_transport TEXT NOT NULL DEFAULT 'guest_agent'`)
+      }
+      if (!exCols.some((c) => c.name === "control_caldera_vm_proxmox_id")) {
+        db.exec(`ALTER TABLE exercises ADD COLUMN control_caldera_vm_proxmox_id INTEGER`)
+      }
+
+      const fxCols = db.prepare("PRAGMA table_info(exercise_effects)").all() as Array<{ name: string }>
+      if (!fxCols.some((c) => c.name === "sent_by")) {
+        db.exec(`ALTER TABLE exercise_effects ADD COLUMN sent_by TEXT`)
+      }
+      if (!fxCols.some((c) => c.name === "killed_by")) {
+        db.exec(`ALTER TABLE exercise_effects ADD COLUMN killed_by TEXT`)
+      }
+      if (!fxCols.some((c) => c.name === "killed_at")) {
+        db.exec(`ALTER TABLE exercise_effects ADD COLUMN killed_at INTEGER`)
+      }
+    },
   ]
 
   for (let v = current; v < migrations.length; v++) {

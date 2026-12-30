@@ -51,6 +51,8 @@ export async function POST(
     slotId?: unknown
     catalogId?: unknown
     label?: unknown
+    mitreTactic?: unknown
+    mitreTechnique?: unknown
     targetProxmoxId?: unknown
     params?: unknown
     calderaOperationId?: unknown
@@ -80,6 +82,8 @@ export async function POST(
       slotId: member?.slotId ?? requestedSlotId,
       catalogId: typeof body.catalogId === "string" ? body.catalogId : "",
       label: typeof body.label === "string" ? body.label : undefined,
+      mitreTactic: typeof body.mitreTactic === "string" ? body.mitreTactic.trim() || null : null,
+      mitreTechnique: typeof body.mitreTechnique === "string" ? body.mitreTechnique.trim() || null : null,
       chosenBy: actor.username,
       targetProxmoxId:
         body.targetProxmoxId == null || body.targetProxmoxId === ""

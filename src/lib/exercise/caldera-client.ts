@@ -39,6 +39,8 @@ export interface CalderaAbility {
   technique_id?: string
   technique_name?: string
   description?: string
+  platforms?: string[]
+  executors?: Array<{ platform?: string; name?: string }>
 }
 
 export interface CalderaLink {
@@ -68,6 +70,62 @@ export interface CalderaResponse<T = unknown> {
   status: number
   data?: T
   error?: string
+}
+
+export interface CalderaSlotSnapshot {
+  reachable: boolean
+  error: string | null
+  agents: CalderaAgent[]
+  adversaries: CalderaAdversary[]
+  abilities: CalderaAbility[]
+  operations: CalderaOperation[]
+}
+
+const CALDERA_SNAPSHOT_CACHE_TTL_MS = 5_000
+const calderaSnapshotCache = new Map<string, { at: number; snapshot: CalderaSlotSnapshot }>()
+
+function calderaSnapshotCacheKey(slot: ExerciseSlot): string {
+  return `${slot.id}::${slot.calderaTransport}::${slot.calderaUrl ?? ""}::${slot.calderaVmProxmoxId ?? ""}`
+}
+
+export function invalidateCalderaSlotSnapshotCache(slotId?: string): void {
+  if (!slotId) {
+    calderaSnapshotCache.clear()
+    return
+  }
+  const prefix = `${slotId}::`
+  for (const key of calderaSnapshotCache.keys()) {
+    if (key.startsWith(prefix)) calderaSnapshotCache.delete(key)
+  }
+}
+
+function normalizeAbilities(raw: unknown): CalderaAbility[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((a): a is CalderaAbility => Boolean(a && typeof a === "object"))
+    .slice(0, 250)
+    .map((a) => {
+      const platforms = Array.isArray(a.platforms)
+        ? a.platforms
+        : Array.isArray(a.executors)
+          ? Array.from(
+              new Set(
+                a.executors
+                  .map((e) => (typeof e?.platform === "string" ? e.platform.trim() : ""))
+                  .filter(Boolean),
+              ),
+            )
+          : undefined
+      return {
+        ability_id: a.ability_id,
+        name: a.name,
+        tactic: a.tactic,
+        technique_id: a.technique_id,
+        technique_name: a.technique_name,
+        description: typeof a.description === "string" ? a.description.slice(0, 160) : undefined,
+        ...(platforms && platforms.length > 0 ? { platforms } : {}),
+      }
+    })
 }
 
 function validateCalderaUrl(rawUrl: string | null): URL {
@@ -369,6 +427,185 @@ export async function calderaListOperations(slot: ExerciseSlot): Promise<Caldera
   return calderaRequest<CalderaOperation[]>(slot, "GET", "/api/v2/operations")
 }
 
+async function calderaFetchSlotSnapshotViaGuestAgent(
+  slot: ExerciseSlot,
+  baseUrl: URL,
+  apiKey: string,
+): Promise<CalderaSlotSnapshot> {
+  if (!slot.calderaVmProxmoxId) {
+    return {
+      reachable: false,
+      error: "Slot calderaVmProxmoxId is required for guest_agent Caldera transport.",
+      agents: [],
+      adversaries: [],
+      abilities: [],
+      operations: [],
+    }
+  }
+  const creds = resolveExerciseProxmoxCredentials()
+  const port = baseUrl.port ? Number(baseUrl.port) : baseUrl.protocol === "https:" ? 443 : 80
+  const base = `${baseUrl.protocol}//127.0.0.1:${port}${baseUrl.pathname.replace(/\/$/, "")}`
+
+  // Fetch all 4 Caldera endpoints in ONE guest-agent invocation so loading the Red Effects
+  // tab requires 1 Proxmox round-trip (~1s) instead of 4 parallel guest-agent sessions.
+  const batchScript = [
+    "import base64, json, ssl, sys, urllib.request, urllib.error",
+    "cfg = json.loads(sys.stdin.read())",
+    "base = cfg['base']",
+    "headers = {'KEY': cfg['key'], 'Accept': 'application/json'}",
+    "ctx = ssl._create_unverified_context() if base.startswith('https://') else None",
+    "def fetch(path):",
+    "  req = urllib.request.Request(base + path, headers=headers, method='GET')",
+    "  try:",
+    "    with urllib.request.urlopen(req, timeout=12, context=ctx) as resp:",
+    "      return resp.status, json.loads(resp.read().decode('utf-8', 'replace') or 'null'), None",
+    "  except urllib.error.HTTPError as e:",
+    "    return e.code, None, e.read().decode('utf-8', 'replace')[:240]",
+    "  except Exception as e:",
+    "    return 0, None, str(e)[:240]",
+    "def decode_cmd(raw):",
+    "  if not isinstance(raw, str) or not raw:",
+    "    return ''",
+    "  try:",
+    "    dec = base64.b64decode(raw, validate=True).decode('utf-8')",
+    "    if all(ch.isprintable() or ch in '\\r\\n\\t' for ch in dec):",
+    "      return dec[:240]",
+    "  except Exception:",
+    "    pass",
+    "  return raw[:240]",
+    "s_ag, agents, e_ag = fetch('/api/v2/agents')",
+    "if s_ag < 200 or s_ag >= 300:",
+    "  print(json.dumps({'reachable': False, 'error': e_ag or f'HTTP {s_ag}', 'agents': [], 'adversaries': [], 'abilities': [], 'operations': []}))",
+    "  sys.exit(0)",
+    "s_adv, advs, e_adv = fetch('/api/v2/adversaries')",
+    "s_ab, abs_raw, e_ab = fetch('/api/v2/abilities')",
+    "s_op, ops_raw, e_op = fetch('/api/v2/operations')",
+    "slim_abs = []",
+    "if isinstance(abs_raw, list):",
+    "  for a in abs_raw[:250]:",
+    "    if not isinstance(a, dict): continue",
+    "    plats = sorted({e.get('platform') for e in (a.get('executors') or []) if isinstance(e, dict) and e.get('platform')})",
+    "    slim_abs.append({'ability_id': a.get('ability_id'), 'name': a.get('name'), 'tactic': a.get('tactic'), 'technique_id': a.get('technique_id'), 'technique_name': a.get('technique_name'), 'description': (a.get('description') or '')[:160], 'platforms': plats})",
+    "slim_ops = []",
+    "if isinstance(ops_raw, list):",
+    "  for o in ops_raw[:25]:",
+    "    if not isinstance(o, dict): continue",
+    "    chain = []",
+    "    for lk in (o.get('chain') or [])[-40:]:",
+    "      if not isinstance(lk, dict): continue",
+    "      ab = lk.get('ability') if isinstance(lk.get('ability'), dict) else {}",
+    "      chain.append({'id': lk.get('id'), 'paw': lk.get('paw'), 'status': lk.get('status'), 'decide': lk.get('decide'), 'finish': lk.get('finish'), 'host': lk.get('host'), 'command': decode_cmd(lk.get('command')), 'ability': {'ability_id': ab.get('ability_id'), 'name': ab.get('name'), 'tactic': ab.get('tactic'), 'technique_id': ab.get('technique_id')}})",
+    "    adv = o.get('adversary') if isinstance(o.get('adversary'), dict) else {}",
+    "    slim_ops.append({'id': o.get('id'), 'name': o.get('name'), 'state': o.get('state'), 'autonomous': o.get('autonomous'), 'group': o.get('group'), 'start': o.get('start'), 'adversary': {'adversary_id': adv.get('adversary_id'), 'name': adv.get('name')}, 'chain': chain})",
+    "slim_advs = [{'adversary_id': x.get('adversary_id'), 'name': x.get('name'), 'description': (x.get('description') or '')[:160]} for x in (advs or []) if isinstance(x, dict)] if isinstance(advs, list) else []",
+    "err = e_op or e_adv or e_ab or None",
+    "print(json.dumps({'reachable': True, 'error': err, 'agents': agents if isinstance(agents, list) else [], 'adversaries': slim_advs, 'abilities': slim_abs, 'operations': slim_ops}))",
+  ].join("\n")
+
+  const execRes = await proxmoxGuestExec(creds, slot.calderaVmProxmoxId, ["/usr/bin/python3", "-c", batchScript], {
+    inputData: JSON.stringify({ base, key: apiKey }),
+    timeoutMs: 25_000,
+  })
+  if (!execRes.ok) {
+    return {
+      reachable: false,
+      error: execRes.error || "Caldera guest-agent snapshot failed.",
+      agents: [],
+      adversaries: [],
+      abilities: [],
+      operations: [],
+    }
+  }
+  try {
+    const parsed = JSON.parse(execRes.stdout.trim()) as Partial<CalderaSlotSnapshot>
+    return {
+      reachable: Boolean(parsed.reachable),
+      error: typeof parsed.error === "string" && parsed.error ? parsed.error : null,
+      agents: Array.isArray(parsed.agents) ? parsed.agents : [],
+      adversaries: Array.isArray(parsed.adversaries) ? parsed.adversaries : [],
+      abilities: normalizeAbilities(parsed.abilities),
+      operations: Array.isArray(parsed.operations) ? parsed.operations : [],
+    }
+  } catch {
+    return {
+      reachable: false,
+      error: `Unreadable Caldera snapshot: ${execRes.stdout.slice(0, 200)}`,
+      agents: [],
+      adversaries: [],
+      abilities: [],
+      operations: [],
+    }
+  }
+}
+
+export async function calderaFetchSlotSnapshot(
+  slot: ExerciseSlot,
+  opts?: { bypassCache?: boolean },
+): Promise<CalderaSlotSnapshot> {
+  const cacheKey = calderaSnapshotCacheKey(slot)
+  if (!opts?.bypassCache) {
+    const cached = calderaSnapshotCache.get(cacheKey)
+    if (cached && Date.now() - cached.at < CALDERA_SNAPSHOT_CACHE_TTL_MS) {
+      return cached.snapshot
+    }
+  }
+
+  let baseUrl: URL
+  try {
+    baseUrl = validateCalderaUrl(slot.calderaUrl)
+  } catch (err) {
+    return {
+      reachable: false,
+      error: err instanceof Error ? err.message : String(err),
+      agents: [],
+      adversaries: [],
+      abilities: [],
+      operations: [],
+    }
+  }
+  const apiKey = getExerciseSlotCalderaApiKey(slot.id)
+  if (!apiKey) {
+    return {
+      reachable: false,
+      error: "Caldera API key is not configured for this slot.",
+      agents: [],
+      adversaries: [],
+      abilities: [],
+      operations: [],
+    }
+  }
+
+  let snapshot: CalderaSlotSnapshot
+  if (slot.calderaTransport === "guest_agent") {
+    snapshot = await calderaFetchSlotSnapshotViaGuestAgent(slot, baseUrl, apiKey)
+  } else {
+    const [agentsRes, advRes, abRes, opsRes] = await Promise.all([
+      calderaListAgents(slot),
+      calderaListAdversaries(slot),
+      calderaListAbilities(slot),
+      calderaListOperations(slot),
+    ])
+    const firstErr =
+      (!agentsRes.ok && agentsRes.error) ||
+      (!opsRes.ok && opsRes.error) ||
+      (!advRes.ok && advRes.error) ||
+      null
+    snapshot = {
+      reachable: agentsRes.ok,
+      error: firstErr || null,
+      agents: agentsRes.ok && Array.isArray(agentsRes.data) ? agentsRes.data : [],
+      adversaries: advRes.ok && Array.isArray(advRes.data) ? advRes.data : [],
+      abilities: abRes.ok ? normalizeAbilities(abRes.data) : [],
+      operations: opsRes.ok && Array.isArray(opsRes.data) ? opsRes.data : [],
+    }
+  }
+
+  if (snapshot.reachable) {
+    calderaSnapshotCache.set(cacheKey, { at: Date.now(), snapshot })
+  }
+  return snapshot
+}
+
 export async function calderaGetOperation(
   slot: ExerciseSlot,
   operationId: string,
@@ -416,6 +653,8 @@ export async function calderaDecideLink(
 
 /**
  * Add a specific ability link to an operation on a specific target agent `paw`.
+ * If Caldera 5.x rejects the minimal payload (requiring a rendered executor/command),
+ * fall back to resolving the full potential link from Caldera's own potential-links endpoint.
  */
 export async function calderaAddPotentialLink(
   slot: ExerciseSlot,
@@ -423,7 +662,7 @@ export async function calderaAddPotentialLink(
   paw: string,
   abilityId: string,
 ): Promise<CalderaResponse<CalderaLink>> {
-  return calderaRequest<CalderaLink>(
+  const direct = await calderaRequest<CalderaLink>(
     slot,
     "POST",
     `/api/v2/operations/${encodeURIComponent(operationId)}/potential-links`,
@@ -431,6 +670,34 @@ export async function calderaAddPotentialLink(
       paw,
       ability: { ability_id: abilityId },
     },
+  )
+  if (direct.ok || (direct.status !== 400 && direct.status !== 422 && direct.status !== 500)) {
+    return direct
+  }
+  const available = await calderaRequest<Array<Record<string, unknown>>>(
+    slot,
+    "GET",
+    `/api/v2/operations/${encodeURIComponent(operationId)}/potential-links/${encodeURIComponent(paw)}`,
+  )
+  if (!available.ok || !Array.isArray(available.data)) {
+    return direct
+  }
+  const matched = available.data.find((item) => {
+    const ab = item?.ability as { ability_id?: string } | undefined
+    return ab?.ability_id === abilityId
+  })
+  if (!matched) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Caldera agent ${paw} has no compatible executor for ability ${abilityId}.`,
+    }
+  }
+  return calderaRequest<CalderaLink>(
+    slot,
+    "POST",
+    `/api/v2/operations/${encodeURIComponent(operationId)}/potential-links`,
+    matched,
   )
 }
 

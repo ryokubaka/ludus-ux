@@ -34,6 +34,10 @@ import {
 } from "@/lib/exercise/guard"
 import { serverTimingHeader } from "@/lib/lux/server-timing"
 import {
+  mergePartialRangePayloads,
+  shouldRetryPartialRangeVms,
+} from "@/lib/ludus/ludus-range-partial-retry"
+import {
   ensureHubModeForPowerOn,
   lookupRangeNumber,
   releaseRangeVnet,
@@ -372,6 +376,22 @@ async function handler(
 
     let payload = result.data
     if (request.method === "GET" && (basePath === "/range" || basePath.startsWith("/range?"))) {
+      // Ludus/Proxmox occasionally drops VMs (such as VLAN 99 guests) from a single
+      // GET /range snapshot while returning the full numberOfVMs. Perform one quick
+      // retry and union-merge before exercise filtering so the dashboard renders all VMs immediately.
+      if (shouldRetryPartialRangeVms(payload)) {
+        await new Promise((resolve) => setTimeout(resolve, 350))
+        const retryResult = await ludusRequest(fullPath, {
+          method: request.method,
+          apiKey: effectiveApiKey,
+          useAdminEndpoint: useAdmin,
+          userOverride,
+          timeout: Math.min(getProxyLudusTimeoutMs(path, request.method), 10_000),
+        }).catch(() => null)
+        if (retryResult && !retryResult.error && retryResult.data) {
+          payload = mergePartialRangePayloads(payload, retryResult.data)
+        }
+      }
       const rangeId =
         request.nextUrl.searchParams.get("rangeID")?.trim() ||
         (payload && typeof payload === "object" ? String((payload as { rangeID?: unknown }).rangeID || "") : "")

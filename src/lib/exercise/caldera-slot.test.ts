@@ -5,10 +5,13 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { resetDbForTests } from "@/lib/core/db"
 import { classifyLudusVmForExercise } from "@/lib/exercise/slot-lifecycle"
 import {
+  calderaAddPotentialLink,
   calderaCreateManualOperation,
   calderaDecideLink,
+  calderaFetchSlotSnapshot,
   calderaKillOperation,
   dispatchApprovedEffectToCaldera,
+  invalidateCalderaSlotSnapshotCache,
 } from "@/lib/exercise/caldera-client"
 import {
   chooseExerciseEffect,
@@ -27,6 +30,7 @@ const dirs: string[] = []
 
 beforeEach(() => {
   fetchMock.mockReset()
+  invalidateCalderaSlotSnapshotCache()
   resetDbForTests()
   const dir = mkdtempSync(path.join(os.tmpdir(), "lux-exercise-caldera-"))
   dirs.push(dir)
@@ -205,6 +209,77 @@ describe("Slot VM classification and per-slot Caldera connector", () => {
     fetchMock.mockResolvedValueOnce({ ok: false, status: 500, text: async () => "boom" })
     const failed = await dispatchApprovedEffectToCaldera(approvedFx, slot)
     expect(failed.error).toBeTruthy()
+  })
+
+  it("caches reachable slot snapshots briefly and falls back to Caldera potential-links lookup on HTTP 400", async () => {
+    const ex = createExerciseRecord({ name: "Snapshot & Fallback", createdBy: "admin" })
+    const slot = createExerciseSlot({
+      exerciseId: ex.id,
+      name: "Blue Team 1",
+      rangeId: "CAL4",
+      calderaUrl: "http://10.7.99.10:8888",
+      calderaApiKey: "caldera-red-secret",
+      calderaTransport: "direct",
+    })
+
+    fetchMock
+      .mockResolvedValueOnce({ ok: true, status: 200, text: async () => JSON.stringify([{ paw: "p1", host: "target01", platform: "linux" }]) })
+      .mockResolvedValueOnce({ ok: true, status: 200, text: async () => JSON.stringify([{ adversary_id: "adv-1", name: "Hunter" }]) })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify([
+            {
+              ability_id: "ab-linux",
+              name: "List Users",
+              tactic: "discovery",
+              technique_id: "T1087",
+              executors: [{ platform: "linux", name: "sh" }],
+            },
+          ]),
+      })
+      .mockResolvedValueOnce({ ok: true, status: 200, text: async () => JSON.stringify([]) })
+
+    const snap1 = await calderaFetchSlotSnapshot(slot)
+    expect(snap1.reachable).toBe(true)
+    expect(snap1.agents).toHaveLength(1)
+    expect(snap1.abilities[0]?.platforms).toEqual(["linux"])
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+
+    // Second call within TTL uses cache without extra HTTP calls
+    const snap2 = await calderaFetchSlotSnapshot(slot)
+    expect(snap2.agents).toHaveLength(1)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+
+    // Potential-link fallback when Caldera 5.x rejects minimal body with 400
+    fetchMock.mockReset()
+    fetchMock
+      .mockResolvedValueOnce({ ok: false, status: 400, text: async () => "executor required" })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify([
+            {
+              paw: "p1",
+              ability: { ability_id: "ab-linux" },
+              executor: { name: "sh", platform: "linux", command: "id" },
+              command: "aWQ=",
+            },
+          ]),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ id: "link-resolved", paw: "p1", status: -1 }),
+      })
+
+    const added = await calderaAddPotentialLink(slot, "op-1", "p1", "ab-linux")
+    expect(added.ok).toBe(true)
+    expect(added.data?.id).toBe("link-resolved")
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(JSON.parse(String((fetchMock.mock.calls[2]![1] as RequestInit).body)).executor.name).toBe("sh")
   })
 })
 

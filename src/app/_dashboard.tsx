@@ -298,7 +298,22 @@ function DashboardPage({ initialHostResources = false }: DashboardProps) {
     },
     enabled: !rangeCtxLoading && !hasNoRanges && !!selectedRangeId?.trim(),
     staleTime: STALE.realtime,
-    refetchInterval: 15_000,
+    // Poll faster while Ludus reports fewer VMs than `numberOfVMs` or rows are unconfirmed,
+    // so transient Proxmox inventory gaps self-heal in seconds instead of waiting 15s.
+    refetchInterval: (q) => {
+      const snap = q.state.data
+      if (!snap) return 15_000
+      const listed = snap.VMs?.length ?? 0
+      const expected =
+        typeof snap.numberOfVMs === "number" && Number.isFinite(snap.numberOfVMs) && snap.numberOfVMs > 0
+          ? snap.numberOfVMs
+          : 0
+      const hasUnconfirmed = (snap.__unconfirmedVmKeys?.length ?? 0) > 0
+      if (hasUnconfirmed || (expected > 0 && listed < expected)) {
+        return 2_500
+      }
+      return 15_000
+    },
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
     // HTTP 400 during deploy/log-stream startup, network loss, and 5xx are

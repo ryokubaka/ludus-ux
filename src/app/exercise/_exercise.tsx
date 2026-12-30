@@ -1,8 +1,8 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
-import { Plus, RefreshCw, Loader2 } from "lucide-react"
+import { Bell, Plus, RefreshCw, Loader2 } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -75,16 +75,64 @@ type CalderaState = {
   configured: boolean
   reachable?: boolean
   error?: string | null
-  agents: Array<{ paw: string; host: string; platform?: string; group?: string; last_seen?: string }>
+  agents: Array<{
+    paw: string
+    host: string
+    username?: string
+    platform?: string
+    group?: string
+    trusted?: boolean
+    last_seen?: string
+    executors?: string[]
+    host_ip_addrs?: string[]
+  }>
   adversaries: Array<{ adversary_id: string; name: string; description?: string }>
-  abilities: Array<{ ability_id: string; name: string; tactic?: string; technique_id?: string }>
+  abilities: Array<{
+    ability_id: string
+    name: string
+    tactic?: string
+    technique_id?: string
+    technique_name?: string
+    description?: string
+    platforms?: string[]
+  }>
   operations: Array<{
     id: string
     name: string
     state: string
     autonomous?: number
-    chain?: Array<{ id: string; paw: string; status: number; ability?: { name?: string } }>
+    group?: string
+    start?: string
+    adversary?: { adversary_id?: string; name?: string }
+    chain?: Array<{
+      id: string
+      paw: string
+      status: number
+      command?: string
+      host?: string
+      ability?: { ability_id?: string; name?: string; tactic?: string; technique_id?: string }
+    }>
   }>
+}
+
+function calderaLinkStatusMeta(status: number): {
+  label: string
+  tone: "warning" | "neutral" | "info" | "success" | "error"
+} {
+  switch (status) {
+    case -1:
+      return { label: "Paused — needs approval", tone: "warning" }
+    case -2:
+      return { label: "Discarded", tone: "neutral" }
+    case -3:
+      return { label: "Approved — queued", tone: "info" }
+    case 0:
+      return { label: "Completed", tone: "success" }
+    default:
+      return status > 0
+        ? { label: `Exited (${status})`, tone: "error" }
+        : { label: `Status ${status}`, tone: "neutral" }
+  }
 }
 
 type TabId = "vms" | "effects" | "injects" | "setup" | "scenarios"
@@ -151,13 +199,20 @@ export function ExercisePageClient() {
   const [vmCell, setVmCell] = useState<"blue" | "red">("blue")
 
   // Red effects + Caldera forms (autopopulated)
+  const [effectMode, setEffectMode] = useState<"catalog" | "caldera_ability">("catalog")
   const [effectSlotId, setEffectSlotId] = useState("")
   const [catalogId, setCatalogId] = useState("")
   const [targetVm, setTargetVm] = useState("")
   const [paramValue, setParamValue] = useState("")
   const [calderaSlotId, setCalderaSlotId] = useState("")
   const [caldera, setCaldera] = useState<CalderaState | null>(null)
+  const [calderaLoading, setCalderaLoading] = useState(false)
+  const calderaCacheRef = useRef<Map<string, CalderaState>>(new Map())
+  const calderaRequestSeqRef = useRef(0)
   const [selectedAdversaryId, setSelectedAdversaryId] = useState("")
+  const [abilityFilter, setAbilityFilter] = useState("")
+  const [selectedAbilityId, setSelectedAbilityId] = useState("")
+  const [selectedAgentPaw, setSelectedAgentPaw] = useState("")
 
   // Injects form (with quick preset templates)
   const [injectPresetId, setInjectPresetId] = useState("")
@@ -261,20 +316,67 @@ export function ExercisePageClient() {
     }
   }, [])
 
-  const loadCaldera = useCallback(async (exId: string, slotId: string) => {
+  const loadCaldera = useCallback(async (exId: string, slotId: string, opts?: { fresh?: boolean }) => {
     if (!exId || !slotId) {
       setCaldera(null)
+      setCalderaLoading(false)
       return
     }
-    const res = await fetch(`/api/exercise/${encodeURIComponent(exId)}/slots/${encodeURIComponent(slotId)}/caldera`)
-    if (!res.ok) {
-      setCaldera(null)
-      return
+    const cacheKey = `${exId}:${slotId}`
+    const cached = calderaCacheRef.current.get(cacheKey)
+    if (cached) {
+      setCaldera(cached)
     }
-    const data = (await res.json()) as CalderaState
-    setCaldera(data)
-    if (data.adversaries?.length) {
-      setSelectedAdversaryId((cur) => cur || data.adversaries[0]!.adversary_id)
+    const seq = ++calderaRequestSeqRef.current
+    setCalderaLoading(true)
+    try {
+      const qs = opts?.fresh ? "?fresh=1" : ""
+      const res = await fetch(
+        `/api/exercise/${encodeURIComponent(exId)}/slots/${encodeURIComponent(slotId)}/caldera${qs}`,
+      )
+      if (seq !== calderaRequestSeqRef.current) return
+      if (!res.ok) {
+        if (!cached) {
+          setCaldera({
+            configured: true,
+            reachable: false,
+            error: `HTTP ${res.status}`,
+            agents: [],
+            adversaries: [],
+            abilities: [],
+            operations: [],
+          })
+        }
+        return
+      }
+      const data = (await res.json()) as CalderaState
+      if (seq !== calderaRequestSeqRef.current) return
+      calderaCacheRef.current.set(cacheKey, data)
+      setCaldera(data)
+      if (data.adversaries?.length) {
+        setSelectedAdversaryId((cur) =>
+          cur && data.adversaries.some((a) => a.adversary_id === cur) ? cur : data.adversaries[0]!.adversary_id,
+        )
+      }
+      if (data.agents?.length) {
+        setSelectedAgentPaw((cur) =>
+          cur && data.agents.some((a) => a.paw === cur) ? cur : data.agents[0]!.paw,
+        )
+      }
+      if (data.abilities?.length) {
+        const primaryPlatform = data.agents?.[0]?.platform?.toLowerCase()
+        const firstCompatible =
+          (primaryPlatform &&
+            data.abilities.find((ab) => ab.platforms?.some((p) => p.toLowerCase() === primaryPlatform))) ||
+          data.abilities[0]
+        setSelectedAbilityId((cur) =>
+          cur && data.abilities.some((ab) => ab.ability_id === cur) ? cur : firstCompatible?.ability_id || "",
+        )
+      }
+    } finally {
+      if (seq === calderaRequestSeqRef.current) {
+        setCalderaLoading(false)
+      }
     }
   }, [])
 
@@ -323,6 +425,45 @@ export function ExercisePageClient() {
   const slotById = useMemo(
     () => new Map((view?.slots || []).map((s) => [s.id, s])),
     [view?.slots],
+  )
+
+  const filteredCalderaAbilities = useMemo(() => {
+    const all = caldera?.abilities || []
+    const agentPlatform = caldera?.agents?.find((a) => a.paw === selectedAgentPaw)?.platform?.toLowerCase()
+    const q = abilityFilter.trim().toLowerCase()
+    const filtered = all.filter((ab) => {
+      if (q) {
+        const hay = `${ab.name} ${ab.tactic || ""} ${ab.technique_id || ""} ${ab.description || ""}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+    if (!agentPlatform) return filtered
+    // Sort abilities compatible with the selected Sandcat agent's OS to the top.
+    return [...filtered].sort((a, b) => {
+      const aMatch = a.platforms?.some((p) => p.toLowerCase() === agentPlatform) ? 0 : 1
+      const bMatch = b.platforms?.some((p) => p.toLowerCase() === agentPlatform) ? 0 : 1
+      return aMatch - bMatch
+    })
+  }, [caldera?.abilities, caldera?.agents, selectedAgentPaw, abilityFilter])
+
+  const selectedCalderaAbility = useMemo(
+    () => (caldera?.abilities || []).find((a) => a.ability_id === selectedAbilityId) ?? null,
+    [caldera?.abilities, selectedAbilityId],
+  )
+
+  useEffect(() => {
+    if (filteredCalderaAbilities.length === 0) return
+    setSelectedAbilityId((cur) =>
+      cur && filteredCalderaAbilities.some((ab) => ab.ability_id === cur)
+        ? cur
+        : filteredCalderaAbilities[0]!.ability_id,
+    )
+  }, [filteredCalderaAbilities])
+
+  const pendingNotificationCount = useMemo(
+    () => (view?.injects || []).filter((inj) => inj.status === "delivered" && !inj.acknowledgedBy).length,
+    [view?.injects],
   )
 
   const selectedCatalogItem = useMemo(
@@ -744,6 +885,38 @@ export function ExercisePageClient() {
   async function chooseEffect() {
     if (!selectedId) return
     await runAction("choose-effect", async () => {
+      if (effectMode === "caldera_ability") {
+        const ability = (caldera?.abilities || []).find((a) => a.ability_id === selectedAbilityId)
+        if (!ability) {
+          setError("Select a Caldera ability first.")
+          return
+        }
+        if (!selectedAgentPaw) {
+          setError("Wait for a Sandcat agent to check in before proposing a direct Caldera ability.")
+          return
+        }
+        const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/effects`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            slotId: effectSlotId || calderaSlotId || null,
+            catalogId: `caldera:${ability.ability_id}`,
+            label: ability.name,
+            mitreTactic: ability.tactic || null,
+            mitreTechnique: ability.technique_id || null,
+            calderaAbilityId: ability.ability_id,
+            calderaAgentPaw: selectedAgentPaw,
+          }),
+        })
+        const data = (await res.json().catch(() => ({}))) as { error?: string }
+        if (!res.ok) {
+          setError(data.error || "Could not queue that Caldera ability.")
+          return
+        }
+        await loadView(selectedId)
+        setNotice(`Caldera ability "${ability.name}" queued for white-cell approval.`)
+        return
+      }
       const params = firstParamKey && paramValue.trim() ? { [firstParamKey]: paramValue.trim() } : undefined
       const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/effects`, {
         method: "POST",
@@ -782,7 +955,10 @@ export function ExercisePageClient() {
         await loadView(selectedId)
         return
       }
-      await loadView(selectedId)
+      await Promise.all([
+        loadView(selectedId),
+        calderaSlotId ? loadCaldera(selectedId, calderaSlotId, { fresh: true }) : Promise.resolve(),
+      ])
       if (action === "approve") {
         setNotice(
           data.dispatchedViaCaldera
@@ -795,11 +971,12 @@ export function ExercisePageClient() {
 
   async function calderaAction(
     slotId: string,
-    action: "start_manual_operation" | "sync_pending_links" | "kill_all",
+    action: "start_manual_operation" | "sync_pending_links" | "kill" | "kill_all",
+    operationId?: string,
   ) {
     if (!selectedId || !slotId) return
     if (action === "kill_all" && !window.confirm("Immediately stop all active Caldera operations in this slot?")) return
-    await runAction(`caldera-${action}`, async () => {
+    await runAction(`caldera-${action}-${operationId || "slot"}`, async () => {
       const res = await fetch(
         `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(slotId)}/caldera`,
         {
@@ -807,6 +984,7 @@ export function ExercisePageClient() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action,
+            operationId,
             adversaryId: action === "start_manual_operation" ? selectedAdversaryId : undefined,
           }),
         },
@@ -815,18 +993,26 @@ export function ExercisePageClient() {
         error?: string
         imported?: unknown[]
         killed?: string[]
+        operation?: { name?: string }
       }
       if (!res.ok) {
         setError(data.error || `Caldera ${action} failed.`)
         return
       }
-      await Promise.all([loadView(selectedId), loadCaldera(selectedId, slotId)])
+      await Promise.all([loadView(selectedId), loadCaldera(selectedId, slotId, { fresh: true })])
       if (action === "sync_pending_links") {
         setNotice(`Imported ${data.imported?.length ?? 0} paused Caldera step(s) for white-cell approval.`)
       } else if (action === "kill_all") {
         setNotice(`Stopped ${data.killed?.length ?? 0} active Caldera operation(s).`)
+      } else if (action === "kill") {
+        setNotice("Stopped Caldera operation.")
       } else {
-        setNotice("Manual-mode Caldera operation started (all steps paused for approval).")
+        const importedCount = data.imported?.length ?? 0
+        setNotice(
+          importedCount > 0
+            ? `Started manual-mode Caldera operation "${data.operation?.name || ""}" and imported ${importedCount} paused step(s) into the approval queue below.`
+            : `Started manual-mode Caldera operation "${data.operation?.name || ""}". Click "Sync paused steps" once Caldera queues the first step for approval.`,
+        )
       }
     })
   }
@@ -857,14 +1043,14 @@ export function ExercisePageClient() {
       })
       const data = (await res.json().catch(() => ({}))) as { error?: string }
       if (!res.ok) {
-        setError(data.error || "Could not create inject.")
+        setError(data.error || "Could not send notification.")
         return
       }
       setInjectPresetId("")
       setInjectTitle("")
       setInjectBody("")
       await loadView(selectedId)
-      setNotice(injectDeliverNow ? "Inject delivered." : "Inject scheduled.")
+      setNotice(injectDeliverNow ? "Notification sent to queue." : "Notification scheduled.")
     })
   }
 
@@ -878,10 +1064,11 @@ export function ExercisePageClient() {
       })
       if (!res.ok) {
         const d = (await res.json().catch(() => ({}))) as { error?: string }
-        setError(d.error || "Could not update inject.")
+        setError(d.error || "Could not update notification.")
         return
       }
       await loadView(selectedId)
+      if (action === "acknowledge") setNotice("Notification acknowledged.")
     })
   }
 
@@ -1139,6 +1326,25 @@ export function ExercisePageClient() {
             />
           )}
 
+          {pendingNotificationCount > 0 && tab !== "injects" && (
+            <div
+              className={cn(
+                "flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm",
+                statusSurface("warning"),
+              )}
+            >
+              <span className="flex items-center gap-2 font-medium text-foreground">
+                <Bell className="h-4 w-4 shrink-0" />
+                {pendingNotificationCount === 1
+                  ? "1 team notification is awaiting your acknowledgement."
+                  : `${pendingNotificationCount} team notifications are awaiting your acknowledgement.`}
+              </span>
+              <Button type="button" size="sm" variant="outline" onClick={() => setTab("injects")}>
+                Open Notifications
+              </Button>
+            </div>
+          )}
+
           <div className="flex flex-wrap gap-2 border-b border-border pb-2">
             <Button type="button" size="sm" variant={tab === "vms" ? "default" : "ghost"} onClick={() => setTab("vms")}>
               VMs &amp; Consoles ({view.vms.length})
@@ -1148,8 +1354,33 @@ export function ExercisePageClient() {
                 Red Effects &amp; Caldera ({view.effects.filter((e) => e.status === "pending").length} pending)
               </Button>
             )}
-            <Button type="button" size="sm" variant={tab === "injects" ? "default" : "ghost"} onClick={() => setTab("injects")}>
-              Injects ({view.injects.length})
+            <Button
+              type="button"
+              size="sm"
+              variant={tab === "injects" ? "default" : "ghost"}
+              className={cn(
+                pendingNotificationCount > 0 &&
+                  tab !== "injects" &&
+                  cn("border", statusSurface("warning")),
+              )}
+              onClick={() => setTab("injects")}
+            >
+              <span className="flex items-center gap-1.5">
+                {pendingNotificationCount > 0 && (
+                  <span className="relative flex h-2 w-2">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-500" />
+                  </span>
+                )}
+                Notifications
+                {pendingNotificationCount > 0 ? (
+                  <Badge className={cn("ml-0.5 px-1.5 py-0 text-[10px]", statusBadge("warning"))}>
+                    {pendingNotificationCount} pending
+                  </Badge>
+                ) : (
+                  <span>({view.injects.length})</span>
+                )}
+              </span>
             </Button>
             {view.canControl && (
               <Button type="button" size="sm" variant={tab === "setup" ? "default" : "ghost"} onClick={() => setTab("setup")}>
@@ -1180,6 +1411,51 @@ export function ExercisePageClient() {
               ) : (
                 view.slots.map((slot) => {
                   const slotVms = view.vms.filter((v) => v.slotId === slot.id)
+                  const blueVms = slotVms.filter((v) => v.cell === "blue")
+                  const redVms = slotVms.filter((v) => v.cell === "red")
+                  const showCellGroups = blueVms.length > 0 && redVms.length > 0
+                  const renderVmRow = (vm: VmView) => (
+                    <li key={vm.proxmoxId} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-sm">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium">{vm.name}</span>
+                        <span className="font-mono text-xs text-muted-foreground">VMID {vm.proxmoxId}</span>
+                        {vm.ip && <span className="font-mono text-xs text-muted-foreground">{vm.ip}</span>}
+                        <Badge variant="outline">{vm.zone.toUpperCase()}</Badge>
+                        <Badge variant="outline">{vm.cell}</Badge>
+                        {vm.roleTag && <Badge variant="secondary">{vm.roleTag}</Badge>}
+                        {vm.viewOnly && <Badge className={statusBadge("info")}>View only (server enforced)</Badge>}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button asChild variant="outline" size="sm">
+                          <a
+                            href={`/novnc-console.html?vmId=${vm.proxmoxId}&vmName=${encodeURIComponent(vm.name)}`}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            {vm.viewOnly ? "View console" : "Open console"}
+                          </a>
+                        </Button>
+                        {vm.canPower && (
+                          <>
+                            <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void powerVm(vm.proxmoxId, "start")}>
+                              Start
+                            </Button>
+                            <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void powerVm(vm.proxmoxId, "reset")}>
+                              Restart
+                            </Button>
+                            <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void powerVm(vm.proxmoxId, "stop")}>
+                              Stop
+                            </Button>
+                          </>
+                        )}
+                        {view.canManage && (
+                          <Button type="button" size="sm" variant="ghost" onClick={() => void removeVm(vm.proxmoxId)}>
+                            Unmap
+                          </Button>
+                        )}
+                      </div>
+                    </li>
+                  )
                   return (
                     <Card key={slot.id}>
                       <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
@@ -1213,51 +1489,23 @@ export function ExercisePageClient() {
                           <p className="text-sm text-muted-foreground">
                             No VMs are mapped for your cell in this slot yet.{view.canManage ? " Deploy the range or click Sync VMs from Ludus." : ""}
                           </p>
+                        ) : showCellGroups ? (
+                          <div className="space-y-4">
+                            <div className="space-y-2">
+                              <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                                Blue Team Infrastructure (visible to Blue &amp; White)
+                              </p>
+                              <ul className="space-y-2">{blueVms.map(renderVmRow)}</ul>
+                            </div>
+                            <div className="space-y-2">
+                              <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                                Red Zone Infrastructure (VLAN 99 — hidden from Blue)
+                              </p>
+                              <ul className="space-y-2">{redVms.map(renderVmRow)}</ul>
+                            </div>
+                          </div>
                         ) : (
-                          <ul className="space-y-2">
-                            {slotVms.map((vm) => (
-                              <li key={vm.proxmoxId} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-sm">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="font-medium">{vm.name}</span>
-                                  <span className="font-mono text-xs text-muted-foreground">VMID {vm.proxmoxId}</span>
-                                  {vm.ip && <span className="font-mono text-xs text-muted-foreground">{vm.ip}</span>}
-                                  <Badge variant="outline">{vm.zone.toUpperCase()}</Badge>
-                                  <Badge variant="outline">{vm.cell}</Badge>
-                                  {vm.roleTag && <Badge variant="secondary">{vm.roleTag}</Badge>}
-                                  {vm.viewOnly && <Badge className={statusBadge("info")}>View only (server enforced)</Badge>}
-                                </div>
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <Button asChild variant="outline" size="sm">
-                                    <a
-                                      href={`/novnc-console.html?vmId=${vm.proxmoxId}&vmName=${encodeURIComponent(vm.name)}`}
-                                      target="_blank"
-                                      rel="noreferrer"
-                                    >
-                                      {vm.viewOnly ? "View console" : "Open console"}
-                                    </a>
-                                  </Button>
-                                  {vm.canPower && (
-                                    <>
-                                      <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void powerVm(vm.proxmoxId, "start")}>
-                                        Start
-                                      </Button>
-                                      <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void powerVm(vm.proxmoxId, "reset")}>
-                                        Restart
-                                      </Button>
-                                      <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void powerVm(vm.proxmoxId, "stop")}>
-                                        Stop
-                                      </Button>
-                                    </>
-                                  )}
-                                  {view.canManage && (
-                                    <Button type="button" size="sm" variant="ghost" onClick={() => void removeVm(vm.proxmoxId)}>
-                                      Unmap
-                                    </Button>
-                                  )}
-                                </div>
-                              </li>
-                            ))}
-                          </ul>
+                          <ul className="space-y-2">{slotVms.map(renderVmRow)}</ul>
                         )}
                       </CardContent>
                     </Card>
@@ -1272,89 +1520,240 @@ export function ExercisePageClient() {
             <div className="space-y-6">
               {view.canChooseEffect && (
                 <Card>
-                  <CardHeader>
-                    <CardTitle className="text-base font-semibold">Propose red effect</CardTitle>
+                  <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
+                    <div>
+                      <CardTitle className="text-base font-semibold">Propose red effect</CardTitle>
+                      <p className="text-xs text-muted-foreground">
+                        Queue a graded scenario effect (with automated QEMU checks) or any live MITRE ATT&amp;CK ability from Caldera for white-cell approval.
+                      </p>
+                    </div>
+                    <div className="flex gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={effectMode === "catalog" ? "default" : "outline"}
+                        onClick={() => setEffectMode("catalog")}
+                      >
+                        Graded Catalog ({view.catalog.length})
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={effectMode === "caldera_ability" ? "default" : "outline"}
+                        onClick={() => setEffectMode("caldera_ability")}
+                      >
+                        Caldera Ability ({caldera?.abilities?.length ?? 0})
+                      </Button>
+                    </div>
                   </CardHeader>
                   <CardContent className="space-y-4">
-                    <div className="grid gap-4 md:grid-cols-4">
-                      <div className="space-y-2">
-                        <Label htmlFor="effect-slot">Target blue team</Label>
-                        <select
-                          id="effect-slot"
-                          className={SELECT_CLASS}
-                          value={effectSlotId}
-                          onChange={(e) => setEffectSlotId(e.target.value)}
-                        >
-                          {view.slots.length === 0 ? (
-                            <option value="">No slots configured</option>
-                          ) : (
-                            view.slots.map((s) => (
-                              <option key={s.id} value={s.id}>
-                                {s.name} ({s.rangeId})
-                              </option>
-                            ))
-                          )}
-                        </select>
-                      </div>
-                      <div className="space-y-2">
-                        <Label htmlFor="exercise-effect">Effect</Label>
-                        <select
-                          id="exercise-effect"
-                          className={SELECT_CLASS}
-                          value={catalogId}
-                          onChange={(e) => setCatalogId(e.target.value)}
-                        >
-                          {view.catalog.map((item) => (
-                            <option key={item.id} value={item.id}>
-                              {item.label} {item.mitreTechnique ? `(${item.mitreTechnique})` : ""}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="space-y-2">
-                        <Label htmlFor="exercise-target">Blue target VM</Label>
-                        <select
-                          id="exercise-target"
-                          className={SELECT_CLASS}
-                          disabled={filteredEffectTargets.length === 0}
-                          value={targetVm}
-                          onChange={(e) => setTargetVm(e.target.value)}
-                        >
-                          {filteredEffectTargets.length === 0 ? (
-                            <option value="">Sync slot VMs to populate targets</option>
-                          ) : (
-                            filteredEffectTargets.map((vm) => (
-                              <option key={vm.proxmoxId} value={vm.proxmoxId}>
-                                {vm.name} ({vm.zone.toUpperCase()}
-                                {vm.roleTag ? ` · ${vm.roleTag}` : ""})
-                              </option>
-                            ))
-                          )}
-                        </select>
-                      </div>
-                      <div className="space-y-2">
-                        <Label htmlFor="exercise-param">
-                          {firstParamKey ? selectedCatalogItem?.paramLabels?.[firstParamKey] || firstParamKey : "Parameter"}
-                        </Label>
-                        <Input
-                          id="exercise-param"
-                          disabled={!firstParamKey}
-                          value={paramValue}
-                          onChange={(e) => setParamValue(e.target.value)}
-                          placeholder={firstParamKey ? selectedCatalogItem?.defaultParams?.[firstParamKey] || "" : "No parameter required"}
-                        />
-                      </div>
-                    </div>
+                    {effectMode === "catalog" ? (
+                      <>
+                        <div className="grid gap-4 md:grid-cols-4">
+                          <div className="space-y-2">
+                            <Label htmlFor="effect-slot">Target blue team</Label>
+                            <select
+                              id="effect-slot"
+                              className={SELECT_CLASS}
+                              value={effectSlotId}
+                              onChange={(e) => {
+                                setEffectSlotId(e.target.value)
+                                setCalderaSlotId(e.target.value)
+                              }}
+                            >
+                              {view.slots.length === 0 ? (
+                                <option value="">No slots configured</option>
+                              ) : (
+                                view.slots.map((s) => (
+                                  <option key={s.id} value={s.id}>
+                                    {s.name} ({s.rangeId})
+                                  </option>
+                                ))
+                              )}
+                            </select>
+                          </div>
+                          <div className="space-y-2">
+                            <Label htmlFor="exercise-effect">Graded effect</Label>
+                            <select
+                              id="exercise-effect"
+                              className={SELECT_CLASS}
+                              value={catalogId}
+                              onChange={(e) => setCatalogId(e.target.value)}
+                            >
+                              {view.catalog.map((item) => (
+                                <option key={item.id} value={item.id}>
+                                  {item.label} {item.mitreTechnique ? `(${item.mitreTechnique})` : ""}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="space-y-2">
+                            <Label htmlFor="exercise-target">Blue target VM</Label>
+                            <select
+                              id="exercise-target"
+                              className={SELECT_CLASS}
+                              disabled={filteredEffectTargets.length === 0}
+                              value={targetVm}
+                              onChange={(e) => setTargetVm(e.target.value)}
+                            >
+                              {filteredEffectTargets.length === 0 ? (
+                                <option value="">Sync slot VMs to populate targets</option>
+                              ) : (
+                                filteredEffectTargets.map((vm) => (
+                                  <option key={vm.proxmoxId} value={vm.proxmoxId}>
+                                    {vm.name} ({vm.zone.toUpperCase()}
+                                    {vm.roleTag ? ` · ${vm.roleTag}` : ""})
+                                  </option>
+                                ))
+                              )}
+                            </select>
+                          </div>
+                          <div className="space-y-2">
+                            <Label htmlFor="exercise-param">
+                              {firstParamKey ? selectedCatalogItem?.paramLabels?.[firstParamKey] || firstParamKey : "Parameter"}
+                            </Label>
+                            <Input
+                              id="exercise-param"
+                              disabled={!firstParamKey}
+                              value={paramValue}
+                              onChange={(e) => setParamValue(e.target.value)}
+                              placeholder={firstParamKey ? selectedCatalogItem?.defaultParams?.[firstParamKey] || "" : "No parameter required"}
+                            />
+                          </div>
+                        </div>
 
-                    {selectedCatalogItem && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-                        <span>
-                          {selectedCatalogItem.summary} (Penalty: -{selectedCatalogItem.pointsPenalty} pts · Recovery: +{selectedCatalogItem.pointsRecovery} pts)
-                        </span>
-                        <Button type="button" disabled={busy !== null || view.slots.length === 0} onClick={() => void chooseEffect()}>
-                          Queue effect for approval
-                        </Button>
-                      </div>
+                        {selectedCatalogItem && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                            <span>
+                              {selectedCatalogItem.summary} (Penalty: -{selectedCatalogItem.pointsPenalty} pts · Recovery: +{selectedCatalogItem.pointsRecovery} pts)
+                              {view.canManageScenarios && (
+                                <>
+                                  {" · "}
+                                  <button
+                                    type="button"
+                                    className="text-primary underline"
+                                    onClick={() => setTab("scenarios")}
+                                  >
+                                    Add custom effects in Scenarios
+                                  </button>
+                                </>
+                              )}
+                            </span>
+                            <Button type="button" disabled={busy !== null || view.slots.length === 0} onClick={() => void chooseEffect()}>
+                              Queue effect for approval
+                            </Button>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        {calderaLoading && !caldera ? (
+                          <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                            Loading Caldera agents and abilities…
+                          </div>
+                        ) : !caldera?.reachable ? (
+                          <p className="text-sm text-muted-foreground">
+                            Caldera is not reachable for this slot yet. Check the Per-slot Caldera panel below.
+                          </p>
+                        ) : (
+                          <>
+                            <div className="grid gap-4 md:grid-cols-4">
+                              <div className="space-y-2">
+                                <Label htmlFor="caldera-effect-slot">Target blue team</Label>
+                                <select
+                                  id="caldera-effect-slot"
+                                  className={SELECT_CLASS}
+                                  value={calderaSlotId}
+                                  onChange={(e) => {
+                                    setEffectSlotId(e.target.value)
+                                    setCalderaSlotId(e.target.value)
+                                  }}
+                                >
+                                  {view.slots.map((s) => (
+                                    <option key={s.id} value={s.id}>
+                                      {s.name} ({s.rangeId})
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div className="space-y-2">
+                                <Label htmlFor="caldera-agent-paw">Target Sandcat agent</Label>
+                                <select
+                                  id="caldera-agent-paw"
+                                  className={SELECT_CLASS}
+                                  disabled={caldera.agents.length === 0}
+                                  value={selectedAgentPaw}
+                                  onChange={(e) => setSelectedAgentPaw(e.target.value)}
+                                >
+                                  {caldera.agents.length === 0 ? (
+                                    <option value="">No Sandcat agents connected</option>
+                                  ) : (
+                                    caldera.agents.map((ag) => (
+                                      <option key={ag.paw} value={ag.paw}>
+                                        {ag.host} ({ag.platform || "unknown"} · paw {ag.paw})
+                                      </option>
+                                    ))
+                                  )}
+                                </select>
+                              </div>
+                              <div className="space-y-2">
+                                <Label htmlFor="caldera-ability-filter">Filter abilities</Label>
+                                <Input
+                                  id="caldera-ability-filter"
+                                  value={abilityFilter}
+                                  onChange={(e) => setAbilityFilter(e.target.value)}
+                                  placeholder="Search tactic, technique, name…"
+                                />
+                              </div>
+                              <div className="space-y-2">
+                                <Label htmlFor="caldera-ability-select">
+                                  Caldera ability ({filteredCalderaAbilities.length})
+                                </Label>
+                                <select
+                                  id="caldera-ability-select"
+                                  className={SELECT_CLASS}
+                                  disabled={filteredCalderaAbilities.length === 0}
+                                  value={selectedAbilityId}
+                                  onChange={(e) => setSelectedAbilityId(e.target.value)}
+                                >
+                                  {filteredCalderaAbilities.length === 0 ? (
+                                    <option value="">No matching abilities</option>
+                                  ) : (
+                                    filteredCalderaAbilities.map((ab) => (
+                                      <option key={ab.ability_id} value={ab.ability_id}>
+                                        {ab.name}
+                                        {ab.technique_id ? ` (${ab.technique_id})` : ""}
+                                        {ab.platforms?.length ? ` [${ab.platforms.join("/")}]` : ""}
+                                      </option>
+                                    ))
+                                  )}
+                                </select>
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                              <span>
+                                {selectedCalderaAbility ? (
+                                  <>
+                                    <strong>{selectedCalderaAbility.tactic || "ATT&CK"}</strong>
+                                    {selectedCalderaAbility.technique_id ? ` · ${selectedCalderaAbility.technique_id}` : ""}
+                                    {selectedCalderaAbility.description ? ` — ${selectedCalderaAbility.description}` : ""}
+                                  </>
+                                ) : (
+                                  "When approved by white cell, LUX submits and executes this ability directly on the chosen Sandcat agent."
+                                )}
+                              </span>
+                              <Button
+                                type="button"
+                                disabled={busy !== null || !selectedAbilityId || !selectedAgentPaw}
+                                onClick={() => void chooseEffect()}
+                              >
+                                Queue Caldera ability for approval
+                              </Button>
+                            </div>
+                          </>
+                        )}
+                      </>
                     )}
                   </CardContent>
                 </Card>
@@ -1362,12 +1761,20 @@ export function ExercisePageClient() {
 
               <Card>
                 <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
-                  <CardTitle className="text-base font-semibold">Per-slot Caldera connector</CardTitle>
+                  <div>
+                    <CardTitle className="text-base font-semibold">Per-slot Caldera connector</CardTitle>
+                    <p className="text-xs text-muted-foreground">
+                      Manual-mode operations run an adversary profile step-by-step against connected Sandcat agents; every step pauses until White Cell approves it in the queue below.
+                    </p>
+                  </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <select
                       className="h-9 rounded-md border border-input bg-background px-2 text-sm"
                       value={calderaSlotId}
-                      onChange={(e) => setCalderaSlotId(e.target.value)}
+                      onChange={(e) => {
+                        setCalderaSlotId(e.target.value)
+                        setEffectSlotId(e.target.value)
+                      }}
                     >
                       {view.slots.map((s) => (
                         <option key={s.id} value={s.id}>
@@ -1375,7 +1782,14 @@ export function ExercisePageClient() {
                         </option>
                       ))}
                     </select>
-                    <Button type="button" size="sm" variant="outline" onClick={() => void loadCaldera(selectedId, calderaSlotId)}>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={calderaLoading}
+                      onClick={() => void loadCaldera(selectedId, calderaSlotId, { fresh: true })}
+                    >
+                      <RefreshCw className={cn("mr-1.5 h-3.5 w-3.5", calderaLoading && "animate-spin")} />
                       Refresh
                     </Button>
                     <Button
@@ -1400,8 +1814,13 @@ export function ExercisePageClient() {
                     )}
                   </div>
                 </CardHeader>
-                <CardContent className="space-y-3 text-sm">
-                  {!caldera || !caldera.configured ? (
+                <CardContent className="space-y-4 text-sm">
+                  {calderaLoading && !caldera ? (
+                    <div className="flex items-center gap-2 py-2 text-muted-foreground">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Connecting to Caldera on {slotById.get(calderaSlotId)?.name || "selected slot"}…
+                    </div>
+                  ) : !caldera || !caldera.configured ? (
                     <p className="text-muted-foreground">
                       Caldera is auto-discovered from VLAN 99 when you sync VMs for a slot. Add the slot&apos;s Caldera API key under <strong>Slots &amp; Cells</strong> if needed.
                     </p>
@@ -1409,24 +1828,69 @@ export function ExercisePageClient() {
                     <p className="text-destructive">Caldera unreachable: {caldera.error || "connection failed"}</p>
                   ) : (
                     <>
-                      <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
                         <span>Agents: <strong>{caldera.agents.length}</strong></span>
                         <span>Adversaries: <strong>{caldera.adversaries.length}</strong></span>
+                        <span>Abilities: <strong>{caldera.abilities.length}</strong></span>
                         <span>Operations: <strong>{caldera.operations.length}</strong></span>
+                        {calderaLoading && (
+                          <span className="inline-flex items-center gap-1 text-muted-foreground">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            Refreshing…
+                          </span>
+                        )}
                       </div>
+
+                      {/* Connected Sandcat Agents */}
+                      <div className="space-y-1.5">
+                        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                          Connected Sandcat Agents ({caldera.agents.length})
+                        </p>
+                        {caldera.agents.length === 0 ? (
+                          <p className="text-xs text-muted-foreground">
+                            No Sandcat agents have beaconed in yet. Ensure the target blue VM&apos;s Caldera agent service is running.
+                          </p>
+                        ) : (
+                          <ul className="grid gap-2 md:grid-cols-2">
+                            {caldera.agents.map((ag) => (
+                              <li
+                                key={ag.paw}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/20 px-3 py-2 text-xs"
+                              >
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <Badge className={statusBadge(ag.trusted === false ? "warning" : "success")}>
+                                    {ag.host}
+                                  </Badge>
+                                  <span className="font-mono text-muted-foreground">paw {ag.paw}</span>
+                                  {ag.platform && <Badge variant="outline">{ag.platform}</Badge>}
+                                  {ag.group && <Badge variant="secondary">{ag.group}</Badge>}
+                                </div>
+                                {ag.executors && ag.executors.length > 0 && (
+                                  <span className="font-mono text-[11px] text-muted-foreground">
+                                    {ag.executors.join(", ")}
+                                  </span>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+
+                      {/* Start manual-mode adversary operation */}
                       {view.canChooseEffect && caldera.adversaries.length > 0 && (
-                        <div className="flex flex-wrap items-end gap-2 pt-1">
-                          <div className="space-y-1">
-                            <Label htmlFor="caldera-adv">Start manual-mode Caldera operation</Label>
+                        <div className="flex flex-wrap items-end gap-2 rounded-md border border-border bg-muted/20 p-3">
+                          <div className="min-w-[260px] flex-1 space-y-1">
+                            <Label htmlFor="caldera-adv">Start manual-mode adversary operation</Label>
                             <select
                               id="caldera-adv"
-                              className="flex h-9 rounded-md border border-input bg-background px-3 text-sm"
+                              className={SELECT_CLASS}
                               value={selectedAdversaryId}
                               onChange={(e) => setSelectedAdversaryId(e.target.value)}
                             >
                               {caldera.adversaries.map((adv) => (
                                 <option key={adv.adversary_id} value={adv.adversary_id}>
                                   {adv.name}
+                                  {adv.description ? ` — ${adv.description.slice(0, 60)}` : ""}
                                 </option>
                               ))}
                             </select>
@@ -1434,13 +1898,114 @@ export function ExercisePageClient() {
                           <Button
                             type="button"
                             size="sm"
-                            disabled={busy !== null}
+                            disabled={busy !== null || caldera.agents.length === 0}
                             onClick={() => void calderaAction(calderaSlotId, "start_manual_operation")}
                           >
                             Start manual op
                           </Button>
                         </div>
                       )}
+
+                      {/* Live Operations & Step Chain */}
+                      <div className="space-y-2">
+                        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                          Caldera Operations &amp; Step Chain ({caldera.operations.length})
+                        </p>
+                        {caldera.operations.length === 0 ? (
+                          <p className="text-xs text-muted-foreground">
+                            No Caldera operations yet. Start a manual adversary operation above, or propose a single Caldera ability in the card above.
+                          </p>
+                        ) : (
+                          <ul className="space-y-2.5">
+                            {caldera.operations.map((op) => {
+                              const links = op.chain || []
+                              const pausedCount = links.filter((l) => l.status === -1).length
+                              const isActive = op.state !== "finished" && op.state !== "cleanup"
+                              return (
+                                <li key={op.id} className="rounded-md border border-border p-3 text-xs">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="text-sm font-medium">{op.name}</span>
+                                      <Badge className={statusBadge(isActive ? "success" : "neutral")}>{op.state}</Badge>
+                                      {op.autonomous === 0 && <Badge variant="outline">manual approval</Badge>}
+                                      {op.adversary?.name && <Badge variant="secondary">{op.adversary.name}</Badge>}
+                                      {pausedCount > 0 && (
+                                        <Badge className={statusBadge("warning")}>
+                                          {pausedCount} paused step{pausedCount === 1 ? "" : "s"}
+                                        </Badge>
+                                      )}
+                                    </div>
+                                    <div className="flex items-center gap-1.5">
+                                      {pausedCount > 0 && (
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="outline"
+                                          disabled={busy !== null}
+                                          onClick={() => void calderaAction(calderaSlotId, "sync_pending_links")}
+                                        >
+                                          Import paused to queue
+                                        </Button>
+                                      )}
+                                      {view.canKillCaldera && isActive && (
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="ghost"
+                                          disabled={busy !== null}
+                                          onClick={() => void calderaAction(calderaSlotId, "kill", op.id)}
+                                        >
+                                          Stop op
+                                        </Button>
+                                      )}
+                                    </div>
+                                  </div>
+                                  {links.length === 0 ? (
+                                    <p className="mt-2 text-muted-foreground">
+                                      No steps queued in this operation yet (waiting for planner or compatible agent).
+                                    </p>
+                                  ) : (
+                                    <ul className="mt-2 space-y-1.5 border-t border-border/60 pt-2">
+                                      {links.map((lk) => {
+                                        const meta = calderaLinkStatusMeta(lk.status)
+                                        return (
+                                          <li
+                                            key={lk.id}
+                                            className="flex flex-col gap-1 rounded bg-muted/30 px-2.5 py-1.5"
+                                          >
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                              <div className="flex flex-wrap items-center gap-1.5">
+                                                <span className="font-medium text-foreground">
+                                                  {lk.ability?.name || `Step ${lk.id.slice(0, 8)}`}
+                                                </span>
+                                                {lk.ability?.technique_id && (
+                                                  <Badge variant="outline" className="text-[10px]">
+                                                    {lk.ability.technique_id}
+                                                  </Badge>
+                                                )}
+                                                <span className="font-mono text-[11px] text-muted-foreground">
+                                                  paw {lk.paw}
+                                                  {lk.host ? ` (${lk.host})` : ""}
+                                                </span>
+                                              </div>
+                                              <Badge className={statusBadge(meta.tone)}>{meta.label}</Badge>
+                                            </div>
+                                            {lk.command && (
+                                              <code className="block truncate font-mono text-[11px] text-muted-foreground">
+                                                $ {lk.command}
+                                              </code>
+                                            )}
+                                          </li>
+                                        )
+                                      })}
+                                    </ul>
+                                  )}
+                                </li>
+                              )
+                            })}
+                          </ul>
+                        )}
+                      </div>
                     </>
                   )}
                 </CardContent>
@@ -1515,25 +2080,25 @@ export function ExercisePageClient() {
             </div>
           )}
 
-          {/* ── TAB: INJECTS ────────────────────────────────────────────────── */}
+          {/* ── TAB: NOTIFICATIONS QUEUE ────────────────────────────────────── */}
           {tab === "injects" && (
             <div className="space-y-6">
               {view.canManageClockAndInjects && (
                 <Card>
                   <CardHeader>
-                    <CardTitle className="text-base font-semibold">Create white-cell inject</CardTitle>
+                    <CardTitle className="text-base font-semibold">Send team notification</CardTitle>
                   </CardHeader>
                   <CardContent className="space-y-4">
                     <div className="grid gap-4 md:grid-cols-4">
                       <div className="space-y-2">
-                        <Label htmlFor="inj-preset">Inject preset</Label>
+                        <Label htmlFor="inj-preset">Message template</Label>
                         <select
                           id="inj-preset"
                           className={SELECT_CLASS}
                           value={injectPresetId}
                           onChange={(e) => applyInjectPreset(e.target.value)}
                         >
-                          <option value="">Choose a preset…</option>
+                          <option value="">Choose a template…</option>
                           {injectTemplates.map((tpl) => (
                             <option key={tpl.id} value={tpl.id}>
                               {tpl.label} ({tpl.audience})
@@ -1593,10 +2158,10 @@ export function ExercisePageClient() {
                           checked={injectDeliverNow}
                           onChange={(e) => setInjectDeliverNow(e.target.checked)}
                         />
-                        Deliver immediately
+                        Send immediately
                       </label>
                       <Button type="button" disabled={busy !== null || !injectTitle.trim()} onClick={() => void createInject()}>
-                        {injectDeliverNow ? "Deliver inject" : "Schedule inject"}
+                        {injectDeliverNow ? "Send notification" : "Schedule notification"}
                       </Button>
                     </div>
                   </CardContent>
@@ -1604,51 +2169,68 @@ export function ExercisePageClient() {
               )}
 
               <Card>
-                <CardHeader>
-                  <CardTitle className="text-base font-semibold">Inject feed</CardTitle>
+                <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
+                  <CardTitle className="text-base font-semibold">Notification queue</CardTitle>
+                  {pendingNotificationCount > 0 && (
+                    <Badge className={statusBadge("warning")}>
+                      {pendingNotificationCount} pending acknowledgement
+                    </Badge>
+                  )}
                 </CardHeader>
                 <CardContent>
                   {view.injects.length === 0 ? (
-                    <p className="text-sm text-muted-foreground">No injects yet.</p>
+                    <p className="text-sm text-muted-foreground">No notifications yet.</p>
                   ) : (
                     <ul className="space-y-3">
-                      {view.injects.map((inj) => (
-                        <li key={inj.id} className="rounded-md border border-border p-3 text-sm">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-medium">{inj.title}</span>
-                              <Badge variant="outline">{inj.audience}</Badge>
-                              <Badge className={statusBadge(inj.status === "delivered" ? "success" : inj.status === "cancelled" ? "neutral" : "warning")}>
-                                {inj.status}
-                              </Badge>
-                              {inj.offsetMinutes != null && (
-                                <span className="font-mono text-xs text-muted-foreground">T+{inj.offsetMinutes}m</span>
-                              )}
-                            </div>
-                            <div className="flex gap-2">
-                              {view.canManageClockAndInjects && inj.status === "scheduled" && (
-                                <>
-                                  <Button type="button" size="sm" onClick={() => void updateInject(inj.id, "deliver")}>
-                                    Deliver now
+                      {view.injects.map((inj) => {
+                        const needsAck = inj.status === "delivered" && !inj.acknowledgedBy
+                        return (
+                          <li
+                            key={inj.id}
+                            className={cn(
+                              "rounded-md border p-3 text-sm",
+                              needsAck ? statusSurface("warning") : "border-border",
+                            )}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-medium">{inj.title}</span>
+                                <Badge variant="outline">{inj.audience}</Badge>
+                                <Badge className={statusBadge(inj.status === "delivered" ? "success" : inj.status === "cancelled" ? "neutral" : "warning")}>
+                                  {inj.status === "delivered" ? "sent" : inj.status}
+                                </Badge>
+                                {needsAck && (
+                                  <Badge className={statusBadge("warning")}>Pending acknowledgement</Badge>
+                                )}
+                                {inj.offsetMinutes != null && (
+                                  <span className="font-mono text-xs text-muted-foreground">T+{inj.offsetMinutes}m</span>
+                                )}
+                              </div>
+                              <div className="flex gap-2">
+                                {view.canManageClockAndInjects && inj.status === "scheduled" && (
+                                  <>
+                                    <Button type="button" size="sm" onClick={() => void updateInject(inj.id, "deliver")}>
+                                      Send now
+                                    </Button>
+                                    <Button type="button" size="sm" variant="outline" onClick={() => void updateInject(inj.id, "cancel")}>
+                                      Cancel
+                                    </Button>
+                                  </>
+                                )}
+                                {needsAck && (
+                                  <Button type="button" size="sm" onClick={() => void updateInject(inj.id, "acknowledge")}>
+                                    Acknowledge
                                   </Button>
-                                  <Button type="button" size="sm" variant="outline" onClick={() => void updateInject(inj.id, "cancel")}>
-                                    Cancel
-                                  </Button>
-                                </>
-                              )}
-                              {inj.status === "delivered" && !inj.acknowledgedBy && (
-                                <Button type="button" size="sm" variant="outline" onClick={() => void updateInject(inj.id, "acknowledge")}>
-                                  Acknowledge
-                                </Button>
-                              )}
+                                )}
+                              </div>
                             </div>
-                          </div>
-                          <p className="mt-2 whitespace-pre-wrap text-sm text-muted-foreground">{inj.body}</p>
-                          {inj.acknowledgedBy && (
-                            <p className={cn("mt-1 text-xs", statusText("success"))}>Acknowledged by {inj.acknowledgedBy}</p>
-                          )}
-                        </li>
-                      ))}
+                            <p className="mt-2 whitespace-pre-wrap text-sm text-muted-foreground">{inj.body}</p>
+                            {inj.acknowledgedBy && (
+                              <p className={cn("mt-1 text-xs", statusText("success"))}>Acknowledged by {inj.acknowledgedBy}</p>
+                            )}
+                          </li>
+                        )
+                      })}
                     </ul>
                   )}
                 </CardContent>

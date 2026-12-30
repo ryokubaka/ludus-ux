@@ -7,6 +7,7 @@ import {
   calderaDecideLink,
   calderaKillOperation,
   dispatchApprovedEffectToCaldera,
+  invalidateCalderaSlotSnapshotCache,
 } from "@/lib/exercise/caldera-client"
 import {
   decideExerciseEffect,
@@ -48,6 +49,7 @@ export async function POST(
     }
     if (slot && effect.calderaOperationId && slot.calderaUrl && slot.calderaHasApiKey) {
       await calderaKillOperation(slot, effect.calderaOperationId).catch(() => {})
+      invalidateCalderaSlotSnapshotCache(slot.id)
     }
     const killed = killExerciseEffect(effectId, actor.username, "Killed by white cell.")
     logLuxRouteAction(request, gate.session, { detail: `exercise=${id} kill_effect=${effectId}` })
@@ -71,6 +73,7 @@ export async function POST(
         calderaOperationId: dispatch.calderaOperationId,
         calderaLinkId: dispatch.calderaLinkId,
       })
+      if (slot && dispatch.dispatchedViaCaldera) invalidateCalderaSlotSnapshotCache(slot.id)
       logLuxRouteAction(request, gate.session, { detail: `exercise=${id} send_effect=${effectId}` })
       return NextResponse.json({ effect: sent, dispatchedViaCaldera: dispatch.dispatchedViaCaldera })
     } catch (err) {
@@ -90,6 +93,7 @@ export async function POST(
     if (action === "reject") {
       if (slot && effect.calderaOperationId && effect.calderaLinkId && slot.calderaUrl && slot.calderaHasApiKey) {
         await calderaDecideLink(slot, effect.calderaOperationId, effect.calderaLinkId, "discard").catch(() => {})
+        invalidateCalderaSlotSnapshotCache(slot.id)
       }
       const rejected = decideExerciseEffect({ effectId, decidedBy: actor.username, decision: "reject" })
       logLuxRouteAction(request, gate.session, { detail: `exercise=${id} reject_effect=${effectId}` })
@@ -113,6 +117,7 @@ export async function POST(
         ? "Approved and dispatched to slot Caldera server."
         : "Approved and recorded as sent.",
     })
+    if (slot && dispatch.dispatchedViaCaldera) invalidateCalderaSlotSnapshotCache(slot.id)
     logLuxRouteAction(request, gate.session, {
       detail: `exercise=${id} approve_send_effect=${effectId} caldera=${dispatch.dispatchedViaCaldera}`,
     })

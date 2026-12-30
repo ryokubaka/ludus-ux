@@ -5,12 +5,11 @@ import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { canChooseEffect, canKillCaldera, canSeeEffects, memberCanActOnSlot } from "@/lib/exercise/access"
 import {
   calderaCreateManualOperation,
+  calderaFetchSlotSnapshot,
   calderaKillAllOperations,
   calderaKillOperation,
-  calderaListAbilities,
-  calderaListAdversaries,
-  calderaListAgents,
   calderaListOperations,
+  invalidateCalderaSlotSnapshotCache,
 } from "@/lib/exercise/caldera-client"
 import {
   chooseExerciseEffect,
@@ -50,27 +49,17 @@ export async function GET(
     })
   }
 
-  const [agentsRes, advRes, abRes, opsRes] = await Promise.all([
-    calderaListAgents(slot),
-    calderaListAdversaries(slot),
-    calderaListAbilities(slot),
-    calderaListOperations(slot),
-  ])
-
-  const firstErr =
-    (!agentsRes.ok && agentsRes.error) ||
-    (!opsRes.ok && opsRes.error) ||
-    (!advRes.ok && advRes.error) ||
-    null
+  const bypassCache = request.nextUrl.searchParams.get("fresh") === "1"
+  const snapshot = await calderaFetchSlotSnapshot(slot, { bypassCache })
 
   return NextResponse.json({
     configured: true,
-    reachable: agentsRes.ok,
-    error: firstErr,
-    agents: agentsRes.ok && Array.isArray(agentsRes.data) ? agentsRes.data : [],
-    adversaries: advRes.ok && Array.isArray(advRes.data) ? advRes.data : [],
-    abilities: abRes.ok && Array.isArray(abRes.data) ? abRes.data.slice(0, 200) : [],
-    operations: opsRes.ok && Array.isArray(opsRes.data) ? opsRes.data : [],
+    reachable: snapshot.reachable,
+    error: snapshot.error,
+    agents: snapshot.agents,
+    adversaries: snapshot.adversaries,
+    abilities: snapshot.abilities,
+    operations: snapshot.operations,
   })
 }
 
@@ -108,6 +97,7 @@ export async function POST(
     }
     if (action === "kill" && typeof body.operationId === "string" && body.operationId.trim()) {
       const res = await calderaKillOperation(slot, body.operationId.trim())
+      invalidateCalderaSlotSnapshotCache(slotId)
       for (const fx of listExerciseEffects(id, slotId)) {
         if (fx.calderaOperationId === body.operationId.trim() && (fx.status === "pending" || fx.status === "approved")) {
           killExerciseEffect(fx.id, actor.username, "Caldera operation killed by white cell.")
@@ -118,6 +108,7 @@ export async function POST(
       return NextResponse.json({ ok: true, operation: res.data })
     }
     const res = await calderaKillAllOperations(slot)
+    invalidateCalderaSlotSnapshotCache(slotId)
     for (const fx of listExerciseEffects(id, slotId)) {
       if (fx.status === "pending" || fx.status === "approved") {
         killExerciseEffect(fx.id, actor.username, "All Caldera operations killed by white cell.")
@@ -147,8 +138,41 @@ export async function POST(
     if (!created.ok || !created.data) {
       return NextResponse.json({ error: created.error || "Could not start manual Caldera operation." }, { status: 502 })
     }
+    invalidateCalderaSlotSnapshotCache(slotId)
     logLuxRouteAction(request, gate.session, { detail: `slot=${slotId} caldera manual_op=${created.data.id}` })
-    return NextResponse.json({ operation: created.data })
+
+    // Wait briefly for Caldera's planner to queue the first paused step(s) (`status === -1`),
+    // then auto-import them into LUX's White Cell approval queue so operators see them immediately.
+    await new Promise((resolve) => setTimeout(resolve, 1200))
+    const imported = []
+    const opsAfter = await calderaListOperations(slot)
+    if (opsAfter.ok && Array.isArray(opsAfter.data)) {
+      const existingLinks = new Set(
+        listExerciseEffects(id, slotId)
+          .map((fx) => fx.calderaLinkId)
+          .filter((x): x is string => Boolean(x)),
+      )
+      const opRecord = opsAfter.data.find((o) => o.id === created.data!.id)
+      for (const link of opRecord?.chain || []) {
+        if (link.status !== -1 || existingLinks.has(link.id)) continue
+        const fx = chooseExerciseEffect({
+          exerciseId: id,
+          slotId,
+          catalogId: `caldera:${link.ability?.ability_id || link.id}`,
+          label: link.ability?.name || `Caldera link ${link.id.slice(0, 8)}`,
+          mitreTactic: link.ability?.tactic || null,
+          mitreTechnique: link.ability?.technique_id || null,
+          chosenBy: actor.username,
+          calderaOperationId: opRecord!.id,
+          calderaLinkId: link.id,
+          calderaAbilityId: link.ability?.ability_id || null,
+          calderaAgentPaw: link.paw || null,
+        })
+        imported.push(fx)
+      }
+    }
+    invalidateCalderaSlotSnapshotCache(slotId)
+    return NextResponse.json({ operation: created.data, imported })
   }
 
   if (action === "sync_pending_links") {

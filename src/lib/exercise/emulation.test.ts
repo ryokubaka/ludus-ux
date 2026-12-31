@@ -182,7 +182,7 @@ describe("exercise infrastructure classification & emulation helpers", () => {
     expect(findFakeInternetVm([vms[0]])).toBeNull()
   })
 
-  it("builds valid GHOSTS timeline JSON with browser + Office activity on Windows", () => {
+  it("builds valid GHOSTS 9.9.2 timeline JSON with offline browser + Office activity on Windows", () => {
     const raw = buildGhostsTimelineJson({
       os: "windows",
       profile: "office_worker",
@@ -191,18 +191,32 @@ describe("exercise infrastructure classification & emulation helpers", () => {
       intervalMinutes: 5,
     })
     const parsed = JSON.parse(raw) as {
-      Id: string
+      Id?: string
       Status: string
       TimeLineHandlers: Array<{ HandlerType: string; TimeLineEvents: Array<{ Command: string; CommandArgs: string[] }> }>
     }
-    expect(parsed.Id).toBe("lux-office_worker")
+    expect(parsed.Id).toBeUndefined()
     expect(parsed.Status).toBe("Run")
-    expect(parsed.TimeLineHandlers.some((h) => h.HandlerType === "BrowserChrome")).toBe(true)
     expect(
       parsed.TimeLineHandlers.some(
         (h) =>
           h.HandlerType === "Command" &&
-          h.TimeLineEvents.some((e) => e.CommandArgs.some((a) => a.includes("Invoke-OfficeActivity.ps1"))),
+          h.TimeLineEvents.some(
+            (e) =>
+              e.Command === "random" &&
+              e.CommandArgs.some((a) => a.includes("Invoke-BrowseActivity.ps1 -Profile office_worker")),
+          ),
+      ),
+    ).toBe(true)
+    expect(
+      parsed.TimeLineHandlers.some(
+        (h) =>
+          h.HandlerType === "Command" &&
+          h.TimeLineEvents.some(
+            (e) =>
+              e.Command === "random" &&
+              e.CommandArgs.some((a) => a.includes("Invoke-OfficeActivity.ps1 -Profile office_worker")),
+          ),
       ),
     ).toBe(true)
   })

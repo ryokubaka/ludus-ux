@@ -163,27 +163,51 @@ export function buildGhostsTimelineJson(opts: {
   const handlers: Record<string, unknown>[] = []
 
   if (opts.browseEnabled) {
-    handlers.push({
-      HandlerType: opts.os === "linux" ? "BrowserFirefox" : "BrowserChrome",
-      Initial: urls[0] ?? "https://ironwater-municipal.gov/",
-      UtcTimeOn: "00:00:00",
-      UtcTimeOff: "24:00:00",
-      HandlerArgs: {
-        "is-headless": opts.os === "linux",
-        "stickiness": 60,
-        "stickiness-depth-min": 1,
-        "stickiness-depth-max": 3,
-      },
-      Loop: true,
-      TimeLineEvents: [
-        {
-          Command: "random",
-          CommandArgs: urls,
-          DelayAfter: delayMs,
-          DelayBefore: 5_000,
+    if (opts.os === "windows") {
+      // GHOSTS 9.9.2's BrowserChrome handler relies on Selenium Manager fetching
+      // chromedriver over the public Internet, which fails when Testing Mode
+      // isolates the range. Invoke-BrowseActivity.ps1 launches real Chrome
+      // directly against Hollownet Fake Internet URLs 100% offline.
+      handlers.push({
+        HandlerType: "Command",
+        Initial: "",
+        UtcTimeOn: "00:00:00",
+        UtcTimeOff: "24:00:00",
+        Loop: true,
+        TimeLineEvents: [
+          {
+            Command: "random",
+            CommandArgs: [
+              `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\\opt\\ghosts\\Invoke-BrowseActivity.ps1 -Profile ${opts.profile}`,
+            ],
+            DelayAfter: delayMs,
+            DelayBefore: 5_000,
+          },
+        ],
+      })
+    } else {
+      handlers.push({
+        HandlerType: "BrowserFirefox",
+        Initial: urls[0] ?? "https://ironwater-municipal.gov/",
+        UtcTimeOn: "00:00:00",
+        UtcTimeOff: "24:00:00",
+        HandlerArgs: {
+          "is-headless": true,
+          "stickiness": 60,
+          "stickiness-depth-min": 1,
+          "stickiness-depth-max": 3,
         },
-      ],
-    })
+        Loop: true,
+        TimeLineEvents: [
+          {
+            Command: "random",
+            CommandArgs: urls,
+            DelayAfter: delayMs,
+            DelayBefore: 5_000,
+          },
+        ],
+      })
+    }
   }
 
   if (opts.officeEnabled && opts.os === "windows") {
@@ -195,17 +219,9 @@ export function buildGhostsTimelineJson(opts: {
       Loop: true,
       TimeLineEvents: [
         {
-          Command: "powershell.exe",
+          Command: "random",
           CommandArgs: [
-            "-NoProfile",
-            "-WindowStyle",
-            "Hidden",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            "C:\\opt\\ghosts\\Invoke-OfficeActivity.ps1",
-            "-Profile",
-            opts.profile,
+            `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\\opt\\ghosts\\Invoke-OfficeActivity.ps1 -Profile ${opts.profile}`,
           ],
           DelayAfter: Math.max(delayMs, 180_000),
           DelayBefore: 15_000,
@@ -236,9 +252,10 @@ export function buildGhostsTimelineJson(opts: {
     })
   }
 
+  // Omit Id: GHOSTS 9.9.2 deserializes Timeline.Id as System.Guid and rejects
+  // non-GUID strings.
   return JSON.stringify(
     {
-      Id: `lux-${opts.profile}`,
       Status: "Run",
       TimeLineHandlers: handlers,
     },

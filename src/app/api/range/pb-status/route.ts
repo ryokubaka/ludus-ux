@@ -124,13 +124,33 @@ export async function GET(request: NextRequest) {
     const missing = ids.filter((id) => !pbById[id])
     const ludusById = new Map<string, RangeObject>()
     if (missing.length > 0) {
-      // Ludus `/range` covers the effective user's own ranges. Group-shared
-      // ranges still come from PocketBase above.
+      // Ludus v2 `GET /range` without `rangeID` only returns the user's default
+      // range, so also query `GET /range?rangeID=<id>` for any remaining ranges
+      // (additional user ranges and group-shared ranges) when PocketBase is
+      // unavailable or missing a row.
       const result = await ludusRequest<unknown>("/range", { apiKey: effectiveApiKey })
       if (!result.error) {
         for (const range of ludusRangeListFromResponse(result.data)) {
           if (range.rangeID) ludusById.set(range.rangeID, range)
         }
+      }
+      const stillMissing = missing.filter((id) => !ludusById.has(id))
+      const CONCURRENCY = 8
+      for (let i = 0; i < stillMissing.length; i += CONCURRENCY) {
+        const batch = stillMissing.slice(i, i + CONCURRENCY)
+        await Promise.all(
+          batch.map(async (id) => {
+            const perRange = await ludusRequest<unknown>(
+              `/range?rangeID=${encodeURIComponent(id)}`,
+              { apiKey: effectiveApiKey },
+            )
+            if (!perRange.error) {
+              for (const range of ludusRangeListFromResponse(perRange.data)) {
+                if (range.rangeID) ludusById.set(range.rangeID, range)
+              }
+            }
+          }),
+        )
       }
     }
 

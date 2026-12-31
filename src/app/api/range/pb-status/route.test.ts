@@ -1,0 +1,95 @@
+import { beforeEach, describe, expect, it, vi } from "vitest"
+import { NextRequest } from "next/server"
+
+const mockResolveSession = vi.fn()
+const mockResolveImpersonation = vi.fn()
+const mockFetchPbRangeStatuses = vi.fn()
+const mockFetchPbRangeStatus = vi.fn()
+const mockFetchPbUserRanges = vi.fn()
+const mockEnrichRangesWithPbRecords = vi.fn()
+const mockLudusRequest = vi.fn()
+
+vi.mock("@/lib/session/session", () => ({
+  resolveSession: (...args: unknown[]) => mockResolveSession(...args),
+}))
+
+vi.mock("@/lib/admin/admin-impersonation-request", () => ({
+  resolveAdminImpersonationFromRequest: (...args: unknown[]) => mockResolveImpersonation(...args),
+}))
+
+vi.mock("@/lib/exercise/guard", () => ({
+  denyExerciseRangeIfNeeded: vi.fn().mockResolvedValue(null),
+}))
+
+vi.mock("@/lib/core/pocketbase-client", () => ({
+  fetchPbRangeStatuses: (...args: unknown[]) => mockFetchPbRangeStatuses(...args),
+  fetchPbRangeStatus: (...args: unknown[]) => mockFetchPbRangeStatus(...args),
+  fetchPbUserRanges: (...args: unknown[]) => mockFetchPbUserRanges(...args),
+  enrichRangesWithPbRecords: (...args: unknown[]) => mockEnrichRangesWithPbRecords(...args),
+}))
+
+vi.mock("@/lib/ludus/ludus-client", () => ({
+  ludusRequest: (...args: unknown[]) => mockLudusRequest(...args),
+}))
+
+import { GET } from "./route"
+
+describe("GET /api/range/pb-status?rangeIds=...", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockResolveSession.mockResolvedValue({
+      apiKey: "test-key",
+      username: "alice",
+      isAdmin: true,
+    })
+    mockResolveImpersonation.mockResolvedValue({
+      apiKey: undefined,
+      ludusUserId: undefined,
+      ludusPrincipal: undefined,
+    })
+  })
+
+  it("falls back to per-range Ludus lookups for non-default ranges when PocketBase returns no rows", async () => {
+    mockFetchPbRangeStatuses.mockResolvedValue({})
+    mockLudusRequest.mockImplementation(async (path: string) => {
+      if (path === "/ranges/accessible") {
+        return {
+          data: [
+            { rangeID: "DEFAULT1" },
+            { rangeID: "EMUL1" },
+          ],
+        }
+      }
+      if (path === "/range") {
+        return {
+          data: {
+            rangeID: "DEFAULT1",
+            rangeState: "SUCCESS",
+            testingEnabled: false,
+          },
+        }
+      }
+      if (path === "/range?rangeID=EMUL1") {
+        return {
+          data: {
+            rangeID: "EMUL1",
+            rangeState: "SUCCESS",
+            testingEnabled: true,
+          },
+        }
+      }
+      return { error: "not found", status: 404 }
+    })
+
+    const req = new NextRequest("https://localhost/api/range/pb-status?rangeIds=DEFAULT1,EMUL1")
+    const res = await GET(req)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as {
+      ranges: Record<string, { rangeID: string; testingEnabled: boolean } | null>
+      sources: Record<string, string>
+    }
+    expect(body.ranges.DEFAULT1?.testingEnabled).toBe(false)
+    expect(body.ranges.EMUL1?.testingEnabled).toBe(true)
+    expect(body.sources).toEqual({ DEFAULT1: "ludus", EMUL1: "ludus" })
+  })
+})

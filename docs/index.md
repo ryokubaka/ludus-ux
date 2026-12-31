@@ -9,7 +9,8 @@ Start with the [project README](../README.md) for a short overview, then use the
 | [Getting started](getting-started.md) | Requirements, Docker, install (quickstart or manual), upgrade |
 | [SSH and authentication](ssh-and-auth.md) | Host SSH for any user, lux-host, consoles, admin API URL, SSH keys |
 | [Environment variables](environment.md) | `.env`, Compose mounts, TLS, DNS |
-| [Features](features.md) | What the UI covers (ranges, GOAD, admin, impersonation, LUXAI, Hot Clones, etc.) |
+| [Features](features.md) | What the UI covers (ranges, GOAD, admin, impersonation, LUXAI, Hot Clones, Cyber Training Exercise, etc.) |
+| [5-Day Exercise Playbook](exercise-playbook/README.md) | Complete Operation IRON WATER playbook: Blue Team In-Brief, Cell Operations & battle rhythm, 5-day MSEL & grading rubric, spoiler-firewalled Purple Time guides, and importable LUX scenario YAML |
 | [Hot Clones](hotclones.md) | Instant Blueprint and GOAD range cloning, `pve-hotclone` setup via Settings → Host Tools, architecture, and limits |
 | [LUXAI](luxai.md) | In-app range assistant, model providers, and why there is no LUX MCP |
 | [Design](DESIGN.md) | Color, type, controls, and the words on a form |

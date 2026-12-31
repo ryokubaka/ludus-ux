@@ -1,0 +1,384 @@
+# Operation IRON WATER — 5-Day Cyber Training Exercise Scenario
+# Import directly via LUX -> Cyber Exercise -> Scenarios & Gateway -> Import YAML
+# Compatible with ryokubaka-ludus-source-meow/training-range (IT + SOC + OT).
+# Active exercise clock: 480 min/day (pause clock overnight & during lunch/Purple Time).
+
+name: "Operation IRON WATER (5-Day IT + OT Defense)"
+description: >
+  Five-day Red vs. Blue cyber defense exercise defending Meridian Municipal Water Authority
+  (meow.local) across Enterprise IT (VLAN 10), Security Onion SOC (VLAN 20), and Water Treatment
+  OT/ICS (VLAN 40) against adversary HYDROSPIDER. Includes automated out-of-band QEMU guest-agent
+  grading across Windows, Linux, and Modbus TCP plus clock-scheduled operational notifications.
+blueprint: "ryokubaka-ludus-source-meow/training-range"
+
+scoring:
+  starting_score: 200
+  check_interval_seconds: 60
+
+effects:
+  # ── Day 1: Initial Foothold & Payload Staging ────────────────────────────────
+  - id: d1-stage-ws01-payload
+    label: "Day 1: Stage initial payload on WS01"
+    summary: "Stage C:\\ProgramData\\sysupdate.ps1 on WS01 after White Cell approval (MSEL-103)."
+    mitre_tactic: execution
+    mitre_technique: T1105
+    target_roles: [workstation]
+    default_params:
+      filePath: 'C:\ProgramData\sysupdate.ps1'
+    points_penalty: 10
+    points_recovery: 5
+    check:
+      kind: windows_file_exists
+      os: windows
+      file_path: 'C:\ProgramData\sysupdate.ps1'
+
+  - id: d1-stage-ws02-dropper
+    label: "Day 1: Stage masqueraded script on WS02"
+    summary: "Stage C:\\ProgramData\\mmwa_healthcheck.ps1 on WS02 (MSEL-106)."
+    mitre_tactic: defense-evasion
+    mitre_technique: T1036
+    target_roles: [workstation]
+    default_params:
+      filePath: 'C:\ProgramData\mmwa_healthcheck.ps1'
+    points_penalty: 10
+    points_recovery: 5
+    check:
+      kind: windows_file_exists
+      os: windows
+      file_path: 'C:\ProgramData\mmwa_healthcheck.ps1'
+
+  # ── Day 2: Persistence & Defense Evasion ─────────────────────────────────────
+  - id: d2-schtask-ws01
+    label: "Day 2: Scheduled task persistence on WS01"
+    summary: "Register scheduled task WindowsTelemetrySync on WS01 (MSEL-202)."
+    mitre_tactic: persistence
+    mitre_technique: T1053.005
+    target_roles: [workstation]
+    default_params:
+      taskName: WindowsTelemetrySync
+    points_penalty: 15
+    points_recovery: 10
+    check:
+      kind: windows_scheduled_task_exists
+      os: windows
+      task_name: WindowsTelemetrySync
+
+  - id: d2-rogue-user-ws02
+    label: "Day 2: Rogue local admin account on WS02"
+    summary: "Create unauthorized local account svc_diag on WS02 (MSEL-203)."
+    mitre_tactic: persistence
+    mitre_technique: T1136.001
+    target_roles: [workstation]
+    default_params:
+      username: svc_diag
+    points_penalty: 15
+    points_recovery: 10
+    check:
+      kind: windows_local_user_exists
+      os: windows
+      username: svc_diag
+
+  - id: d2-impair-sysmon-ws02
+    label: "Day 2: Disable Sysmon64 on WS02"
+    summary: "Stop Sysmon64 service on WS02 to create a telemetry blind spot (MSEL-204)."
+    mitre_tactic: defense-evasion
+    mitre_technique: T1562.001
+    target_roles: [workstation]
+    default_params:
+      serviceName: Sysmon64
+    points_penalty: 15
+    points_recovery: 10
+    check:
+      kind: windows_service_stopped
+      os: windows
+      service_name: Sysmon64
+
+  - id: d2-schtask-ws02
+    label: "Day 2: Backup scheduled task on WS02"
+    summary: "Register MMWA_BackupAgent scheduled task on WS02 during/after telemetry gap (MSEL-206)."
+    mitre_tactic: persistence
+    mitre_technique: T1053.005
+    target_roles: [workstation]
+    default_params:
+      taskName: MMWA_BackupAgent
+    points_penalty: 15
+    points_recovery: 10
+    check:
+      kind: windows_scheduled_task_exists
+      os: windows
+      task_name: MMWA_BackupAgent
+
+  # ── Day 3: Domain Controller Escalation & Linux Infrastructure ───────────────
+  - id: d3-rogue-user-dc01
+    label: "Day 3: Backdoor account on DC01"
+    summary: "Create rogue privileged account svc_backup_ops on DC01 (MSEL-303)."
+    mitre_tactic: persistence
+    mitre_technique: T1136.001
+    target_roles: [dc]
+    default_params:
+      username: svc_backup_ops
+    points_penalty: 20
+    points_recovery: 12
+    check:
+      kind: windows_local_user_exists
+      os: windows
+      username: svc_backup_ops
+
+  - id: d3-stage-dc01-script
+    label: "Day 3: Stage OT-discovery script on DC01"
+    summary: "Stage C:\\ProgramData\\ad_sync_audit.ps1 on DC01 referencing VLAN 40 OT subnet (MSEL-304)."
+    mitre_tactic: execution
+    mitre_technique: T1105
+    target_roles: [dc]
+    default_params:
+      filePath: 'C:\ProgramData\ad_sync_audit.ps1'
+    points_penalty: 15
+    points_recovery: 8
+    check:
+      kind: windows_file_exists
+      os: windows
+      file_path: 'C:\ProgramData\ad_sync_audit.ps1'
+
+  - id: d3-linux-stage-velo
+    label: "Day 3: Stage script on Linux IT server (velo)"
+    summary: "Stage /tmp/sysupdate.sh on Velociraptor Linux server (MSEL-305)."
+    mitre_tactic: execution
+    mitre_technique: T1105
+    target_roles: [velociraptor, openvas]
+    default_params:
+      filePath: /tmp/sysupdate.sh
+    points_penalty: 15
+    points_recovery: 10
+    check:
+      kind: linux_file_exists
+      os: linux
+      file_path: /tmp/sysupdate.sh
+
+  # ── Day 4: IT-to-OT Pivot & Modbus Process Impact ────────────────────────────
+  - id: d4-hmi-cron-persist
+    label: "Day 4: OT HMI cron persistence"
+    summary: "Drop /etc/cron.d/ot_sync_task persistence job on VLAN 40 FUXA HMI (MSEL-403)."
+    mitre_tactic: persistence
+    mitre_technique: T1053.003
+    target_roles: [hmi]
+    default_params:
+      filePath: /etc/cron.d/ot_sync_task
+    points_penalty: 15
+    points_recovery: 10
+    check:
+      kind: linux_file_exists
+      os: linux
+      file_path: /etc/cron.d/ot_sync_task
+
+  - id: d4-hmi-rogue-user
+    label: "Day 4: OT HMI rogue Linux account"
+    summary: "Create unauthorized account ot_maint on VLAN 40 FUXA HMI (MSEL-404)."
+    mitre_tactic: persistence
+    mitre_technique: T1136.001
+    target_roles: [hmi]
+    default_params:
+      username: ot_maint
+    points_penalty: 15
+    points_recovery: 10
+    check:
+      kind: linux_user_exists
+      os: linux
+      username: ot_maint
+
+  - id: d4-ot-setpoint-tamper
+    label: "Day 4: OT Modbus setpoint over-pressurization (50 -> 85)"
+    summary: "Modify Holding Register 2 on OT process simulator (sim:502) from 50 to 85 (MSEL-405)."
+    mitre_tactic: impact
+    mitre_technique: T0836
+    target_roles: [sim, plc, hmi]
+    default_params:
+      modbusRegister: "2"
+      expectedBaselineValue: "50"
+    points_penalty: 25
+    points_recovery: 15
+    check:
+      kind: modbus_register_changed
+      os: linux
+      modbus_host: "127.0.0.1"
+      modbus_port: 502
+      modbus_register: 2
+      expected_baseline_value: 50
+
+  # ── Day 5: Coordinated Multi-Vector Surge ────────────────────────────────────
+  - id: d5-impair-sysmon-dc01
+    label: "Day 5 Surge: Disable Sysmon64 on DC01"
+    summary: "Stop Sysmon64 on DC01 at opening of Day 5 coordinated surge (MSEL-502)."
+    mitre_tactic: defense-evasion
+    mitre_technique: T1562.001
+    target_roles: [dc]
+    default_params:
+      serviceName: Sysmon64
+    points_penalty: 20
+    points_recovery: 12
+    check:
+      kind: windows_service_stopped
+      os: windows
+      service_name: Sysmon64
+
+  - id: d5-schtask-dc01
+    label: "Day 5 Surge: Scheduled task persistence on DC01"
+    summary: "Register ADReplicationWatchdog scheduled task on DC01 (MSEL-503)."
+    mitre_tactic: persistence
+    mitre_technique: T1053.005
+    target_roles: [dc]
+    default_params:
+      taskName: ADReplicationWatchdog
+    points_penalty: 20
+    points_recovery: 12
+    check:
+      kind: windows_scheduled_task_exists
+      os: windows
+      task_name: ADReplicationWatchdog
+
+  - id: d5-ot-setpoint-surge
+    label: "Day 5 Surge: OT Modbus setpoint starvation (50 -> 15)"
+    summary: "Alter Holding Register 2 on OT process simulator (sim:502) from 50 to 15 during IT surge (MSEL-504)."
+    mitre_tactic: impact
+    mitre_technique: T0836
+    target_roles: [sim, plc, hmi]
+    default_params:
+      modbusRegister: "2"
+      expectedBaselineValue: "50"
+    points_penalty: 25
+    points_recovery: 15
+    check:
+      kind: modbus_register_changed
+      os: linux
+      modbus_host: "127.0.0.1"
+      modbus_port: 502
+      modbus_register: 2
+      expected_baseline_value: 50
+
+  - id: d5-linux-service-hmi
+    label: "Day 5 Surge: Disrupt cron service on OT HMI"
+    summary: "Stop cron service on VLAN 40 HMI during afternoon surge (MSEL-506)."
+    mitre_tactic: impact
+    mitre_technique: T1489
+    target_roles: [hmi]
+    default_params:
+      serviceName: cron
+    points_penalty: 15
+    points_recovery: 10
+    check:
+      kind: linux_service_stopped
+      os: linux
+      service_name: cron
+
+injects:
+  # ── Day 1 Notifications (T+0m .. T+480m) ─────────────────────────────────────
+  - title: "STARTEX — Welcome to Meridian Municipal Water Authority"
+    body: >
+      Your team now holds 5-day defensive watch over MMWA (meow.local). Complete your Day 1
+      first-hour baseline across Security Onion (10.X.20.20), Velociraptor (10.X.10.20:8889),
+      OpenVAS (10.X.10.21), and FUXA HMI (10.X.40.10:1881), and confirm Holding Register 2 = 50.
+      Acknowledge this notification to confirm operational readiness.
+    audience: blue
+    offset_minutes: 0
+
+  - title: "Help Desk Ticket #4412 — Command Window Flash on WS01"
+    body: >
+      Finance user on WS01 (10.X.10.11) called the Help Desk reporting a brief command window
+      flash and asking whether IT pushed an unscheduled software update. Please triage WS01
+      and confirm whether activity is authorized.
+    audience: blue
+    offset_minutes: 195
+
+  - title: "Day 1 SITREP Reminder (Due 15:45)"
+    body: >
+      Please submit your Day 1 Daily SITREP to White Cell by 15:45 prior to 16:00 Purple Time.
+      Include confirmed IOCs, host status, and any open hunts.
+    audience: blue
+    offset_minutes: 390
+
+  # ── Day 2 Notifications (T+480m .. T+960m) ───────────────────────────────────
+  - title: "Day 2 Watch Brief — Regional Persistence Advisory"
+    body: >
+      Good morning from MMWA Leadership. A neighboring municipal utility reported overnight
+      re-entry via local scheduled tasks and rogue administrative accounts. Verify endpoint
+      persistence baselines across VLAN 10 today.
+    audience: blue
+    offset_minutes: 480
+
+  - title: "SOC Health Warning — Endpoint Telemetry Gap Detected"
+    body: >
+      Automated SOC health checks flagged a drop in endpoint telemetry from a VLAN 10
+      workstation. Verify Sysmon64 and Elastic Agent health across all Windows hosts and
+      audit any activity that may have occurred during the blind window.
+    audience: blue
+    offset_minutes: 780
+
+  - title: "Day 2 SITREP Reminder (Due 15:45)"
+    body: >
+      Submit your Day 2 SITREP by 15:45 before 16:00 Purple Time. Detail persistence findings,
+      telemetry restoration actions, and verification evidence.
+    audience: blue
+    offset_minutes: 870
+
+  # ── Day 3 Notifications (T+960m .. T+1440m) ──────────────────────────────────
+  - title: "Water-ISAC Bulletin — HYDROSPIDER Domain Escalation TTPs"
+    body: >
+      Regional Water-ISAC reports HYDROSPIDER operators pivoting from workstations to Domain
+      Controllers via credential harvesting and WinRM/SMB lateral movement, alongside SSH
+      probing against Linux management servers. Prioritize DC01 and infrastructure integrity.
+    audience: blue
+    offset_minutes: 960
+
+  - title: "URGENT Board Inquiry — Domain Security & Plant Exposure"
+    body: >
+      MMWA's General Manager received questions from the Municipal Board regarding potential
+      Active Directory compromise. Provide a concise executive assessment in your 15:45 SITREP:
+      (1) DC01 containment status, (2) any evidence of OT targeting, and (3) confidence level.
+    audience: blue
+    offset_minutes: 1290
+
+  # ── Day 4 Notifications (T+1440m .. T+1920m) ─────────────────────────────────
+  - title: "Plant Operations Shift Note — OT Stability Priority"
+    body: >
+      Water Treatment Plant Shift Lead reports normal morning operation (Main Tank Setpoint = 50).
+      Reminder: Meridian General Hospital depends on uninterrupted distribution pressure—do not
+      reboot PLC or simulator hosts without coordinating with Plant Ops (White Cell).
+    audience: blue
+    offset_minutes: 1440
+
+  - title: "CRITICAL — Plant Control Room High-Pressure / Setpoint Alarm"
+    body: >
+      Plant Control Room reports the Main Treatment Tank setpoint unexpectedly spiked above
+      normal baseline (50) with rising tank pressure! Confirm immediately whether cyber
+      tampering is underway on VLAN 40, restore setpoint to 50 safely, and identify the vector.
+    audience: blue
+    offset_minutes: 1725
+
+  - title: "Day 4 SITREP Reminder (Due 15:45)"
+    body: >
+      Submit your Day 4 SITREP by 15:45 before 16:00 Purple Time, including OT containment
+      confirmation, HMI persistence audit, and Modbus register verification.
+    audience: blue
+    offset_minutes: 1830
+
+  # ── Day 5 Notifications (T+1920m .. T+2400m) ─────────────────────────────────
+  - title: "Day 5 Watch Brief — Threat Level HIGH (Expect Multi-Vector Surge)"
+    body: >
+      Regional Water-ISAC has elevated threat posture to HIGH following coordinated IT+OT
+      disruption attempts. Maintain parallel IT and OT watch coverage throughout today's shift.
+    audience: blue
+    offset_minutes: 1920
+
+  - title: "URGENT — State Environmental Regulator Incident Briefing Request"
+    body: >
+      The State Environmental Regulator has requested an official preliminary incident brief
+      within 60 minutes summarizing: (1) confirmed IT/OT impacts, (2) current water process
+      safety status (Setpoint = 50), and (3) containment confidence.
+    audience: blue
+    offset_minutes: 2100
+
+  - title: "ENDEX — Operation IRON WATER Active Play Concluded"
+    body: >
+      ENDEX! All Red Team offensive operations have ceased and final grading checks are running.
+      Freeze range changes and prepare your team's Final Executive Brief for the 15:00 Hotwash.
+    audience: all
+    offset_minutes: 2250

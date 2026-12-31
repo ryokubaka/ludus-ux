@@ -151,7 +151,7 @@ Every Blue Team off-limit action is raised to **White Cell for review in LUX (`/
 
 Skip `MSEL-307` (`d3-adcs-esc1`) unless the rehearsal range has a domain controller running AD CS.
 
-When running a compressed 1–2 day rehearsal on `training-range-lite` (4 VMs: `caldera`, `ws01` Windows Server 2019, `target01` Debian 12, `analyst01` Debian 12):
+When running a compressed 1–2 day rehearsal on `training-range-lite` (4 VMs: `caldera` Debian 12, `ws01` Windows Server 2019, `target01` Debian 13, `analyst01` Debian 13):
 - Map all Windows MSEL effects (`MSEL-102`, `103`, `202`, `203`, `204`, `503`) to `EXn-ws01` (`windows`, `workstation`).
 - Map all Linux MSEL effects (`MSEL-305`, `403`, `404`, `506`) to `EXn-target01` (`linux`).
 - Skip OT Modbus effects (`MSEL-405`, `504`) unless an OT simulator container is attached.

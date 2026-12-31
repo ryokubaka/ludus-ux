@@ -148,7 +148,7 @@ Things that are easiest to forget — complete these before STARTEX so Day 1 run
 ### T-14 to T-7 Days (Infrastructure & Accounts)
 - [ ] Enable the Cyber Training Exercise module in LUX (**Settings → Deploy & Integrations → Enable Cyber Training Exercise**, or `ENABLE_EXERCISE=true`).
 - [ ] Sync `ludus-source-meow` in LUX and install all required global Ansible roles (`ryokubaka.ludus_caldera_server`, `ryokubaka.ludus_caldera_agent` `>=1.1.1`, `ryokubaka.ludus_securityonion`, `ryokubaka.ludus_sysmon`, `ryokubaka.ludus_velociraptor_*`, `ryokubaka.ludus_fuxa_hmi`, `ryokubaka.ludus_openplc`, `ryokubaka.ludus_process_sim`, `ryokubaka.ludus_openvas`).
-- [ ] Verify Packer templates are built on Proxmox: `securityonion-3.3-x64-template`, `win2019-server-x64-template`, `win11-25h2-x64-enterprise-template`, `kali-x64-desktop-template`, `debian-12-x64-server-template`.
+- [ ] Verify Packer templates are built on Proxmox: `securityonion-3.3-x64-template`, `win2019-server-x64-template`, `win11-25h2-x64-enterprise-template`, `kali-x64-desktop-template`, `debian-13-x64-server-template`, `debian-12-x64-server-template` (Caldera).
 - [ ] Check Proxmox host capacity via LUX's header resource pill (confirm `~66 GB × N slots` + ≥15% RAM headroom).
 - [ ] Create LUX/PAM user accounts for every participant (`blue1a`, `blue1b`, …, `red1`, `white1`, `ctrl1`) — do **not** grant Ludus admin privileges to Blue, Red, or White exercise accounts.
 - [ ] Rotate default Caldera red API key (`LUX-CALDERA-RED-KEY-CHANGE-ME`) if participants have external network access or prior familiarity with `ludus-source-meow`.

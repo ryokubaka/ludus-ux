@@ -107,12 +107,12 @@ graph TB
 | `WS01` | `10.X.10.11` | Windows 11 Enterprise | Corporate Finance / Ops workstation; runs Sysmon, Elastic Agent, Velociraptor client |
 | `WS02` | `10.X.10.12` | Windows 11 Enterprise | Engineering / Maintenance workstation; runs Sysmon, Elastic Agent, Velociraptor client |
 | `ANALYST01` | `10.X.10.13` | Windows 11 Enterprise | **Primary Blue Team Console** — use its browser to reach Security Onion, Velociraptor, OpenVAS, and FUXA HMI |
-| `velo` | `10.X.10.20` | Debian 12 | Velociraptor Server (`https://10.X.10.20:8889`) — fleet-wide endpoint hunt, artifact collection, live VQL & remediation |
-| `openvas` | `10.X.10.21` | Debian 12 | Greenbone / OpenVAS (`https://10.X.10.21`) — vulnerability & exposure scanning |
+| `velo` | `10.X.10.20` | Debian 13 | Velociraptor Server (`https://10.X.10.20:8889`) — fleet-wide endpoint hunt, artifact collection, live VQL & remediation |
+| `openvas` | `10.X.10.21` | Debian 13 | Greenbone / OpenVAS (`https://10.X.10.21`) — vulnerability & exposure scanning |
 | `so33` | `10.X.20.20` | Security Onion 3.3 | SOC SIEM, Elastic Security, Zeek, Suricata (`https://10.X.20.20`) — sniffs VLAN 10 IT traffic + ingests Elastic/Sysmon logs |
-| `hmi` | `10.X.40.10` | Debian 12 | FUXA SCADA HMI (`http://10.X.40.10:1881`) — operator interface to water plant PLC & simulator |
-| `plc` | `10.X.40.20` | Debian 12 | OpenPLC Runtime v4 (`https://10.X.40.20:8443`, Modbus TCP `:502`) |
-| `sim` | `10.X.40.30` | Debian 12 | Water Tank & Pump Process Simulator (Modbus TCP `:502`) |
+| `hmi` | `10.X.40.10` | Debian 13 | FUXA SCADA HMI (`http://10.X.40.10:1881`) — operator interface to water plant PLC & simulator |
+| `plc` | `10.X.40.20` | Debian 13 | OpenPLC Runtime v4 (`https://10.X.40.20:8443`, Modbus TCP `:502`) |
+| `sim` | `10.X.40.30` | Debian 13 | Water Tank & Pump Process Simulator (Modbus TCP `:502`) |
 
 ### Water Treatment OT Register Map (`sim` — `10.X.40.30:502`)
 

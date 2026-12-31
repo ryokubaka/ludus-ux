@@ -4,6 +4,7 @@ import {
   type ExerciseEffectStatus,
   type ExerciseInject,
   type ExerciseMember,
+  type ExerciseStatus,
   type ExerciseVmCell,
 } from "@/lib/exercise/types"
 
@@ -155,6 +156,15 @@ export function canUseRangeTools(isAdmin: boolean, cell: ExerciseCell | null): b
  *   scoped to one slot if `memberSlotId` is set.
  * - White and Control can ONLY list/console blue VMs with `viewOnly: true`.
  */
+/** Whether Blue Team VM/console access is suspended because the exercise is paused (PAUSEX). */
+export function isBlueAccessPaused(
+  isAdmin: boolean,
+  cell: ExerciseCell | null,
+  exerciseStatus?: ExerciseStatus | null,
+): boolean {
+  return !isAdmin && cell === "blue" && exerciseStatus === "paused"
+}
+
 export function decideExerciseVmAccess(input: {
   isAdmin: boolean
   cell: ExerciseCell | null
@@ -162,10 +172,12 @@ export function decideExerciseVmAccess(input: {
   action: ExerciseVmAction
   memberSlotId?: string | null
   vmSlotId?: string | null
+  exerciseStatus?: ExerciseStatus | null
 }): ExerciseVmDecision {
   if (input.isAdmin) return { allowed: true, viewOnly: false }
   if (input.cell === null) return DENY
   if (input.vmCell === null) return DENY
+  if (isBlueAccessPaused(input.isAdmin, input.cell, input.exerciseStatus)) return DENY
 
   // Enforce slot isolation when both slot IDs are present, and always require slot match for blue.
   if (input.cell === "blue") {
@@ -215,10 +227,12 @@ export function canAccessExerciseRange(input: {
   rangeIsExercise: boolean
   memberSlotId?: string | null
   rangeSlotId?: string | null
+  exerciseStatus?: ExerciseStatus | null
 }): boolean {
   if (!input.rangeIsExercise) return true
   if (input.isAdmin) return true
   if (input.cell === null) return false
+  if (isBlueAccessPaused(input.isAdmin, input.cell, input.exerciseStatus)) return false
   if (input.cell === "blue") {
     if (!input.memberSlotId || !input.rangeSlotId) return false
     return input.memberSlotId === input.rangeSlotId

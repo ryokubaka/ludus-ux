@@ -6,18 +6,21 @@ import {
   canAccessExerciseRange,
   canMutateExerciseRange,
   decideExerciseVmAccess,
+  isBlueAccessPaused,
   type ExerciseVmAction,
 } from "@/lib/exercise/access"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { getSettings } from "@/lib/settings/settings-store"
 import {
   getExerciseMember,
+  getExerciseRecord,
   getExerciseSlotByRangeId,
   getExerciseVmByProxmoxId,
   listExerciseMembershipsForUser,
   listExerciseVms,
+  raiseExerciseRoeViolation,
 } from "@/lib/exercise/store"
-import type { ExerciseActor, ExerciseMember, ExerciseVm } from "@/lib/exercise/types"
+import type { ExerciseActor, ExerciseCell, ExerciseMember, ExerciseVm } from "@/lib/exercise/types"
 import type { ResolvedSession } from "@/lib/session/session"
 
 export type ExerciseGuardDenied = { allowed: false; status: 403; error: string }
@@ -35,11 +38,53 @@ function membershipFor(actor: ExerciseActor, exerciseId: string): ExerciseMember
   return getExerciseMember(exerciseId, actor.username)
 }
 
+const AUTO_ROE_DEDUPE_MS = 5 * 60_000
+
+function flagBlueOffLimit(input: {
+  exerciseId: string
+  slotId?: string | null
+  ruleId: string
+  actorUsername: string
+  targetHost?: string | null
+  details: string
+}): void {
+  try {
+    raiseExerciseRoeViolation({
+      exerciseId: input.exerciseId,
+      slotId: input.slotId ?? null,
+      ruleId: input.ruleId,
+      source: "auto",
+      actorUsername: input.actorUsername,
+      targetHost: input.targetHost ?? null,
+      details: input.details,
+      createdBy: "lux-guard",
+      dedupeWindowMs: AUTO_ROE_DEDUPE_MS,
+    })
+  } catch {
+    // Non-fatal: never break guard enforcement if logging fails
+  }
+}
+
+export const EXERCISE_PAUSED_BLUE_DENY_MESSAGE =
+  "Exercise is paused (PAUSEX). Blue team VM access is suspended until the exercise resumes."
+
 export function exerciseRangeGuard(actor: ExerciseActor, rangeId: string, mutate: boolean): ExerciseGuardResult {
   const slot = getExerciseSlotByRangeId(rangeId)
   if (!slot) return ALLOWED
   if (actor.isAdmin) return ALLOWED
   const member = membershipFor(actor, slot.exerciseId)
+  const exerciseStatus = getExerciseRecord(slot.exerciseId)?.status ?? null
+  if (isBlueAccessPaused(false, member?.cell ?? null, exerciseStatus)) {
+    flagBlueOffLimit({
+      exerciseId: slot.exerciseId,
+      slotId: member?.slotId ?? slot.id,
+      ruleId: "pausex_access_attempt",
+      actorUsername: actor.username,
+      targetHost: rangeId,
+      details: `Attempted range ${mutate ? "mutation" : "read"} on ${rangeId} while exercise is paused (PAUSEX).`,
+    })
+    return deny(EXERCISE_PAUSED_BLUE_DENY_MESSAGE)
+  }
   if (
     !canAccessExerciseRange({
       isAdmin: false,
@@ -47,11 +92,32 @@ export function exerciseRangeGuard(actor: ExerciseActor, rangeId: string, mutate
       rangeIsExercise: true,
       memberSlotId: member?.slotId ?? null,
       rangeSlotId: slot.id,
+      exerciseStatus,
     })
   ) {
+    if (member?.cell === "blue") {
+      flagBlueOffLimit({
+        exerciseId: slot.exerciseId,
+        slotId: member.slotId,
+        ruleId: "scope_boundary_violation",
+        actorUsername: actor.username,
+        targetHost: rangeId,
+        details: `Attempted to access out-of-scope exercise range ${rangeId}.`,
+      })
+    }
     return deny("This range is part of an exercise slot you are not assigned to.")
   }
   if (mutate && !canMutateExerciseRange({ isAdmin: false, cell: member?.cell ?? null, rangeIsExercise: true })) {
+    if (member?.cell === "blue") {
+      flagBlueOffLimit({
+        exerciseId: slot.exerciseId,
+        slotId: member.slotId ?? slot.id,
+        ruleId: "unauthorized_range_api",
+        actorUsername: actor.username,
+        targetHost: rangeId,
+        details: `Attempted range-wide mutation on exercise range ${rangeId}.`,
+      })
+    }
     return deny("This exercise range cannot be changed from range-wide tools.")
   }
   return ALLOWED
@@ -68,35 +134,60 @@ export function exerciseVmGuard(
   actor: ExerciseActor,
   vm: ExerciseVm | null,
   action: ExerciseVmAction,
-): ExerciseGuardResult & { viewOnly?: boolean; isExerciseVm: boolean } {
+): ExerciseGuardResult & { viewOnly?: boolean; isExerciseVm: boolean; cell?: ExerciseCell | null } {
   if (!vm) {
     // Non-exercise VM: leave personal/non-exercise ranges untouched.
     // Exercise ranges are owned by the service account, so unmapped VMs in an
     // exercise range are never brokered with service credentials.
-    return { allowed: true, viewOnly: false, isExerciseVm: false }
+    return { allowed: true, viewOnly: false, isExerciseVm: false, cell: null }
   }
   if (actor.isAdmin) {
-    return { allowed: true, viewOnly: false, isExerciseVm: true }
+    return { allowed: true, viewOnly: false, isExerciseVm: true, cell: null }
   }
   const member = membershipFor(actor, vm.exerciseId)
+  const cell = member?.cell ?? null
+  const exerciseStatus = getExerciseRecord(vm.exerciseId)?.status ?? null
+  if (isBlueAccessPaused(false, cell, exerciseStatus)) {
+    flagBlueOffLimit({
+      exerciseId: vm.exerciseId,
+      slotId: member?.slotId ?? vm.slotId,
+      ruleId: "pausex_access_attempt",
+      actorUsername: actor.username,
+      targetHost: vm.name,
+      details: `Attempted ${action} on ${vm.name} (VMID ${vm.proxmoxId}) during PAUSEX.`,
+    })
+    return { ...deny(EXERCISE_PAUSED_BLUE_DENY_MESSAGE), isExerciseVm: true, cell }
+  }
   const decision = decideExerciseVmAccess({
     isAdmin: false,
-    cell: member?.cell ?? null,
+    cell,
     vmCell: vm.cell,
     action,
     memberSlotId: member?.slotId ?? null,
     vmSlotId: vm.slotId,
+    exerciseStatus,
   })
   if (!decision.allowed) {
-    return { ...deny("That VM is not available to your cell."), isExerciseVm: true }
+    if (cell === "blue" && action !== "list") {
+      flagBlueOffLimit({
+        exerciseId: vm.exerciseId,
+        slotId: member?.slotId ?? null,
+        ruleId: "scope_boundary_violation",
+        actorUsername: actor.username,
+        targetHost: vm.name,
+        details: `Attempted ${action} on out-of-scope VM ${vm.name} (${vm.cell} cell, slot ${vm.rangeId}).`,
+      })
+    }
+    return { ...deny("That VM is not available to your cell."), isExerciseVm: true, cell }
   }
-  return { allowed: true, viewOnly: decision.viewOnly, isExerciseVm: true }
+  return { allowed: true, viewOnly: decision.viewOnly, isExerciseVm: true, cell }
 }
 
 export function filterExerciseRangePayload(actor: ExerciseActor, rangeId: string, data: unknown): unknown {
   const slot = getExerciseSlotByRangeId(rangeId)
   if (!slot || actor.isAdmin) return data
   const member = membershipFor(actor, slot.exerciseId)
+  const exerciseStatus = getExerciseRecord(slot.exerciseId)?.status ?? null
   if (!data || typeof data !== "object") return data
   const range = data as { VMs?: unknown; rangeID?: unknown; numberOfVMs?: unknown }
   if (!Array.isArray(range.VMs)) return data
@@ -116,6 +207,7 @@ export function filterExerciseRangePayload(actor: ExerciseActor, rangeId: string
       action: "list",
       memberSlotId: member?.slotId ?? null,
       vmSlotId: mappedVm?.slotId ?? slot.id,
+      exerciseStatus,
     }).allowed
   })
   return { ...range, VMs: vms, numberOfVMs: vms.length }
@@ -129,12 +221,14 @@ export function filterExerciseAccessibleRanges(actor: ExerciseActor, data: unkno
     const slot = getExerciseSlotByRangeId(rangeId)
     if (!slot) return true
     const member = membershipByExercise.get(slot.exerciseId)
+    const exerciseStatus = getExerciseRecord(slot.exerciseId)?.status ?? null
     return canAccessExerciseRange({
       isAdmin: false,
       cell: member?.cell ?? null,
       rangeIsExercise: true,
       memberSlotId: member?.slotId ?? null,
       rangeSlotId: slot.id,
+      exerciseStatus,
     })
   }
   if (Array.isArray(data)) {
@@ -210,7 +304,19 @@ export function exerciseGuardForLudusProxy(
   const destroyVm = path.match(/^\/vm\/([^/]+)$/)
   if (destroyVm) {
     const id = Number(decodeURIComponent(destroyVm[1]!))
-    if (Number.isInteger(id) && getExerciseVmByProxmoxId(id)) {
+    const mappedVm = Number.isInteger(id) ? getExerciseVmByProxmoxId(id) : null
+    if (mappedVm) {
+      const member = membershipFor(actor, mappedVm.exerciseId)
+      if (member?.cell === "blue") {
+        flagBlueOffLimit({
+          exerciseId: mappedVm.exerciseId,
+          slotId: member.slotId,
+          ruleId: "unauthorized_range_api",
+          actorUsername: actor.username,
+          targetHost: mappedVm.name,
+          details: `Attempted direct Ludus proxy ${upperMethod} ${path} on exercise VM ${mappedVm.name}.`,
+        })
+      }
       return deny("Exercise VMs cannot be destroyed or modified directly through the Ludus proxy.")
     }
   }
@@ -218,16 +324,40 @@ export function exerciseGuardForLudusProxy(
   // Block snapshot endpoints targeting any mapped exercise VM even without rangeID.
   if (path.startsWith("/snapshots/")) {
     for (const id of snapshotVmIds(body)) {
-      if (getExerciseVmByProxmoxId(id)) {
+      const mappedVm = getExerciseVmByProxmoxId(id)
+      if (mappedVm) {
+        const member = membershipFor(actor, mappedVm.exerciseId)
+        if (member?.cell === "blue") {
+          flagBlueOffLimit({
+            exerciseId: mappedVm.exerciseId,
+            slotId: member.slotId,
+            ruleId: "unauthorized_range_api",
+            actorUsername: actor.username,
+            targetHost: mappedVm.name,
+            details: `Attempted direct snapshot operation (${upperMethod} ${path}) on exercise VM ${mappedVm.name}.`,
+          })
+        }
         return deny("Exercise snapshots are managed by LUX admins.")
       }
     }
   }
 
   // If the target range belongs to an exercise slot, enforce strict allowlist.
-  if (rangeId && getExerciseSlotByRangeId(rangeId)) {
+  const slot = rangeId ? getExerciseSlotByRangeId(rangeId) : null
+  if (rangeId && slot) {
     if (upperMethod === "GET" && path === "/range") {
       return exerciseRangeGuard(actor, rangeId, false)
+    }
+    const member = membershipFor(actor, slot.exerciseId)
+    if (member?.cell === "blue") {
+      flagBlueOffLimit({
+        exerciseId: slot.exerciseId,
+        slotId: member.slotId ?? slot.id,
+        ruleId: "unauthorized_range_api",
+        actorUsername: actor.username,
+        targetHost: rangeId,
+        details: `Attempted direct Ludus proxy call ${upperMethod} ${path} on exercise range ${rangeId}.`,
+      })
     }
     return deny("Direct Ludus range operations on an exercise slot are limited to LUX admins. Use the Exercise page.")
   }
@@ -255,7 +385,13 @@ export async function denyExerciseConsoleIfNeeded(
   request: NextRequest,
   proxmoxId: number,
   action: "console" | "mutate",
-): Promise<{ response: NextResponse | null; viewOnly: boolean; isExerciseVm: boolean; vm: ExerciseVm | null }> {
+): Promise<{
+  response: NextResponse | null
+  viewOnly: boolean
+  isExerciseVm: boolean
+  vm: ExerciseVm | null
+  cell: ExerciseCell | null
+}> {
   const actor = await resolveExerciseActor(session, request)
   const vm = getExerciseVmByProxmoxId(proxmoxId)
   if (vm && !actor.isAdmin && !getSettings().exerciseEnabled) {
@@ -264,6 +400,7 @@ export async function denyExerciseConsoleIfNeeded(
       viewOnly: false,
       isExerciseVm: true,
       vm,
+      cell: null,
     }
   }
   const decision = exerciseVmGuard(actor, vm, action === "console" ? "console" : "mutate")
@@ -273,6 +410,7 @@ export async function denyExerciseConsoleIfNeeded(
       viewOnly: false,
       isExerciseVm: decision.isExerciseVm,
       vm,
+      cell: decision.cell ?? null,
     }
   }
   if (action === "mutate" && decision.viewOnly) {
@@ -281,7 +419,8 @@ export async function denyExerciseConsoleIfNeeded(
       viewOnly: true,
       isExerciseVm: decision.isExerciseVm,
       vm,
+      cell: decision.cell ?? null,
     }
   }
-  return { response: null, viewOnly: !!decision.viewOnly, isExerciseVm: decision.isExerciseVm, vm }
+  return { response: null, viewOnly: !!decision.viewOnly, isExerciseVm: decision.isExerciseVm, vm, cell: decision.cell ?? null }
 }

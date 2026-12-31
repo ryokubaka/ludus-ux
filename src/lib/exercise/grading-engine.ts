@@ -13,12 +13,12 @@ import {
   listExerciseInjects,
   listExerciseMembers,
   listExerciseRecords,
+  listExerciseRoeViolations,
   listExerciseSlots,
+  raiseExerciseRoeViolation,
   recordExerciseGrade,
-  updateExerciseInjectStatus,
 } from "@/lib/exercise/store"
 import {
-  computeExerciseElapsedMs,
   normalizeExerciseUsername,
   notificationAckLatencyMs,
   type ExerciseCheckRun,
@@ -27,6 +27,7 @@ import {
   type ExerciseInject,
   type ExerciseMember,
   type ExerciseRecord,
+  type ExerciseRoeViolation,
   type ExerciseSlot,
   type SlotScoreSummary,
 } from "@/lib/exercise/types"
@@ -46,6 +47,7 @@ export function computeSlotScore(
   grades: readonly ExerciseGrade[],
   injects: readonly ExerciseInject[] = [],
   members: readonly Pick<ExerciseMember, "username" | "cell" | "slotId">[] = [],
+  roeViolations: readonly ExerciseRoeViolation[] = [],
 ): SlotScoreSummary {
   const sentEffects = effects
     .filter((fx) => fx.status === "sent" && fx.slotId === slot.id)
@@ -103,6 +105,19 @@ export function computeSlotScore(
     }
   }
 
+  const slotRoe = roeViolations.filter((v) => v.slotId === slot.id)
+  const confirmedRoe = slotRoe.filter((v) => v.status === "confirmed")
+  const pendingRoe = slotRoe.filter((v) => v.status === "pending_review")
+  let roePointsDeducted = 0
+  for (const v of confirmedRoe) {
+    roePointsDeducted += v.pointsPenalty
+    events.push({
+      timestamp: v.reviewedAt ?? v.createdAt,
+      delta: -v.pointsPenalty,
+      event: `ROE penalty: ${v.label}${v.playbookBranchApplied && v.playbookBranchId ? ` (${v.playbookBranchId})` : ""}`,
+    })
+  }
+
   events.sort((a, b) => a.timestamp - b.timestamp)
   const timeline: SlotScoreSummary["timeline"] = []
   let running = exercise.startingScore
@@ -155,6 +170,9 @@ export function computeSlotScore(
     meanTimeToAckMs: latencies.length
       ? Math.round(latencies.reduce((total, ms) => total + ms, 0) / latencies.length)
       : null,
+    roePenaltiesApplied: confirmedRoe.length,
+    roePointsDeducted,
+    roePendingReview: pendingRoe.length,
     timeline,
   }
 }
@@ -167,7 +185,8 @@ export function computeExerciseScoreboard(exerciseId: string): SlotScoreSummary[
   const grades = listExerciseGrades(exerciseId)
   const injects = listExerciseInjects(exerciseId)
   const members = listExerciseMembers(exerciseId)
-  return slots.map((slot) => computeSlotScore(exercise, slot, effects, grades, injects, members))
+  const roeViolations = listExerciseRoeViolations(exerciseId, undefined, 500)
+  return slots.map((slot) => computeSlotScore(exercise, slot, effects, grades, injects, members, roeViolations))
 }
 
 export interface CheckSweepResult {
@@ -293,6 +312,22 @@ export async function runExerciseCheckSweep(
           })
         } else {
           summary.errors++
+          if (vm.cell === "blue" && /guest agent is not running/i.test(interpreted.snippet)) {
+            try {
+              raiseExerciseRoeViolation({
+                exerciseId,
+                slotId: fx.slotId,
+                ruleId: "guest_agent_tamper",
+                source: "auto",
+                targetHost: vm.name,
+                details: `Out-of-band grading probe on ${vm.name} (VMID ${vm.proxmoxId}) reported: ${interpreted.snippet}`,
+                createdBy: "grading-engine",
+                dedupeWindowMs: 15 * 60_000,
+              })
+            } catch {
+              // non-fatal
+            }
+          }
         }
       }
     }
@@ -365,20 +400,11 @@ async function schedulerTick(): Promise<void> {
   }
 
   for (const ex of exercises) {
-    // 1. Auto-deliver scheduled injects whose offset_minutes has been reached on the exercise clock.
-    try {
-      const elapsedMin = computeExerciseElapsedMs(ex, now) / 60_000
-      const dueInjects = listExerciseInjects(ex.id).filter(
-        (inj) => inj.status === "scheduled" && inj.offsetMinutes != null && inj.offsetMinutes <= elapsedMin,
-      )
-      for (const inj of dueInjects) {
-        updateExerciseInjectStatus(ex.id, inj.id, "deliver", "exercise-clock")
-      }
-    } catch {
-      // non-fatal
-    }
+    // Queued notifications (status="scheduled") are NOT auto-delivered; White Cell,
+    // Exercise Control, and LUX Admins receive due-time indicators in the UI and
+    // explicitly choose when to send (including overriding early or holding late).
 
-    // 2. Run out-of-band grading sweep when interval has elapsed.
+    // Run out-of-band grading sweep when interval has elapsed.
     const last = state.lastSweepByExercise.get(ex.id) ?? 0
     if (now - last < ex.checkIntervalSeconds * 1000) continue
     if (state.inflight.has(ex.id)) continue

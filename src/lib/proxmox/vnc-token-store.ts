@@ -27,6 +27,17 @@ export interface VncSession {
   vmid?: string
   /** When true, the WS proxy drops all keyboard/pointer/clipboard/resize frames server-side. */
   viewOnly?: boolean
+  /** Exercise metadata for targeted console revocation (e.g., PAUSEX blue-cell cutoff). */
+  exerciseId?: string
+  exerciseCell?: string
+}
+
+export interface ActiveVncConsoleHandle {
+  username: string
+  vmid?: string
+  exerciseId?: string
+  exerciseCell?: string
+  close: (code: number, reason: string) => void
 }
 
 interface StoredSession extends VncSession {
@@ -35,12 +46,19 @@ interface StoredSession extends VncSession {
 }
 
 // Attach to global so both esbuild-bundled server and Next.js route bundles
-// access the same Map instance within the process.
-const g = global as typeof global & { __vncTokenStore?: Map<string, StoredSession> }
+// access the same Map / Set instances within the process.
+const g = global as typeof global & {
+  __vncTokenStore?: Map<string, StoredSession>
+  __activeVncConsoles?: Set<ActiveVncConsoleHandle>
+}
 if (!g.__vncTokenStore) {
   g.__vncTokenStore = new Map()
 }
+if (!g.__activeVncConsoles) {
+  g.__activeVncConsoles = new Set()
+}
 const store = g.__vncTokenStore
+const activeConsoles = g.__activeVncConsoles
 
 const TTL_MS = 120_000 // 2 minutes — enough for slow connections
 
@@ -57,6 +75,47 @@ export function storeVncSession(session: VncSession): string {
   const token = randomUUID()
   store.set(token, { ...session, expires: Date.now() + TTL_MS, consumed: false })
   return token
+}
+
+export function registerActiveVncConsole(handle: ActiveVncConsoleHandle): () => void {
+  activeConsoles.add(handle)
+  return () => {
+    activeConsoles.delete(handle)
+  }
+}
+
+/**
+ * Revoke all pending one-time VNC tokens and immediately close all live VNC
+ * WebSocket consoles belonging to a specific exercise and cell (for example,
+ * cutting off active Blue Team consoles when an exercise enters PAUSEX).
+ */
+export function revokeExerciseCellVncSessions(
+  exerciseId: string,
+  cell: string,
+  reason = "Exercise paused (PAUSEX) — VM access suspended",
+): { revokedTokens: number; closedConnections: number } {
+  let revokedTokens = 0
+  for (const [token, session] of store) {
+    if (session.exerciseId === exerciseId && session.exerciseCell === cell) {
+      store.delete(token)
+      revokedTokens++
+    }
+  }
+
+  let closedConnections = 0
+  for (const handle of Array.from(activeConsoles)) {
+    if (handle.exerciseId === exerciseId && handle.exerciseCell === cell) {
+      activeConsoles.delete(handle)
+      closedConnections++
+      try {
+        handle.close(4008, reason)
+      } catch {
+        // ignore close errors on already-closing sockets
+      }
+    }
+  }
+
+  return { revokedTokens, closedConnections }
 }
 
 

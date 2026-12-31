@@ -1085,6 +1085,40 @@ function runMigrations(db: BetterSqlite3.Database): void {
         db.exec(`ALTER TABLE exercise_effects ADD COLUMN killed_at INTEGER`)
       }
     },
+
+    // v29 — Blue off-limit actions / ROE violation review queue with penalties & playbook branching.
+    (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS exercise_roe_violations (
+          id                      TEXT    PRIMARY KEY,
+          exercise_id             TEXT    NOT NULL,
+          slot_id                 TEXT,
+          rule_id                 TEXT    NOT NULL,
+          label                   TEXT    NOT NULL,
+          severity                TEXT    NOT NULL DEFAULT 'high',
+          source                  TEXT    NOT NULL DEFAULT 'manual',
+          actor_username          TEXT,
+          target_host             TEXT,
+          details                 TEXT    NOT NULL DEFAULT '',
+          points_penalty          INTEGER NOT NULL DEFAULT 15,
+          status                  TEXT    NOT NULL DEFAULT 'pending_review',
+          playbook_branch_id      TEXT,
+          playbook_branch_applied INTEGER NOT NULL DEFAULT 0,
+          branch_inject_id        TEXT,
+          created_by              TEXT    NOT NULL,
+          created_at              INTEGER NOT NULL,
+          reviewed_by             TEXT,
+          reviewed_at             INTEGER,
+          review_note             TEXT,
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+          FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_roe_violations_exercise
+          ON exercise_roe_violations(exercise_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_exercise_roe_violations_slot
+          ON exercise_roe_violations(slot_id, status);
+      `)
+    },
   ]
 
   for (let v = current; v < migrations.length; v++) {

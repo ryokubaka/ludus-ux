@@ -3,7 +3,7 @@ import type http from "http"
 import type { Duplex } from "stream"
 import { WebSocketServer, WebSocket } from "ws"
 import { requestOriginAllowed } from "@/lib/core/request-origin"
-import { consumeVncSession, type VncSession } from "@/lib/proxmox/vnc-token-store"
+import { consumeVncSession, registerActiveVncConsole, type VncSession } from "@/lib/proxmox/vnc-token-store"
 import { RfbViewOnlyFilter } from "@/lib/proxmox/rfb-view-only-filter"
 import { proxmoxCreateVncProxy, proxmoxLogin } from "@/lib/proxmox/proxmox-http"
 import { isLudusTlsInsecure } from "@/lib/settings/tls-insecure-env"
@@ -142,10 +142,28 @@ export function handleVncProxy(clientWs: WebSocket, token: string): void {
   let currentSession = session
   let upstreamWs: WebSocket | null = null
   let retryCount = 0
+  let revoked = false
   const rfbFilter = viewOnly ? new RfbViewOnlyFilter() : null
-  // A client that leaves during a backoff or a ticket refresh must not get a
-  // fresh upstream that nothing would ever close.
-  const clientGone = () => clientWs.readyState !== WebSocket.OPEN
+  // A client that leaves (or is revoked by PAUSEX) during a backoff or ticket
+  // refresh must not get a fresh upstream that nothing would ever close.
+  const clientGone = () => revoked || clientWs.readyState !== WebSocket.OPEN
+
+  const unregisterConsole = registerActiveVncConsole({
+    username: session.username,
+    vmid: session.vmid,
+    exerciseId: session.exerciseId,
+    exerciseCell: session.exerciseCell,
+    close: (code, reason) => {
+      revoked = true
+      console.log(`[VNC proxy] revoking active console — user=${session.username} vmid=${vmid ?? "?"} reason=${reason}`)
+      if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+        clientWs.close(safeCloseCode(code), reason)
+      }
+      if (upstreamWs && upstreamWs.readyState < 2) {
+        upstreamWs.close()
+      }
+    },
+  })
 
   const connectUpstream = (targetSession: typeof currentSession) => {
     const upstreamUrl =
@@ -238,6 +256,7 @@ export function handleVncProxy(clientWs: WebSocket, token: string): void {
   connectUpstream(currentSession)
 
   clientWs.on("close", (code) => {
+    unregisterConsole()
     console.log(`[VNC proxy] client disconnected (code ${code}) — host=${pveHost} node=${node ?? "?"} vmid=${vmid ?? "?"}`)
     if (upstreamWs && upstreamWs.readyState < 2) upstreamWs.close()
   })

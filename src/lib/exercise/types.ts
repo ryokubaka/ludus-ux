@@ -319,6 +319,31 @@ export type ExerciseCatalogItem = {
   check?: ExerciseCheckSpec
 }
 
+export type ExerciseRoeViolationStatus = "pending_review" | "confirmed" | "dismissed"
+
+export type ExerciseRoeViolation = {
+  id: string
+  exerciseId: string
+  slotId: string | null
+  ruleId: string
+  label: string
+  severity: "medium" | "high" | "critical"
+  source: "auto" | "manual"
+  actorUsername: string | null
+  targetHost: string | null
+  details: string
+  pointsPenalty: number
+  status: ExerciseRoeViolationStatus
+  playbookBranchId: string | null
+  playbookBranchApplied: boolean
+  branchInjectId: string | null
+  createdBy: string
+  createdAt: number
+  reviewedBy: string | null
+  reviewedAt: number | null
+  reviewNote: string | null
+}
+
 export type SlotScoreSummary = {
   slotId: string
   slotName: string
@@ -334,6 +359,9 @@ export type SlotScoreSummary = {
   notificationsAcknowledged: number
   notificationsPending: number
   meanTimeToAckMs: number | null
+  roePenaltiesApplied: number
+  roePointsDeducted: number
+  roePendingReview: number
   timeline: Array<{
     timestamp: number
     score: number

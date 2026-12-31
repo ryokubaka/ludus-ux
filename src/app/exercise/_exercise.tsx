@@ -21,7 +21,10 @@ import {
   CalderaConnectorPanel,
   type CalderaSlotState,
 } from "@/components/exercise/caldera-connector-panel"
-import { NotificationsQueuePanel } from "@/components/exercise/notifications-queue-panel"
+import {
+  isQueuedNotificationDue,
+  NotificationsQueuePanel,
+} from "@/components/exercise/notifications-queue-panel"
 import { ScenarioBuilderWizard } from "@/components/exercise/scenario-builder-wizard"
 import { GatewayBridgeCard } from "@/components/exercise/gateway-bridge-card"
 import {
@@ -41,6 +44,7 @@ import type {
   ExerciseInjectAudience,
   ExerciseMember,
   ExerciseRecord,
+  ExerciseRoeViolation,
   ExerciseScenarioRecord,
   ExerciseScenarioStatus,
   ExerciseSlot,
@@ -89,6 +93,7 @@ type ExerciseView = {
   }>
   effects: ExerciseEffect[]
   injects: ExerciseInject[]
+  roeViolations?: ExerciseRoeViolation[]
 }
 
 type TabId = "vms" | "effects" | "injects" | "setup" | "scenarios"
@@ -359,11 +364,29 @@ export function ExercisePageClient() {
     return () => clearInterval(interval)
   }, [view?.exercise.clockRunning])
 
+  const pendingRoeCount = useMemo(
+    () => (view?.roeViolations || []).filter((v) => v.status === "pending_review").length,
+    [view?.roeViolations],
+  )
+
+  const seenDueQueuedIdsRef = useRef<Set<string>>(new Set())
+
   const pendingNotifications = useMemo(
     () => (view?.injects || []).filter((inj) => inj.status === "delivered" && !inj.acknowledgedBy),
     [view?.injects],
   )
   const pendingNotificationCount = pendingNotifications.length
+
+  const dueQueuedNotifications = useMemo(
+    () =>
+      view?.canManageClockAndInjects
+        ? (view.injects || []).filter((inj) =>
+            isQueuedNotificationDue(inj, clockDisplayMs, view.exercise.status),
+          )
+        : [],
+    [view?.canManageClockAndInjects, view?.injects, view?.exercise.status, clockDisplayMs],
+  )
+  const dueQueuedNotificationCount = dueQueuedNotifications.length
 
   // Pop a toast notification instead of a top-of-page banner when pending notifications arrive
   useEffect(() => {
@@ -388,6 +411,27 @@ export function ExercisePageClient() {
       ),
     })
   }, [view, pendingNotifications, tab, toast])
+
+  // Pop a toast for White Cell / Control / Admin when a queued notification reaches its target send time
+  useEffect(() => {
+    if (!view?.canManageClockAndInjects || dueQueuedNotifications.length === 0 || tab === "injects") return
+    const unseen = dueQueuedNotifications.filter((n) => !seenDueQueuedIdsRef.current.has(n.id))
+    if (unseen.length === 0) return
+    for (const n of unseen) seenDueQueuedIdsRef.current.add(n.id)
+    const latest = unseen[0]!
+    toast({
+      title:
+        unseen.length === 1
+          ? `Ready to send (T+${latest.offsetMinutes ?? 0}m): ${latest.title}`
+          : `${unseen.length} queued notifications are due to send`,
+      description: "Open Notifications to send now or hold until ready.",
+      action: (
+        <ToastAction altText="Open Notifications" onClick={() => setTab("injects")}>
+          Review &amp; Send
+        </ToastAction>
+      ),
+    })
+  }, [view?.canManageClockAndInjects, dueQueuedNotifications, tab, toast])
 
   const slotById = useMemo(() => new Map((view?.slots || []).map((s) => [s.id, s])), [view?.slots])
 
@@ -561,13 +605,26 @@ export function ExercisePageClient() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ clockAction }),
       })
-      const data = (await res.json().catch(() => ({}))) as { error?: string }
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string
+        disconnectedBlueConsoles?: number
+      }
       if (!res.ok) {
         showErrorToast(data.error || "Could not update exercise clock.")
         return
       }
       await loadView(selectedId)
-      showSuccessToast(`Exercise clock: ${clockAction}`)
+      if (clockAction === "pause") {
+        const cut = data.disconnectedBlueConsoles ?? 0
+        showSuccessToast(
+          "Exercise paused (PAUSEX)",
+          cut > 0
+            ? `Blue Team VM access suspended; ${cut} active Blue console${cut === 1 ? "" : "s"} disconnected.`
+            : "Blue Team VM and console access suspended until resumed.",
+        )
+      } else {
+        showSuccessToast(`Exercise clock: ${clockAction}`)
+      }
     })
   }
 
@@ -1028,6 +1085,7 @@ export function ExercisePageClient() {
     body: string
     audience: ExerciseInjectAudience
     deliverImmediately: boolean
+    offsetMinutes?: number | null
   }): Promise<boolean> {
     if (!selectedId) return false
     let ok = false
@@ -1044,7 +1102,7 @@ export function ExercisePageClient() {
       }
       ok = true
       await loadView(selectedId)
-      showSuccessToast(input.deliverImmediately ? "Notification sent" : "Notification scheduled")
+      showSuccessToast(input.deliverImmediately ? "Notification sent" : "Notification added to send queue")
     })
     return ok
   }
@@ -1324,8 +1382,20 @@ export function ExercisePageClient() {
                 </div>
               )}
               {view.canSeeGrading && (
-                <Button asChild variant="outline" size="sm">
-                  <Link href="/exercise/grading">Grading &amp; AAR</Link>
+                <Button
+                  asChild
+                  variant="outline"
+                  size="sm"
+                  className={cn(pendingRoeCount > 0 && cn("border", statusSurface("warning")))}
+                >
+                  <Link href="/exercise/grading" className="flex items-center gap-1.5">
+                    Grading &amp; AAR
+                    {pendingRoeCount > 0 && (
+                      <Badge className={cn("px-1.5 py-0 text-[10px]", statusBadge("warning"))}>
+                        {pendingRoeCount} ROE review
+                      </Badge>
+                    )}
+                  </Link>
                 </Button>
               )}
             </div>
@@ -1413,27 +1483,32 @@ export function ExercisePageClient() {
               size="sm"
               variant={tab === "injects" ? "default" : "ghost"}
               className={cn(
-                pendingNotificationCount > 0 &&
+                (pendingNotificationCount > 0 || dueQueuedNotificationCount > 0) &&
                   tab !== "injects" &&
                   cn("border", statusSurface("warning")),
               )}
               onClick={() => setTab("injects")}
             >
               <span className="flex items-center gap-1.5">
-                {pendingNotificationCount > 0 && (
+                {(pendingNotificationCount > 0 || dueQueuedNotificationCount > 0) && (
                   <span className="relative flex h-2 w-2">
                     <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
                     <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-500" />
                   </span>
                 )}
                 Notifications
+                {dueQueuedNotificationCount > 0 && (
+                  <Badge className={cn("ml-0.5 px-1.5 py-0 text-[10px]", statusBadge("warning"))}>
+                    {dueQueuedNotificationCount} ready to send
+                  </Badge>
+                )}
                 {pendingNotificationCount > 0 ? (
                   <Badge className={cn("ml-0.5 px-1.5 py-0 text-[10px]", statusBadge("warning"))}>
                     {pendingNotificationCount} pending
                   </Badge>
-                ) : (
+                ) : dueQueuedNotificationCount === 0 ? (
                   <span>({view.injects.length})</span>
-                )}
+                ) : null}
               </span>
             </Button>
             {view.canControl && (
@@ -1451,6 +1526,15 @@ export function ExercisePageClient() {
           {/* ── TAB: VMS & CONSOLES ─────────────────────────────────────────── */}
           {tab === "vms" && (
             <div className="space-y-4">
+              {view.cell === "blue" && view.exercise.status === "paused" ? (
+                <div className={cn("rounded-md border p-4 text-sm", statusSurface("warning"))}>
+                  <p className="font-semibold">Exercise Paused (PAUSEX)</p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Blue Team VM and console access is suspended while the exercise is paused. Any active VM consoles have been disconnected and will be restored when Exercise Control resumes the exercise.
+                  </p>
+                </div>
+              ) : (
+                <>
               {view.slots.length > 1 && (
                 <div className="flex flex-wrap items-center gap-2">
                   <Label htmlFor="vm-team-filter" className="text-xs text-muted-foreground">
@@ -1587,6 +1671,8 @@ export function ExercisePageClient() {
                   )
                 })
               )}
+                </>
+              )}
             </div>
           )}
 
@@ -1630,6 +1716,8 @@ export function ExercisePageClient() {
               isAdmin={isAdmin}
               cell={view.cell}
               currentUsername={view.username}
+              elapsedClockMs={clockDisplayMs}
+              exerciseStatus={view.exercise.status}
               busy={busy}
               onCreateNotification={createNotification}
               onUpdateNotification={updateNotification}

@@ -15,7 +15,11 @@ import {
   insertExerciseCandidateAlert,
   listExerciseCheckRuns,
   listExerciseGrades,
+  listExerciseInjects,
+  listExerciseRoeViolations,
   listExerciseSlots,
+  raiseExerciseRoeViolation,
+  reviewExerciseRoeViolation,
   setExerciseMember,
   updateExerciseInjectStatus,
   upsertExerciseVm,
@@ -334,5 +338,97 @@ describe("Out-of-band QEMU guest-agent checks and scoring", () => {
     expect(sweep.checked).toBe(3)
     expect(sweep.errors).toBe(0)
     expect(maxConcurrentOn501).toBe(1)
+  })
+
+  it("raises ROE violations for White Cell review, applies confirmed penalties to scoreboard/AAR, and queues playbook branch notifications", () => {
+    const ex = createExerciseRecord({
+      name: "ROE Penalty Test",
+      rangeId: "ROE1",
+      initialSlotName: "Blue Team 1",
+      startingScore: 200,
+      createdBy: "admin",
+    })
+    const slot = listExerciseSlots(ex.id)[0]!
+
+    // Raise an active OT scan violation (deduped within window when auto-flagged)
+    const v1 = raiseExerciseRoeViolation({
+      exerciseId: ex.id,
+      slotId: slot.id,
+      ruleId: "ot_active_scan",
+      actorUsername: "blue1",
+      targetHost: "ROE1-plc",
+      details: "Ran Nmap against 10.9.40.0/24",
+      createdBy: "red1",
+    })
+    expect(v1.status).toBe("pending_review")
+    expect(v1.pointsPenalty).toBe(25)
+    expect(v1.playbookBranchId).toBe("BRANCH-OT-01")
+
+    // Pending review does NOT deduct points until White Cell confirms
+    expect(computeExerciseScoreboard(ex.id)[0]).toMatchObject({
+      currentScore: 200,
+      roePenaltiesApplied: 0,
+      roePointsDeducted: 0,
+      roePendingReview: 1,
+    })
+
+    // Confirm with playbook branch notification queued (not auto-sent!)
+    const reviewed = reviewExerciseRoeViolation({
+      exerciseId: ex.id,
+      violationId: v1.id,
+      decision: "confirm",
+      reviewedBy: "white1",
+      reviewNote: "Confirmed active scan against PLC; initiating forced OT outage branch.",
+      queueBranchNotification: true,
+    })
+    expect(reviewed.violation.status).toBe("confirmed")
+    expect(reviewed.violation.playbookBranchApplied).toBe(true)
+    expect(reviewed.branchInject).not.toBeNull()
+    expect(reviewed.branchInject?.status).toBe("scheduled")
+    expect(listExerciseInjects(ex.id).some((i) => i.id === reviewed.branchInject?.id)).toBe(true)
+
+    // Raise a second violation and dismiss it — zero penalty
+    const v2 = raiseExerciseRoeViolation({
+      exerciseId: ex.id,
+      slotId: slot.id,
+      ruleId: "pausex_access_attempt",
+      source: "auto",
+      actorUsername: "blue1",
+      createdBy: "lux-guard",
+      dedupeWindowMs: 60_000,
+    })
+    const v2Dup = raiseExerciseRoeViolation({
+      exerciseId: ex.id,
+      slotId: slot.id,
+      ruleId: "pausex_access_attempt",
+      source: "auto",
+      actorUsername: "blue1",
+      createdBy: "lux-guard",
+      dedupeWindowMs: 60_000,
+    })
+    expect(v2Dup.id).toBe(v2.id)
+    reviewExerciseRoeViolation({
+      exerciseId: ex.id,
+      violationId: v2.id,
+      decision: "dismiss",
+      reviewedBy: "white1",
+      reviewNote: "Accidental refresh right at PAUSEX boundary.",
+    })
+
+    expect(listExerciseRoeViolations(ex.id)).toHaveLength(2)
+    expect(computeExerciseScoreboard(ex.id)[0]).toMatchObject({
+      currentScore: 175,
+      roePenaltiesApplied: 1,
+      roePointsDeducted: 25,
+      roePendingReview: 0,
+    })
+
+    const md = renderExerciseReportMarkdown(ex.id)!
+    const html = renderExerciseReportHtml(ex.id)!
+    expect(md).toContain("## Off-Limit Actions & ROE Violations")
+    expect(md).toContain("BRANCH-OT-01")
+    expect(md).toContain("-25")
+    expect(html).toContain("Off-Limit Actions &amp; ROE Violations")
+    expect(html).toContain("BRANCH-OT-01")
   })
 })

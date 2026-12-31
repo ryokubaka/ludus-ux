@@ -5,6 +5,7 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest"
 import { resetDbForTests } from "@/lib/core/db"
 import {
   exerciseGuardForLudusProxy,
+  exerciseRangeGuard,
   exerciseVmGuard,
   filterExerciseAccessibleRanges,
   filterExerciseRangePayload,
@@ -15,6 +16,7 @@ import {
   getExerciseVmByProxmoxId,
   listExerciseSlots,
   setExerciseMember,
+  updateExerciseLifecycle,
   upsertExerciseVm,
 } from "@/lib/exercise/store"
 import type { ExerciseActor } from "@/lib/exercise/types"
@@ -95,7 +97,7 @@ describe("Exercise Ludus proxy guard (strict allowlist + zero over-blocking)", (
     expect(exerciseGuardForLudusProxy(blue1, "GET", "/range/config", personalQ, {}).allowed).toBe(true)
     expect(exerciseGuardForLudusProxy(blue1, "PUT", "/range/poweron", personalQ, { machines: ["my-vm"] }).allowed).toBe(true)
     expect(exerciseGuardForLudusProxy(blue1, "POST", "/snapshots/create", personalQ, { vmids: [999] }).allowed).toBe(true)
-    expect(exerciseVmGuard(blue1, null, "console")).toEqual({ allowed: true, viewOnly: false, isExerciseVm: false })
+    expect(exerciseVmGuard(blue1, null, "console")).toMatchObject({ allowed: true, viewOnly: false, isExerciseVm: false })
   })
 
   it("blocks VM destroy and snapshot calls targeting mapped exercise VMIDs even without rangeID", () => {
@@ -133,11 +135,36 @@ describe("Exercise Ludus proxy guard (strict allowlist + zero over-blocking)", (
     expect(accessible.map((r) => r.rangeID)).toEqual(["EX1", "PERSONAL1"])
 
     // White console guard returns viewOnly=true on blue VM, denied on red VM
-    expect(exerciseVmGuard(actor("white1"), getExerciseVmByProxmoxId(101), "console")).toEqual({
+    expect(exerciseVmGuard(actor("white1"), getExerciseVmByProxmoxId(101), "console")).toMatchObject({
       allowed: true,
       viewOnly: true,
       isExerciseVm: true,
+      cell: "white",
     })
     expect(exerciseVmGuard(actor("white1"), getExerciseVmByProxmoxId(102), "console").allowed).toBe(false)
+  })
+
+  it("blocks blue team VM and range guards during PAUSEX while keeping white, red, and admin access intact", () => {
+    const { ex } = seedMultiTeam()
+    updateExerciseLifecycle(ex.id, "start")
+    updateExerciseLifecycle(ex.id, "pause")
+
+    const blue1 = actor("blue1")
+    const vm101 = getExerciseVmByProxmoxId(101)
+    const vmGuard = exerciseVmGuard(blue1, vm101, "console")
+    expect(vmGuard.allowed).toBe(false)
+    if (!vmGuard.allowed) expect(vmGuard.error).toMatch(/PAUSEX/i)
+
+    const rangeGuard = exerciseRangeGuard(blue1, "EX1", false)
+    expect(rangeGuard.allowed).toBe(false)
+    if (!rangeGuard.allowed) expect(rangeGuard.error).toMatch(/PAUSEX/i)
+
+    // Personal non-exercise ranges remain accessible during PAUSEX
+    expect(exerciseRangeGuard(blue1, "PERSONAL1", false).allowed).toBe(true)
+
+    // White (view-only), Red (red VM), and Admin still have access during PAUSEX
+    expect(exerciseVmGuard(actor("white1"), vm101, "console")).toMatchObject({ allowed: true, viewOnly: true })
+    expect(exerciseVmGuard(actor("red1"), getExerciseVmByProxmoxId(102), "console")).toMatchObject({ allowed: true, viewOnly: false })
+    expect(exerciseVmGuard(actor("admin", true), vm101, "console")).toMatchObject({ allowed: true, viewOnly: false })
   })
 })

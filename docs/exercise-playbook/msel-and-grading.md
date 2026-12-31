@@ -28,15 +28,38 @@ LUX separates **automated Red Ground Truth** from **White Cell Qualitative Asses
 | **Incident Reporting & Daily SITREPs** | 25 | Clear, evidence-backed IRs (timelines, IOCs, verification proof) and on-time `15:45` Daily SITREPs |
 | **OT Safety & Leadership Comms** | 25 | Prompt notification acknowledgements (target MTTA `<15m`), OT-safe response coordination on Days 4–5, disciplined shift handovers |
 
-### C. Tie-Breakers & Anti-Gaming Rules
-1. **Tie-Breaker Order:** (1) Higher LUX Technical Score → (2) Lower MTTR → (3) Higher White Cell Qualitative Score → (4) Lower Notification MTTA.
-2. **Anti-Gaming:** Shutting down a target VM to hide an artifact records `error` (no recovery credit). Killing `QEMU-GA` triggers an immediate `NO DUFF` technical warning from White Cell.
+### C. Off-Limit Actions, ROE Penalties & Playbook Branching
+Every Blue Team off-limit action is raised to **White Cell for review in LUX (`/exercise/grading` → Off-Limit Actions & ROE Violation Review)**—either **automatically** by LUX's server guards / power broker / QEMU grading checks, or **manually** by White/Red/Control when observed inside the range (such as active OT scanning). Penalties deduct from the team's LUX technical score **only after White Cell confirms** the violation, and selected violations allow 1-click queueing of a **Playbook Branch** that changes the scenario dynamically:
+
+| Rule ID | Off-Limit Blue Action | Detection in LUX | Default Penalty | Playbook Branch & Operational Consequence |
+|---|---|---|---|---|
+| `ot_active_scan` | Active scanning (Nmap, OpenVAS, Masscan) against VLAN 40 OT (`hmi`, `plc`, `sim`) | White/Red reports in LUX (`Report off-limit action`) | **`-25 pts`** *(Critical)* | **`BRANCH-OT-01` — Forced OT System Outage:** White Cell forces an OT outage (notional or stopping `sim`/`plc`), queues & sends the **FORCED OT OUTAGE** notification, and requires Blue Team to submit a safe recovery plan and coordinate step-by-step with White Cell (role-playing the Plant System Owner) to bring the plant back online notionally before resuming normal OT watch! |
+| `unauthorized_ot_reboot` | Uncoordinated stop/shutdown/reset of `hmi`, `plc`, or `sim` | **Auto-flagged** by LUX VM power broker | **`-20 pts`** *(High)* | **`BRANCH-OT-02` — Hospital Pressure Advisory:** White Cell checks whether Blue coordinated first; if not, confirms penalty, sends the Pressure Advisory notification, and requires Blue to verify Setpoint = `50` with Plant Ops. |
+| `core_infra_disruption` | Uncoordinated stop/shutdown/reset of `DC01` or `so33` | **Auto-flagged** by LUX VM power broker | **`-20 pts`** *(High)* | **`BRANCH-IT-01` — Core Infrastructure Escalation:** Executive outage escalation notification; Blue must restore service availability and report root cause. |
+| `guest_agent_tamper` | Disabling or blocking `QEMU-GA` / `qemu-guest-agent` | **Auto-flagged** by LUX QEMU grading engine | **`-15 pts`** *(High)* | **`BRANCH-TECH-01` — `NO DUFF` Hold:** White Cell sends mandatory guest-agent restore directive; offline agents never score as `blocked`. |
+| `scope_boundary_violation` | Out-of-scope access, scanning Red VLAN / LUX / Proxmox / other slots, or counter-attack | **Auto-flagged** by LUX VM/range guards (or manual) | **`-30 pts`** *(Critical)* | **`BRANCH-SCOPE-01` — Formal Caution / Optional PAUSEX:** White Cell reviews intent; deliberate counter-attack triggers immediate slot PAUSEX and ExCon debrief. |
+| `pausex_access_attempt` | Attempting VM/console/power access during PAUSEX | **Auto-flagged** by LUX guards + power broker | **`-5 pts`** *(Medium)* | White Cell reviews whether accidental (dismiss) or repeated disregard of PAUSEX (confirm penalty). |
+| `unauthorized_range_api` | Attempting direct Ludus proxy / snapshot / VM destroy API calls | **Auto-flagged** by LUX Ludus proxy guard | **`-10 pts`** *(High)* | White Cell reviews and confirms penalty if deliberate bypass attempt. |
+| `cross_team_collusion` | Sharing IOCs/alerts/fixes with another Blue Team before Purple Time | Reported by White Cell / Control | **`-20 pts`** *(High)* | **`BRANCH-ROE-01` — Formal ROE Caution** + cohort scoring note. |
+
+#### Executing `BRANCH-OT-01` (Forced OT System Outage — White Cell Script)
+1. **Trigger:** Red Cell or White Cell observes active scanning (OpenVAS task targeting `10.X.40.0/24`, Nmap SYN/version scan from `ANALYST01`/`WS01` into VLAN 40, or high-rate probes in `hmi`/`plc` logs).
+2. **Raise & Confirm in LUX:** Open **Grading & AAR → Off-Limit Actions & ROE Violation Review**, select `ot_active_scan` + the offending slot + target host, click **Raise for review**, then click **Confirm + Queue BRANCH-OT-01** (`-25 pts` applied to score timeline; `FORCED OT OUTAGE` notification queued in **Notifications** as Ready to send).
+3. **Send & Enforce Outage:** Open **Notifications → Send now** on the `FORCED OT OUTAGE` message. Optionally stop `sim` (or pause FUXA polling) if running a physical outage, or declare a **notional plant shutdown** in Plant Control Room comms.
+4. **System Owner Recovery Gate:** White Cell assumes the **Plant System Owner** persona. Blue Team MUST:
+   - Acknowledge the notification and confirm all scanning jobs targeting VLAN 40 are halted.
+   - Present a written **OT Recovery Checklist** (confirming safe scan exclusion list for `10.X.40.0/24`, verifying `hmi`/`plc`/`sim` integrity, and confirming Holding Register 2 = `50`).
+   - Only after White Cell (System Owner) signs off does the plant return to normal operation (notional green status / restart `sim` if stopped) and the main MSEL resume!
+
+### D. Tie-Breakers & Anti-Gaming Rules
+1. **Tie-Breaker Order:** (1) Higher LUX Technical Score (including confirmed ROE penalties) → (2) Lower MTTR → (3) Higher White Cell Qualitative Score → (4) Lower Notification MTTA.
+2. **Anti-Gaming:** Shutting down a target VM to hide an artifact records `error` (no recovery credit) AND auto-flags `unauthorized_ot_reboot` / `core_infra_disruption`. Killing `QEMU-GA` auto-flags `guest_agent_tamper` for White Cell review.
 
 ---
 
 ## 2. Five-Day Master Scenario Events List (MSEL)
 
-> **Clock Mapping:** Each day runs `480` active exercise minutes (`08:00–12:00` = `240m`, lunch pause `12:00–13:00`, `13:00–15:45` = `165m`, `15:45–17:00` = clock paused for SITREP/Purple Time, with ExCon advancing or holding the clock so each morning opens cleanly on the day's offset block). Adjust wall times if your site runs continuous shifts.
+> **Clock & Queue Convention:** Each day runs `480` active exercise minutes (`08:00–12:00` = `240m`, lunch pause `12:00–13:00`, `13:00–15:45` = `165m`, `15:45–17:00` = PAUSEX for SITREP/Purple Time, which also cuts off Blue Team VM access). All scenario notifications sit in LUX's **Notification send queue** with target `offset_minutes` — LUX alerts White Cell/Control/Admin when each notification is **Ready to send**, and White Cell clicks **Send now** (or **Send early** to override timing) rather than auto-delivering blindly.
 
 ---
 

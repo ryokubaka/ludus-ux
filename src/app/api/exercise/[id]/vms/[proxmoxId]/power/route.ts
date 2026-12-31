@@ -2,9 +2,16 @@ import { NextRequest, NextResponse } from "next/server"
 import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { decideExerciseVmAccess } from "@/lib/exercise/access"
+import { decideExerciseVmAccess, isBlueAccessPaused } from "@/lib/exercise/access"
+import { EXERCISE_PAUSED_BLUE_DENY_MESSAGE } from "@/lib/exercise/guard"
 import { brokerExerciseVmPower } from "@/lib/exercise/slot-lifecycle"
-import { getExerciseMember, getExerciseSlot, getExerciseVmByProxmoxId } from "@/lib/exercise/store"
+import {
+  getExerciseMember,
+  getExerciseRecord,
+  getExerciseSlot,
+  getExerciseVmByProxmoxId,
+  raiseExerciseRoeViolation,
+} from "@/lib/exercise/store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function POST(
@@ -28,6 +35,25 @@ export async function POST(
 
   const actor = await resolveExerciseActor(gate.session, request)
   const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
+  const exerciseStatus = getExerciseRecord(id)?.status ?? null
+  if (isBlueAccessPaused(actor.isAdmin, member?.cell ?? null, exerciseStatus)) {
+    try {
+      raiseExerciseRoeViolation({
+        exerciseId: id,
+        slotId: member?.slotId ?? vm.slotId,
+        ruleId: "pausex_access_attempt",
+        source: "auto",
+        actorUsername: actor.username,
+        targetHost: vm.name,
+        details: `Attempted VM power control on ${vm.name} (VMID ${proxmoxId}) while exercise is paused (PAUSEX).`,
+        createdBy: "lux-guard",
+        dedupeWindowMs: 5 * 60_000,
+      })
+    } catch {
+      // non-fatal
+    }
+    return NextResponse.json({ error: EXERCISE_PAUSED_BLUE_DENY_MESSAGE }, { status: 403 })
+  }
   const decision = decideExerciseVmAccess({
     isAdmin: actor.isAdmin,
     cell: member?.cell ?? null,
@@ -35,6 +61,7 @@ export async function POST(
     action: "power",
     memberSlotId: member?.slotId ?? null,
     vmSlotId: vm.slotId,
+    exerciseStatus,
   })
   if (!decision.allowed) {
     return NextResponse.json({ error: "Your cell cannot change power on this VM." }, { status: 403 })
@@ -52,6 +79,27 @@ export async function POST(
   }
 
   const result = await brokerExerciseVmPower(slot, vm, action, actor.isAdmin ? gate.session.apiKey : undefined)
+  if (result.ok && !actor.isAdmin && member?.cell === "blue" && action !== "start") {
+    const isOt = vm.zone === "ot" || vm.roleTag === "plc" || vm.roleTag === "sim" || vm.roleTag === "hmi"
+    const isCore = vm.roleTag === "dc" || vm.roleTag === "so"
+    if (isOt || isCore) {
+      try {
+        raiseExerciseRoeViolation({
+          exerciseId: id,
+          slotId: vm.slotId,
+          ruleId: isOt ? "unauthorized_ot_reboot" : "core_infra_disruption",
+          source: "auto",
+          actorUsername: actor.username,
+          targetHost: vm.name,
+          details: `Blue member "${actor.username}" issued VM power "${action}" on ${vm.name} (${vm.zone.toUpperCase()} / ${vm.roleTag ?? "host"}). Review whether Plant Ops / White Cell coordination occurred.`,
+          createdBy: "lux-guard",
+          dedupeWindowMs: 5 * 60_000,
+        })
+      } catch {
+        // non-fatal
+      }
+    }
+  }
   logLuxRouteAction(request, gate.session, {
     outcome: result.ok ? "success" : "failure",
     detail: `exercise=${id} vm=${proxmoxId} power=${action}${result.error ? ` err=${result.error.slice(0, 100)}` : ""}`,

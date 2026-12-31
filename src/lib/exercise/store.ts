@@ -4,6 +4,7 @@ import { randomUUID } from "crypto"
 import { getDb } from "@/lib/core/db"
 import { exerciseCatalogItem } from "@/lib/exercise/catalog"
 import { canSendEffect } from "@/lib/exercise/access"
+import { getExerciseRoeRule } from "@/lib/exercise/roe"
 import { parseScenarioYaml } from "@/lib/exercise/scenario"
 import {
   decryptSettingsValueAtRest,
@@ -36,6 +37,8 @@ import {
   type ExerciseInjectStatus,
   type ExerciseMember,
   type ExerciseRecord,
+  type ExerciseRoeViolation,
+  type ExerciseRoeViolationStatus,
   type ExerciseSlot,
   type ExerciseSlotStatus,
   type ExerciseStatus,
@@ -1653,4 +1656,230 @@ export function insertExerciseCandidateAlert(input: {
     )
   const row = getDb().prepare("SELECT * FROM exercise_candidate_alerts WHERE id = ?").get(id) as AlertRow
   return asAlert(row)
+}
+
+// ── Blue Off-Limit Actions / ROE Violation Review Queue ───────────────────────
+
+type RoeViolationRow = {
+  id: string
+  exercise_id: string
+  slot_id: string | null
+  rule_id: string
+  label: string
+  severity: string
+  source: string
+  actor_username: string | null
+  target_host: string | null
+  details: string
+  points_penalty: number
+  status: string
+  playbook_branch_id: string | null
+  playbook_branch_applied: number
+  branch_inject_id: string | null
+  created_by: string
+  created_at: number
+  reviewed_by: string | null
+  reviewed_at: number | null
+  review_note: string | null
+}
+
+function asRoeViolation(row: RoeViolationRow): ExerciseRoeViolation {
+  const sev = row.severity === "critical" || row.severity === "medium" ? row.severity : "high"
+  const status: ExerciseRoeViolationStatus =
+    row.status === "confirmed" || row.status === "dismissed" ? row.status : "pending_review"
+  return {
+    id: row.id,
+    exerciseId: row.exercise_id,
+    slotId: row.slot_id,
+    ruleId: row.rule_id,
+    label: row.label,
+    severity: sev,
+    source: row.source === "auto" ? "auto" : "manual",
+    actorUsername: row.actor_username,
+    targetHost: row.target_host,
+    details: row.details,
+    pointsPenalty: row.points_penalty,
+    status,
+    playbookBranchId: row.playbook_branch_id,
+    playbookBranchApplied: row.playbook_branch_applied === 1,
+    branchInjectId: row.branch_inject_id,
+    createdBy: row.created_by,
+    createdAt: row.created_at,
+    reviewedBy: row.reviewed_by,
+    reviewedAt: row.reviewed_at,
+    reviewNote: row.review_note,
+  }
+}
+
+export function listExerciseRoeViolations(
+  exerciseId: string,
+  slotId?: string,
+  limit = 150,
+): ExerciseRoeViolation[] {
+  const capped = Math.max(1, Math.min(500, limit))
+  const rows = slotId
+    ? (getDb()
+        .prepare(
+          "SELECT * FROM exercise_roe_violations WHERE exercise_id = ? AND slot_id = ? ORDER BY created_at DESC LIMIT ?",
+        )
+        .all(exerciseId, slotId, capped) as RoeViolationRow[])
+    : (getDb()
+        .prepare("SELECT * FROM exercise_roe_violations WHERE exercise_id = ? ORDER BY created_at DESC LIMIT ?")
+        .all(exerciseId, capped) as RoeViolationRow[])
+  return rows.map(asRoeViolation)
+}
+
+export function getExerciseRoeViolation(violationId: string): ExerciseRoeViolation | null {
+  const row = getDb()
+    .prepare("SELECT * FROM exercise_roe_violations WHERE id = ?")
+    .get(violationId) as RoeViolationRow | undefined
+  return row ? asRoeViolation(row) : null
+}
+
+/**
+ * Raise a Blue off-limit action / ROE violation into White Cell's review queue.
+ * When `dedupeWindowMs` is supplied (for automated LUX guard hooks), an existing
+ * pending violation matching `(exerciseId, slotId, ruleId, actorUsername)` within
+ * the window is returned instead of inserting duplicate noise.
+ */
+export function raiseExerciseRoeViolation(input: {
+  exerciseId: string
+  slotId?: string | null
+  ruleId: string
+  label?: string
+  severity?: "medium" | "high" | "critical"
+  source?: "auto" | "manual"
+  actorUsername?: string | null
+  targetHost?: string | null
+  details?: string
+  pointsPenalty?: number
+  createdBy: string
+  dedupeWindowMs?: number
+}): ExerciseRoeViolation {
+  const ex = getExerciseRecord(input.exerciseId)
+  if (!ex) throw new Error("Exercise not found.")
+  const slotId = input.slotId?.trim() || null
+  if (slotId) {
+    const slot = getExerciseSlot(slotId)
+    if (!slot || slot.exerciseId !== input.exerciseId) {
+      throw new Error("Slot not found in this exercise.")
+    }
+  }
+  const rule = getExerciseRoeRule(input.ruleId)
+  const ruleId = (rule?.id || input.ruleId || "custom_roe_violation").trim().slice(0, 64)
+  const label = (input.label?.trim() || rule?.label || "Off-limit action").slice(0, 180)
+  const severity = input.severity ?? rule?.severity ?? "high"
+  const pointsPenalty = Math.max(
+    0,
+    Math.min(500, Math.round(input.pointsPenalty ?? rule?.defaultPenalty ?? 15)),
+  )
+  const actorUsername = input.actorUsername ? normalizeExerciseUsername(input.actorUsername) : null
+  const targetHost = input.targetHost?.trim().slice(0, 120) || null
+  const details = (input.details?.trim() || rule?.description || "").slice(0, 1000)
+  const source = input.source === "auto" ? "auto" : "manual"
+  const createdBy = normalizeExerciseUsername(input.createdBy) || "system"
+  const now = Date.now()
+
+  if (input.dedupeWindowMs && input.dedupeWindowMs > 0) {
+    const cutoff = now - input.dedupeWindowMs
+    const existing = getDb()
+      .prepare(
+        `SELECT * FROM exercise_roe_violations
+         WHERE exercise_id = ?
+           AND COALESCE(slot_id, '') = COALESCE(?, '')
+           AND rule_id = ?
+           AND COALESCE(actor_username, '') = COALESCE(?, '')
+           AND status = 'pending_review'
+           AND created_at >= ?
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(input.exerciseId, slotId, ruleId, actorUsername, cutoff) as RoeViolationRow | undefined
+    if (existing) return asRoeViolation(existing)
+  }
+
+  const id = `exroe_${randomUUID()}`
+  getDb()
+    .prepare(
+      `INSERT INTO exercise_roe_violations (
+         id, exercise_id, slot_id, rule_id, label, severity, source,
+         actor_username, target_host, details, points_penalty, status,
+         playbook_branch_id, playbook_branch_applied, branch_inject_id,
+         created_by, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?, 0, NULL, ?, ?)`,
+    )
+    .run(
+      id,
+      input.exerciseId,
+      slotId,
+      ruleId,
+      label,
+      severity,
+      source,
+      actorUsername,
+      targetHost,
+      details,
+      pointsPenalty,
+      rule?.playbookBranch?.id ?? null,
+      createdBy,
+      now,
+    )
+  const row = getDb().prepare("SELECT * FROM exercise_roe_violations WHERE id = ?").get(id) as RoeViolationRow
+  return asRoeViolation(row)
+}
+
+export function reviewExerciseRoeViolation(input: {
+  exerciseId: string
+  violationId: string
+  decision: "confirm" | "dismiss"
+  reviewedBy: string
+  pointsPenalty?: number
+  reviewNote?: string | null
+  queueBranchNotification?: boolean
+}): { violation: ExerciseRoeViolation; branchInject: ExerciseInject | null } {
+  const existing = getExerciseRoeViolation(input.violationId)
+  if (!existing || existing.exerciseId !== input.exerciseId) {
+    throw new Error("ROE violation not found.")
+  }
+  const now = Date.now()
+  const reviewer = normalizeExerciseUsername(input.reviewedBy) || "white"
+  const penalty =
+    input.pointsPenalty != null && Number.isFinite(input.pointsPenalty)
+      ? Math.max(0, Math.min(500, Math.round(input.pointsPenalty)))
+      : existing.pointsPenalty
+  const status: ExerciseRoeViolationStatus = input.decision === "confirm" ? "confirmed" : "dismissed"
+  const note = input.reviewNote?.trim().slice(0, 600) || null
+
+  let branchInject: ExerciseInject | null = null
+  let branchApplied = existing.playbookBranchApplied
+  let branchInjectId = existing.branchInjectId
+
+  if (status === "confirmed" && input.queueBranchNotification && !existing.branchInjectId) {
+    const rule = getExerciseRoeRule(existing.ruleId)
+    if (rule?.playbookBranch) {
+      branchInject = createExerciseInject({
+        exerciseId: input.exerciseId,
+        slotId: existing.slotId,
+        title: rule.playbookBranch.notificationTitle,
+        body: rule.playbookBranch.notificationBody,
+        audience: "blue",
+        offsetMinutes: 0,
+        createdBy: reviewer,
+        deliverImmediately: false,
+      })
+      branchApplied = true
+      branchInjectId = branchInject.id
+    }
+  }
+
+  getDb()
+    .prepare(
+      `UPDATE exercise_roe_violations
+       SET status = ?, points_penalty = ?, reviewed_by = ?, reviewed_at = ?, review_note = ?,
+           playbook_branch_applied = ?, branch_inject_id = ?
+       WHERE id = ?`,
+    )
+    .run(status, penalty, reviewer, now, note, branchApplied ? 1 : 0, branchInjectId, existing.id)
+
+  const updated = getExerciseRoeViolation(existing.id)!
+  return { violation: updated, branchInject }
 }

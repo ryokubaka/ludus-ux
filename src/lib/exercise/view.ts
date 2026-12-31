@@ -30,6 +30,7 @@ import {
   listExerciseMembers,
   listExerciseMembershipsForUser,
   listExerciseRecords,
+  listExerciseRoeViolations,
   listExerciseSlots,
   listExerciseVms,
 } from "@/lib/exercise/store"
@@ -83,6 +84,7 @@ export function listConsoleVmsForActor(actor: ExerciseActor): Array<
         action: "list",
         memberSlotId: member?.slotId ?? null,
         vmSlotId: vm.slotId,
+        exerciseStatus: ex.status,
       })
       if (!listDec.allowed) continue
       const consoleDec = decideExerciseVmAccess({
@@ -92,6 +94,7 @@ export function listConsoleVmsForActor(actor: ExerciseActor): Array<
         action: "console",
         memberSlotId: member?.slotId ?? null,
         vmSlotId: vm.slotId,
+        exerciseStatus: ex.status,
       })
       const powerDec = decideExerciseVmAccess({
         isAdmin: actor.isAdmin,
@@ -100,6 +103,7 @@ export function listConsoleVmsForActor(actor: ExerciseActor): Array<
         action: "power",
         memberSlotId: member?.slotId ?? null,
         vmSlotId: vm.slotId,
+        exerciseStatus: ex.status,
       })
       out.push({
         ...vm,
@@ -146,6 +150,7 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
           action: "list",
           memberSlotId: member?.slotId ?? null,
           vmSlotId: vm.slotId,
+          exerciseStatus: exercise.status,
         }).allowed,
     )
     .map((vm) => ({
@@ -157,6 +162,7 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
         action: "console",
         memberSlotId: member?.slotId ?? null,
         vmSlotId: vm.slotId,
+        exerciseStatus: exercise.status,
       }).viewOnly,
       canPower: decideExerciseVmAccess({
         isAdmin: actor.isAdmin,
@@ -165,6 +171,7 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
         action: "power",
         memberSlotId: member?.slotId ?? null,
         vmSlotId: vm.slotId,
+        exerciseStatus: exercise.status,
       }).allowed,
     }))
 
@@ -246,5 +253,6 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
     checkRuns: showGrading ? listExerciseCheckRuns(exercise.id, 60).filter(inScope) : [],
     injects: visibleInjects,
     candidateAlerts: showGrading ? listExerciseCandidateAlerts(exercise.id, undefined, 50).filter(inScope) : [],
+    roeViolations: showGrading ? listExerciseRoeViolations(exercise.id, undefined, 150).filter(inScope) : [],
   }
 }

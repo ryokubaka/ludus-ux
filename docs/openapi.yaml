@@ -2664,20 +2664,39 @@ paths:
   /api/exercise/{id}/injects:
     get:
       tags: [Range]
-      summary: List injects visible to the caller's cell and slot
+      summary: List team notifications visible to the caller's cell and slot
       operationId: listExerciseInjects
       security:
         - sessionCookie: []
     post:
       tags: [Range]
-      summary: Create or immediately deliver an inject (white, control, admin)
+      summary: Queue or immediately deliver a team notification (white, control, admin)
       operationId: createExerciseInject
       security:
         - sessionCookie: []
     patch:
       tags: [Range]
-      summary: Deliver, cancel, acknowledge, or rescind acknowledgement of a team notification
+      summary: Manually deliver (on time or early), cancel, acknowledge, or rescind acknowledgement of a team notification
       operationId: updateExerciseInject
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/roe:
+    get:
+      tags: [Range]
+      summary: List off-limit action / ROE violations for white cell review (white, control, admin)
+      operationId: listExerciseRoeViolations
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Raise an observed Blue off-limit action / ROE violation for white cell review (white, control, red, admin)
+      operationId: raiseExerciseRoeViolation
+      security:
+        - sessionCookie: []
+    patch:
+      tags: [Range]
+      summary: Confirm (apply grading penalty and optionally queue playbook branch notification) or dismiss an ROE violation (white, control, admin)
+      operationId: reviewExerciseRoeViolation
       security:
         - sessionCookie: []
   /api/exercise/{id}/report:

@@ -204,7 +204,9 @@
       )
       if (!res.ok) {
         const d = await res.json().catch(() => ({}))
-        throw new Error(d.error || `HTTP ${res.status}`)
+        const error = new Error(d.error || `HTTP ${res.status}`)
+        if (res.status === 401 || res.status === 403) error.noRetry = true
+        throw error
       }
       return res.json()
     }
@@ -224,13 +226,13 @@
       try {
         info = await fetchVncInfo()
       } catch (e) {
-        if (autoReconnectCount < MAX_AUTO_RECONNECTS) {
+        if (!e.noRetry && autoReconnectCount < MAX_AUTO_RECONNECTS) {
           autoReconnectCount++
           showReconnecting(autoReconnectCount)
           await delay(2000)
           return connectVnc()
         }
-        showError(`Failed to get VNC ticket: ${e.message}`, null)
+        showError(e.noRetry ? e.message : `Failed to get VNC ticket: ${e.message}`, null)
         return
       }
 

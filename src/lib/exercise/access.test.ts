@@ -251,6 +251,80 @@ describe("Exercise cell and slot access", () => {
     expect(memberCanActOnSlot(false, { cell: "control", slotId: null }, null)).toBe(true)
   })
 
+  it("suspends blue team VM and range access during PAUSEX without blocking white, red, control, or admin", () => {
+    for (const action of ["list", "console", "power", "mutate"] as const) {
+      expect(
+        decideExerciseVmAccess({
+          isAdmin: false,
+          cell: "blue",
+          vmCell: "blue",
+          action,
+          memberSlotId: "slot1",
+          vmSlotId: "slot1",
+          exerciseStatus: "paused",
+        }).allowed,
+      ).toBe(false)
+    }
+    expect(
+      canAccessExerciseRange({
+        isAdmin: false,
+        cell: "blue",
+        rangeIsExercise: true,
+        memberSlotId: "slot1",
+        rangeSlotId: "slot1",
+        exerciseStatus: "paused",
+      }),
+    ).toBe(false)
+
+    // Restored immediately when running again
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: false,
+        cell: "blue",
+        vmCell: "blue",
+        action: "console",
+        memberSlotId: "slot1",
+        vmSlotId: "slot1",
+        exerciseStatus: "running",
+      }),
+    ).toEqual({ allowed: true, viewOnly: false })
+
+    // White, control, red, and admins keep their normal access during PAUSEX
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: false,
+        cell: "white",
+        vmCell: "blue",
+        action: "console",
+        memberSlotId: null,
+        vmSlotId: "slot1",
+        exerciseStatus: "paused",
+      }),
+    ).toEqual({ allowed: true, viewOnly: true })
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: false,
+        cell: "red",
+        vmCell: "red",
+        action: "console",
+        memberSlotId: null,
+        vmSlotId: "slot1",
+        exerciseStatus: "paused",
+      }),
+    ).toEqual({ allowed: true, viewOnly: false })
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: true,
+        cell: null,
+        vmCell: "blue",
+        action: "console",
+        memberSlotId: null,
+        vmSlotId: "slot1",
+        exerciseStatus: "paused",
+      }),
+    ).toEqual({ allowed: true, viewOnly: false })
+  })
+
   it("keeps exercise-wide actions for admins and unscoped members only", () => {
     expect(canActExerciseWide(true, null)).toBe(true)
     expect(canActExerciseWide(false, null)).toBe(false)

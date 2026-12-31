@@ -65,9 +65,10 @@ Run this exact schedule each day (adjust wall-clock hours to your training site 
 4. **Optional Air-Gapped Gateway Bridge:**
    - If the exercise server is air-gapped and receives external threat-intel or Red proposals via a separate Gateway mini PC, issue a scoped token under **Scenarios & Gateway → Gateway Bridge**, set a daily proposal cap, and verify **Unplug / Revoke** works before STARTEX.
 
-### Clock Discipline
+### Clock Discipline & PAUSEX Blue Cutoff
 - **Always pause the exercise clock** during lunch (`12:00–13:00`), Purple Time (`15:45–17:00`), overnight (`17:00–08:00`), and any `NO DUFF` technical pause.
-- Scheduled notifications in `iron-water-5day-scenario.yml` fire automatically based on `computeExerciseElapsedMs()` (`0..2400` active minutes). Pausing the clock guarantees Day 2 morning notifications never fire at 02:00 AM!
+- **PAUSEX Enforcement:** Clicking **Pause** immediately suspends Blue Team VM listing, consoles, SPICE downloads, and power controls, and forcefully disconnects any active Blue VNC WebSocket consoles (closing with code `4008`) while revoking pending Blue console tokens. White Cell (view-only), Red Cell, Exercise Control, and LUX Admins retain normal access during pause.
+- **Manual-Send Notification Queue:** Queued scenario notifications (`offset_minutes` in `iron-water-5day-scenario.yml`) are **never auto-sent**. When the active exercise clock reaches a notification's target `T+Xm`, LUX highlights it as **Ready to send** and pops a toast for White/Control/Admin, who then click **Send now** (or **Send early** to override ahead of schedule, or hold until the team is ready).
 
 ---
 
@@ -94,7 +95,7 @@ Before clicking **Approve** on any pending Red proposal, verify four checks (tak
 ### Grading & Notification Queue Protocol
 - **Automated Sweeps:** LUX's background scheduler runs out-of-band QEMU guest-agent checks every `checkIntervalSeconds` (default `60s`), serialized per VM so probes never contend. Use **Grading → Run checks now** before Purple Time and before ENDEX to capture an exact point-in-time snapshot.
 - **Manual Grades:** For non-automated objectives (e.g., quality of an Incident Report, OT safety communication before changing a PLC state, or hands-on-keyboard Kali/Adaptix actions without a catalog check), record a manual grade note in LUX's Grading view.
-- **Notifications & MTTA:** Monitor the **Notifications** tab. If a Blue Team leaves a critical notification unacknowledged for >30 minutes, check whether they missed the tab badge or are tunnel-visioned on a single host—note it for Purple Time.
+- **Notifications & MTTA:** Queued notifications stay in the **Notifications** send queue until White/Control/Admin clicks **Send now** (highlighted with a **Ready to send · T+Xm** badge when due) or **Send early** to override timing. Once sent, monitor Blue acknowledgement latency; if a Blue Team leaves a critical notification unacknowledged for >30 minutes, check whether they missed the tab badge or are tunnel-visioned on a single host—note it for Purple Time.
 
 ---
 

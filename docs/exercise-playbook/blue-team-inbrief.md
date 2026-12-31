@@ -39,9 +39,14 @@ Defend Meridian Municipal Water Authority's Enterprise IT domain (`meow.local`),
 - Use LUX's brokered **VMs & Consoles** tab to open web consoles and power-manage your own Blue VMs when operationally justified.
 
 ### Prohibited Actions (Blue Team MUST NOT)
+Violations of the Rules of Engagement below are automatically flagged to White Cell in LUX, incur grading penalties upon White Cell review, and can trigger **operational consequence branches** (such as forced plant outages):
+
+- **No Active Scanning Against OT / ICS (VLAN 40):** Do **not** run active port scanners or vulnerability scanners (Nmap, OpenVAS, Masscan, aggressive Nessus/nuclei sweeps) against VLAN 40 (`hmi`, `plc`, `sim`). Legacy ICS controllers fault under active scanning—doing so causes a **forced OT system outage** requiring your team to halt scanning and work directly with the Plant System Owner (White Cell) to bring operations back up notionally. Use passive telemetry, FUXA HMI, and surgical read-only checks on VLAN 40.
+- **No Uncoordinated OT Reboots / Shutdowns:** Never power off or reset `plc`, `sim`, or `hmi` without first coordinating with Plant Operations (White Cell)—uncoordinated power events trigger hospital pressure advisories and mandatory recovery procedures.
 - **No Counter-Attack / Hack-Back:** Never scan, exploit, or attack outside your Blue network zones (VLAN 10, 20, 40) or target LUX, Proxmox, WireGuard, or other Blue Teams.
-- **No Destroying Core Infrastructure:** Do not intentionally shut down `DC01`, `so`, `plc`, or `sim` permanently to "prevent attacks" (availability matters, and offline VMs do not score as remediated!).
+- **No Destroying Core Infrastructure:** Do not intentionally shut down `DC01` or `so33` to "prevent attacks" (availability matters, and offline VMs do not score as remediated!).
 - **No Tampering with Virtualization Agents:** Do **not** disable, uninstall, or block `QEMU-GA` / `qemu-guest-agent` on any VM. Exercise Control uses the hypervisor guest agent strictly for out-of-band health and scoring telemetry.
+- **No Accessing VMs During PAUSEX or Bypassing LUX:** Do not attempt VM/console access during PAUSEX or direct range-wide API/snapshot/destroy calls.
 - **No Sharing Between Blue Teams:** If multiple Blue Teams are running simultaneously, do not share IOCs, alerts, or remediation steps across teams until Purple Time.
 - **Real-World Safety:** If an actual non-exercise emergency, hardware outage, or personal issue occurs, state **`NO DUFF`** / **`REAL WORLD`** immediately in chat or voice.
 
@@ -126,7 +131,7 @@ Sign in to LUX with your assigned Blue account and open **Cyber Exercise** in th
 2. **Notifications:** Displays messages from MMWA Leadership, Plant Operations, IT Help Desk, and White Cell.
    - A highlighted badge on the **Notifications** tab means **unacknowledged messages are waiting**.
    - Read each message carefully and click **Acknowledge** once your team has received and actioned it (if you clicked early by mistake, use **Rescind ack**). Response time is tracked as part of operational readiness!
-3. **Exercise Clock:** Shows the current active exercise time (`RUNNING` or `PAUSED`).
+3. **Exercise Clock & PAUSEX:** Shows the current active exercise time (`RUNNING` or `PAUSED`). Whenever Exercise Control pauses the exercise (**PAUSEX** — for lunch, Purple Time, overnight, or a `NO DUFF` safety stop), Blue Team VM and console access is automatically suspended and any open Blue consoles are immediately disconnected until the exercise resumes.
 
 > **Note:** White Cell assessors may occasionally observe your consoles in **strict read-only mode**—they cannot move your mouse, type, or alter your work. Blue Team does not have visibility into Red Team tools or live grading scores during active play; detailed feedback is shared during daily **Purple Time**.
 

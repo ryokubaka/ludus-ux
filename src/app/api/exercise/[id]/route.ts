@@ -15,6 +15,7 @@ import { discoverControlRangeCaldera } from "@/lib/exercise/slot-lifecycle"
 import { invalidateCalderaSlotSnapshotCache } from "@/lib/exercise/caldera-client"
 import { isExerciseCalderaTransport } from "@/lib/exercise/types"
 import { exerciseView } from "@/lib/exercise/view"
+import { revokeExerciseCellVncSessions } from "@/lib/proxmox/vnc-token-store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function GET(
@@ -73,8 +74,21 @@ export async function PATCH(
         return NextResponse.json({ error: "clockAction must be start, pause, resume, end, or reset_clock." }, { status: 400 })
       }
       const exercise = updateExerciseLifecycle(id, action)
-      logLuxRouteAction(request, gate.session, { detail: `exercise=${id} clockAction=${action}` })
-      return NextResponse.json({ exercise })
+      let disconnectedBlueConsoles = 0
+      if (action === "pause") {
+        const revoked = revokeExerciseCellVncSessions(
+          id,
+          "blue",
+          "Exercise paused (PAUSEX) — Blue team VM access suspended",
+        )
+        disconnectedBlueConsoles = revoked.closedConnections
+        logLuxRouteAction(request, gate.session, {
+          detail: `exercise=${id} clockAction=${action} disconnectedBlueConsoles=${revoked.closedConnections} revokedTokens=${revoked.revokedTokens}`,
+        })
+      } else {
+        logLuxRouteAction(request, gate.session, { detail: `exercise=${id} clockAction=${action}` })
+      }
+      return NextResponse.json({ exercise, disconnectedBlueConsoles })
     }
 
     if (!canControlExercise(actor.isAdmin, cell) || !exerciseWide) {

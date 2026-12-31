@@ -64,6 +64,8 @@ export async function GET(request: NextRequest) {
       node,
       vmid: vmId,
       viewOnly: exerciseConsole.viewOnly,
+      exerciseId: exerciseConsole.vm?.exerciseId,
+      exerciseCell: exerciseConsole.cell ?? undefined,
     })
 
     logLuxRouteAction(request, session, {

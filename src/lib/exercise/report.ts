@@ -9,6 +9,7 @@ import {
   listExerciseGrades,
   listExerciseInjects,
   listExerciseMembers,
+  listExerciseRoeViolations,
   listExerciseSlots,
   listExerciseVms,
 } from "@/lib/exercise/store"
@@ -45,7 +46,10 @@ export function buildExerciseReportData(exerciseId: string) {
   const injects = listExerciseInjects(exerciseId)
   const members = listExerciseMembers(exerciseId)
   const candidateAlerts = listExerciseCandidateAlerts(exerciseId, undefined, 250)
-  const scoreboard = slots.map((slot) => computeSlotScore(exercise, slot, effects, grades, injects, members))
+  const roeViolations = listExerciseRoeViolations(exerciseId, undefined, 250)
+  const scoreboard = slots.map((slot) =>
+    computeSlotScore(exercise, slot, effects, grades, injects, members, roeViolations),
+  )
   const elapsedMs = computeExerciseElapsedMs(exercise)
 
   return {
@@ -73,6 +77,7 @@ export function buildExerciseReportData(exerciseId: string) {
     checkRuns,
     injects,
     candidateAlerts,
+    roeViolations,
   }
 }
 
@@ -119,12 +124,12 @@ export function renderExerciseReportMarkdown(exerciseId: string): string | null 
     "",
     "## Blue Team Scoreboard",
     "",
-    "| Blue Team | Range | Score | Sent | In Effect | Blocked | MTTR |",
-    "|---|---|---:|---:|---:|---:|---|",
+    "| Blue Team | Range | Score | Sent | In Effect | Blocked | ROE Penalties | MTTR |",
+    "|---|---|---:|---:|---:|---:|---:|---|",
   ]
   for (const s of data.scoreboard) {
     lines.push(
-      `| ${s.slotName} | \`${s.rangeId}\` | **${s.currentScore}** / ${s.startingScore} | ${s.effectsSent} | ${s.effectsInEffect} | ${s.effectsBlocked} | ${formatDuration(s.meanTimeToRemediateMs)} |`,
+      `| ${s.slotName} | \`${s.rangeId}\` | **${s.currentScore}** / ${s.startingScore} | ${s.effectsSent} | ${s.effectsInEffect} | ${s.effectsBlocked} | ${s.roePointsDeducted > 0 ? `-${s.roePointsDeducted} (${s.roePenaltiesApplied})` : "0"} | ${formatDuration(s.meanTimeToRemediateMs)} |`,
     )
   }
 
@@ -159,6 +164,20 @@ export function renderExerciseReportMarkdown(exerciseId: string): string | null 
     lines.push("")
   }
 
+  lines.push("", "## Off-Limit Actions & ROE Violations", "")
+  if (data.roeViolations.length === 0) {
+    lines.push("_No off-limit actions or ROE violations were recorded._")
+  } else {
+    lines.push("| Team | Rule / Action | Status | Penalty | Actor | Target | Playbook Branch | Reviewed By |")
+    lines.push("|---|---|---|---:|---|---|---|---|")
+    for (const v of data.roeViolations) {
+      const slot = v.slotId ? slotById.get(v.slotId) : undefined
+      lines.push(
+        `| ${slot?.name ?? "Exercise-wide"} | ${escapeHtml(v.label).replaceAll("|", "&#124;")} | ${v.status} | ${v.status === "confirmed" ? `-${v.pointsPenalty}` : "0"} | ${v.actorUsername ?? "—"} | ${v.targetHost ?? "—"} | ${v.playbookBranchApplied && v.playbookBranchId ? v.playbookBranchId : "—"} | ${v.reviewedBy ?? "Pending"} |`,
+      )
+    }
+  }
+
   lines.push("", "## Blue Candidate Alerts (Informational — Not Used for Red Ground Truth)", "")
   if (data.candidateAlerts.length === 0) {
     lines.push("_No candidate alerts recorded._")
@@ -189,8 +208,15 @@ export function renderExerciseReportHtml(exerciseId: string): string | null {
   const scoreRows = data.scoreboard
     .map(
       (s) =>
-        `<tr><td>${escapeHtml(s.slotName)}</td><td><code>${escapeHtml(s.rangeId)}</code></td><td><strong>${s.currentScore}</strong> / ${s.startingScore}</td><td>${s.effectsSent}</td><td>${s.effectsInEffect}</td><td>${s.effectsBlocked}</td><td>${escapeHtml(formatDuration(s.meanTimeToRemediateMs))}</td></tr>`,
+        `<tr><td>${escapeHtml(s.slotName)}</td><td><code>${escapeHtml(s.rangeId)}</code></td><td><strong>${s.currentScore}</strong> / ${s.startingScore}</td><td>${s.effectsSent}</td><td>${s.effectsInEffect}</td><td>${s.effectsBlocked}</td><td>${s.roePointsDeducted > 0 ? `-${s.roePointsDeducted} (${s.roePenaltiesApplied})` : "0"}</td><td>${escapeHtml(formatDuration(s.meanTimeToRemediateMs))}</td></tr>`,
     )
+    .join("")
+
+  const roeRows = data.roeViolations
+    .map((v) => {
+      const slot = v.slotId ? slotById.get(v.slotId) : undefined
+      return `<tr><td>${escapeHtml(slot?.name ?? "Exercise-wide")}</td><td>${escapeHtml(v.label)}</td><td>${escapeHtml(v.status)}</td><td>${v.status === "confirmed" ? `-${v.pointsPenalty}` : "0"}</td><td>${escapeHtml(v.actorUsername ?? "—")}</td><td>${escapeHtml(v.targetHost ?? "—")}</td><td>${escapeHtml(v.playbookBranchApplied && v.playbookBranchId ? v.playbookBranchId : "—")}</td></tr>`
+    })
     .join("")
 
   const effectRows = data.effects
@@ -222,8 +248,13 @@ export function renderExerciseReportHtml(exerciseId: string): string | null {
   <p class="meta">Generated ${escapeHtml(data.generatedAt)} · Status: ${escapeHtml(data.exercise.status)} · Elapsed: ${escapeHtml(data.exercise.elapsedFormatted)}</p>
   <h2>Blue Team Scoreboard</h2>
   <table>
-    <thead><tr><th>Team</th><th>Range</th><th>Score</th><th>Sent</th><th>In Effect</th><th>Blocked</th><th>MTTR</th></tr></thead>
-    <tbody>${scoreRows || '<tr><td colspan="7">No slots configured.</td></tr>'}</tbody>
+    <thead><tr><th>Team</th><th>Range</th><th>Score</th><th>Sent</th><th>In Effect</th><th>Blocked</th><th>ROE Penalties</th><th>MTTR</th></tr></thead>
+    <tbody>${scoreRows || '<tr><td colspan="8">No slots configured.</td></tr>'}</tbody>
+  </table>
+  <h2>Off-Limit Actions &amp; ROE Violations</h2>
+  <table>
+    <thead><tr><th>Team</th><th>Action</th><th>Status</th><th>Penalty</th><th>Actor</th><th>Target</th><th>Playbook Branch</th></tr></thead>
+    <tbody>${roeRows || '<tr><td colspan="7">No off-limit actions or ROE violations recorded.</td></tr>'}</tbody>
   </table>
   <h2>Red Ground Truth &amp; Grading</h2>
   <table>

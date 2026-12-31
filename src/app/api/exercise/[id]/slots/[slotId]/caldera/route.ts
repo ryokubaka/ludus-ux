@@ -20,7 +20,19 @@ import {
   getExerciseSlot,
   killExerciseEffect,
   listExerciseEffects,
+  listExerciseVms,
 } from "@/lib/exercise/store"
+import type { ExerciseVm } from "@/lib/exercise/types"
+
+function matchVmProxmoxIdForCalderaHost(vms: readonly ExerciseVm[], host?: string | null): number | null {
+  const clean = (host || "").trim().toLowerCase()
+  if (!clean) return null
+  const shortHost = clean.split(".")[0] || clean
+  const found =
+    vms.find((v) => v.name.toLowerCase() === clean || v.name.toLowerCase() === shortHost) ??
+    vms.find((v) => v.name.toLowerCase().endsWith(`-${shortHost}`))
+  return found ? found.proxmoxId : null
+}
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function GET(
@@ -107,6 +119,7 @@ export async function POST(
     adversaryId?: unknown
     name?: unknown
     group?: unknown
+    targetPaws?: unknown
   }>(request)
   const action = typeof body.action === "string" ? body.action : ""
 
@@ -153,6 +166,8 @@ export async function POST(
     if (!op || !link) {
       return NextResponse.json({ error: "Caldera operation link not found." }, { status: 404 })
     }
+    const slotVms = listExerciseVms(id, slotId)
+    const targetProxmoxId = matchVmProxmoxIdForCalderaHost(slotVms, link.host)
     const fx = chooseExerciseEffect({
       exerciseId: id,
       slotId,
@@ -160,6 +175,7 @@ export async function POST(
       label: link.ability?.name || `Caldera link ${link.id.slice(0, 8)}`,
       mitreTactic: link.ability?.tactic || null,
       mitreTechnique: link.ability?.technique_id || null,
+      targetProxmoxId,
       chosenBy: actor.username,
       calderaOperationId: op.id,
       calderaLinkId: link.id,
@@ -225,6 +241,10 @@ export async function POST(
     // Wait briefly for Caldera's planner to queue the first paused step(s) (`status === -1`),
     // then auto-import them into LUX's White Cell approval queue so operators see them immediately.
     await new Promise((resolve) => setTimeout(resolve, 1200))
+    const targetPawSet = Array.isArray(body.targetPaws)
+      ? new Set(body.targetPaws.filter((p): p is string => typeof p === "string" && p.trim().length > 0))
+      : null
+    const slotVms = listExerciseVms(id, slotId)
     const imported = []
     const opsAfter = await calderaListOperations(slot)
     if (opsAfter.ok && Array.isArray(opsAfter.data)) {
@@ -236,6 +256,8 @@ export async function POST(
       const opRecord = opsAfter.data.find((o) => o.id === created.data!.id)
       for (const link of opRecord?.chain || []) {
         if (link.status !== -1 || existingLinks.has(link.id)) continue
+        if (targetPawSet && targetPawSet.size > 0 && link.paw && !targetPawSet.has(link.paw)) continue
+        const targetProxmoxId = matchVmProxmoxIdForCalderaHost(slotVms, link.host)
         const fx = chooseExerciseEffect({
           exerciseId: id,
           slotId,
@@ -243,6 +265,7 @@ export async function POST(
           label: link.ability?.name || `Caldera link ${link.id.slice(0, 8)}`,
           mitreTactic: link.ability?.tactic || null,
           mitreTechnique: link.ability?.technique_id || null,
+          targetProxmoxId,
           chosenBy: actor.username,
           calderaOperationId: opRecord!.id,
           calderaLinkId: link.id,
@@ -270,12 +293,14 @@ export async function POST(
         .map((fx) => fx.calderaLinkId)
         .filter((x): x is string => Boolean(x)),
     )
+    const slotVms = listExerciseVms(id, slotId)
     const imported = []
     for (const op of ops.data) {
       if (op.state !== "running") continue
       for (const link of op.chain || []) {
         // Status -1 in Caldera = paused / waiting for manual approval!
         if (link.status !== -1 || existingLinks.has(link.id)) continue
+        const targetProxmoxId = matchVmProxmoxIdForCalderaHost(slotVms, link.host)
         const fx = chooseExerciseEffect({
           exerciseId: id,
           slotId,
@@ -283,6 +308,7 @@ export async function POST(
           label: link.ability?.name || `Caldera link ${link.id.slice(0, 8)}`,
           mitreTactic: link.ability?.tactic || null,
           mitreTechnique: link.ability?.technique_id || null,
+          targetProxmoxId,
           chosenBy: actor.username,
           calderaOperationId: op.id,
           calderaLinkId: link.id,

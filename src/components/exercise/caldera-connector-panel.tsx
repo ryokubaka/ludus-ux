@@ -1,19 +1,22 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import {
   CheckCircle2,
+  ChevronDown,
   Copy,
   ExternalLink,
   Loader2,
   Monitor,
   Play,
   RefreshCw,
+  Server,
   ShieldAlert,
   Terminal,
 } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
@@ -151,7 +154,13 @@ export interface CalderaConnectorPanelProps {
   onCalderaAction: (
     slotId: string,
     action: "start_manual_operation" | "sync_pending_links" | "import_link" | "kill" | "kill_all",
-    opts?: { adversaryId?: string; operationId?: string; linkId?: string; group?: string },
+    opts?: {
+      adversaryId?: string
+      operationId?: string
+      linkId?: string
+      group?: string
+      targetPaws?: string[]
+    },
   ) => Promise<void>
   onFetchLinkOutput: (
     slotId: string,
@@ -160,6 +169,7 @@ export interface CalderaConnectorPanelProps {
   ) => Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number | null; error?: string }>
   onCopyText: (label: string, value: string) => void
   onJumpToScenarios: () => void
+  onJumpToSetup?: () => void
 }
 
 export function CalderaConnectorPanel({
@@ -187,6 +197,7 @@ export function CalderaConnectorPanel({
   onFetchLinkOutput,
   onCopyText,
   onJumpToScenarios,
+  onJumpToSetup,
 }: CalderaConnectorPanelProps) {
   const [effectMode, setEffectMode] = useState<"catalog" | "caldera_ability">("catalog")
   const [catalogId, setCatalogId] = useState(() => catalog[0]?.id ?? "")
@@ -194,7 +205,9 @@ export function CalderaConnectorPanel({
   const [paramValue, setParamValue] = useState("")
 
   const [selectedAdversaryId, setSelectedAdversaryId] = useState("")
-  const [opGroupFilter, setOpGroupFilter] = useState("")
+  const [selectedTargetPaws, setSelectedTargetPaws] = useState<string[]>([])
+  const [targetDropdownOpen, setTargetDropdownOpen] = useState(false)
+  const targetDropdownRef = useRef<HTMLDivElement>(null)
   const [abilityFilter, setAbilityFilter] = useState("")
   const [selectedAbilityId, setSelectedAbilityId] = useState("")
   const [selectedAgentPaw, setSelectedAgentPaw] = useState("")
@@ -288,6 +301,11 @@ export function CalderaConnectorPanel({
   }, [catalogId, firstParamKey, selectedCatalogItem])
 
   const visibleAgents = useMemo(() => caldera?.agents || [], [caldera])
+  const agentByPaw = useMemo(() => new Map(visibleAgents.map((a) => [a.paw, a])), [visibleAgents])
+  const targetVmByProxmoxId = useMemo(
+    () => new Map(effectTargets.map((t) => [t.proxmoxId, t])),
+    [effectTargets],
+  )
 
   useEffect(() => {
     if (!caldera?.adversaries?.length) return
@@ -298,13 +316,47 @@ export function CalderaConnectorPanel({
     )
   }, [caldera?.adversaries])
 
+  // Keep selected target VMs synced to live enrolled agents (default: all enrolled VMs checked)
   useEffect(() => {
-    if (caldera?.source === "control_range" && caldera.slotAgentGroup) {
-      setOpGroupFilter(caldera.slotAgentGroup)
-    } else {
-      setOpGroupFilter("")
+    const allPaws = visibleAgents.map((a) => a.paw)
+    setSelectedTargetPaws((cur) => {
+      if (allPaws.length === 0) return []
+      const kept = cur.filter((p) => allPaws.includes(p))
+      return kept.length > 0 ? kept : allPaws
+    })
+  }, [visibleAgents])
+
+  useEffect(() => {
+    if (!targetDropdownOpen) return
+    function onDocClick(ev: MouseEvent) {
+      if (targetDropdownRef.current && !targetDropdownRef.current.contains(ev.target as Node)) {
+        setTargetDropdownOpen(false)
+      }
     }
-  }, [caldera?.source, caldera?.slotAgentGroup])
+    document.addEventListener("mousedown", onDocClick)
+    return () => document.removeEventListener("mousedown", onDocClick)
+  }, [targetDropdownOpen])
+
+  const selectedTargetAgents = useMemo(
+    () => visibleAgents.filter((a) => selectedTargetPaws.includes(a.paw)),
+    [visibleAgents, selectedTargetPaws],
+  )
+
+  const resolvedOpGroup = useMemo(() => {
+    if (caldera?.source === "control_range" && caldera.slotAgentGroup) {
+      return caldera.slotAgentGroup
+    }
+    const groups = new Set(
+      selectedTargetAgents.map((a) => (a.group || "").trim()).filter(Boolean),
+    )
+    return groups.size === 1 ? [...groups][0] : undefined
+  }, [caldera?.source, caldera?.slotAgentGroup, selectedTargetAgents])
+
+  function toggleTargetPaw(paw: string) {
+    setSelectedTargetPaws((prev) =>
+      prev.includes(paw) ? prev.filter((p) => p !== paw) : [...prev, paw],
+    )
+  }
 
   useEffect(() => {
     if (!visibleAgents.length) {
@@ -766,12 +818,30 @@ export function CalderaConnectorPanel({
             </div>
           ) : !caldera || !caldera.configured ? (
             <p className="text-muted-foreground">
-              No Caldera server is attached yet. Configure a <strong>Shared Control Range</strong> (recommended — keeps Caldera out of Blue&apos;s range) or sync a slot&apos;s VLAN 99 Caldera under <strong>Slots &amp; Cells</strong>.
+              No Caldera server is attached yet. Configure a <strong>Shared Control Range</strong> (recommended — keeps Caldera out of Blue&apos;s range) or sync a slot&apos;s Caldera under <strong>User &amp; Team Management</strong>.
             </p>
           ) : !caldera.reachable ? (
             <p className="text-destructive">Caldera unreachable: {caldera.error || "connection failed"}</p>
           ) : (
             <>
+              {caldera.source === "slot" && (
+                <div
+                  className={cn(
+                    "flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs",
+                    statusSurface("info"),
+                  )}
+                >
+                  <span>
+                    This slot is connected to an <strong>in-range Caldera VM</strong> from an older blueprint. Deploy or attach a <strong>Shared Control Zone</strong> under <strong>User &amp; Team Management</strong> so Blue Teams cannot discover Caldera during recon.
+                  </span>
+                  {onJumpToSetup && (
+                    <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={onJumpToSetup}>
+                      <Server className="mr-1.5 h-3 w-3" />
+                      User &amp; Team Management
+                    </Button>
+                  )}
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                 <div className="flex flex-wrap items-center gap-3">
                   <span>Agents: <strong>{visibleAgents.length}</strong>{caldera.agents.length !== visibleAgents.length ? ` of ${caldera.agents.length}` : ""}</span>
@@ -823,48 +893,116 @@ export function CalderaConnectorPanel({
 
               {/* Start manual-mode adversary operation */}
               {canChooseEffect && caldera.adversaries.length > 0 && (
-                <div className="grid gap-3 rounded-md border border-border bg-muted/20 p-3 md:grid-cols-4">
-                  <div className="space-y-1 md:col-span-2">
-                    <Label htmlFor="caldera-adv">Start manual-mode adversary operation</Label>
-                    <select
-                      id="caldera-adv"
-                      className={SELECT_CLASS}
-                      value={selectedAdversaryId}
-                      onChange={(e) => setSelectedAdversaryId(e.target.value)}
-                    >
-                      {caldera.adversaries.map((adv) => (
-                        <option key={adv.adversary_id} value={adv.adversary_id}>
-                          {adv.name}
-                          {adv.description ? ` — ${adv.description.slice(0, 60)}` : ""}
-                        </option>
-                      ))}
-                    </select>
+                <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3">
+                  <div className="grid gap-3 md:grid-cols-4">
+                    <div className="space-y-1 md:col-span-2">
+                      <Label htmlFor="caldera-adv">Start manual-mode adversary operation</Label>
+                      <select
+                        id="caldera-adv"
+                        className={SELECT_CLASS}
+                        value={selectedAdversaryId}
+                        onChange={(e) => setSelectedAdversaryId(e.target.value)}
+                      >
+                        {caldera.adversaries.map((adv) => (
+                          <option key={adv.adversary_id} value={adv.adversary_id}>
+                            {adv.name}
+                            {adv.description ? ` — ${adv.description.slice(0, 60)}` : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="relative space-y-1" ref={targetDropdownRef}>
+                      <Label>Target VMs</Label>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        aria-expanded={targetDropdownOpen}
+                        disabled={visibleAgents.length === 0}
+                        className="h-10 w-full justify-between px-3 font-normal"
+                        onClick={() => setTargetDropdownOpen((v) => !v)}
+                      >
+                        <span className="truncate text-sm">
+                          {visibleAgents.length === 0
+                            ? "No enrolled VMs"
+                            : selectedTargetAgents.length === 0
+                              ? "Select target VMs…"
+                              : selectedTargetAgents.length === visibleAgents.length
+                                ? `All enrolled VMs (${visibleAgents.length})`
+                                : selectedTargetAgents.length === 1
+                                  ? `${selectedTargetAgents[0]!.host} (1 of ${visibleAgents.length})`
+                                  : `${selectedTargetAgents.length} of ${visibleAgents.length} VMs`}
+                        </span>
+                        <ChevronDown className={cn("ml-2 h-4 w-4 shrink-0 opacity-60 transition-transform", targetDropdownOpen && "rotate-180")} />
+                      </Button>
+                      {targetDropdownOpen && visibleAgents.length > 0 && (
+                        <div className="absolute left-0 right-0 z-30 mt-1 min-w-[260px] rounded-md border border-border bg-popover p-2 shadow-lg">
+                          <div className="mb-1.5 flex items-center justify-between border-b border-border/60 pb-1.5 text-[11px]">
+                            <span className="font-medium text-muted-foreground">Choose target hosts</span>
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                className="text-primary hover:underline"
+                                onClick={() => setSelectedTargetPaws(visibleAgents.map((a) => a.paw))}
+                              >
+                                All
+                              </button>
+                              <button
+                                type="button"
+                                className="text-muted-foreground hover:underline"
+                                onClick={() => setSelectedTargetPaws([])}
+                              >
+                                Clear
+                              </button>
+                            </div>
+                          </div>
+                          <ul className="max-h-56 space-y-1 overflow-y-auto">
+                            {visibleAgents.map((ag) => {
+                              const checked = selectedTargetPaws.includes(ag.paw)
+                              const ip = ag.host_ip_addrs?.find((x) => !x.startsWith("127."))
+                              return (
+                                <li key={ag.paw}>
+                                  <label className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-muted/60">
+                                    <Checkbox
+                                      checked={checked}
+                                      onCheckedChange={() => toggleTargetPaw(ag.paw)}
+                                    />
+                                    <Monitor className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                                    <span className="font-mono font-medium text-foreground">{ag.host}</span>
+                                    {ag.platform && (
+                                      <Badge variant="outline" className="px-1 py-0 text-[10px]">
+                                        {ag.platform}
+                                      </Badge>
+                                    )}
+                                    {ip && <span className="ml-auto font-mono text-[10px] text-muted-foreground">{ip}</span>}
+                                  </label>
+                                </li>
+                              )
+                            })}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-end">
+                      <Button
+                        type="button"
+                        className="w-full"
+                        disabled={busy !== null || selectedTargetAgents.length === 0 || !selectedSlotId}
+                        onClick={() => {
+                          setTargetDropdownOpen(false)
+                          void onCalderaAction(selectedSlotId, "start_manual_operation", {
+                            adversaryId: selectedAdversaryId,
+                            group: resolvedOpGroup,
+                            targetPaws: selectedTargetPaws,
+                          })
+                        }}
+                      >
+                        Start manual op
+                      </Button>
+                    </div>
                   </div>
-                  <div className="space-y-1">
-                    <Label htmlFor="caldera-op-group">Target agent group (optional)</Label>
-                    <Input
-                      id="caldera-op-group"
-                      value={opGroupFilter}
-                      onChange={(e) => setOpGroupFilter(e.target.value)}
-                      disabled={caldera.source === "control_range"}
-                      placeholder="All groups"
-                    />
-                  </div>
-                  <div className="flex items-end">
-                    <Button
-                      type="button"
-                      className="w-full"
-                      disabled={busy !== null || visibleAgents.length === 0 || !selectedSlotId}
-                      onClick={() =>
-                        void onCalderaAction(selectedSlotId, "start_manual_operation", {
-                          adversaryId: selectedAdversaryId,
-                          group: opGroupFilter.trim() || undefined,
-                        })
-                      }
-                    >
-                      Start manual op
-                    </Button>
-                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    Starts a paused Caldera operation scoped to your selected target VM(s). LUX automatically maps the agent group{resolvedOpGroup ? ` (${resolvedOpGroup})` : ""} and imports only paused steps for the checked hosts into the approval queue.
+                  </p>
                 </div>
               )}
 
@@ -961,7 +1099,17 @@ export function CalderaConnectorPanel({
                               className="flex flex-col gap-1.5 rounded-md border border-border/60 bg-muted/20 px-2.5 py-2"
                             >
                               <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex flex-wrap items-center gap-1.5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {(() => {
+                                    const ag = agentByPaw.get(lk.paw)
+                                    const hostLabel = lk.host || ag?.host
+                                    return hostLabel ? (
+                                      <Badge className="gap-1 border border-primary/30 bg-primary/15 font-mono text-xs font-semibold text-primary">
+                                        <Monitor className="h-3 w-3" />
+                                        {hostLabel}
+                                      </Badge>
+                                    ) : null
+                                  })()}
                                   <span className="font-medium text-foreground">
                                     {lk.ability?.name || `Step ${lk.id.slice(0, 8)}`}
                                   </span>
@@ -972,7 +1120,6 @@ export function CalderaConnectorPanel({
                                   )}
                                   <span className="font-mono text-[11px] text-muted-foreground">
                                     paw {lk.paw}
-                                    {lk.host ? ` (${lk.host})` : ""}
                                   </span>
                                   {lk.finish ? (
                                     <span className="text-[11px] text-muted-foreground">
@@ -1211,6 +1358,21 @@ export function CalderaConnectorPanel({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
+                        {(() => {
+                          const targetVmInfo = effect.targetProxmoxId
+                            ? targetVmByProxmoxId.get(effect.targetProxmoxId)
+                            : undefined
+                          const agentInfo = effect.calderaAgentPaw
+                            ? agentByPaw.get(effect.calderaAgentPaw)
+                            : undefined
+                          const hostDisplay = targetVmInfo?.name || agentInfo?.host || null
+                          return hostDisplay ? (
+                            <Badge className="gap-1 border border-primary/30 bg-primary/15 font-mono text-xs font-semibold text-primary">
+                              <Monitor className="h-3 w-3" />
+                              {hostDisplay}
+                            </Badge>
+                          ) : null
+                        })()}
                         <span className="font-medium text-foreground">{effect.label}</span>
                         {slot && <Badge variant="outline">{slot.name}</Badge>}
                         {effect.mitreTechnique && <Badge variant="secondary">{effect.mitreTechnique}</Badge>}

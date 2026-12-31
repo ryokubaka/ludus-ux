@@ -3,6 +3,7 @@ import "server-only"
 import { createHash } from "crypto"
 import { cacheLife, cacheTag } from "next/cache"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
+import { fetchLudusRangeSafely } from "@/lib/ludus/ludus-range-fetch"
 import { normalizeBlueprintList } from "@/lib/blueprints/blueprint-list-normalize"
 import { buildAdminData } from "@/lib/admin/admin-data"
 import { dedupeVMs } from "@/lib/ui/dashboard-vm-merge"
@@ -261,7 +262,7 @@ async function cachedRangeStatusByPartition(partition: string, scopeTag: string,
   "use cache"
   tagRangeResource(scopeTag, "rangeStatus", rangeId)
   cacheLife({ revalidate: 15 })
-  const r = await ludusRequest<RangeObject>(
+  const r = await fetchLudusRangeSafely(
     `/range?rangeID=${encodeURIComponent(rangeId)}`,
     { apiKey: apiKeyForPartition(partition) },
   )
@@ -269,8 +270,9 @@ async function cachedRangeStatusByPartition(partition: string, scopeTag: string,
   if (!r.data) {
     throw new Error("Range status unavailable")
   }
-  const rawVMs = r.data.VMs || (r.data as RangeObject & { vms?: RangeObject["VMs"] }).vms || []
-  return { ...r.data, VMs: dedupeVMs(rawVMs) }
+  const rangeData = r.data as RangeObject
+  const rawVMs = rangeData.VMs || (rangeData as RangeObject & { vms?: RangeObject["VMs"] }).vms || []
+  return { ...rangeData, VMs: dedupeVMs(rawVMs) }
 }
 
 export async function cachedRangeLogHistory(apiKey: string, scopeTag: string, rangeId: string) {

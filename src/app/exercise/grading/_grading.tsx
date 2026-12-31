@@ -56,6 +56,7 @@ export function ExerciseGradingPageClient() {
   const [notice, setNotice] = useState<string | null>(null)
   const [runningChecks, setRunningChecks] = useState(false)
   const [noteByEffect, setNoteByEffect] = useState<Record<string, string>>({})
+  const [effectFilter, setEffectFilter] = useState<"all" | "manual" | "in_effect" | "blocked">("all")
   const [roeNoteById, setRoeNoteById] = useState<Record<string, string>>({})
   const [roePenaltyById, setRoePenaltyById] = useState<Record<string, string>>({})
   const [roeBusyId, setRoeBusyId] = useState<string | null>(null)
@@ -232,7 +233,7 @@ export function ExerciseGradingPageClient() {
         body: JSON.stringify({ action: "run_checks", slotId }),
       })
       const data = (await res.json().catch(() => ({}))) as {
-        sweep?: { checked: number; inEffect: number; blocked: number; errors: number }
+        sweep?: { checked: number; inEffect: number; blocked: number; errors: number; skippedManual?: number }
         error?: string
       }
       if (!res.ok) {
@@ -241,8 +242,12 @@ export function ExerciseGradingPageClient() {
       }
       await loadView(selectedId)
       if (data.sweep) {
+        const manualNote =
+          data.sweep.skippedManual && data.sweep.skippedManual > 0
+            ? ` ${data.sweep.skippedManual} sent action${data.sweep.skippedManual === 1 ? "" : "s"} without an automated check require manual grading.`
+            : ""
         setNotice(
-          `Guest-agent sweep complete: ${data.sweep.checked} checked (${data.sweep.inEffect} in effect, ${data.sweep.blocked} blocked, ${data.sweep.errors} errors).`,
+          `Guest-agent sweep complete: ${data.sweep.checked} automated checks run (${data.sweep.inEffect} in effect, ${data.sweep.blocked} blocked, ${data.sweep.errors} errors).${manualNote}`,
         )
       }
     } finally {
@@ -288,8 +293,39 @@ export function ExerciseGradingPageClient() {
     await loadView(selectedId)
   }
 
-  const gradeByEffect = new Map((view?.grades || []).map((grade) => [grade.effectId, grade]))
-  const slotById = new Map((view?.slots || []).map((s) => [s.id, s]))
+  const gradeByEffect = useMemo(
+    () => new Map((view?.grades || []).map((grade) => [grade.effectId, grade])),
+    [view?.grades],
+  )
+  const slotById = useMemo(() => new Map((view?.slots || []).map((s) => [s.id, s])), [view?.slots])
+  const vmByProxmoxId = useMemo(
+    () => new Map((view?.vms || []).map((v) => [v.proxmoxId, v])),
+    [view?.vms],
+  )
+  const sentEffects = useMemo(
+    () => (view?.effects || []).filter((effect) => effect.status === "sent"),
+    [view?.effects],
+  )
+  const manualPendingCount = useMemo(
+    () =>
+      sentEffects.filter((fx) => {
+        const g = gradeByEffect.get(fx.id)
+        const isAuto = fx.checkSpec != null && fx.targetProxmoxId != null
+        return !isAuto && (!g || g.status === "in_effect")
+      }).length,
+    [sentEffects, gradeByEffect],
+  )
+  const filteredSentEffects = useMemo(() => {
+    return sentEffects.filter((fx) => {
+      const g = gradeByEffect.get(fx.id)
+      const status = g?.status ?? "in_effect"
+      const isAuto = fx.checkSpec != null && fx.targetProxmoxId != null
+      if (effectFilter === "manual") return !isAuto && status === "in_effect"
+      if (effectFilter === "in_effect") return status === "in_effect"
+      if (effectFilter === "blocked") return status === "blocked"
+      return true
+    })
+  }, [sentEffects, effectFilter, gradeByEffect])
 
   return (
     <div className="space-y-6">
@@ -362,9 +398,20 @@ export function ExerciseGradingPageClient() {
                 <CardContent className="space-y-2 text-xs text-muted-foreground">
                   <div className="flex flex-wrap gap-2">
                     <Badge variant="outline">Sent: {team.effectsSent}</Badge>
-                    <Badge className={statusBadge(team.effectsInEffect > 0 ? "warning" : "neutral")}>
-                      In effect: {team.effectsInEffect}
-                    </Badge>
+                    {team.effectsInEffectManual > 0 ? (
+                      <>
+                        <Badge className={statusBadge(team.effectsInEffectAuto > 0 ? "warning" : "neutral")}>
+                          In effect (auto): {team.effectsInEffectAuto}
+                        </Badge>
+                        <Badge className={statusBadge("warning")}>
+                          Manual review: {team.effectsInEffectManual}
+                        </Badge>
+                      </>
+                    ) : (
+                      <Badge className={statusBadge(team.effectsInEffect > 0 ? "warning" : "neutral")}>
+                        In effect: {team.effectsInEffect}
+                      </Badge>
+                    )}
                     <Badge className={statusBadge("success")}>Blocked: {team.effectsBlocked}</Badge>
                     {team.roePointsDeducted > 0 && (
                       <Badge className={statusBadge("error")}>
@@ -626,24 +673,50 @@ export function ExerciseGradingPageClient() {
           </Card>
 
           <Card>
-            <CardHeader>
-              <CardTitle className="text-base font-semibold">Red ground truth — Sent effects</CardTitle>
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
+              <div>
+                <CardTitle className="text-base font-semibold">Red ground truth — Sent effects</CardTitle>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Effects with a guest-agent check are graded automatically during sweeps. Effects without a check (such as discovery or ad-hoc Caldera steps) stay in effect until graded manually by White Cell.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                <Button type="button" size="sm" variant={effectFilter === "all" ? "default" : "outline"} className="h-8 text-xs" onClick={() => setEffectFilter("all")}>
+                  All ({sentEffects.length})
+                </Button>
+                <Button type="button" size="sm" variant={effectFilter === "manual" ? "default" : "outline"} className="h-8 text-xs" onClick={() => setEffectFilter("manual")}>
+                  Needs manual grading ({manualPendingCount})
+                </Button>
+                <Button type="button" size="sm" variant={effectFilter === "in_effect" ? "default" : "outline"} className="h-8 text-xs" onClick={() => setEffectFilter("in_effect")}>
+                  In effect
+                </Button>
+                <Button type="button" size="sm" variant={effectFilter === "blocked" ? "default" : "outline"} className="h-8 text-xs" onClick={() => setEffectFilter("blocked")}>
+                  Blocked
+                </Button>
+              </div>
             </CardHeader>
             <CardContent>
-              {view.effects.filter((effect) => effect.status === "sent").length === 0 ? (
-                <p className="text-sm text-muted-foreground">No approved red effect has been sent yet.</p>
+              {filteredSentEffects.length === 0 ? (
+                <p className="text-sm text-muted-foreground">
+                  {sentEffects.length === 0 ? "No approved red effect has been sent yet." : "No sent effects match this filter."}
+                </p>
               ) : (
                 <ul className="space-y-3">
-                  {view.effects
-                    .filter((effect) => effect.status === "sent")
-                    .map((effect) => {
+                  {filteredSentEffects.map((effect) => {
                       const grade = gradeByEffect.get(effect.id)
                       const slot = effect.slotId ? slotById.get(effect.slotId) : undefined
+                      const targetVm = effect.targetProxmoxId ? vmByProxmoxId.get(effect.targetProxmoxId) : undefined
+                      const hasAutoCheck = effect.checkSpec != null && effect.targetProxmoxId != null
                       return (
                         <li key={effect.id} className="rounded-md border border-border p-3 text-sm">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="font-medium">{effect.label}</span>
+                              {targetVm && (
+                                <Badge variant="secondary" className="font-mono text-xs">
+                                  {targetVm.name}
+                                </Badge>
+                              )}
                               {slot && <Badge variant="outline">{slot.name}</Badge>}
                               {effect.mitreTechnique && <Badge variant="secondary">{effect.mitreTechnique}</Badge>}
                               <Badge
@@ -659,13 +732,17 @@ export function ExerciseGradingPageClient() {
                                   ? "Blocked"
                                   : grade?.status === "unknown"
                                     ? "Unknown"
-                                    : "Still in effect"}
+                                    : hasAutoCheck
+                                      ? "Still in effect"
+                                      : "Manual review (in effect)"}
                               </Badge>
-                              {grade && (
-                                <Badge variant="outline">
-                                  {grade.lastCheckSource === "auto" ? "QEMU auto-check" : "Manual"}
-                                </Badge>
-                              )}
+                              <Badge variant="outline">
+                                {hasAutoCheck
+                                  ? grade?.lastCheckSource === "auto"
+                                    ? "QEMU auto-check"
+                                    : "Auto-check ready"
+                                  : "Manual grading only"}
+                              </Badge>
                             </div>
                             <span className="text-xs text-muted-foreground">
                               -{effect.pointsPenalty} / +{effect.pointsRecovery} pts

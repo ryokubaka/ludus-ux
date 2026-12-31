@@ -103,7 +103,7 @@ export function ExerciseLaunchChecklist({
             detail: controlZoneReady
               ? `Attached to ${exercise.controlRangeId || exercise.controlCalderaUrl} so Caldera runs out-of-scope of Blue Team subnets.`
               : attachedControlRangeId
-                ? `${attachedControlRangeId} is attached${attachedControlRangeState ? ` (${attachedControlRangeState})` : ""}, but Caldera is not connected yet. Wait for its deploy to finish, then run Auto-discover Caldera under Slots & Cells.`
+                ? `${attachedControlRangeId} is attached${attachedControlRangeState ? ` (${attachedControlRangeState})` : ""}, but Caldera is not connected yet. Wait for its deploy to finish, then run Auto-discover Caldera under User & Team Management.`
                 : readyControlRangeId
                   ? `Detected Control Zone ${readyControlRangeId} on Ludus. Attach it or deploy a fresh Control Zone.`
                   : unreadyControlRange

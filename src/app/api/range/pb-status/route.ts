@@ -26,6 +26,7 @@ import {
 import type { RangeAccessEntry, RangeObject } from "@/lib/core/types"
 import { extractArray } from "@/lib/core/utils"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
+import { fetchLudusRangeSafely } from "@/lib/ludus/ludus-range-fetch"
 
 
 /** Normalize Ludus GET /range body (single object, array, or { result }). */
@@ -128,7 +129,7 @@ export async function GET(request: NextRequest) {
       // range, so also query `GET /range?rangeID=<id>` for any remaining ranges
       // (additional user ranges and group-shared ranges) when PocketBase is
       // unavailable or missing a row.
-      const result = await ludusRequest<unknown>("/range", { apiKey: effectiveApiKey })
+      const result = await fetchLudusRangeSafely("/range", { apiKey: effectiveApiKey })
       if (!result.error) {
         for (const range of ludusRangeListFromResponse(result.data)) {
           if (range.rangeID) ludusById.set(range.rangeID, range)
@@ -140,7 +141,7 @@ export async function GET(request: NextRequest) {
         const batch = stillMissing.slice(i, i + CONCURRENCY)
         await Promise.all(
           batch.map(async (id) => {
-            const perRange = await ludusRequest<unknown>(
+            const perRange = await fetchLudusRangeSafely(
               `/range?rangeID=${encodeURIComponent(id)}`,
               { apiKey: effectiveApiKey },
             )
@@ -200,7 +201,7 @@ export async function GET(request: NextRequest) {
     }
 
     // Fallback: query Ludus API (covers case where root API key is not configured)
-    const result = await ludusRequest<unknown>(`/range?rangeID=${encodeURIComponent(rangeId)}`, {
+    const result = await fetchLudusRangeSafely(`/range?rangeID=${encodeURIComponent(rangeId)}`, {
       apiKey: effectiveApiKey,
     })
     if (result.error) {

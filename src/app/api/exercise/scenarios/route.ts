@@ -86,10 +86,8 @@ export async function POST(request: NextRequest) {
     if (!actorCanEditScenarios(actor.isAdmin, actor.username)) {
       return NextResponse.json({ error: "Only exercise control or LUX admins can author scenario versions." }, { status: 403 })
     }
-    const status = isExerciseScenarioStatus(body.status) ? body.status : "draft"
-    if (!actor.isAdmin && status !== "draft" && status !== "in_review") {
-      return NextResponse.json({ error: "New scenario versions start as draft or in_review; review approves them." }, { status: 403 })
-    }
+    // Scenarios are saved ready to use immediately (no separate approval gate).
+    const status = body.status === "archived" ? "archived" : "approved"
     const yamlContent = typeof body.yamlContent === "string" ? body.yamlContent : ""
     const scenario = createExerciseScenarioVersion({
       yamlContent,

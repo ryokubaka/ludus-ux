@@ -248,6 +248,18 @@ describe("Out-of-band QEMU guest-agent checks and scoring", () => {
     approveAndSendExerciseEffect(fx1.id, "white1")
     approveAndSendExerciseEffect(fx2.id, "white1")
 
+    // Add a manual-only sent effect (no automated check) to slot1 and verify sweep + scoreboard distinguish them
+    const manualFx = chooseExerciseEffect({
+      exerciseId: ex.id,
+      slotId: slot1.id,
+      catalogId: "caldera:discovery-manual",
+      label: "Manual discovery step",
+      chosenBy: "red1",
+      pointsPenalty: 5,
+      pointsRecovery: 5,
+    })
+    approveAndSendExerciseEffect(manualFx.id, "white1")
+
     // Add a blue candidate alert on slot2 — must NEVER affect slot2's red-truth score!
     insertExerciseCandidateAlert({
       exerciseId: ex.id,
@@ -275,6 +287,7 @@ describe("Out-of-band QEMU guest-agent checks and scoring", () => {
     expect(sweep.checked).toBe(2)
     expect(sweep.blocked).toBe(1)
     expect(sweep.inEffect).toBe(1)
+    expect(sweep.skippedManual).toBe(1)
     expect(listExerciseCheckRuns(ex.id)).toHaveLength(2)
 
     const grades = listExerciseGrades(ex.id)
@@ -285,8 +298,12 @@ describe("Out-of-band QEMU guest-agent checks and scoring", () => {
     const board = computeExerciseScoreboard(ex.id)
     const team1 = board.find((b) => b.slotId === slot1.id)!
     const team2 = board.find((b) => b.slotId === slot2.id)!
-    expect(team1.currentScore).toBe(95) // 100 - 15 + 10
+    expect(team1.currentScore).toBe(90) // 100 - 15 + 10 - 5 (manual discovery)
+    expect(team1.effectsInEffectAuto).toBe(0)
+    expect(team1.effectsInEffectManual).toBe(1)
     expect(team2.currentScore).toBe(85) // 100 - 15
+    expect(team2.effectsInEffectAuto).toBe(1)
+    expect(team2.effectsInEffectManual).toBe(0)
 
     const md = renderExerciseReportMarkdown(ex.id)!
     expect(md).toContain("After-Action Report: Cyber Assessment")

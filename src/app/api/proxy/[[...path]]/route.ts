@@ -33,10 +33,7 @@ import {
   filterExerciseRangePayload,
 } from "@/lib/exercise/guard"
 import { serverTimingHeader } from "@/lib/lux/server-timing"
-import {
-  mergePartialRangePayloads,
-  shouldRetryPartialRangeVms,
-} from "@/lib/ludus/ludus-range-partial-retry"
+import { fetchLudusRangeSafely } from "@/lib/ludus/ludus-range-fetch"
 import {
   ensureHubModeForPowerOn,
   lookupRangeNumber,
@@ -293,14 +290,23 @@ async function handler(
     }
 
     const upstreamStart = performance.now()
-    const result = await ludusRequest(fullPath, {
-      method: request.method,
-      body,
-      apiKey: effectiveApiKey,
-      useAdminEndpoint: useAdmin,
-      userOverride,
-      timeout: getProxyLudusTimeoutMs(path, request.method),
-    })
+    const isSingleRangeGet =
+      request.method === "GET" && (basePath === "/range" || basePath.startsWith("/range?"))
+    const result = isSingleRangeGet
+      ? await fetchLudusRangeSafely(fullPath, {
+          apiKey: effectiveApiKey,
+          useAdminEndpoint: useAdmin,
+          userOverride,
+          timeout: getProxyLudusTimeoutMs(path, request.method),
+        })
+      : await ludusRequest(fullPath, {
+          method: request.method,
+          body,
+          apiKey: effectiveApiKey,
+          useAdminEndpoint: useAdmin,
+          userOverride,
+          timeout: getProxyLudusTimeoutMs(path, request.method),
+        })
     mark("upstream", upstreamStart)
 
     if (result.error) {
@@ -375,23 +381,7 @@ async function handler(
     }
 
     let payload = result.data
-    if (request.method === "GET" && (basePath === "/range" || basePath.startsWith("/range?"))) {
-      // Ludus/Proxmox occasionally drops VMs (such as VLAN 99 guests) from a single
-      // GET /range snapshot while returning the full numberOfVMs. Perform one quick
-      // retry and union-merge before exercise filtering so the dashboard renders all VMs immediately.
-      if (shouldRetryPartialRangeVms(payload)) {
-        await new Promise((resolve) => setTimeout(resolve, 350))
-        const retryResult = await ludusRequest(fullPath, {
-          method: request.method,
-          apiKey: effectiveApiKey,
-          useAdminEndpoint: useAdmin,
-          userOverride,
-          timeout: Math.min(getProxyLudusTimeoutMs(path, request.method), 10_000),
-        }).catch(() => null)
-        if (retryResult && !retryResult.error && retryResult.data) {
-          payload = mergePartialRangePayloads(payload, retryResult.data)
-        }
-      }
+    if (isSingleRangeGet) {
       const rangeId =
         request.nextUrl.searchParams.get("rangeID")?.trim() ||
         (payload && typeof payload === "object" ? String((payload as { rangeID?: unknown }).rangeID || "") : "")

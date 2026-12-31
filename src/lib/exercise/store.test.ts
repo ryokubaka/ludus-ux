@@ -368,22 +368,17 @@ describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway in
     expect(listExerciseInjects(ex.id).find((i) => i.id === customInj.id)?.status).toBe("delivered")
   })
 
-  it("refuses to attach a draft or in-review scenario and ignores an unapproved scenario's catalog", () => {
-    const draft = createExerciseScenarioVersion({ yamlContent: DEFAULT_TRAINING_SCENARIO_YAML, createdBy: "control1" })
-    expect(draft.status).toBe("draft")
-    expect(() =>
-      createExerciseRecord({ name: "Draft run", scenarioId: draft.id, createdBy: "admin" }),
-    ).toThrow(/approved/)
-    reviewExerciseScenario({ scenarioId: draft.id, status: "in_review", reviewedBy: "control1" })
-    const ex = createExerciseRecord({ name: "Plain run", createdBy: "admin" })
-    expect(() => updateExerciseSettings(ex.id, { scenarioId: draft.id })).toThrow(/approved/)
-
-    reviewExerciseScenario({ scenarioId: draft.id, status: "approved", reviewedBy: "control1" })
-    updateExerciseSettings(ex.id, { scenarioId: draft.id })
+  it("allows attaching any non-archived scenario immediately and blocks archived scenarios", () => {
+    const saved = createExerciseScenarioVersion({ yamlContent: DEFAULT_TRAINING_SCENARIO_YAML, createdBy: "control1" })
+    const ex = createExerciseRecord({ name: "Saved run", scenarioId: saved.id, createdBy: "admin" })
     expect(getCatalogForExercise(ex.id).length).toBeGreaterThan(0)
 
-    reviewExerciseScenario({ scenarioId: draft.id, status: "archived", reviewedBy: "control1" })
+    reviewExerciseScenario({ scenarioId: saved.id, status: "archived", reviewedBy: "control1" })
     expect(getCatalogForExercise(ex.id)).toEqual([])
+    expect(() =>
+      createExerciseRecord({ name: "Archived run", scenarioId: saved.id, createdBy: "admin" }),
+    ).toThrow(/archived/)
+    expect(() => updateExerciseSettings(ex.id, { scenarioId: saved.id })).toThrow(/archived/)
   })
 
   it("enforces Gateway Inbox token auth, caps, unplug switch, and proposal review", () => {

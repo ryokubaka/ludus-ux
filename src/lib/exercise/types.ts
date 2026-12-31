@@ -358,6 +358,10 @@ export type SlotScoreSummary = {
   currentScore: number
   effectsSent: number
   effectsInEffect: number
+  /** Sent effects still in effect that have an automated QEMU guest-agent check. */
+  effectsInEffectAuto: number
+  /** Sent effects still in effect that have NO automated check and require manual White Cell grading. */
+  effectsInEffectManual: number
   effectsBlocked: number
   effectsUnknown: number
   meanTimeToRemediateMs: number | null

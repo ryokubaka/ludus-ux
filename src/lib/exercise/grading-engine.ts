@@ -58,6 +58,8 @@ export function computeSlotScore(
 
   let currentScore = exercise.startingScore
   let effectsInEffect = 0
+  let effectsInEffectAuto = 0
+  let effectsInEffectManual = 0
   let effectsBlocked = 0
   let effectsUnknown = 0
   const remediationDurations: number[] = []
@@ -103,6 +105,11 @@ export function computeSlotScore(
       effectsUnknown++
     } else {
       effectsInEffect++
+      if (fx.checkSpec != null && fx.targetProxmoxId != null) {
+        effectsInEffectAuto++
+      } else {
+        effectsInEffectManual++
+      }
     }
   }
 
@@ -162,6 +169,8 @@ export function computeSlotScore(
     currentScore,
     effectsSent: sentEffects.length,
     effectsInEffect,
+    effectsInEffectAuto,
+    effectsInEffectManual,
     effectsBlocked,
     effectsUnknown,
     meanTimeToRemediateMs,
@@ -196,6 +205,8 @@ export interface CheckSweepResult {
   inEffect: number
   blocked: number
   errors: number
+  /** Sent effects without an automated guest-agent check (manual White Cell grading only). */
+  skippedManual: number
   runs: ExerciseCheckRun[]
 }
 
@@ -214,9 +225,13 @@ export async function runExerciseCheckSweep(
 ): Promise<CheckSweepResult> {
   const exercise = getExerciseRecord(exerciseId)
   if (!exercise) throw new Error("Exercise not found.")
-  const effects = listExerciseEffects(exerciseId, options?.slotId).filter(
-    (fx) => fx.status === "sent" && fx.targetProxmoxId != null && fx.checkSpec != null && fx.slotId != null,
+  const allSentEffects = listExerciseEffects(exerciseId, options?.slotId).filter(
+    (fx) => fx.status === "sent" && fx.slotId != null,
   )
+  const effects = allSentEffects.filter(
+    (fx) => fx.targetProxmoxId != null && fx.checkSpec != null,
+  )
+  const skippedManual = allSentEffects.length - effects.length
 
   const summary: CheckSweepResult = {
     exerciseId,
@@ -224,6 +239,7 @@ export async function runExerciseCheckSweep(
     inEffect: 0,
     blocked: 0,
     errors: 0,
+    skippedManual,
     runs: [],
   }
   if (effects.length === 0) return summary

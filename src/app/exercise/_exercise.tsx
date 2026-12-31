@@ -105,7 +105,7 @@ type ExerciseView = {
   roeViolations?: ExerciseRoeViolation[]
 }
 
-type TabId = "vms" | "effects" | "red-infra" | "injects" | "emulation" | "setup" | "scenarios"
+type TabId = "vms" | "effects" | "red-infra" | "injects" | "emulation" | "setup" | "scenarios" | "gateway"
 
 const SELECT_CLASS =
   "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
@@ -1252,7 +1252,13 @@ export function ExercisePageClient() {
   async function handleCalderaAction(
     slotId: string,
     action: "start_manual_operation" | "sync_pending_links" | "import_link" | "kill" | "kill_all",
-    opts?: { adversaryId?: string; operationId?: string; linkId?: string; group?: string },
+    opts?: {
+      adversaryId?: string
+      operationId?: string
+      linkId?: string
+      group?: string
+      targetPaws?: string[]
+    },
   ) {
     if (!selectedId || !slotId) return
     if (action === "kill_all" && !window.confirm("Immediately stop all active Caldera operations in this slot?")) {
@@ -1270,6 +1276,7 @@ export function ExercisePageClient() {
             operationId: opts?.operationId,
             linkId: opts?.linkId,
             group: opts?.group,
+            targetPaws: opts?.targetPaws,
           }),
         },
       )
@@ -1394,12 +1401,12 @@ export function ExercisePageClient() {
     })
   }
 
-  async function saveScenarioVersion(yamlContent: string, opts?: { status?: "draft" | "in_review" }) {
+  async function saveScenarioVersion(yamlContent: string, opts?: { status?: "draft" | "in_review" | "approved" }) {
     await runAction("save-scenario", async () => {
       const res = await fetch("/api/exercise/scenarios", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ yamlContent, status: opts?.status }),
+        body: JSON.stringify({ yamlContent, status: opts?.status ?? "approved" }),
       })
       const data = (await res.json().catch(() => ({}))) as { error?: string; scenario?: ExerciseScenarioRecord }
       if (!res.ok) {
@@ -1796,12 +1803,17 @@ export function ExercisePageClient() {
             )}
             {view.canControl && (
               <Button type="button" size="sm" variant={tab === "setup" ? "default" : "ghost"} onClick={() => setTab("setup")}>
-                Slots &amp; Cells ({view.slots.length})
+                User &amp; Team Management ({view.slots.length})
               </Button>
             )}
             {view.canManageScenarios && (
               <Button type="button" size="sm" variant={tab === "scenarios" ? "default" : "ghost"} onClick={() => setTab("scenarios")}>
-                Scenarios &amp; Gateway
+                Scenarios
+              </Button>
+            )}
+            {view.canManageScenarios && (
+              <Button type="button" size="sm" variant={tab === "gateway" ? "default" : "ghost"} onClick={() => setTab("gateway")}>
+                Gateway Bridge
               </Button>
             )}
           </div>
@@ -1994,7 +2006,7 @@ export function ExercisePageClient() {
                         Control Zone prerequisite: no shared Caldera Control Zone is attached
                       </p>
                       <p className="text-xs text-muted-foreground">
-                        Deploy or attach a <code className="font-mono">training-control-zone</code> range for automated Caldera operations, or switch this exercise to Human-Led / Manual Red mode under Slots &amp; Cells.
+                        Deploy or attach a <code className="font-mono">training-control-zone</code> range for automated Caldera operations, or switch this exercise to Human-Led / Manual Red mode under User &amp; Team Management.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -2047,6 +2059,7 @@ export function ExercisePageClient() {
                   onFetchLinkOutput={fetchCalderaLinkOutput}
                   onCopyText={handleCopyText}
                   onJumpToScenarios={() => setTab("scenarios")}
+                  onJumpToSetup={() => setTab("setup")}
                 />
               </div>
             )
@@ -2748,41 +2761,43 @@ export function ExercisePageClient() {
             </div>
           )}
 
-          {/* ── TAB: SCENARIOS & GATEWAY ────────────────────────────────────── */}
+          {/* ── TAB: SCENARIOS ──────────────────────────────────────────────── */}
           {tab === "scenarios" && view.canManageScenarios && (
-            <div className="space-y-6">
-              <ScenarioBuilderWizard
-                scenarios={scenarios}
-                activeScenarioId={view.exercise.scenarioId}
-                defaultTemplateYaml={defaultTemplateYaml}
-                blueprints={(setupOptions?.blueprints || []).map((bp) => ({
-                  id: bp.id,
-                  name: bp.name,
-                  recommended: bp.recommended,
-                }))}
-                canManageScenarios={view.canManageScenarios}
-                isAdmin={isAdmin}
-                busy={busy}
-                onSaveScenario={saveScenarioVersion}
-                onSeedDefault={seedDefaultScenario}
-                onReviewScenario={reviewScenario}
-                onAttachScenario={attachScenario}
-              />
+            <ScenarioBuilderWizard
+              scenarios={scenarios}
+              activeScenarioId={view.exercise.scenarioId}
+              exerciseStatus={view.exercise.status}
+              defaultTemplateYaml={defaultTemplateYaml}
+              blueprints={(setupOptions?.blueprints || []).map((bp) => ({
+                id: bp.id,
+                name: bp.name,
+                recommended: bp.recommended,
+              }))}
+              canManageScenarios={view.canManageScenarios}
+              isAdmin={isAdmin}
+              busy={busy}
+              onSaveScenario={saveScenarioVersion}
+              onSeedDefault={seedDefaultScenario}
+              onReviewScenario={reviewScenario}
+              onAttachScenario={attachScenario}
+            />
+          )}
 
-              <GatewayBridgeCard
-                gateways={gateways}
-                work={gatewayWork}
-                proposals={gatewayProposals}
-                isAdmin={isAdmin}
-                canControl={view.canControl}
-                busy={busy}
-                createdToken={createdGatewayToken}
-                onDismissToken={() => setCreatedGatewayToken(null)}
-                onRegisterGateway={registerGateway}
-                onToggleGateway={toggleGatewayPlug}
-                onDecideProposal={decideProposal}
-              />
-            </div>
+          {/* ── TAB: GATEWAY BRIDGE ─────────────────────────────────────────── */}
+          {tab === "gateway" && view.canManageScenarios && (
+            <GatewayBridgeCard
+              gateways={gateways}
+              work={gatewayWork}
+              proposals={gatewayProposals}
+              isAdmin={isAdmin}
+              canControl={view.canControl}
+              busy={busy}
+              createdToken={createdGatewayToken}
+              onDismissToken={() => setCreatedGatewayToken(null)}
+              onRegisterGateway={registerGateway}
+              onToggleGateway={toggleGatewayPlug}
+              onDecideProposal={decideProposal}
+            />
           )}
         </>
       )}

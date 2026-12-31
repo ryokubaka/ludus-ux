@@ -1488,10 +1488,10 @@ export function ExerciseSetupWizard({
                           ? controlZoneState === "ready"
                             ? `Attached to ${controlRangeId}.`
                             : controlZoneState === "deploying"
-                              ? `${controlRangeId} is still deploying. Run Auto-discover Caldera under Slots & Cells when it finishes.`
+                              ? `${controlRangeId} is still deploying. Run Auto-discover Caldera under User & Team Management when it finishes.`
                               : `${controlRangeId} is not ready (${selectedControlZone?.rangeState ?? "not found on Ludus"}). Finish or repair its deploy before running automated Caldera ops.`
                           : options.preflight.controlZoneReady
-                            ? "Ready on Ludus (select in Step 1 or attach in Slots & Cells)."
+                            ? "Ready on Ludus (select in Step 1 or attach in User & Team Management)."
                             : "No Control Zone deployed yet — deploy one from Step 1 or the Launch Checklist before running automated Caldera ops."}
                     </span>
                   </li>

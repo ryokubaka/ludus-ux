@@ -59,7 +59,7 @@ flowchart LR
 
 ### Standard Multi-Team Architecture (Recommended)
 
-Deploy **one isolated Ludus range slot per Blue Team** (`EX1`, `EX2`, …, `EXn`) using `ryokubaka-ludus-source-meow/training-range`. For larger cohorts where Blue Teams must not discover a Caldera VM inside their own range, pair `training-range-blue` with a single shared out-of-scope `training-control-zone` configured in LUX's **Shared Control Range Caldera** settings.
+Deploy **one isolated Ludus range slot per Blue Team** (`EX1`, `EX2`, …, `EXn`) using `ryokubaka-ludus-source-meow/training-range` (or `training-range-lite` for slim rehearsals), paired with a single shared out-of-scope `training-control-zone` configured in LUX's **Shared Control Range Caldera** settings so Blue Teams never discover a Caldera VM inside their own range.
 
 ```mermaid
 graph TB
@@ -110,9 +110,8 @@ Always check LUX's header **Host Resources pill** (free RAM, CPU %, disk %) and 
 
 | Blueprint Profile | VMs / Slot | RAM / Slot | vCPUs / Slot | Recommended Use Case |
 |---|---|---|---|---|
-| `training-range` (Full IT + SOC + OT) | 13 + router | ~66 GB | 32 | Full 5-day Operation IRON WATER per team |
-| `training-range-lite` (Cross-OS Dress Rehearsal) | 4 + router | ~11 GB | 8 | Dry runs, Red/White facilitator rehearsals, small lab servers (adapts Days 1–3 Windows `ws01` + Linux `target01` modules) |
-| `training-range-blue` + `training-control-zone` | 2 + router (+ 1 shared) | ~4 GB (+ 3 GB shared) | 4 (+ 2 shared) | High-density cohorts with zero Red infrastructure inside Blue ranges |
+| `training-range` + `training-control-zone` | 13 + router (+ 1 shared) | ~64 GB (+ 3 GB shared) | 30 (+ 2 shared) | Full 5-day Operation IRON WATER per team (IT + AD/BadBlood/ADCS + GHOSTS + Hollownet Fake Internet + SO + OT + Red Kali/Adaptix) |
+| `training-range-lite` + `training-control-zone` | 3 + router (+ 1 shared) | ~8 GB (+ 3 GB shared) | 6 (+ 2 shared) | Dry runs, Red/White facilitator rehearsals, small lab servers (adapts Days 1–3 Windows `ws01` + Linux `target01` modules) |
 
 > [!NOTE]
 > The `training-range` figures above do not include the Hollownet VM. Use LUX's pre-deploy capacity banner for the exact total.

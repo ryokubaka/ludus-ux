@@ -17,8 +17,7 @@ Your team has full administrative control over your assigned MMWA environment vi
 
 ### What Your Environment Looks Like
 
-- **A busy, lived-in directory.** `meow.local` holds 350+ user accounts, 60+ nested security groups, and years of accumulated Group Policy. Do not expect bad accounts to be obvious; baseline and compare with BloodHound, Certipy, or PowerShell.
-- **A certificate authority.** `DC01` also runs Active Directory Certificate Services (Enterprise CA). A past audit noted that certificate templates and web enrollment have never been security reviewed, and classic AD CS misconfigurations (`ESC1`, `ESC4`, `ESC8`) may be present. Treat PKI as identity infrastructure.
+- **A busy, lived-in directory.** `meow.local` holds 350+ user accounts, 60+ nested security groups, and years of accumulated Group Policy. Do not expect bad accounts to be obvious; baseline and compare with BloodHound or PowerShell.
 - **People at work.** Domain users are active on `WS01` and `WS02` for the whole exercise, browsing websites and opening and editing Word and PowerPoint documents.
 - **A closed Internet.** Your range has no route to the real Internet. Web and DNS traffic goes to a simulated Internet on VLAN 50 with several hundred websites.
 
@@ -104,7 +103,7 @@ graph TB
 
 | Hostname | IP Address | OS | Role & Defensive Tools |
 |---|---|---|---|
-| `DC01` | `10.X.10.10` | Windows Server 2019 | Primary Domain Controller (`meow.local`), DNS, AD, Enterprise CA (AD CS); runs Sysmon, Elastic Agent, Velociraptor client |
+| `DC01` | `10.X.10.10` | Windows Server 2019 | Primary Domain Controller (`meow.local`), DNS, AD; runs Sysmon, Elastic Agent, Velociraptor client |
 | `WS01` | `10.X.10.11` | Windows 11 Enterprise | Corporate Finance / Ops workstation; runs Sysmon, Elastic Agent, Velociraptor client |
 | `WS02` | `10.X.10.12` | Windows 11 Enterprise | Engineering / Maintenance workstation; runs Sysmon, Elastic Agent, Velociraptor client |
 | `ANALYST01` | `10.X.10.13` | Windows 11 Enterprise | **Primary Blue Team Console** — use its browser to reach Security Onion, Velociraptor, OpenVAS, and FUXA HMI |
@@ -183,7 +182,7 @@ Sign in to LUX with your assigned Blue account and open **Cyber Exercise** in th
   - Running services (verify `Sysmon64` is `Running` on all Windows hosts!)
   - Listening ports & established network connections
 - [ ] Verify `hmi` (`10.X.40.10`) Linux baseline: `/etc/passwd` users, `/etc/cron.d/` entries, active SSH sessions, and FUXA HMI reading `sim` Holding Register `2 = 50`.
-- [ ] Baseline AD and PKI: privileged and nested group membership, published certificate templates, and who may enroll in them.
+- [ ] Baseline Active Directory: privileged and nested group membership, domain trusts, and Group Policy links.
 - [ ] Note which domain users are logged in to `WS01`/`WS02` and what their normal web and Office activity looks like.
 - [ ] Confirm Security Onion 3.3 shows fresh Sysmon Event ID 1 (Process Create) and Event ID 3 (Network Connect) logs from all Windows hosts.
 - [ ] Acknowledge the **STARTEX Welcome Notification** in LUX **Notifications** to verify comms.

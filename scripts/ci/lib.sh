@@ -110,7 +110,14 @@ lux_unit_needs_docker() {
     1) return 0 ;;
   esac
   lux_windows_host && return 0
-  lux_windows_node_modules
+  lux_windows_node_modules && return 0
+  # A host with no Node on PATH runs the suite in the glibc Node container
+  # (unit.Dockerfile) instead of failing. This also keeps a Linux developer off
+  # the trap of running vitest inside the musl app image against a glibc-built
+  # node_modules, where better-sqlite3 cannot load ld-linux-x86-64.so.2. CI
+  # runners always have Node (actions/setup-node), so they are unaffected.
+  lux_have node || return 0
+  return 1
 }
 
 lux_unit_volume() {

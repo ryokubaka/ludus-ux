@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Unit tests, lint, and typecheck.
-# On Windows, or when node_modules is a Windows build, this re-execs in
-# scripts/ci/unit.Dockerfile. LUX_UNIT_DOCKER=0 stays here. LUX_UNIT_DOCKER=1
+# On Windows, when node_modules is a Windows build, or when Node is not on PATH,
+# this re-execs in scripts/ci/unit.Dockerfile (a glibc Node 24 image with its
+# own node_modules volume). LUX_UNIT_DOCKER=0 stays here. LUX_UNIT_DOCKER=1
 # forces the container.
 . "$(dirname "$0")/lib.sh"
 

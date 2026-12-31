@@ -650,6 +650,15 @@ export function ExercisePageClient() {
 
   async function saveControlRange(opts: { discover?: boolean; clear?: boolean } = {}) {
     if (!selectedId) return
+    // The form still holds the previous range's URL and VM ID after the range ID
+    // is edited. Leave untouched values out so the server clears them.
+    const rangeChanged =
+      ctrlRangeId.trim().toUpperCase() !== (view?.exercise.controlRangeId || "").toUpperCase()
+    const savedVmId =
+      view?.exercise.controlCalderaVmProxmoxId != null ? String(view.exercise.controlCalderaVmProxmoxId) : ""
+    const skipUrl =
+      opts.discover || (rangeChanged && ctrlCalderaUrl.trim() === (view?.exercise.controlCalderaUrl || ""))
+    const skipVmId = opts.discover || (rangeChanged && ctrlCalderaVmId.trim() === savedVmId)
     await runAction("save-control-range", async () => {
       const body = opts.clear
         ? {
@@ -660,11 +669,11 @@ export function ExercisePageClient() {
           }
         : {
             controlRangeId: ctrlRangeId.trim() || null,
-            controlCalderaUrl: opts.discover ? undefined : ctrlCalderaUrl.trim() || null,
+            controlCalderaUrl: skipUrl ? undefined : ctrlCalderaUrl.trim() || null,
             controlCalderaApiKey: opts.discover ? undefined : ctrlCalderaKey.trim() || undefined,
             controlCalderaTransport: ctrlCalderaTransport,
             controlCalderaVmProxmoxId:
-              opts.discover ? undefined : ctrlCalderaVmId.trim() ? Number(ctrlCalderaVmId.trim()) : null,
+              skipVmId ? undefined : ctrlCalderaVmId.trim() ? Number(ctrlCalderaVmId.trim()) : null,
             discoverControlCaldera: opts.discover === true,
           }
       const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}`, {
@@ -784,9 +793,13 @@ export function ExercisePageClient() {
           rangeId: slotRangeId,
           blueprintId: slotMode === "new" ? slotBlueprint : undefined,
           hotcloneSourceId: slotMode === "hotclone" ? slotHotcloneSourceId || undefined : undefined,
-          calderaUrl: slotCalderaUrl || undefined,
-          calderaApiKey: slotCalderaKey || undefined,
-          calderaTransport: slotCalderaTransport,
+          ...(view?.exercise.redOpsMode === "manual"
+            ? {}
+            : {
+                calderaUrl: slotCalderaUrl || undefined,
+                calderaApiKey: slotCalderaKey || undefined,
+                calderaTransport: slotCalderaTransport,
+              }),
         }),
       })
       const data = (await res.json().catch(() => ({}))) as { error?: string; slot?: ExerciseSlot }
@@ -1147,22 +1160,25 @@ export function ExercisePageClient() {
     mitreTechnique?: string | null
     targetProxmoxId: number | null
     params?: Record<string, string>
-  }) {
-    if (!selectedId) return
+  }): Promise<boolean> {
+    if (!selectedId) return false
+    let queued = false
     await runAction("choose-effect", async () => {
       const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/effects`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(input),
-      })
-      const data = (await res.json().catch(() => ({}))) as { error?: string }
-      if (!res.ok) {
-        showErrorToast(data.error || "Could not queue that effect.")
+      }).catch(() => null)
+      const data = (await res?.json().catch(() => ({}))) as { error?: string } | undefined
+      if (!res?.ok) {
+        showErrorToast(data?.error || "Could not queue that effect.")
         return
       }
+      queued = true
       await loadView(selectedId)
       showSuccessToast("Effect queued", "Awaiting White Cell or Admin approval.")
     })
+    return queued
   }
 
   async function proposeCalderaAbility(input: {
@@ -1947,6 +1963,7 @@ export function ExercisePageClient() {
           {tab === "effects" && view.canSeeEffects && (
             view.exercise.redOpsMode === "manual" ? (
               <ManualRedOpsPanel
+                key={view.exercise.id}
                 slots={view.slots}
                 selectedSlotId={calderaSlotId}
                 onSelectSlotId={setCalderaSlotId}
@@ -2432,35 +2449,39 @@ export function ExercisePageClient() {
                         </div>
                       )}
 
-                      <div className="space-y-2">
-                        <Label htmlFor="slot-caldera-transport">Caldera transport</Label>
-                        <select
-                          id="slot-caldera-transport"
-                          className={SELECT_CLASS}
-                          value={slotCalderaTransport}
-                          onChange={(e) => setSlotCalderaTransport(e.target.value as ExerciseCalderaTransport)}
-                        >
-                          <option value="guest_agent">QEMU guest-agent relay (air-gapped)</option>
-                          <option value="direct">Direct HTTP(S)</option>
-                          <option value="ssh_tunnel">SSH tunnel via Ludus host</option>
-                        </select>
-                      </div>
+                      {view.exercise.redOpsMode !== "manual" && (
+                        <div className="space-y-2">
+                          <Label htmlFor="slot-caldera-transport">Caldera transport</Label>
+                          <select
+                            id="slot-caldera-transport"
+                            className={SELECT_CLASS}
+                            value={slotCalderaTransport}
+                            onChange={(e) => setSlotCalderaTransport(e.target.value as ExerciseCalderaTransport)}
+                          >
+                            <option value="guest_agent">QEMU guest-agent relay (air-gapped)</option>
+                            <option value="direct">Direct HTTP(S)</option>
+                            <option value="ssh_tunnel">SSH tunnel via Ludus host</option>
+                          </select>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        className="text-xs text-muted-foreground underline hover:text-foreground"
-                        onClick={() => setShowSlotCalderaAdv((v) => !v)}
-                      >
-                        {showSlotCalderaAdv ? "Hide Caldera override fields" : "Optional: custom per-slot Caldera URL / API key"}
-                      </button>
-                      <Button type="button" disabled={busy !== null || !slotName.trim() || !slotRangeId.trim()} onClick={() => void addSlot()}>
+                      {view.exercise.redOpsMode !== "manual" && (
+                        <button
+                          type="button"
+                          className="text-xs text-muted-foreground underline hover:text-foreground"
+                          onClick={() => setShowSlotCalderaAdv((v) => !v)}
+                        >
+                          {showSlotCalderaAdv ? "Hide Caldera override fields" : "Optional: custom per-slot Caldera URL / API key"}
+                        </button>
+                      )}
+                      <Button type="button" className="ml-auto" disabled={busy !== null || !slotName.trim() || !slotRangeId.trim()} onClick={() => void addSlot()}>
                         Add blue-team slot
                       </Button>
                     </div>
 
-                    {showSlotCalderaAdv && (
+                    {view.exercise.redOpsMode !== "manual" && showSlotCalderaAdv && (
                       <div className="grid gap-4 rounded-md border border-border bg-muted/20 p-3 md:grid-cols-2">
                         <div className="space-y-2">
                           <Label htmlFor="slot-caldera-url">Caldera URL override</Label>
@@ -2500,12 +2521,16 @@ export function ExercisePageClient() {
                                 <Badge className={statusBadge(slot.testingEnabled ? "success" : "warning")}>
                                   {slot.testingEnabled ? "Testing Mode (No Internet)" : "Testing Mode Off"}
                                 </Badge>
-                                <Badge variant="secondary">{slot.calderaTransport}</Badge>
-                                {slot.calderaUrl ? (
-                                  <span className="font-mono text-xs text-muted-foreground">{slot.calderaUrl}</span>
-                                ) : view.exercise.controlCalderaUrl ? (
-                                  <Badge className={statusBadge("info")}>Shared Control Caldera</Badge>
-                                ) : null}
+                                {view.exercise.redOpsMode !== "manual" && (
+                                  <>
+                                    <Badge variant="secondary">{slot.calderaTransport}</Badge>
+                                    {slot.calderaUrl ? (
+                                      <span className="font-mono text-xs text-muted-foreground">{slot.calderaUrl}</span>
+                                    ) : view.exercise.controlCalderaUrl ? (
+                                      <Badge className={statusBadge("info")}>Shared Control Caldera</Badge>
+                                    ) : null}
+                                  </>
+                                )}
                               </div>
                               <div className="flex flex-wrap gap-1.5">
                                 <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void slotLifecycle(slot.id, "provision")}>

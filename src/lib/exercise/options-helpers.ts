@@ -99,6 +99,8 @@ export interface ExerciseControlZoneRangeOption {
   rangeState: string
   calderaVmProxmoxId: number | null
   calderaUrl: string | null
+  /** Deployed with a Caldera VM. Only a ready range is recommended. */
+  ready: boolean
 }
 
 export interface ExerciseControlZoneOptions {
@@ -281,6 +283,99 @@ export function rankExerciseHotcloneSources(
   return scored.map((entry) => entry.option)
 }
 
+function sameRangeId(a: string | null | undefined, b: string | null | undefined): boolean {
+  return (a ?? "").trim().toUpperCase() === (b ?? "").trim().toUpperCase()
+}
+
+/** A Control Zone can serve Caldera only once Ludus finished deploying it and its Caldera VM is known. */
+export function isControlZoneRangeReady(range: {
+  rangeState: string
+  calderaVmProxmoxId: number | null
+  calderaUrl: string | null
+}): boolean {
+  const state = range.rangeState.trim().toUpperCase()
+  const deployed = state === "SUCCESS" || state === "TESTING"
+  return deployed && (range.calderaVmProxmoxId != null || Boolean(range.calderaUrl))
+}
+
+/**
+ * Pick Control Zone ranges out of the Ludus range list: linked to an exercise,
+ * hosting Caldera without blue VMs, or named as one. Ranges that are deploying
+ * or failed stay in the list with their state, after the ready ones, and are
+ * never recommended.
+ */
+export function detectControlZoneRanges(
+  ranges: ReadonlyArray<Pick<ExerciseExistingRangeOption, "rangeId" | "name" | "rangeNumber" | "rangeState" | "vms">>,
+  linkedControlRangeIds: Iterable<string>,
+): { detectedRanges: ExerciseControlZoneRangeOption[]; recommendedRangeId: string | null } {
+  const linked = new Set([...linkedControlRangeIds].map((id) => id.trim().toUpperCase()).filter(Boolean))
+  const detectedRanges: ExerciseControlZoneRangeOption[] = []
+  for (const r of ranges) {
+    const calderaVm = r.vms.find((v) => v.roleTag === "caldera" || /caldera/i.test(v.name))
+    const hasBlueVm = r.vms.some((v) => v.cell === "blue")
+    const looksLikeControl =
+      linked.has(r.rangeId.toUpperCase()) ||
+      (Boolean(calderaVm) && !hasBlueVm) ||
+      /^CTRL\d*$/i.test(r.rangeId) ||
+      /control[-_\s]?zone/i.test(r.name)
+    if (!looksLikeControl) continue
+    const range = {
+      rangeId: r.rangeId,
+      name: r.name,
+      rangeNumber: r.rangeNumber,
+      rangeState: r.rangeState,
+      calderaVmProxmoxId: calderaVm?.proxmoxId ?? null,
+      calderaUrl: calderaVm?.ip ? `http://${calderaVm.ip}:8888` : null,
+    }
+    detectedRanges.push({ ...range, ready: isControlZoneRangeReady(range) })
+  }
+  detectedRanges.sort((a, b) => {
+    if (a.ready !== b.ready) return a.ready ? -1 : 1
+    return a.rangeId.localeCompare(b.rangeId)
+  })
+  return { detectedRanges, recommendedRangeId: detectedRanges.find((r) => r.ready)?.rangeId ?? null }
+}
+
+export function findControlZoneRange(
+  detectedRanges: readonly ExerciseControlZoneRangeOption[] | undefined,
+  rangeId: string | null | undefined,
+): ExerciseControlZoneRangeOption | null {
+  if (!rangeId?.trim()) return null
+  return detectedRanges?.find((r) => sameRangeId(r.rangeId, rangeId)) ?? null
+}
+
+/** The exercise has a saved Caldera connection, or its attached Control Zone is ready to be discovered. */
+export function isExerciseControlZoneReady(
+  exercise: { controlRangeId: string | null; controlCalderaUrl: string | null },
+  detectedRanges: readonly ExerciseControlZoneRangeOption[] | undefined,
+): boolean {
+  if (exercise.controlCalderaUrl) return true
+  return findControlZoneRange(detectedRanges, exercise.controlRangeId)?.ready ?? false
+}
+
+export type ControlZoneSetupState = "ready" | "deploying" | "required"
+
+/**
+ * Control Zone state shown in the setup wizard. A selected range decides it, so
+ * a zone that is still deploying is not reported ready because another one is.
+ */
+export function controlZoneSetupState(input: {
+  detectedRanges: readonly ExerciseControlZoneRangeOption[]
+  selectedRangeId: string
+  /** Range whose deploy was started from this wizard. */
+  startedRangeId: string | null
+  deployRequestPending: boolean
+}): ControlZoneSetupState {
+  if (input.deployRequestPending) return "deploying"
+  if (!input.selectedRangeId.trim()) return input.detectedRanges.some((r) => r.ready) ? "ready" : "required"
+  const selected = findControlZoneRange(input.detectedRanges, input.selectedRangeId)
+  if (selected?.ready) return "ready"
+  const state = selected?.rangeState.trim().toUpperCase() ?? ""
+  if (state === "DEPLOYING" || state === "WAITING") return "deploying"
+  if (state === "ERROR" || state === "ABORTED" || state === "DESTROYING") return "required"
+  return sameRangeId(input.startedRangeId, input.selectedRangeId) ? "deploying" : "required"
+}
+
 /**
  * Generate a collision-free Ludus range ID (`EX1`, `EX2`, ...) respecting
  * all existing Ludus ranges and already-assigned exercise slots.
@@ -375,4 +470,23 @@ export function pickDefaultTargetVmId(
     }
   }
   return targets[0]!.proxmoxId
+}
+
+/** Target choice before the operator picks one: suggest a VM that fits the effect. */
+export const AUTO_TARGET_VM = "__auto__"
+
+/**
+ * Turn the target dropdown choice into the VM ID to submit. `""` is an explicit
+ * "Slot-wide / unspecified" and is kept. Auto, or a VM outside the current
+ * slot, falls back to the suggested target.
+ */
+export function resolveTargetVmSelection(
+  selection: string,
+  effect: ExerciseCatalogItem | null,
+  targets: Array<{ proxmoxId: number; roleTag: string | null; zone: string; name: string }>,
+): string {
+  if (selection === "") return ""
+  if (targets.some((t) => String(t.proxmoxId) === selection)) return selection
+  const suggested = pickDefaultTargetVmId(effect, targets)
+  return suggested != null ? String(suggested) : ""
 }

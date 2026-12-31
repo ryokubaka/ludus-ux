@@ -4,7 +4,7 @@ import path from "path"
 import { NextRequest } from "next/server"
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { PATCH as patchInject } from "@/app/api/exercise/[id]/injects/route"
-import { resetDbForTests } from "@/lib/core/db"
+import { getDb, resetDbForTests } from "@/lib/core/db"
 import {
   authenticateGatewayToken,
   createExerciseGateway,
@@ -27,7 +27,9 @@ import {
   createExerciseSlot,
   decideExerciseEffect,
   deleteExerciseSlot,
+  getExerciseControlCalderaApiKey,
   getExerciseMember,
+  getExerciseRecord,
   getCatalogForExercise,
   getExerciseSlotCalderaApiKey,
   killExerciseEffect,
@@ -431,5 +433,76 @@ describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway in
     const blockedAuth = authenticateGatewayToken(token)
     expect(blockedAuth.ok).toBe(false)
     if (!blockedAuth.ok) expect(blockedAuth.status).toBe(403)
+  })
+})
+
+describe("Red operations mode and shared Control Zone settings", () => {
+  it("migrates exercises from before v31 to Caldera mode", () => {
+    const { id } = createExerciseRecord({ name: "Before v31", createdBy: "admin", redOpsMode: "manual" })
+    getDb().exec("ALTER TABLE exercises DROP COLUMN red_ops_mode")
+    getDb().prepare("UPDATE schema_version SET version = 30 WHERE id = 1").run()
+
+    resetDbForTests()
+
+    expect(getExerciseRecord(id)).toMatchObject({ name: "Before v31", redOpsMode: "caldera" })
+  })
+
+  it("defaults to Caldera and keeps the chosen mode across a reopen", () => {
+    const byDefault = createExerciseRecord({ name: "Default", createdBy: "admin" })
+    const manual = createExerciseRecord({ name: "Manual", createdBy: "admin", redOpsMode: "manual" })
+    const switched = createExerciseRecord({ name: "Switched", createdBy: "admin", redOpsMode: "manual" })
+    updateExerciseSettings(switched.id, { redOpsMode: "caldera" })
+    updateExerciseSettings(manual.id, { name: "Manual renamed" })
+
+    resetDbForTests()
+
+    expect(getExerciseRecord(byDefault.id)?.redOpsMode).toBe("caldera")
+    expect(getExerciseRecord(manual.id)).toMatchObject({ name: "Manual renamed", redOpsMode: "manual" })
+    expect(getExerciseRecord(switched.id)?.redOpsMode).toBe("caldera")
+  })
+
+  function connectedExercise() {
+    const { id } = createExerciseRecord({ name: "Connected", createdBy: "admin", controlRangeId: "CTRL1" })
+    updateExerciseSettings(id, {
+      controlCalderaUrl: "http://10.1.99.10:8888",
+      controlCalderaApiKey: "old-zone-key",
+      controlCalderaVmProxmoxId: 125,
+    })
+    return id
+  }
+
+  it.each(["CTRL2", null])("drops the saved Caldera connection when the Control Zone changes to %s", (next) => {
+    const id = connectedExercise()
+    updateExerciseSettings(id, { controlRangeId: next })
+    expect(getExerciseRecord(id)).toMatchObject({
+      controlRangeId: next,
+      controlCalderaUrl: null,
+      controlCalderaHasApiKey: false,
+      controlCalderaVmProxmoxId: null,
+    })
+    expect(getExerciseControlCalderaApiKey(id)).toBeNull()
+  })
+
+  it("keeps values sent with the new Control Zone and clears only the missing ones", () => {
+    const id = connectedExercise()
+    updateExerciseSettings(id, { controlRangeId: "CTRL2", controlCalderaUrl: "http://10.2.99.10:8888" })
+    expect(getExerciseRecord(id)).toMatchObject({
+      controlRangeId: "CTRL2",
+      controlCalderaUrl: "http://10.2.99.10:8888",
+      controlCalderaHasApiKey: false,
+      controlCalderaVmProxmoxId: null,
+    })
+  })
+
+  it("keeps the connection for unrelated edits and for the same range in another case", () => {
+    const id = connectedExercise()
+    updateExerciseSettings(id, { name: "Renamed" })
+    updateExerciseSettings(id, { controlRangeId: "ctrl1" })
+    expect(getExerciseRecord(id)).toMatchObject({
+      name: "Renamed",
+      controlCalderaUrl: "http://10.1.99.10:8888",
+      controlCalderaVmProxmoxId: 125,
+    })
+    expect(getExerciseControlCalderaApiKey(id)).toBe("old-zone-key")
   })
 })

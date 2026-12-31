@@ -11,7 +11,7 @@ import { Badge } from "@/components/ui/badge"
 import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
 import { formatActionDateTime } from "@/lib/exercise/format-time"
-import { pickDefaultTargetVmId } from "@/lib/exercise/options-helpers"
+import { AUTO_TARGET_VM, resolveTargetVmSelection } from "@/lib/exercise/options-helpers"
 import type {
   ExerciseCatalogItem,
   ExerciseCell,
@@ -66,7 +66,7 @@ export interface ManualRedOpsPanelProps {
     mitreTechnique?: string | null
     targetProxmoxId: number | null
     params?: Record<string, string>
-  }) => Promise<void>
+  }) => Promise<boolean>
   onEffectAction: (effectId: string, action: "approve" | "reject" | "send" | "kill") => Promise<void>
 }
 
@@ -94,7 +94,7 @@ export function ManualRedOpsPanel({
   const [customTactic, setCustomTactic] = useState<string>("Execution")
   const [customTechnique, setCustomTechnique] = useState("")
   const [objectiveNote, setObjectiveNote] = useState("")
-  const [targetVmId, setTargetVmId] = useState<string>("")
+  const [targetVmId, setTargetVmId] = useState<string>(AUTO_TARGET_VM)
   const [statusFilter, setStatusFilter] = useState<"all" | "pending" | "approved" | "sent">("all")
 
   const slotTargets = useMemo(
@@ -105,11 +105,10 @@ export function ManualRedOpsPanel({
     () => catalog.find((c) => c.id === catalogId) ?? catalog[0] ?? null,
     [catalog, catalogId],
   )
-  const resolvedTargetId = useMemo(() => {
-    if (targetVmId && slotTargets.some((t) => String(t.proxmoxId) === targetVmId)) return targetVmId
-    const suggested = pickDefaultTargetVmId(activeCatalogItem, slotTargets)
-    return suggested ? String(suggested) : ""
-  }, [targetVmId, slotTargets, activeCatalogItem])
+  const resolvedTargetId = useMemo(
+    () => resolveTargetVmSelection(targetVmId, activeCatalogItem, slotTargets),
+    [targetVmId, slotTargets, activeCatalogItem],
+  )
 
   const slotEffects = useMemo(() => {
     const base = selectedSlotId ? effects.filter((e) => !e.slotId || e.slotId === selectedSlotId) : effects
@@ -134,13 +133,13 @@ export function ManualRedOpsPanel({
 
   async function handleSubmit() {
     if (proposalMode === "catalog" && activeCatalogItem) {
-      await onProposeEffect({
+      const queued = await onProposeEffect({
         slotId: selectedSlotId || null,
         catalogId: activeCatalogItem.id,
         targetProxmoxId: resolvedTargetId ? Number(resolvedTargetId) : null,
         params: objectiveNote.trim() ? { objectiveNote: objectiveNote.trim() } : undefined,
       })
-      setObjectiveNote("")
+      if (queued) setObjectiveNote("")
       return
     }
     if (!customTitle.trim()) return
@@ -150,7 +149,7 @@ export function ManualRedOpsPanel({
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "")
       .slice(0, 40)
-    await onProposeEffect({
+    const queued = await onProposeEffect({
       slotId: selectedSlotId || null,
       catalogId: `manual:${slug || "objective"}`,
       label: customTitle.trim(),
@@ -159,6 +158,7 @@ export function ManualRedOpsPanel({
       targetProxmoxId: resolvedTargetId ? Number(resolvedTargetId) : null,
       params: objectiveNote.trim() ? { objectiveNote: objectiveNote.trim() } : undefined,
     })
+    if (!queued) return
     setCustomTitle("")
     setCustomTechnique("")
     setObjectiveNote("")

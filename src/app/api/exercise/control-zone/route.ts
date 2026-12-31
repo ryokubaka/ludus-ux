@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server"
 import { bustAdminCache } from "@/lib/admin/admin-data"
+import { invalidateCalderaSlotSnapshotCache } from "@/lib/exercise/caldera-client"
 import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { resolveExerciseLudusApiKey } from "@/lib/exercise/service-auth"
 import { discoverControlRangeCaldera } from "@/lib/exercise/slot-lifecycle"
@@ -20,7 +21,7 @@ const RANGE_ID_RE = /^[A-Za-z][A-Za-z0-9_-]{1,31}$/
  * POST /api/exercise/control-zone
  * One-click provisioning of a dedicated `training-control-zone` Ludus range for
  * automated Caldera exercises (admin only). Optionally attaches `controlRangeId`
- * to an existing exercise.
+ * to an existing exercise. Answers 409 when the range ID is already in use.
  */
 export async function POST(request: NextRequest) {
   const admin = await requireAdmin(request)
@@ -63,36 +64,43 @@ export async function POST(request: NextRequest) {
     )
   }
 
+  const rangeConflict = () => {
+    const error = `Range ${rangeId} already exists on Ludus. LUX did not change it. Attach it as the Control Zone, or pick a new Range ID.`
+    logLuxRouteAction(request, admin.session, { outcome: "failure", detail: `deploy_control_zone ${rangeId}: range exists` })
+    return finishAdminResponse(NextResponse.json({ error }, { status: 409 }), admin)
+  }
+
   try {
-    let created = false
-    const exists = await rangeExists(apiKey, rangeId)
-    if (!exists) {
-      const who = await ludusRequest<unknown>("/user", { apiKey })
-      const caller = who.data ? ludusCallerFromGetUser(who.data, "") : null
-      const createBody: Record<string, unknown> = {
-        rangeID: rangeId,
-        name: `Exercise Control Zone (${rangeId})`,
-        description: "Dedicated out-of-scope Control Zone hosting shared Caldera for LUX cyber exercises",
-      }
-      if (caller?.userId) createBody.userID = [caller.userId]
-      const res = await ludusRequest("/ranges/create", {
-        method: "POST",
-        apiKey,
-        useAdminEndpoint: true,
-        body: createBody,
-      })
-      if (res.error && res.status !== 409) {
-        throw new Error(`Could not create Control Zone range ${rangeId}: ${res.error}`)
-      }
-      if (caller?.userId) {
-        await ludusRequest(
-          `/ranges/assign/${encodeURIComponent(caller.userId)}/${encodeURIComponent(rangeId)}`,
-          { method: "POST", apiKey },
-        ).catch(() => null)
-        setOwnership(rangeId, caller.userId, caller.userId)
-        bustAdminCache()
-      }
-      created = true
+    // Applying the blueprint replaces a range's config and redeploys it, so only
+    // a range this request creates may be used.
+    if (await rangeExists(apiKey, rangeId)) return rangeConflict()
+
+    const who = await ludusRequest<unknown>("/user", { apiKey })
+    const caller = who.data ? ludusCallerFromGetUser(who.data, "") : null
+    const createBody: Record<string, unknown> = {
+      rangeID: rangeId,
+      name: `Exercise Control Zone (${rangeId})`,
+      description: "Dedicated out-of-scope Control Zone hosting shared Caldera for LUX cyber exercises",
+    }
+    if (caller?.userId) createBody.userID = [caller.userId]
+    const res = await ludusRequest("/ranges/create", {
+      method: "POST",
+      apiKey,
+      useAdminEndpoint: true,
+      body: createBody,
+    })
+    // `rangeExists` also reads 403 as absent, and another request can win the race.
+    if (res.error && (res.status === 409 || /already exists/i.test(res.error))) return rangeConflict()
+    if (res.error) {
+      throw new Error(`Could not create Control Zone range ${rangeId}: ${res.error}`)
+    }
+    if (caller?.userId) {
+      await ludusRequest(
+        `/ranges/assign/${encodeURIComponent(caller.userId)}/${encodeURIComponent(rangeId)}`,
+        { method: "POST", apiKey },
+      ).catch(() => null)
+      setOwnership(rangeId, caller.userId, caller.userId)
+      bustAdminCache()
     }
 
     const applyPath = `${ludusBlueprintApiPath(blueprintId, "apply")}?rangeID=${encodeURIComponent(rangeId)}`
@@ -141,13 +149,16 @@ export async function POST(request: NextRequest) {
     }
 
     if (exerciseId) {
+      // Null clears the previous Control Zone. A range that just started
+      // deploying normally has no Caldera VM to report yet.
       const discovered = await discoverControlRangeCaldera(rangeId, apiKey).catch(() => null)
       updateExerciseSettings(exerciseId, {
         controlRangeId: rangeId,
-        ...(discovered?.calderaUrl ? { controlCalderaUrl: discovered.calderaUrl } : {}),
-        ...(discovered?.calderaApiKey ? { controlCalderaApiKey: discovered.calderaApiKey } : {}),
-        ...(discovered?.calderaVmProxmoxId != null ? { controlCalderaVmProxmoxId: discovered.calderaVmProxmoxId } : {}),
+        controlCalderaUrl: discovered?.calderaUrl ?? null,
+        controlCalderaApiKey: discovered?.calderaApiKey ?? null,
+        controlCalderaVmProxmoxId: discovered?.calderaVmProxmoxId ?? null,
       })
+      invalidateCalderaSlotSnapshotCache(exerciseId)
     }
 
     bustAdminCache()
@@ -155,7 +166,7 @@ export async function POST(request: NextRequest) {
       detail: `deploy_control_zone range=${rangeId} blueprint=${blueprintId}${exerciseId ? ` exercise=${exerciseId}` : ""}`,
     })
     return finishAdminResponse(
-      NextResponse.json({ ok: true, rangeId, blueprintId, created, deployStarted: true }),
+      NextResponse.json({ ok: true, rangeId, blueprintId, created: true, deployStarted: true }),
       admin,
     )
   } catch (err) {

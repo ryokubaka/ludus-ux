@@ -691,10 +691,16 @@ export function updateExerciseSettings(
     patch.checkIntervalSeconds !== undefined
       ? Math.max(15, Math.min(3600, Math.round(patch.checkIntervalSeconds)))
       : current.checkIntervalSeconds
+  const controlRangeId =
+    patch.controlRangeId !== undefined ? patch.controlRangeId?.trim() || null : current.controlRangeId
+  // The saved URL, key, and VM belong to the previous range. Another range must
+  // not inherit them: Caldera actions would go to the old server.
+  const controlRangeChanged =
+    (controlRangeId ?? "").toUpperCase() !== (current.controlRangeId ?? "").trim().toUpperCase()
   const row = getDb()
     .prepare("SELECT control_caldera_api_key_enc FROM exercises WHERE id = ?")
     .get(id) as { control_caldera_api_key_enc: string | null }
-  let apiKeyEnc = row.control_caldera_api_key_enc
+  let apiKeyEnc = controlRangeChanged ? null : row.control_caldera_api_key_enc
   if (patch.controlCalderaApiKey !== undefined) {
     apiKeyEnc =
       patch.controlCalderaApiKey && patch.controlCalderaApiKey.trim()
@@ -705,10 +711,12 @@ export function updateExerciseSettings(
     patch.redOpsMode !== undefined && isExerciseRedOpsMode(patch.redOpsMode)
       ? patch.redOpsMode
       : current.redOpsMode
-  const controlRangeId =
-    patch.controlRangeId !== undefined ? patch.controlRangeId?.trim() || null : current.controlRangeId
   const controlCalderaUrl =
-    patch.controlCalderaUrl !== undefined ? patch.controlCalderaUrl?.trim() || null : current.controlCalderaUrl
+    patch.controlCalderaUrl !== undefined
+      ? patch.controlCalderaUrl?.trim() || null
+      : controlRangeChanged
+        ? null
+        : current.controlCalderaUrl
   const controlCalderaTransport =
     patch.controlCalderaTransport !== undefined && isExerciseCalderaTransport(patch.controlCalderaTransport)
       ? patch.controlCalderaTransport
@@ -716,7 +724,9 @@ export function updateExerciseSettings(
   const controlCalderaVmProxmoxId =
     patch.controlCalderaVmProxmoxId !== undefined
       ? patch.controlCalderaVmProxmoxId
-      : current.controlCalderaVmProxmoxId
+      : controlRangeChanged
+        ? null
+        : current.controlCalderaVmProxmoxId
   getDb()
     .prepare(
       `UPDATE exercises

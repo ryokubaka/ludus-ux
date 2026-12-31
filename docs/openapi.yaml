@@ -2756,9 +2756,82 @@ paths:
     post:
       tags: [Range]
       summary: Deploy the shared out-of-scope Control Range (`training-control-zone`) blueprint — the prerequisite for Caldera-driven red actions (LUX admins)
+      description: >-
+        Creates a new Ludus range, applies the Control Zone blueprint, and starts its deploy. An
+        existing range is never changed. With `exerciseId`, the new range replaces that exercise's
+        Control Zone, and the Caldera URL, API key, and VM saved for the previous one are cleared
+        unless Caldera is already found in the new range.
       operationId: deployExerciseControlZone
       security:
         - sessionCookie: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rangeId:
+                  type: string
+                  pattern: '^[A-Za-z][A-Za-z0-9_-]{1,31}$'
+                  default: CTRL1
+                  description: ID for the new range. Stored in upper case. Must not exist on Ludus.
+                blueprintId:
+                  type: string
+                  default: ryokubaka-ludus-source-meow/training-control-zone
+                exerciseId:
+                  type: string
+                  description: Exercise that should use the new range as its Control Zone.
+      responses:
+        '200':
+          description: Range created and deploy started.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, rangeId, blueprintId, created, deployStarted]
+                properties:
+                  ok:
+                    type: boolean
+                    enum: [true]
+                  rangeId:
+                    type: string
+                  blueprintId:
+                    type: string
+                  created:
+                    type: boolean
+                    enum: [true]
+                  deployStarted:
+                    type: boolean
+                    enum: [true]
+        '400':
+          description: '`rangeId` is not a valid range ID.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: The exercise was not found, or the exercise module is disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: The range already exists. It was not changed. Attach it, or choose another range ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: No Ludus API key is configured, or Ludus refused the create, blueprint, or deploy step.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/exercise/me:
     get:
       tags: [Range]

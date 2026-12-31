@@ -10,6 +10,9 @@ import {
   createExerciseInject,
   createExerciseRecord,
   createExerciseSlot,
+  getExerciseRecord,
+  listExerciseEffects,
+  listExerciseGrades,
   setExerciseMember,
   updateExerciseSettings,
 } from "@/lib/exercise/store"
@@ -50,6 +53,8 @@ vi.mock("@/lib/ludus/ludus-fetch", () => ({
   ludusFetch: (...args: unknown[]) => fetchMock(...args),
 }))
 
+import { PATCH as patchExercise } from "@/app/api/exercise/[id]/route"
+import { POST as postEffect } from "@/app/api/exercise/[id]/effects/route"
 import { POST as postEffectDecision } from "@/app/api/exercise/[id]/effects/[effectId]/route"
 import { PATCH as patchInject } from "@/app/api/exercise/[id]/injects/route"
 import { GET as getCaldera, POST as postCaldera } from "@/app/api/exercise/[id]/slots/[slotId]/caldera/route"
@@ -364,5 +369,140 @@ describe("Exercise API routes: 2-stage approve/send, rescind ack, shared control
     expect(killAll.status).toBe(200)
     expect(await killAll.json()).toMatchObject({ killed: ["op-a"] })
     expect(patched).toEqual(["/api/v2/operations/op-a"])
+  })
+})
+
+describe("Manual Red Cell objectives and Control Zone settings over the API", () => {
+  it("takes a custom objective from proposal through approval to a logged execution without Caldera", async () => {
+    const ex = createExerciseRecord({ name: "Manual", createdBy: "admin", redOpsMode: "manual" })
+    const slot = createExerciseSlot({ exerciseId: ex.id, name: "Blue Team 1", rangeId: "MAN1" })
+    setExerciseMember(ex.id, "red1", "red", null)
+    setExerciseMember(ex.id, "white1", "white", null)
+    const decide = (effectId: string, action: string) =>
+      postEffectDecision(jsonReq(`http://localhost/api/exercise/${ex.id}/effects/${effectId}`, "POST", { action }), {
+        params: Promise.resolve({ id: ex.id, effectId }),
+      })
+
+    sessionState.isAdmin = false
+    sessionState.username = "red1"
+    const proposed = await postEffect(
+      jsonReq(`http://localhost/api/exercise/${ex.id}/effects`, "POST", {
+        slotId: slot.id,
+        catalogId: "manual:kerberoast-service-accounts",
+        label: "Kerberoast service accounts",
+        mitreTactic: "Credential Access",
+        mitreTechnique: "T1558.003",
+        targetProxmoxId: null,
+        params: { objectiveNote: "From WS01 only" },
+      }),
+      { params: Promise.resolve({ id: ex.id }) },
+    )
+    expect(proposed.status).toBe(200)
+    const { effect } = await proposed.json()
+    expect(effect).toMatchObject({
+      catalogId: "manual:kerberoast-service-accounts",
+      label: "Kerberoast service accounts",
+      mitreTactic: "Credential Access",
+      mitreTechnique: "T1558.003",
+      targetProxmoxId: null,
+      params: { objectiveNote: "From WS01 only" },
+      status: "pending",
+      chosenBy: "red1",
+    })
+
+    expect((await decide(effect.id, "send")).status).toBe(409)
+    expect((await decide(effect.id, "approve")).status).toBe(403)
+
+    sessionState.username = "white1"
+    expect((await decide(effect.id, "approve")).status).toBe(200)
+
+    sessionState.username = "red1"
+    const before = Date.now()
+    const sent = await decide(effect.id, "send")
+    expect(sent.status).toBe(200)
+    expect((await sent.json()).dispatchedViaCaldera).toBe(false)
+
+    const logged = listExerciseEffects(ex.id)
+    expect(logged).toHaveLength(1)
+    expect(logged[0]).toMatchObject({ status: "sent", decidedBy: "white1", sentBy: "red1" })
+    expect(logged[0]!.sentAt).toBeGreaterThanOrEqual(before)
+    expect(listExerciseGrades(ex.id)).toMatchObject([{ effectId: effect.id, status: "in_effect" }])
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it("rejects an objective that is neither in the catalog nor a manual one", async () => {
+    const ex = createExerciseRecord({ name: "Manual", createdBy: "admin", redOpsMode: "manual" })
+    const res = await postEffect(
+      jsonReq(`http://localhost/api/exercise/${ex.id}/effects`, "POST", { catalogId: "made-up" }),
+      { params: Promise.resolve({ id: ex.id }) },
+    )
+    expect(res.status).toBe(400)
+    expect(listExerciseEffects(ex.id)).toEqual([])
+  })
+
+  it("never dispatches to Caldera in manual mode even if a slot still has Caldera credentials", async () => {
+    const ex = createExerciseRecord({ name: "ManualNoCaldera", createdBy: "admin", redOpsMode: "manual" })
+    const slot = createExerciseSlot({
+      exerciseId: ex.id,
+      name: "Blue Team 1",
+      rangeId: "MAN2",
+      calderaUrl: "http://10.1.99.10:8888",
+      calderaApiKey: "legacy-caldera-key",
+      calderaTransport: "direct",
+    })
+    setExerciseMember(ex.id, "red1", "red", null)
+    setExerciseMember(ex.id, "white1", "white", null)
+
+    sessionState.isAdmin = false
+    sessionState.username = "red1"
+    const proposed = await postEffect(
+      jsonReq(`http://localhost/api/exercise/${ex.id}/effects`, "POST", {
+        slotId: slot.id,
+        catalogId: "caldera:ab-1",
+        label: "Legacy Caldera ability",
+        calderaAbilityId: "ab-1",
+        calderaAgentPaw: "paw-1",
+        targetProxmoxId: null,
+      }),
+      { params: Promise.resolve({ id: ex.id }) },
+    )
+    expect(proposed.status).toBe(200)
+    const { effect } = await proposed.json()
+
+    sessionState.username = "white1"
+    const approved = await postEffectDecision(
+      jsonReq(`http://localhost/api/exercise/${ex.id}/effects/${effect.id}`, "POST", { action: "approve" }),
+      { params: Promise.resolve({ id: ex.id, effectId: effect.id }) },
+    )
+    expect(approved.status).toBe(200)
+
+    sessionState.username = "red1"
+    const sent = await postEffectDecision(
+      jsonReq(`http://localhost/api/exercise/${ex.id}/effects/${effect.id}`, "POST", { action: "send" }),
+      { params: Promise.resolve({ id: ex.id, effectId: effect.id }) },
+    )
+    expect(sent.status).toBe(200)
+    expect(await sent.json()).toMatchObject({ dispatchedViaCaldera: false })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it("switches Control Zone through PATCH without keeping the old Caldera connection", async () => {
+    const ex = createExerciseRecord({ name: "Zones", createdBy: "admin", controlRangeId: "CTRL1" })
+    updateExerciseSettings(ex.id, {
+      controlCalderaUrl: "http://10.1.99.10:8888",
+      controlCalderaApiKey: "old-zone-key",
+      controlCalderaVmProxmoxId: 125,
+    })
+    const res = await patchExercise(
+      jsonReq(`http://localhost/api/exercise/${ex.id}`, "PATCH", { controlRangeId: "CTRL2" }),
+      { params: Promise.resolve({ id: ex.id }) },
+    )
+    expect(res.status).toBe(200)
+    expect(getExerciseRecord(ex.id)).toMatchObject({
+      controlRangeId: "CTRL2",
+      controlCalderaUrl: null,
+      controlCalderaHasApiKey: false,
+      controlCalderaVmProxmoxId: null,
+    })
   })
 })

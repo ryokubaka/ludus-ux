@@ -20,6 +20,7 @@ import {
   decideExerciseEffect,
   getExerciseEffect,
   getExerciseMember,
+  getExerciseRecord,
   getExerciseSlot,
   killExerciseEffect,
   markExerciseEffectFailed,
@@ -48,18 +49,24 @@ export async function POST(
   }
   const body = await parseJsonBody<{ action?: unknown }>(request)
   const action = typeof body.action === "string" ? body.action : ""
+  const exercise = getExerciseRecord(id)
+  const isManualRed = exercise?.redOpsMode === "manual"
   const slot = effect.slotId ? getExerciseSlot(effect.slotId) : null
 
   if (action === "kill") {
     if (!canKillCaldera(actor.isAdmin, cell)) {
       return NextResponse.json({ error: "Only white cell, exercise control, or admins can kill an effect." }, { status: 403 })
     }
-    if (slot && effect.calderaOperationId && resolveCalderaTargetForSlot(slot)) {
+    if (!isManualRed && slot && effect.calderaOperationId && resolveCalderaTargetForSlot(slot)) {
       await calderaKillOperation(slot, effect.calderaOperationId).catch(() => {})
       invalidateCalderaSlotSnapshotCache(slot.id)
       invalidateCalderaSlotSnapshotCache(id)
     }
-    const killed = killExerciseEffect(effectId, actor.username, "Killed by white cell.")
+    const killed = killExerciseEffect(
+      effectId,
+      actor.username,
+      isManualRed ? "Marked ended by white cell." : "Killed by white cell.",
+    )
     logLuxRouteAction(request, gate.session, { detail: `exercise=${id} kill_effect=${effectId}` })
     return NextResponse.json({ effect: killed })
   }
@@ -75,7 +82,9 @@ export async function POST(
       return NextResponse.json({ error: "An unapproved effect cannot be sent." }, { status: 409 })
     }
     try {
-      const dispatch = await dispatchApprovedEffectToCaldera(effect, slot)
+      const dispatch = isManualRed
+        ? { dispatchedViaCaldera: false, calderaOperationId: null, calderaLinkId: null, error: null }
+        : await dispatchApprovedEffectToCaldera(effect, slot)
       if (dispatch.error) {
         const failed = markExerciseEffectFailed(effectId, dispatch.error)
         return NextResponse.json({ effect: failed, error: dispatch.error }, { status: 502 })
@@ -84,9 +93,11 @@ export async function POST(
         sentBy: actor.username,
         calderaOperationId: dispatch.calderaOperationId,
         calderaLinkId: dispatch.calderaLinkId,
-        note: dispatch.dispatchedViaCaldera
-          ? "Approved effect dispatched to Caldera."
-          : "Approved effect recorded as sent.",
+        note: isManualRed
+          ? "Manual Red Cell objective logged as executed."
+          : dispatch.dispatchedViaCaldera
+            ? "Approved effect dispatched to Caldera."
+            : "Approved effect recorded as sent.",
       })
       if (slot && dispatch.dispatchedViaCaldera) {
         invalidateCalderaSlotSnapshotCache(slot.id)
@@ -111,7 +122,7 @@ export async function POST(
 
   try {
     if (action === "reject") {
-      if (slot && effect.calderaOperationId && effect.calderaLinkId && resolveCalderaTargetForSlot(slot)) {
+      if (!isManualRed && slot && effect.calderaOperationId && effect.calderaLinkId && resolveCalderaTargetForSlot(slot)) {
         await calderaDecideLink(slot, effect.calderaOperationId, effect.calderaLinkId, "discard").catch(() => {})
         invalidateCalderaSlotSnapshotCache(slot.id)
         invalidateCalderaSlotSnapshotCache(id)

@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { statusBadge, statusText } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
-import type { ExerciseSetupOptions } from "@/lib/exercise/options-helpers"
+import { findControlZoneRange, isExerciseControlZoneReady, type ExerciseSetupOptions } from "@/lib/exercise/options-helpers"
 import type { ExerciseMember, ExerciseRecord, ExerciseSlot, ExerciseVm } from "@/lib/exercise/types"
 
 interface ExerciseLaunchChecklistProps {
@@ -70,14 +70,17 @@ export function ExerciseLaunchChecklist({
   const showCapacity = pendingSlots.length > 0 && slotRamGb != null && slotRamGb > 0
 
   const needsControlZone = exercise.redOpsMode !== "manual"
-  const controlZoneAttached = Boolean(exercise.controlRangeId || exercise.controlCalderaUrl)
-  const detectedControlRangeId =
-    setupOptions?.controlZone.recommendedRangeId || setupOptions?.controlZone.detectedRanges[0]?.rangeId || null
+  const detectedControlRanges = setupOptions?.controlZone.detectedRanges
+  const controlZoneReady = isExerciseControlZoneReady(exercise, detectedControlRanges)
+  const attachedControlRangeId = exercise.controlRangeId
+  const attachedControlRangeState = findControlZoneRange(detectedControlRanges, attachedControlRangeId)?.rangeState
+  const readyControlRangeId = setupOptions?.controlZone.recommendedRangeId ?? null
+  const unreadyControlRange = readyControlRangeId ? null : detectedControlRanges?.[0] ?? null
   const suggestedControlRangeId = setupOptions?.controlZone.suggestedNewRangeId || "CTRL1"
   const controlBlueprintReady = setupOptions?.controlZone.blueprintInstalled ?? true
 
   // Highlight ONLY the single next recommended step as primary per docs/DESIGN.md
-  const controlStepDone = !needsControlZone || controlZoneAttached
+  const controlStepDone = !needsControlZone || controlZoneReady
   const nextPrimaryKey = !controlStepDone
     ? "control"
     : !hasSlots
@@ -96,32 +99,45 @@ export function ExerciseLaunchChecklist({
           {
             key: "control",
             title: "Connect shared Control Zone (Caldera prerequisite)",
-            done: controlZoneAttached,
-            detail: controlZoneAttached
+            done: controlZoneReady,
+            detail: controlZoneReady
               ? `Attached to ${exercise.controlRangeId || exercise.controlCalderaUrl} so Caldera runs out-of-scope of Blue Team subnets.`
-              : detectedControlRangeId
-                ? `Detected Control Zone ${detectedControlRangeId} on Ludus. Attach it or deploy a fresh Control Zone.`
-                : "Automated Caldera exercises require a dedicated training-control-zone range so Blue recon never discovers Caldera.",
+              : attachedControlRangeId
+                ? `${attachedControlRangeId} is attached${attachedControlRangeState ? ` (${attachedControlRangeState})` : ""}, but Caldera is not connected yet. Wait for its deploy to finish, then run Auto-discover Caldera under Slots & Cells.`
+                : readyControlRangeId
+                  ? `Detected Control Zone ${readyControlRangeId} on Ludus. Attach it or deploy a fresh Control Zone.`
+                  : unreadyControlRange
+                    ? `Control Zone ${unreadyControlRange.rangeId} is on Ludus but not ready (${unreadyControlRange.rangeState}). Attach it when its deploy succeeds, or deploy a fresh Control Zone.`
+                    : "Automated Caldera exercises require a dedicated training-control-zone range so Blue recon never discovers Caldera.",
             action:
-              !controlZoneAttached && canManage ? (
+              controlZoneReady || !canManage ? null : attachedControlRangeId ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={nextPrimaryKey === "control" ? "default" : "outline"}
+                  onClick={onJumpToSetup}
+                >
+                  Open Slots &amp; Cells
+                </Button>
+              ) : (
                 <div className="flex flex-wrap gap-1.5">
-                  {detectedControlRangeId && onAttachControlZone && (
+                  {readyControlRangeId && onAttachControlZone && (
                     <Button
                       type="button"
                       size="sm"
                       variant={nextPrimaryKey === "control" ? "default" : "outline"}
                       disabled={busy !== null}
-                      onClick={() => onAttachControlZone(detectedControlRangeId)}
+                      onClick={() => onAttachControlZone(readyControlRangeId)}
                     >
                       <Server className="mr-1.5 h-3.5 w-3.5" />
-                      Attach {detectedControlRangeId}
+                      Attach {readyControlRangeId}
                     </Button>
                   )}
                   {onDeployControlZone && (
                     <Button
                       type="button"
                       size="sm"
-                      variant={!detectedControlRangeId && nextPrimaryKey === "control" ? "default" : "outline"}
+                      variant={!readyControlRangeId && nextPrimaryKey === "control" ? "default" : "outline"}
                       disabled={busy !== null || !controlBlueprintReady}
                       onClick={onDeployControlZone}
                     >
@@ -130,7 +146,7 @@ export function ExerciseLaunchChecklist({
                     </Button>
                   )}
                 </div>
-              ) : null,
+              ),
           },
         ]
       : []),

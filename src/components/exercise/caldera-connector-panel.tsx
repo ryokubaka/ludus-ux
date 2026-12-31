@@ -138,7 +138,7 @@ export interface CalderaConnectorPanelProps {
     catalogId: string
     targetProxmoxId: number | null
     params?: Record<string, string>
-  }) => Promise<void>
+  }) => Promise<boolean>
   onProposeCalderaAbility: (input: {
     slotId: string | null
     abilityId: string

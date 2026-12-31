@@ -4,12 +4,18 @@ import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { requireAdmin, finishAdminResponse } from "@/lib/session/require-admin"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { seedDefaultTrainingScenario } from "@/lib/exercise/gateway-store"
-import { provisionExerciseSlotRange, syncSlotVmsFromLudus } from "@/lib/exercise/slot-lifecycle"
+import {
+  discoverControlRangeCaldera,
+  provisionExerciseSlotRange,
+  syncSlotVmsFromLudus,
+} from "@/lib/exercise/slot-lifecycle"
 import {
   createExerciseRecord,
   createExerciseSlot,
   deleteExerciseRecord,
+  getExerciseRecord,
   setExerciseMember,
+  updateExerciseSettings,
 } from "@/lib/exercise/store"
 import {
   isExerciseCalderaTransport,
@@ -103,6 +109,22 @@ export async function POST(request: NextRequest) {
       createdBy: admin.session.username,
     })
     createdExerciseId = exercise.id
+
+    if (exercise.redOpsMode === "caldera" && exercise.controlRangeId) {
+      const discovered = await discoverControlRangeCaldera(
+        exercise.controlRangeId,
+        admin.session.apiKey,
+      ).catch(() => null)
+      if (discovered && (discovered.calderaUrl || discovered.calderaApiKey || discovered.calderaVmProxmoxId != null)) {
+        updateExerciseSettings(exercise.id, {
+          ...(discovered.calderaUrl ? { controlCalderaUrl: discovered.calderaUrl } : {}),
+          ...(discovered.calderaApiKey ? { controlCalderaApiKey: discovered.calderaApiKey } : {}),
+          ...(discovered.calderaVmProxmoxId != null
+            ? { controlCalderaVmProxmoxId: discovered.calderaVmProxmoxId }
+            : {}),
+        })
+      }
+    }
 
     const createdSlots: Array<{ slot: ExerciseSlot; mode: "new" | "hotclone" | "existing" }> = []
     for (const s of rawSlots) {
@@ -210,7 +232,7 @@ export async function POST(request: NextRequest) {
     })
     return finishAdminResponse(
       NextResponse.json({
-        exercise,
+        exercise: getExerciseRecord(exercise.id) ?? exercise,
         slots: createdSlots.map((c) => c.slot),
         members: assignedMembers,
         slotResults,

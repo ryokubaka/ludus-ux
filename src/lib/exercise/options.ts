@@ -15,6 +15,7 @@ import { consolidateNodeResources } from "@/lib/proxmox/proxmox-node-metrics-par
 import { listExerciseScenarios } from "@/lib/exercise/gateway-store"
 import {
   EXERCISE_INJECT_TEMPLATES,
+  detectControlZoneRanges,
   generateNextRangeId,
   isHotcloneRangeId,
   isInternalExerciseSystemUser,
@@ -22,7 +23,6 @@ import {
   rankExerciseHotcloneSources,
   suggestExerciseName,
   type ExerciseBlueprintOption,
-  type ExerciseControlZoneRangeOption,
   type ExerciseExistingRangeOption,
   type ExerciseHostResourcesSummary,
   type ExerciseHotcloneOptions,
@@ -309,44 +309,19 @@ export async function loadExerciseSetupOptions(opts: {
 
   // Detect Control Zone blueprint and any existing Control Zone range (dedicated Caldera range
   // without Blue IT VMs, or already linked as an exercise's controlRangeId).
-  const linkedControlRangeIds = new Set(
-    existingExercises
-      .map((ex) => (ex.controlRangeId || "").trim().toUpperCase())
-      .filter(Boolean),
-  )
+  const { detectedRanges: detectedControlRanges, recommendedRangeId: recommendedControlRangeId } =
+    detectControlZoneRanges(
+      existingRanges,
+      existingExercises.map((ex) => ex.controlRangeId ?? ""),
+    )
   const controlZoneBlueprint =
     blueprints.find((b) => /training-control-zone|control-zone/i.test(b.id) || /control zone/i.test(b.name)) ?? null
-  const detectedControlRanges: ExerciseControlZoneRangeOption[] = []
-  for (const r of existingRanges) {
-    const calderaVm = r.vms.find((v) => v.roleTag === "caldera" || /caldera/i.test(v.name))
-    const hasBlueVm = r.vms.some((v) => v.cell === "blue")
-    const looksLikeControl =
-      linkedControlRangeIds.has(r.rangeId.toUpperCase()) ||
-      (Boolean(calderaVm) && !hasBlueVm) ||
-      /^CTRL\d*$/i.test(r.rangeId) ||
-      /control[-_\s]?zone/i.test(r.name)
-    if (!looksLikeControl) continue
-    detectedControlRanges.push({
-      rangeId: r.rangeId,
-      name: r.name,
-      rangeNumber: r.rangeNumber,
-      rangeState: r.rangeState,
-      calderaVmProxmoxId: calderaVm?.proxmoxId ?? null,
-      calderaUrl: calderaVm?.ip ? `http://${calderaVm.ip}:8888` : null,
-    })
-  }
-  detectedControlRanges.sort((a, b) => {
-    const aReady = a.rangeState === "SUCCESS" && a.calderaVmProxmoxId ? 1 : 0
-    const bReady = b.rangeState === "SUCCESS" && b.calderaVmProxmoxId ? 1 : 0
-    if (aReady !== bReady) return bReady - aReady
-    return a.rangeId.localeCompare(b.rangeId)
-  })
   const usedRangeIdList = [...usedRangeIds].sort()
   const controlZone = {
     blueprintInstalled: Boolean(controlZoneBlueprint),
     blueprintId: controlZoneBlueprint?.id ?? null,
     detectedRanges: detectedControlRanges,
-    recommendedRangeId: detectedControlRanges[0]?.rangeId ?? null,
+    recommendedRangeId: recommendedControlRangeId,
     suggestedNewRangeId: generateNextRangeId(usedRangeIdList, "CTRL", 1),
   }
 
@@ -375,7 +350,7 @@ export async function loadExerciseSetupOptions(opts: {
       proxmoxServiceCredsReady,
       proxmoxServiceError,
       trainingBlueprintInstalled: blueprints.some((b) => b.recommended),
-      controlZoneReady: detectedControlRanges.some((r) => r.rangeState === "SUCCESS" && Boolean(r.calderaVmProxmoxId)),
+      controlZoneReady: recommendedControlRangeId !== null,
       hotcloneReady: hotclone.pluginReady && hotclone.sources.length > 0,
       nonAdminUsersCount: users.filter((u) => !u.isAdmin).length,
     },

@@ -28,6 +28,8 @@ import { Badge } from "@/components/ui/badge"
 import { statusBadge, statusSurface, statusText } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
 import {
+  controlZoneSetupState,
+  findControlZoneRange,
   generateNextRangeId,
   generateRangeIdBatch,
   type ExerciseSetupOptions,
@@ -129,9 +131,10 @@ export function ExerciseSetupWizard({
   )
   const [redOpsMode, setRedOpsMode] = useState<ExerciseRedOpsMode>("caldera")
   const [controlRangeId, setControlRangeId] = useState<string>(
-    () => options.controlZone.recommendedRangeId || options.controlZone.detectedRanges[0]?.rangeId || "",
+    () => options.controlZone.recommendedRangeId || "",
   )
   const [deployingControlZone, setDeployingControlZone] = useState(false)
+  const [startedControlRangeId, setStartedControlRangeId] = useState<string | null>(null)
   const [controlZoneMessage, setControlZoneMessage] = useState<{ tone: "success" | "error"; text: string } | null>(
     null,
   )
@@ -413,6 +416,14 @@ export function ExerciseSetupWizard({
     return null
   }, [rangeMode, selectedHotcloneSource, selectedBlueprint])
 
+  const controlZoneState = controlZoneSetupState({
+    detectedRanges: options.controlZone.detectedRanges,
+    selectedRangeId: controlRangeId,
+    startedRangeId: startedControlRangeId,
+    deployRequestPending: deployingControlZone,
+  })
+  const selectedControlZone = findControlZoneRange(options.controlZone.detectedRanges, controlRangeId)
+
   async function handleDeployControlZone() {
     setDeployingControlZone(true)
     setControlZoneMessage(null)
@@ -434,6 +445,7 @@ export function ExerciseSetupWizard({
         return
       }
       setControlRangeId(data.rangeId)
+      setStartedControlRangeId(data.rangeId)
       setControlZoneMessage({
         tone: "success",
         text: `Control Zone ${data.rangeId} deploy started on Ludus and selected for this exercise.`,
@@ -479,8 +491,8 @@ export function ExerciseSetupWizard({
                   : undefined,
             hotcloneSourceId: rangeMode === "hotclone" ? hotcloneSourceId : null,
             calderaTransport: s.calderaTransport,
-            calderaUrl: s.calderaUrl.trim() || null,
-            calderaApiKey: s.calderaApiKey.trim() || null,
+            calderaUrl: redOpsMode === "manual" ? null : s.calderaUrl.trim() || null,
+            calderaApiKey: redOpsMode === "manual" ? null : s.calderaApiKey.trim() || null,
             mode: rangeMode,
           })),
           members: members.map((m) => ({
@@ -715,12 +727,14 @@ export function ExerciseSetupWizard({
                     </span>
                     <Badge
                       className={statusBadge(
-                        options.controlZone.detectedRanges.length > 0 || controlRangeId ? "success" : "warning",
+                        controlZoneState === "ready" ? "success" : controlZoneState === "deploying" ? "info" : "warning",
                       )}
                     >
-                      {options.controlZone.detectedRanges.length > 0 || controlRangeId
+                      {controlZoneState === "ready"
                         ? "Control Zone ready"
-                        : "Requires Control Zone"}
+                        : controlZoneState === "deploying"
+                          ? "Control Zone deploying"
+                          : "Requires Control Zone"}
                     </Badge>
                   </div>
                   <p className="mt-1 text-xs text-muted-foreground">
@@ -755,9 +769,7 @@ export function ExerciseSetupWizard({
                 <div
                   className={cn(
                     "space-y-3 rounded-md border p-3 text-xs",
-                    options.controlZone.detectedRanges.length > 0 || controlRangeId
-                      ? "border-border bg-muted/20"
-                      : statusSurface("warning"),
+                    controlZoneState === "required" ? statusSurface("warning") : "border-border bg-muted/20",
                   )}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -777,7 +789,7 @@ export function ExerciseSetupWizard({
                       <Button
                         type="button"
                         size="sm"
-                        variant={options.controlZone.detectedRanges.length > 0 ? "outline" : "default"}
+                        variant={controlZoneState === "required" ? "default" : "outline"}
                         disabled={deployingControlZone}
                         onClick={() => void handleDeployControlZone()}
                       >
@@ -1463,7 +1475,7 @@ export function ExerciseSetupWizard({
                     </span>
                   </li>
                   <li className="flex items-start gap-2">
-                    {redOpsMode === "manual" || controlRangeId || options.preflight.controlZoneReady ? (
+                    {redOpsMode === "manual" || controlZoneState === "ready" ? (
                       <CheckCircle2 className={cn("mt-0.5 h-4 w-4 shrink-0", statusText("success"))} />
                     ) : (
                       <AlertTriangle className={cn("mt-0.5 h-4 w-4 shrink-0", statusText("warning"))} />
@@ -1473,7 +1485,11 @@ export function ExerciseSetupWizard({
                       {redOpsMode === "manual"
                         ? "Not required in Human-Led / Manual Red Cell mode."
                         : controlRangeId
-                          ? `Attached to ${controlRangeId}.`
+                          ? controlZoneState === "ready"
+                            ? `Attached to ${controlRangeId}.`
+                            : controlZoneState === "deploying"
+                              ? `${controlRangeId} is still deploying. Run Auto-discover Caldera under Slots & Cells when it finishes.`
+                              : `${controlRangeId} is not ready (${selectedControlZone?.rangeState ?? "not found on Ludus"}). Finish or repair its deploy before running automated Caldera ops.`
                           : options.preflight.controlZoneReady
                             ? "Ready on Ludus (select in Step 1 or attach in Slots & Cells)."
                             : "No Control Zone deployed yet — deploy one from Step 1 or the Launch Checklist before running automated Caldera ops."}
@@ -1520,7 +1536,7 @@ export function ExerciseSetupWizard({
                               ? "Blueprint deploy"
                               : "Attach existing range"}
                         </Badge>
-                        <Badge variant="secondary">{slot.calderaTransport}</Badge>
+                        {redOpsMode === "caldera" && <Badge variant="secondary">{slot.calderaTransport}</Badge>}
                       </div>
                       <span className="text-xs text-muted-foreground">
                         Blue cell:{" "}

@@ -19,7 +19,7 @@ import {
 } from "@/lib/exercise/red-infra-schema"
 
 const HASH = "a".repeat(64)
-const KEY = "0123456789abcdef0123456789abcdef"
+const KEY = "0123456789abcdef".repeat(2)
 
 describe("red-infra schema helpers", () => {
   it("normalizes and validates redirector domains", () => {

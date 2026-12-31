@@ -335,32 +335,70 @@ export async function ensureRouterSingleClone(playbookStamp = "unstamped"): Prom
  * stop the deploy: an older lux-host rejects the operation name, and the stock
  * Ludus plays still run.
  */
+let hostPatchSerialQueue: Promise<unknown> = Promise.resolve()
+
+function enqueueHostPatchRun<T>(run: () => Promise<T>): Promise<T> {
+  const next = hostPatchSerialQueue.then(run, run)
+  hostPatchSerialQueue = next.then(
+    () => undefined,
+    () => undefined,
+  )
+  return next
+}
+
 export async function ensureRangeDeployHostPatches(
+  body: unknown,
+  opts?: { configText?: string | null },
+): Promise<HostPlaybookPatch> {
+  return enqueueHostPatchRun(() => runRangeDeployHostPatches(body, opts))
+}
+
+async function runRangeDeployHostPatches(
   body: unknown,
   opts?: { configText?: string | null },
 ): Promise<HostPlaybookPatch> {
   const settings = getSettings()
   const playbookStamp = await readLudusPlaybookStamp()
   type PatchTask = { id: string; run: () => Promise<HostPlaybookPatch> }
-  const tasks: PatchTask[] = [
-    { id: "apt", run: () => ensureDebian11SecurityArchive(playbookStamp) },
-    { id: "choco", run: () => ensureChocolateyOpenSshPatch(playbookStamp) },
-    { id: "rebootWait", run: () => ensureLinuxRebootWait(playbookStamp) },
-    { id: "adwsWait", run: () => ensureAdwsWait(playbookStamp) },
-    { id: "dnsCache", run: () => ensureDnsCacheModule(playbookStamp) },
-    { id: "dnsServer", run: () => ensureDnsServerRole(playbookStamp) },
-    { id: "windowsStaticIp", run: () => ensureWindowsStaticIp(playbookStamp) },
-    { id: "windowsSysprep", run: () => ensureWindowsSysprepNetNative(playbookStamp) },
-    { id: "windowsSysprepVerify", run: () => ensureWindowsSysprepVerify(playbookStamp) },
-    { id: "windowsFactTimeout", run: () => ensureWindowsFactTimeout(playbookStamp) },
-    { id: "routerClone", run: () => ensureRouterSingleClone(playbookStamp) },
+  // Each operation reads a playbook, rewrites it, and truncates it in place, so
+  // two at once on one file lose an edit or leave the file corrupt. A group
+  // holds every operation on one file and runs in order. No file appears in
+  // two groups.
+  const groups: PatchTask[][] = [
+    // tasks/proxmox/configure-ip-and-hostname-linux.yml
+    [
+      { id: "apt", run: () => ensureDebian11SecurityArchive(playbookStamp) },
+      { id: "rebootWait", run: () => ensureLinuxRebootWait(playbookStamp) },
+    ],
+    // tasks/windows/add-additional-windows-tools.yml, install-extra-choco-packages.yml
+    [{ id: "choco", run: () => ensureChocolateyOpenSshPatch(playbookStamp) }],
+    // tasks/windows/configure-dc.yml
+    [
+      { id: "adwsWait", run: () => ensureAdwsWait(playbookStamp) },
+      { id: "dnsCache", run: () => ensureDnsCacheModule(playbookStamp) },
+      { id: "dnsServer", run: () => ensureDnsServerRole(playbookStamp) },
+    ],
+    // tasks/proxmox/configure-ip-and-hostname-windows.yml
+    [{ id: "windowsStaticIp", run: () => ensureWindowsStaticIp(playbookStamp) }],
+    // tasks/windows/sysprep.yml
+    [
+      { id: "windowsSysprep", run: () => ensureWindowsSysprepNetNative(playbookStamp) },
+      { id: "windowsSysprepVerify", run: () => ensureWindowsSysprepVerify(playbookStamp) },
+    ],
+    // ludus.yml
+    [{ id: "windowsFactTimeout", run: () => ensureWindowsFactTimeout(playbookStamp) }],
   ]
-  if (settings.useLudusHostDns) tasks.push({ id: "dns", run: () => ensureAdguardHostDns(playbookStamp) })
+  // templates/AdGuardHome.yaml.j2
+  if (settings.useLudusHostDns) groups.push([{ id: "dns", run: () => ensureAdguardHostDns(playbookStamp) }])
 
-  // The helper operations are idempotent and touch different playbooks. Run
-  // them with a small worker pool instead of serial SSH round trips.
-  const results = await mapWithConcurrency(tasks, 3, (task) => task.run())
-  const byId = new Map(tasks.map((task, i) => [task.id, results[i]!]))
+  // Independent files run three at a time instead of as serial SSH round trips.
+  const byId = new Map<string, HostPlaybookPatch>()
+  await mapWithConcurrency(groups, 3, async (group) => {
+    for (const task of group) byId.set(task.id, await task.run())
+  })
+  // patch-router-single-clone scans and may rewrite any .yml under
+  // range-management, including the files above, so it runs alone.
+  byId.set("routerClone", await ensureRouterSingleClone(playbookStamp))
   const apt = byId.get("apt")!
   const choco = byId.get("choco")!
   const dns = byId.get("dns") ?? ({ ok: true, changed: false, skipped: null } satisfies HostPlaybookPatch)

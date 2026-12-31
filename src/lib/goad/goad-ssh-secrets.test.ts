@@ -56,7 +56,10 @@ let server: Server
 const clients = new Set<{ end(): void }>()
 
 beforeAll(async () => {
-  const host = utils.generateKeyPairSync("ed25519")
+  let host = utils.generateKeyPairSync("ed25519")
+  for (let i = 0; i < 5 && utils.parseKey(host.private) instanceof Error; i++) {
+    host = utils.generateKeyPairSync("ed25519")
+  }
   server = new Server({ hostKeys: [host.private] }, (client) => {
     clients.add(client)
     client.on("close", () => clients.delete(client))
@@ -96,7 +99,9 @@ beforeAll(async () => {
 
 afterAll(async () => {
   for (const client of clients) client.end()
-  await new Promise<void>((resolve) => server.close(() => resolve()))
+  if (server) {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
 })
 
 beforeEach(() => {

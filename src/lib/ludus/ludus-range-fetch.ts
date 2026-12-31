@@ -1,6 +1,5 @@
 import "server-only"
 
-import crypto from "crypto"
 import type { RangeObject, VMObject } from "@/lib/core/types"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { registerLudusSwrInvalidator } from "@/lib/ludus/ludus-cache-revalidate"
@@ -24,10 +23,9 @@ const RETRY_DELAY_MS = 350
 const MAX_PARTIAL_RETRIES = 2
 const MAX_CACHE_ENTRIES = 128
 
-/** Process-ephemeral key for non-persistent in-memory cache partitioning (satisfies CodeQL HMAC rule). */
-const PROCESS_PARTITION_KEY = crypto.randomBytes(32)
-
 let invalidationGeneration = 0
+let nextApiKeySlot = 1
+const apiKeySlotByValue = new Map<string, number>()
 const inFlightByKey = new Map<string, Promise<LudusRangeResult>>()
 const recentCompleteByKey = new Map<string, CachedRangeEntry>()
 
@@ -41,10 +39,24 @@ export function clearLudusRangeFetchCache(): void {
   invalidationGeneration++
   recentCompleteByKey.clear()
   inFlightByKey.clear()
+  apiKeySlotByValue.clear()
 }
 
+/**
+ * Assign an opaque in-process numeric slot ID to each API key so in-memory
+ * flight/cache keys never embed raw keys and never hash credentials.
+ */
 function partitionKeyPart(value: string): string {
-  return crypto.createHmac("sha256", PROCESS_PARTITION_KEY).update(value).digest("hex").slice(0, 16)
+  const existing = apiKeySlotByValue.get(value)
+  if (existing !== undefined) return `k${existing}`
+  const id = nextApiKeySlot++
+  apiKeySlotByValue.set(value, id)
+  while (apiKeySlotByValue.size > MAX_CACHE_ENTRIES) {
+    const oldest = apiKeySlotByValue.keys().next().value
+    if (oldest === undefined) break
+    apiKeySlotByValue.delete(oldest)
+  }
+  return `k${id}`
 }
 
 function extractRangeVms(range: RangeObject): VMObject[] {

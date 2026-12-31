@@ -98,13 +98,15 @@ export async function POST(request: NextRequest) {
         proposalId,
         decision,
         decidedBy: actor.username,
+        decidedByIsAdmin: actor.isAdmin,
         note: typeof body.note === "string" ? body.note : undefined,
       })
       logLuxRouteAction(request, gate.session, { detail: `gateway_proposal=${proposalId} decision=${decision}` })
       return NextResponse.json(result)
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not decide proposal."
-      return NextResponse.json({ error: message }, { status: 400 })
+      const status = /Only a LUX admin/i.test(message) ? 403 : 400
+      return NextResponse.json({ error: message }, { status })
     }
   }
 

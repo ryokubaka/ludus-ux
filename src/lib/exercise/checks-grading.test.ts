@@ -19,6 +19,7 @@ import {
   listExerciseRoeViolations,
   listExerciseSlots,
   raiseExerciseRoeViolation,
+  recordExerciseGrade,
   reviewExerciseRoeViolation,
   setExerciseMember,
   updateExerciseInjectStatus,
@@ -69,9 +70,12 @@ describe("Notification response times", () => {
     expect(computeSlotScore(ex, a, [], [])).toMatchObject({
       notificationsDelivered: 0, notificationsAcknowledged: 0, notificationsPending: 0, meanTimeToAckMs: null,
     })
+    // Team A: 3 delivered (shared, specific, exerciseWide); 1 ack by Blue1 (specific).
+    // `shared` was already acked by another Blue team (blue2), so only `exerciseWide`
+    // (acked by white1, not Blue) remains pending for Team A.
     expect(computeSlotScore(ex, a, [], [], injects, members)).toMatchObject({
       currentScore: ex.startingScore, timeline: [], notificationsDelivered: 3,
-      notificationsAcknowledged: 1, notificationsPending: 2, meanTimeToAckMs: 5000,
+      notificationsAcknowledged: 1, notificationsPending: 1, meanTimeToAckMs: 5000,
     })
     expect(computeSlotScore(ex, b, [], [], injects, members)).toMatchObject({
       notificationsDelivered: 2, notificationsAcknowledged: 1, notificationsPending: 1, meanTimeToAckMs: 0,
@@ -288,6 +292,7 @@ describe("Out-of-band QEMU guest-agent checks and scoring", () => {
     expect(sweep.blocked).toBe(1)
     expect(sweep.inEffect).toBe(1)
     expect(sweep.skippedManual).toBe(1)
+    expect(sweep.manualPendingReview).toBe(1)
     expect(listExerciseCheckRuns(ex.id)).toHaveLength(2)
 
     const grades = listExerciseGrades(ex.id)
@@ -304,6 +309,23 @@ describe("Out-of-band QEMU guest-agent checks and scoring", () => {
     expect(team2.currentScore).toBe(85) // 100 - 15
     expect(team2.effectsInEffectAuto).toBe(1)
     expect(team2.effectsInEffectManual).toBe(0)
+
+    // Marking manualFx blocked reduces manualPendingReview to 0 while keeping skippedManual at 1
+    recordExerciseGrade({
+      exerciseId: ex.id,
+      slotId: slot1.id,
+      effectId: manualFx.id,
+      status: "blocked",
+      recordedBy: "white1",
+      source: "manual",
+    })
+    const sweep2 = await runExerciseCheckSweep(ex.id, {
+      source: "auto",
+      triggeredBy: "white1",
+      execOverride: mockExec as never,
+    })
+    expect(sweep2.skippedManual).toBe(1)
+    expect(sweep2.manualPendingReview).toBe(0)
 
     const md = renderExerciseReportMarkdown(ex.id)!
     expect(md).toContain("After-Action Report: Cyber Assessment")

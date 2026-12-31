@@ -151,14 +151,34 @@ export function computeSlotScore(
       .filter((m) => m.cell === "blue" && m.slotId === slot.id)
       .map((m) => normalizeExerciseUsername(m.username)),
   )
+  const anyBlueResponders = new Set(
+    members
+      .filter((m) => m.cell === "blue")
+      .map((m) => normalizeExerciseUsername(m.username)),
+  )
   const notifications = injects.filter(
-    (inj) => inj.status === "delivered" && (inj.slotId === null || inj.slotId === slot.id) &&
+    (inj) =>
+      inj.status === "delivered" &&
+      (inj.slotId === null || inj.slotId === slot.id) &&
       (inj.audience === "blue" || inj.audience === "all"),
   )
   const acknowledged = notifications.filter(
-    (inj) => inj.acknowledgedAt != null && inj.acknowledgedBy != null &&
+    (inj) =>
+      inj.acknowledgedAt != null &&
+      inj.acknowledgedBy != null &&
       teamResponders.has(normalizeExerciseUsername(inj.acknowledgedBy)),
   )
+  // Exercise-wide (slotId === null) notifications share a single acknowledgement
+  // record. Once any Blue team acknowledges a shared notification, other teams
+  // cannot answer it separately so it is no longer counted as pending for them;
+  // non-Blue acknowledgements (e.g. White Cell) do not clear Blue pending counts.
+  const pending = notifications.filter((inj) => {
+    const ackedBy = inj.acknowledgedBy ? normalizeExerciseUsername(inj.acknowledgedBy) : null
+    if (inj.slotId === null) {
+      return !(inj.acknowledgedAt != null && ackedBy != null && anyBlueResponders.has(ackedBy))
+    }
+    return !(inj.acknowledgedAt != null && ackedBy != null && teamResponders.has(ackedBy))
+  })
   const latencies = acknowledged.map(notificationAckLatencyMs).filter((ms) => ms !== null)
 
   return {
@@ -176,7 +196,7 @@ export function computeSlotScore(
     meanTimeToRemediateMs,
     notificationsDelivered: notifications.length,
     notificationsAcknowledged: acknowledged.length,
-    notificationsPending: notifications.length - acknowledged.length,
+    notificationsPending: pending.length,
     meanTimeToAckMs: latencies.length
       ? Math.round(latencies.reduce((total, ms) => total + ms, 0) / latencies.length)
       : null,
@@ -195,7 +215,7 @@ export function computeExerciseScoreboard(exerciseId: string): SlotScoreSummary[
   const grades = listExerciseGrades(exerciseId)
   const injects = listExerciseInjects(exerciseId)
   const members = listExerciseMembers(exerciseId)
-  const roeViolations = listExerciseRoeViolations(exerciseId, undefined, 500)
+  const roeViolations = listExerciseRoeViolations(exerciseId, undefined, null)
   return slots.map((slot) => computeSlotScore(exercise, slot, effects, grades, injects, members, roeViolations))
 }
 
@@ -205,8 +225,10 @@ export interface CheckSweepResult {
   inEffect: number
   blocked: number
   errors: number
-  /** Sent effects without an automated guest-agent check (manual White Cell grading only). */
+  /** Total sent effects without an automated guest-agent check (including already graded). */
   skippedManual: number
+  /** Manual-only sent effects still in effect and awaiting White Cell grading. */
+  manualPendingReview: number
   runs: ExerciseCheckRun[]
 }
 
@@ -231,7 +253,15 @@ export async function runExerciseCheckSweep(
   const effects = allSentEffects.filter(
     (fx) => fx.targetProxmoxId != null && fx.checkSpec != null,
   )
-  const skippedManual = allSentEffects.length - effects.length
+  const manualEffects = allSentEffects.filter(
+    (fx) => fx.targetProxmoxId == null || fx.checkSpec == null,
+  )
+  const gradeByEffect = new Map(listExerciseGrades(exerciseId).map((g) => [g.effectId, g]))
+  const manualPendingReview = manualEffects.filter((fx) => {
+    const status = gradeByEffect.get(fx.id)?.status ?? "in_effect"
+    return status === "in_effect"
+  }).length
+  const skippedManual = manualEffects.length
 
   const summary: CheckSweepResult = {
     exerciseId,
@@ -240,6 +270,7 @@ export async function runExerciseCheckSweep(
     blocked: 0,
     errors: 0,
     skippedManual,
+    manualPendingReview,
     runs: [],
   }
   if (effects.length === 0) return summary

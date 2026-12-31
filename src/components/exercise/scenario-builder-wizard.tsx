@@ -1476,12 +1476,26 @@ function ScenarioLibrary({
                           <Download /> Export .yml
                         </Button>
                         {canManage && isArchived && (
-                          <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => onReview(sc, "approved")}>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={busy !== null || (isLiveRunning && isActive)}
+                            title={isLiveRunning && isActive ? "Pause the exercise before modifying the active scenario" : undefined}
+                            onClick={() => onReview(sc, "approved")}
+                          >
                             Restore
                           </Button>
                         )}
                         {canManage && !isArchived && (
-                          <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => onReview(sc, "archived")}>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={busy !== null || (isLiveRunning && isActive)}
+                            title={isLiveRunning && isActive ? "Pause the exercise before archiving the active scenario" : undefined}
+                            onClick={() => onReview(sc, "archived")}
+                          >
                             <Archive /> Archive
                           </Button>
                         )}

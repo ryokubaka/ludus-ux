@@ -3,6 +3,7 @@ import { NextRequest } from "next/server"
 
 const mockResolveSession = vi.fn()
 const mockResolveImpersonation = vi.fn()
+const mockDenyExerciseRange = vi.fn()
 const mockFetchPbRangeStatuses = vi.fn()
 const mockFetchPbRangeStatus = vi.fn()
 const mockFetchPbUserRanges = vi.fn()
@@ -18,7 +19,7 @@ vi.mock("@/lib/admin/admin-impersonation-request", () => ({
 }))
 
 vi.mock("@/lib/exercise/guard", () => ({
-  denyExerciseRangeIfNeeded: vi.fn().mockResolvedValue(null),
+  denyExerciseRangeIfNeeded: (...args: unknown[]) => mockDenyExerciseRange(...args),
 }))
 
 vi.mock("@/lib/core/pocketbase-client", () => ({
@@ -33,10 +34,14 @@ vi.mock("@/lib/ludus/ludus-client", () => ({
 }))
 
 import { GET } from "./route"
+import { clearLudusRangeFetchCache } from "@/lib/ludus/ludus-range-fetch"
+import { NextResponse } from "next/server"
 
 describe("GET /api/range/pb-status?rangeIds=...", () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    clearLudusRangeFetchCache()
+    mockDenyExerciseRange.mockResolvedValue(null)
     mockResolveSession.mockResolvedValue({
       apiKey: "test-key",
       username: "alice",
@@ -91,5 +96,36 @@ describe("GET /api/range/pb-status?rangeIds=...", () => {
     expect(body.ranges.DEFAULT1?.testingEnabled).toBe(false)
     expect(body.ranges.EMUL1?.testingEnabled).toBe(true)
     expect(body.sources).toEqual({ DEFAULT1: "ludus", EMUL1: "ludus" })
+  })
+
+  it("enforces exercise range visibility consistently in bulk mode and normalizes wrapped single-range fallback", async () => {
+    mockFetchPbRangeStatuses.mockResolvedValue({})
+    mockFetchPbRangeStatus.mockResolvedValue(null)
+    mockDenyExerciseRange.mockImplementation(async (_session: unknown, _req: unknown, rid: string) =>
+      rid === "RESTRICTED1" ? NextResponse.json({ error: "Denied" }, { status: 403 }) : null,
+    )
+    mockLudusRequest.mockImplementation(async (path: string) => {
+      if (path === "/ranges/accessible") {
+        return { data: [{ rangeID: "EMUL1" }, { rangeID: "RESTRICTED1" }] }
+      }
+      if (path === "/range") {
+        return { data: { rangeID: "EMUL1", rangeState: "SUCCESS", testingEnabled: true } }
+      }
+      if (path === "/range?rangeID=EMUL1") {
+        return { data: { result: { rangeID: "EMUL1", rangeState: "SUCCESS", testingEnabled: true } } }
+      }
+      return { error: "not found", status: 404 }
+    })
+
+    const bulkRes = await GET(new NextRequest("https://localhost/api/range/pb-status?rangeIds=EMUL1,RESTRICTED1"))
+    expect(bulkRes.status).toBe(200)
+    const bulkBody = (await bulkRes.json()) as { ranges: Record<string, unknown> }
+    expect(Object.keys(bulkBody.ranges)).toEqual(["EMUL1"])
+
+    const singleRes = await GET(new NextRequest("https://localhost/api/range/pb-status?rangeId=EMUL1"))
+    expect(singleRes.status).toBe(200)
+    const singleBody = (await singleRes.json()) as { rangeID: string; testingEnabled: boolean }
+    expect(singleBody.rangeID).toBe("EMUL1")
+    expect(singleBody.testingEnabled).toBe(true)
   })
 })

@@ -46,9 +46,13 @@ export function buildExerciseReportData(exerciseId: string) {
   const injects = listExerciseInjects(exerciseId)
   const members = listExerciseMembers(exerciseId)
   const candidateAlerts = listExerciseCandidateAlerts(exerciseId, undefined, 250)
-  const roeViolations = listExerciseRoeViolations(exerciseId, undefined, 250)
+  // Compute scoreboard from the complete ROE violation set so AAR scores match
+  // live grading even when an exercise exceeds 250 ROE records; cap only the
+  // displayed history slice below.
+  const allRoeViolations = listExerciseRoeViolations(exerciseId, undefined, null)
+  const roeViolations = allRoeViolations.slice(0, 250)
   const scoreboard = slots.map((slot) =>
-    computeSlotScore(exercise, slot, effects, grades, injects, members, roeViolations),
+    computeSlotScore(exercise, slot, effects, grades, injects, members, allRoeViolations),
   )
   const elapsedMs = computeExerciseElapsedMs(exercise)
 
@@ -124,12 +128,16 @@ export function renderExerciseReportMarkdown(exerciseId: string): string | null 
     "",
     "## Blue Team Scoreboard",
     "",
-    "| Blue Team | Range | Score | Sent | In Effect | Blocked | ROE Penalties | MTTR |",
+    "| Blue Team | Range | Score | Sent | In Effect (Auto / Manual) | Blocked | ROE Penalties | MTTR |",
     "|---|---|---:|---:|---:|---:|---:|---|",
   ]
   for (const s of data.scoreboard) {
+    const inEffectCell =
+      s.effectsInEffectManual > 0
+        ? `${s.effectsInEffect} (${s.effectsInEffectAuto} auto / ${s.effectsInEffectManual} manual)`
+        : String(s.effectsInEffect)
     lines.push(
-      `| ${s.slotName} | \`${s.rangeId}\` | **${s.currentScore}** / ${s.startingScore} | ${s.effectsSent} | ${s.effectsInEffect} | ${s.effectsBlocked} | ${s.roePointsDeducted > 0 ? `-${s.roePointsDeducted} (${s.roePenaltiesApplied})` : "0"} | ${formatDuration(s.meanTimeToRemediateMs)} |`,
+      `| ${s.slotName} | \`${s.rangeId}\` | **${s.currentScore}** / ${s.startingScore} | ${s.effectsSent} | ${inEffectCell} | ${s.effectsBlocked} | ${s.roePointsDeducted > 0 ? `-${s.roePointsDeducted} (${s.roePenaltiesApplied})` : "0"} | ${formatDuration(s.meanTimeToRemediateMs)} |`,
     )
   }
 

@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -52,6 +52,8 @@ export function ExerciseGradingPageClient() {
   const [exercises, setExercises] = useState<ExerciseRecord[]>([])
   const [selectedId, setSelectedId] = useState("")
   const [view, setView] = useState<ExerciseView | null>(null)
+  const viewSeqRef = useRef(0)
+  const viewAbortRef = useRef<AbortController | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [runningChecks, setRunningChecks] = useState(false)
@@ -85,33 +87,54 @@ export function ExerciseGradingPageClient() {
     }
     const list = data.exercises || []
     setExercises(list)
-    setSelectedId((current) => current || list[0]?.id || "")
+    const urlId =
+      typeof window !== "undefined"
+        ? new URLSearchParams(window.location.search).get("exerciseId")?.trim() || ""
+        : ""
+    setSelectedId((current) => {
+      if (current && list.some((e) => e.id === current)) return current
+      if (urlId && list.some((e) => e.id === urlId)) return urlId
+      return list[0]?.id || ""
+    })
   }, [])
 
   const loadView = useCallback(async (id: string) => {
+    viewAbortRef.current?.abort()
+    const seq = ++viewSeqRef.current
     if (!id) {
       setView(null)
       return
     }
-    const res = await fetch(`/api/exercise/${encodeURIComponent(id)}`)
-    const data = (await res.json().catch(() => ({}))) as ExerciseView & { error?: string }
-    if (!res.ok || !data.canSeeGrading) {
-      setError(data.error || "Grading is not available to this cell.")
-      setView(null)
-      return
+    const controller = new AbortController()
+    viewAbortRef.current = controller
+    try {
+      const res = await fetch(`/api/exercise/${encodeURIComponent(id)}`, { signal: controller.signal })
+      const data = (await res.json().catch(() => ({}))) as ExerciseView & { error?: string }
+      if (seq !== viewSeqRef.current) return
+      if (!res.ok || !data.canSeeGrading) {
+        setError(data.error || "Grading is not available to this cell.")
+        setView(null)
+        return
+      }
+      setError(null)
+      setView(data)
+      const slots = data.slots ?? []
+      setAlertSlotId((cur) => (cur && slots.some((s) => s.id === cur) ? cur : (slots[0]?.id ?? "")))
+      setRoeSlotId((cur) => (cur && slots.some((s) => s.id === cur) ? cur : (slots[0]?.id ?? "")))
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return
+      if (seq !== viewSeqRef.current) return
+      setError(err instanceof Error ? err.message : "Could not load grading view.")
     }
-    setError(null)
-    setView(data)
-    const slots = data.slots ?? []
-    setAlertSlotId((cur) => (cur && slots.some((s) => s.id === cur) ? cur : (slots[0]?.id ?? "")))
-    setRoeSlotId((cur) => (cur && slots.some((s) => s.id === cur) ? cur : (slots[0]?.id ?? "")))
   }, [])
 
   useEffect(() => {
     void loadList()
+    return () => viewAbortRef.current?.abort()
   }, [loadList])
 
   useEffect(() => {
+    setView((cur) => (cur && cur.exercise.id !== selectedId ? null : cur))
     void loadView(selectedId)
   }, [loadView, selectedId])
 
@@ -233,7 +256,14 @@ export function ExerciseGradingPageClient() {
         body: JSON.stringify({ action: "run_checks", slotId }),
       })
       const data = (await res.json().catch(() => ({}))) as {
-        sweep?: { checked: number; inEffect: number; blocked: number; errors: number; skippedManual?: number }
+        sweep?: {
+          checked: number
+          inEffect: number
+          blocked: number
+          errors: number
+          skippedManual?: number
+          manualPendingReview?: number
+        }
         error?: string
       }
       if (!res.ok) {
@@ -242,10 +272,18 @@ export function ExerciseGradingPageClient() {
       }
       await loadView(selectedId)
       if (data.sweep) {
-        const manualNote =
-          data.sweep.skippedManual && data.sweep.skippedManual > 0
-            ? ` ${data.sweep.skippedManual} sent action${data.sweep.skippedManual === 1 ? "" : "s"} without an automated check require manual grading.`
-            : ""
+        const pendingManual = data.sweep.manualPendingReview ?? data.sweep.skippedManual ?? 0
+        const alreadyGradedManual = Math.max(0, (data.sweep.skippedManual ?? 0) - pendingManual)
+        const manualParts: string[] = []
+        if (pendingManual > 0) {
+          manualParts.push(
+            `${pendingManual} sent action${pendingManual === 1 ? "" : "s"} without an automated check require manual grading`,
+          )
+        }
+        if (alreadyGradedManual > 0) {
+          manualParts.push(`${alreadyGradedManual} manual already graded`)
+        }
+        const manualNote = manualParts.length > 0 ? ` ${manualParts.join(" (")}${manualParts.length > 1 ? ")" : ""}.` : ""
         setNotice(
           `Guest-agent sweep complete: ${data.sweep.checked} automated checks run (${data.sweep.inEffect} in effect, ${data.sweep.blocked} blocked, ${data.sweep.errors} errors).${manualNote}`,
         )
@@ -373,7 +411,9 @@ export function ExerciseGradingPageClient() {
                 </a>
               </Button>
               <Button asChild size="sm" variant="ghost">
-                <Link href="/exercise">Back to Exercise</Link>
+                <Link href={selectedId ? `/exercise?exerciseId=${encodeURIComponent(selectedId)}` : "/exercise"}>
+                  Back to Exercise
+                </Link>
               </Button>
             </div>
           )}

@@ -54,7 +54,12 @@ export function ExerciseLaunchChecklist({
   const blueCount = members.filter((m) => m.cell === "blue").length
   const redCount = members.filter((m) => m.cell === "red").length
   const whiteCount = members.filter((m) => m.cell === "white").length
-  const hasMembers = members.length > 0
+  const controlCount = members.filter((m) => m.cell === "control").length
+  const slotsMissingBlue = slots.filter(
+    (s) => !members.some((m) => m.cell === "blue" && m.slotId === s.id),
+  )
+  const hasFacilitator = whiteCount > 0 || controlCount > 0
+  const hasMembers = hasSlots && slotsMissingBlue.length === 0 && (hasFacilitator || redCount > 0)
   const slotsReady = hasSlots && slots.every((s) => s.status === "ready" || s.status === "running")
   const pendingSlots = slots.filter((s) => s.status !== "ready" && s.status !== "running")
   const firstPending = pendingSlots[0] ?? slots[0] ?? null
@@ -223,13 +228,20 @@ export function ExerciseLaunchChecklist({
       key: "members",
       title: "Assign Blue, Red & White cells",
       done: hasMembers,
-      detail: hasMembers
-        ? `${blueCount} Blue · ${redCount} Red · ${whiteCount} White assigned.`
-        : "Assign Ludus users to Blue (per team), Red, and White cells.",
+      detail:
+        members.length === 0
+          ? "Assign Ludus users to Blue (per team), Red, and White cells."
+          : `${blueCount} Blue · ${redCount} Red · ${whiteCount} White${controlCount > 0 ? ` · ${controlCount} Control` : ""} assigned.${
+              slotsMissingBlue.length > 0
+                ? ` Missing Blue defenders on: ${slotsMissingBlue.map((s) => s.name).join(", ")}.`
+                : !hasFacilitator && redCount === 0
+                  ? " Add at least one White/Control facilitator or Red operator."
+                  : ""
+            }`,
       action: (
         <Button type="button" size="sm" variant={nextPrimaryKey === "members" ? "default" : "outline"} onClick={onJumpToSetup}>
           <Users className="mr-1.5 h-3.5 w-3.5" />
-          {hasMembers ? "Edit Roster" : "Assign Cells"}
+          {members.length > 0 ? "Edit Roster" : "Assign Cells"}
         </Button>
       ),
     },

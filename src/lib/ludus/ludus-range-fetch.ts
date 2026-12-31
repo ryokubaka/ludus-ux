@@ -14,30 +14,37 @@ type LudusRangeResult = Awaited<ReturnType<typeof ludusRequest<unknown>>>
 
 interface CachedRangeEntry {
   result: LudusRangeResult
-  storedAt: number
-  complete: boolean
+  /** Timestamp when Ludus independently returned a complete VM snapshot (never extended by fallback merges). */
+  verifiedCompleteAt: number
 }
 
 const FRESH_COMPLETE_TTL_MS = 2_000
 const LAST_COMPLETE_FALLBACK_TTL_MS = 30_000
 const RETRY_DELAY_MS = 350
 const MAX_PARTIAL_RETRIES = 2
+const MAX_CACHE_ENTRIES = 128
 
+/** Process-ephemeral key for non-persistent in-memory cache partitioning (satisfies CodeQL HMAC rule). */
+const PROCESS_PARTITION_KEY = crypto.randomBytes(32)
+
+let invalidationGeneration = 0
 const inFlightByKey = new Map<string, Promise<LudusRangeResult>>()
 const recentCompleteByKey = new Map<string, CachedRangeEntry>()
 
 registerLudusSwrInvalidator((resource) => {
   if (resource === "ranges") {
-    recentCompleteByKey.clear()
+    clearLudusRangeFetchCache()
   }
 })
 
 export function clearLudusRangeFetchCache(): void {
+  invalidationGeneration++
   recentCompleteByKey.clear()
+  inFlightByKey.clear()
 }
 
-function hashKeyPart(value: string): string {
-  return crypto.createHash("sha256").update(value).digest("hex").slice(0, 16)
+function partitionKeyPart(value: string): string {
+  return crypto.createHmac("sha256", PROCESS_PARTITION_KEY).update(value).digest("hex").slice(0, 16)
 }
 
 function extractRangeVms(range: RangeObject): VMObject[] {
@@ -79,11 +86,21 @@ function buildRangeFlightKey(
 ): string {
   const normalizedPath = path.trim()
   return [
-    hashKeyPart(opts.apiKey),
+    partitionKeyPart(opts.apiKey),
     opts.useAdminEndpoint ? "admin" : "user",
     opts.userOverride?.trim() || "",
     normalizedPath,
   ].join("|")
+}
+
+function storeCompleteEntry(key: string, entry: CachedRangeEntry): void {
+  recentCompleteByKey.delete(key)
+  recentCompleteByKey.set(key, entry)
+  while (recentCompleteByKey.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = recentCompleteByKey.keys().next().value
+    if (oldestKey === undefined) break
+    recentCompleteByKey.delete(oldestKey)
+  }
 }
 
 /**
@@ -108,14 +125,17 @@ export async function fetchLudusRangeSafely(
     retryDelayMs?: number
     /** Bypass the 2s fresh cache (still deduplicates in-flight reads). */
     bypassFreshCache?: boolean
+    /** Custom clock for deterministic unit testing. */
+    nowFn?: () => number
   },
 ): Promise<LudusRangeResult> {
   const key = buildRangeFlightKey(path, opts)
-  const now = Date.now()
+  const nowFn = opts.nowFn ?? Date.now
+  const now = nowFn()
 
   if (!opts.bypassFreshCache) {
     const cached = recentCompleteByKey.get(key)
-    if (cached && cached.complete && now - cached.storedAt < FRESH_COMPLETE_TTL_MS) {
+    if (cached && now - cached.verifiedCompleteAt < FRESH_COMPLETE_TTL_MS) {
       return cached.result
     }
   }
@@ -125,8 +145,9 @@ export async function fetchLudusRangeSafely(
 
   const req = opts.requestFn ?? ludusRequest
   const delayMs = opts.retryDelayMs ?? RETRY_DELAY_MS
+  const startGeneration = invalidationGeneration
 
-  const work = (async (): Promise<LudusRangeResult> => {
+  const work: Promise<LudusRangeResult> = (async (): Promise<LudusRangeResult> => {
     const first = await req<unknown>(path, {
       method: "GET",
       apiKey: opts.apiKey,
@@ -155,17 +176,23 @@ export async function fetchLudusRangeSafely(
       }
     }
 
+    const independentlyComplete = isCompleteRangePayload(payload)
+    let usedHistoricalFallback = false
+
     // If Ludus still returned fewer VMs than `numberOfVMs` after retries, merge
-    // against a recently verified complete snapshot so live VMs don't flicker out.
-    if (shouldRetryPartialRangeVms(payload)) {
+    // against a recently independently verified complete snapshot so live VMs
+    // don't flicker out — without extending the original verification timestamp.
+    if (!independentlyComplete && shouldRetryPartialRangeVms(payload)) {
       const prevComplete = recentCompleteByKey.get(key)
       if (
         prevComplete &&
-        prevComplete.complete &&
-        Date.now() - prevComplete.storedAt < LAST_COMPLETE_FALLBACK_TTL_MS &&
+        nowFn() - prevComplete.verifiedCompleteAt < LAST_COMPLETE_FALLBACK_TTL_MS &&
         prevComplete.result.data
       ) {
         payload = normalizeRangePayload(mergePartialRangePayloads(prevComplete.result.data, payload))
+        usedHistoricalFallback = true
+      } else if (prevComplete && nowFn() - prevComplete.verifiedCompleteAt >= LAST_COMPLETE_FALLBACK_TTL_MS) {
+        recentCompleteByKey.delete(key)
       }
     }
 
@@ -174,17 +201,20 @@ export async function fetchLudusRangeSafely(
       data: payload,
     }
 
-    if (isCompleteRangePayload(payload)) {
-      recentCompleteByKey.set(key, {
+    // Only publish into the cache if no invalidation occurred while this request
+    // was in flight AND Ludus independently confirmed a complete VM list.
+    if (invalidationGeneration === startGeneration && independentlyComplete && !usedHistoricalFallback) {
+      storeCompleteEntry(key, {
         result: finalResult,
-        storedAt: Date.now(),
-        complete: true,
+        verifiedCompleteAt: nowFn(),
       })
     }
 
     return finalResult
   })().finally(() => {
-    inFlightByKey.delete(key)
+    if (inFlightByKey.get(key) === work) {
+      inFlightByKey.delete(key)
+    }
   })
 
   inFlightByKey.set(key, work)

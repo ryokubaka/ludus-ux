@@ -561,7 +561,18 @@ export async function controlWorkstationEmulation(
     }
     if (input.action === "start" || input.action === "update_profile") {
       lines.push(
-        "if (Get-ScheduledTask -TaskName 'LUX-GHOSTS-Emulation' -ErrorAction SilentlyContinue) { Start-ScheduledTask -TaskName 'LUX-GHOSTS-Emulation' } elseif (Test-Path 'C:\\opt\\ghosts\\ghosts.exe') { Start-Process -FilePath 'C:\\opt\\ghosts\\ghosts.exe' -WorkingDirectory 'C:\\opt\\ghosts' -WindowStyle Hidden }",
+        "$hasTask = $null -ne (Get-ScheduledTask -TaskName 'LUX-GHOSTS-Emulation' -ErrorAction SilentlyContinue)",
+      )
+      lines.push("$hasExe = Test-Path 'C:\\opt\\ghosts\\ghosts.exe'")
+      lines.push(
+        "if (-not $hasTask -and -not $hasExe) { Write-Error 'GHOSTS client is not installed on this workstation (missing C:\\opt\\ghosts\\ghosts.exe and LUX-GHOSTS-Emulation task).'; exit 1 }",
+      )
+      lines.push(
+        "if ($hasTask) { Start-ScheduledTask -TaskName 'LUX-GHOSTS-Emulation' } else { Start-Process -FilePath 'C:\\opt\\ghosts\\ghosts.exe' -WorkingDirectory 'C:\\opt\\ghosts' -WindowStyle Hidden }",
+      )
+      lines.push("Start-Sleep -Seconds 2")
+      lines.push(
+        "if (-not (Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue)) { Write-Error 'GHOSTS client did not stay running after start. Verify .NET Desktop Runtime and C:\\opt\\ghosts\\logs.'; exit 1 }",
       )
     }
     const encoded = Buffer.from(lines.join("\n"), "utf16le").toString("base64")

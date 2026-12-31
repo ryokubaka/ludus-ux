@@ -227,6 +227,16 @@ export function createExerciseScenarioVersion(input: {
   return getExerciseScenario(id)!
 }
 
+export function scenarioUsesCustomScripts(yamlContent: string): boolean {
+  try {
+    return parseScenarioYaml(yamlContent).effects.some(
+      (fx) => fx.check?.kind === "custom_sh" || fx.check?.kind === "custom_powershell",
+    )
+  } catch {
+    return false
+  }
+}
+
 export function reviewExerciseScenario(input: {
   scenarioId: string
   status: ExerciseScenarioStatus
@@ -234,6 +244,16 @@ export function reviewExerciseScenario(input: {
 }): ExerciseScenarioRecord {
   const current = getExerciseScenario(input.scenarioId)
   if (!current) throw new Error("Scenario not found.")
+  if (input.status === "archived") {
+    const running = getDb()
+      .prepare("SELECT id, name FROM exercises WHERE scenario_id = ? AND status = 'running'")
+      .all(input.scenarioId) as Array<{ id: string; name: string }>
+    if (running.length > 0) {
+      throw new Error(
+        `Pause running exercise${running.length === 1 ? "" : "s"} (${running.map((r) => r.name).join(", ")}) before archiving this scenario.`,
+      )
+    }
+  }
   const now = Date.now()
   const reviewer = normalizeExerciseUsername(input.reviewedBy)
   getDb()
@@ -247,7 +267,7 @@ export function reviewExerciseScenario(input: {
 /**
  * Why a non-admin may not set this scenario status, or null when allowed.
  * Exercise Control may only change scenarios that no other exercise uses, and
- * only LUX admins approve scenarios with custom guest-agent scripts.
+ * only LUX admins activate scenarios with custom guest-agent scripts.
  */
 export function scenarioReviewDenial(input: {
   isAdmin: boolean
@@ -255,9 +275,17 @@ export function scenarioReviewDenial(input: {
   scenarioId: string
   status: ExerciseScenarioStatus
 }): string | null {
-  if (input.isAdmin) return null
   const scenario = getExerciseScenario(input.scenarioId)
   if (!scenario) return null
+  if (input.status === "archived") {
+    const running = getDb()
+      .prepare("SELECT id, name FROM exercises WHERE scenario_id = ? AND status = 'running'")
+      .all(input.scenarioId) as Array<{ id: string; name: string }>
+    if (running.length > 0) {
+      return `Pause running exercise${running.length === 1 ? "" : "s"} (${running.map((r) => r.name).join(", ")}) before archiving this scenario.`
+    }
+  }
+  if (input.isAdmin) return null
   const controlled = new Set(
     listExerciseMembershipsForUser(input.username)
       .filter((m) => m.cell === "control" && !m.slotId)
@@ -269,11 +297,8 @@ export function scenarioReviewDenial(input: {
   if (attached.some((row) => !controlled.has(row.id))) {
     return "That scenario is attached to an exercise you do not control."
   }
-  if (input.status === "approved") {
-    const usesCustomScript = parseScenarioYaml(scenario.yamlContent).effects.some(
-      (fx) => fx.check?.kind === "custom_sh" || fx.check?.kind === "custom_powershell",
-    )
-    if (usesCustomScript) return "Only a LUX admin can approve a scenario with custom_sh or custom_powershell checks."
+  if (input.status !== "archived" && scenarioUsesCustomScripts(scenario.yamlContent)) {
+    return "Only a LUX admin can activate or restore a scenario with custom_sh or custom_powershell checks."
   }
   return null
 }
@@ -519,6 +544,7 @@ export function decideGatewayProposal(input: {
   proposalId: string
   decision: "accept" | "reject"
   decidedBy: string
+  decidedByIsAdmin?: boolean
   note?: string
 }): { proposal: ExerciseGatewayProposal; createdScenarioId?: string; createdInjectId?: string } {
   const row = getDb()
@@ -533,10 +559,13 @@ export function decideGatewayProposal(input: {
 
   if (input.decision === "accept") {
     if (proposal.kind === "scenario") {
+      if (input.decidedByIsAdmin === false && scenarioUsesCustomScripts(proposal.payloadText)) {
+        throw new Error("Only a LUX admin can accept a scenario with custom_sh or custom_powershell checks.")
+      }
       const scenario = createExerciseScenarioVersion({
         yamlContent: proposal.payloadText,
         createdBy: input.decidedBy,
-        status: "in_review",
+        status: "approved",
       })
       createdScenarioId = scenario.id
     } else if (proposal.kind === "inject" && proposal.exerciseId) {

@@ -682,6 +682,10 @@ export function updateExerciseSettings(
   if (!name) throw new Error("Exercise name is required.")
   const description = patch.description !== undefined ? patch.description.trim() : current.description
   const scenarioId = patch.scenarioId !== undefined ? patch.scenarioId : current.scenarioId
+  const scenarioChanged = patch.scenarioId !== undefined && patch.scenarioId !== current.scenarioId
+  if (scenarioChanged && current.status === "running") {
+    throw new Error("Pause the exercise before changing or detaching the active scenario.")
+  }
   if (patch.scenarioId) usableScenarioYaml(patch.scenarioId)
   const startingScore =
     patch.startingScore !== undefined
@@ -1754,8 +1758,20 @@ function asRoeViolation(row: RoeViolationRow): ExerciseRoeViolation {
 export function listExerciseRoeViolations(
   exerciseId: string,
   slotId?: string,
-  limit = 150,
+  limit: number | null = 150,
 ): ExerciseRoeViolation[] {
+  if (limit === null) {
+    const rows = slotId
+      ? (getDb()
+          .prepare(
+            "SELECT * FROM exercise_roe_violations WHERE exercise_id = ? AND slot_id = ? ORDER BY created_at DESC",
+          )
+          .all(exerciseId, slotId) as RoeViolationRow[])
+      : (getDb()
+          .prepare("SELECT * FROM exercise_roe_violations WHERE exercise_id = ? ORDER BY created_at DESC")
+          .all(exerciseId) as RoeViolationRow[])
+    return rows.map(asRoeViolation)
+  }
   const capped = Math.max(1, Math.min(500, limit))
   const rows = slotId
     ? (getDb()

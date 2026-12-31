@@ -8,6 +8,7 @@ import {
   listExerciseScenarios,
   reviewExerciseScenario,
   scenarioReviewDenial,
+  scenarioUsesCustomScripts,
   seedDefaultTrainingScenario,
 } from "@/lib/exercise/gateway-store"
 import { DEFAULT_TRAINING_SCENARIO_YAML } from "@/lib/exercise/scenario"
@@ -86,9 +87,15 @@ export async function POST(request: NextRequest) {
     if (!actorCanEditScenarios(actor.isAdmin, actor.username)) {
       return NextResponse.json({ error: "Only exercise control or LUX admins can author scenario versions." }, { status: 403 })
     }
-    // Scenarios are saved ready to use immediately (no separate approval gate).
-    const status = body.status === "archived" ? "archived" : "approved"
     const yamlContent = typeof body.yamlContent === "string" ? body.yamlContent : ""
+    if (!actor.isAdmin && scenarioUsesCustomScripts(yamlContent)) {
+      return NextResponse.json(
+        { error: "Only a LUX admin can save scenarios with custom_sh or custom_powershell grading checks." },
+        { status: 403 },
+      )
+    }
+    // Ordinary scenarios are saved ready to use immediately (no separate approval gate).
+    const status = body.status === "archived" ? "archived" : "approved"
     const scenario = createExerciseScenarioVersion({
       yamlContent,
       slug: typeof body.slug === "string" ? body.slug : undefined,

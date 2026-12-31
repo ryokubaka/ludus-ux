@@ -105,7 +105,7 @@ export function ExerciseSetupWizard({
   onRefreshOptions,
 }: ExerciseSetupWizardProps) {
   const approvedScenarios = useMemo(
-    () => options.scenarios.filter((s) => s.status === "approved"),
+    () => options.scenarios.filter((s) => s.status !== "archived"),
     [options.scenarios],
   )
   const availableExistingRanges = useMemo(

@@ -368,11 +368,20 @@ describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway in
     expect(listExerciseInjects(ex.id).find((i) => i.id === customInj.id)?.status).toBe("delivered")
   })
 
-  it("allows attaching any non-archived scenario immediately and blocks archived scenarios", () => {
+  it("allows attaching any non-archived scenario immediately, locks changes while running, and blocks archived scenarios", () => {
     const saved = createExerciseScenarioVersion({ yamlContent: DEFAULT_TRAINING_SCENARIO_YAML, createdBy: "control1" })
     const ex = createExerciseRecord({ name: "Saved run", scenarioId: saved.id, createdBy: "admin" })
     expect(getCatalogForExercise(ex.id).length).toBeGreaterThan(0)
 
+    // While running, neither detaching/switching nor archiving the active scenario is allowed
+    updateExerciseLifecycle(ex.id, "start")
+    expect(() => updateExerciseSettings(ex.id, { scenarioId: null })).toThrow(/Pause the exercise/)
+    expect(() =>
+      reviewExerciseScenario({ scenarioId: saved.id, status: "archived", reviewedBy: "admin" }),
+    ).toThrow(/Pause running exercise/)
+
+    // Pausing re-enables switching and archiving
+    updateExerciseLifecycle(ex.id, "pause")
     reviewExerciseScenario({ scenarioId: saved.id, status: "archived", reviewedBy: "control1" })
     expect(getCatalogForExercise(ex.id)).toEqual([])
     expect(() =>

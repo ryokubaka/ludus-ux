@@ -236,17 +236,18 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
     members: showControl ? listExerciseMembers(exercise.id).filter(inScope) : [],
     vms,
     catalog: showChoose || showApprove ? activeCatalog : [],
-    effectTargets: showChoose
-      ? allVms
-          .filter((vm) => vm.cell === "blue" && visibleSlotIds.has(vm.slotId))
-          .map((vm) => ({
-            proxmoxId: vm.proxmoxId,
-            slotId: vm.slotId,
-            name: vm.name,
-            zone: vm.zone,
-            roleTag: vm.roleTag,
-          }))
-      : [],
+    effectTargets:
+      showChoose || showApprove
+        ? allVms
+            .filter((vm) => vm.cell === "blue" && visibleSlotIds.has(vm.slotId))
+            .map((vm) => ({
+              proxmoxId: vm.proxmoxId,
+              slotId: vm.slotId,
+              name: vm.name,
+              zone: vm.zone,
+              roleTag: vm.roleTag,
+            }))
+        : [],
     effects,
     grades: showGrading ? listExerciseGrades(exercise.id).filter(inScope) : [],
     scoreboard: showGrading ? computeExerciseScoreboard(exercise.id).filter(inScope) : [],

@@ -28,10 +28,11 @@ function matchVmProxmoxIdForCalderaHost(vms: readonly ExerciseVm[], host?: strin
   const clean = (host || "").trim().toLowerCase()
   if (!clean) return null
   const shortHost = clean.split(".")[0] || clean
-  const found =
-    vms.find((v) => v.name.toLowerCase() === clean || v.name.toLowerCase() === shortHost) ??
-    vms.find((v) => v.name.toLowerCase().endsWith(`-${shortHost}`))
-  return found ? found.proxmoxId : null
+  const exactMatches = vms.filter((v) => v.name.toLowerCase() === clean || v.name.toLowerCase() === shortHost)
+  if (exactMatches.length === 1) return exactMatches[0]!.proxmoxId
+  if (exactMatches.length > 1) return null
+  const suffixMatches = vms.filter((v) => v.name.toLowerCase().endsWith(`-${shortHost}`))
+  return suffixMatches.length === 1 ? suffixMatches[0]!.proxmoxId : null
 }
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 

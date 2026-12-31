@@ -208,6 +208,7 @@ export function CalderaConnectorPanel({
   const [selectedTargetPaws, setSelectedTargetPaws] = useState<string[]>([])
   const [targetDropdownOpen, setTargetDropdownOpen] = useState(false)
   const targetDropdownRef = useRef<HTMLDivElement>(null)
+  const userCustomizedTargetsRef = useRef(false)
   const [abilityFilter, setAbilityFilter] = useState("")
   const [selectedAbilityId, setSelectedAbilityId] = useState("")
   const [selectedAgentPaw, setSelectedAgentPaw] = useState("")
@@ -316,13 +317,18 @@ export function CalderaConnectorPanel({
     )
   }, [caldera?.adversaries])
 
-  // Keep selected target VMs synced to live enrolled agents (default: all enrolled VMs checked)
+  // Reset explicit target customization when switching team slots
+  useEffect(() => {
+    userCustomizedTargetsRef.current = false
+  }, [selectedSlotId])
+
+  // Keep selected target VMs synced to live enrolled agents without overriding explicit Clear/custom choices
   useEffect(() => {
     const allPaws = visibleAgents.map((a) => a.paw)
     setSelectedTargetPaws((cur) => {
       if (allPaws.length === 0) return []
-      const kept = cur.filter((p) => allPaws.includes(p))
-      return kept.length > 0 ? kept : allPaws
+      if (!userCustomizedTargetsRef.current) return allPaws
+      return cur.filter((p) => allPaws.includes(p))
     })
   }, [visibleAgents])
 
@@ -353,6 +359,7 @@ export function CalderaConnectorPanel({
   }, [caldera?.source, caldera?.slotAgentGroup, selectedTargetAgents])
 
   function toggleTargetPaw(paw: string) {
+    userCustomizedTargetsRef.current = true
     setSelectedTargetPaws((prev) =>
       prev.includes(paw) ? prev.filter((p) => p !== paw) : [...prev, paw],
     )
@@ -942,14 +949,20 @@ export function CalderaConnectorPanel({
                               <button
                                 type="button"
                                 className="text-primary hover:underline"
-                                onClick={() => setSelectedTargetPaws(visibleAgents.map((a) => a.paw))}
+                                onClick={() => {
+                                  userCustomizedTargetsRef.current = false
+                                  setSelectedTargetPaws(visibleAgents.map((a) => a.paw))
+                                }}
                               >
                                 All
                               </button>
                               <button
                                 type="button"
                                 className="text-muted-foreground hover:underline"
-                                onClick={() => setSelectedTargetPaws([])}
+                                onClick={() => {
+                                  userCustomizedTargetsRef.current = true
+                                  setSelectedTargetPaws([])
+                                }}
                               >
                                 Clear
                               </button>

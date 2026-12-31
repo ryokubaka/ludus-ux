@@ -139,6 +139,8 @@ export function ExercisePageClient() {
   const [listLoaded, setListLoaded] = useState(false)
   const [selectedId, setSelectedId] = useState<string>("")
   const [view, setView] = useState<ExerciseView | null>(null)
+  const viewRequestSeqRef = useRef(0)
+  const viewAbortRef = useRef<AbortController | null>(null)
   const [isAdmin, setIsAdmin] = useState(false)
   const [showWizard, setShowWizard] = useState(false)
   const [setupOptions, setSetupOptions] = useState<ExerciseSetupOptions | null>(null)
@@ -231,7 +233,15 @@ export function ExercisePageClient() {
     setIsAdmin(!!data.isAdmin)
     const list = data.exercises || []
     setExercises(list)
-    setSelectedId((current) => (current && list.some((e) => e.id === current) ? current : list[0]?.id || ""))
+    const urlId =
+      typeof window !== "undefined"
+        ? new URLSearchParams(window.location.search).get("exerciseId")?.trim() || ""
+        : ""
+    setSelectedId((current) => {
+      if (current && list.some((e) => e.id === current)) return current
+      if (urlId && list.some((e) => e.id === urlId)) return urlId
+      return list[0]?.id || ""
+    })
     setListLoaded(true)
   }, [])
 
@@ -248,30 +258,41 @@ export function ExercisePageClient() {
   }, [])
 
   const loadView = useCallback(async (id: string) => {
+    viewAbortRef.current?.abort()
+    const seq = ++viewRequestSeqRef.current
     if (!id) {
       setView(null)
       return
     }
-    const res = await fetch(`/api/exercise/${encodeURIComponent(id)}`)
-    const data = (await res.json().catch(() => ({}))) as ExerciseView & { error?: string }
-    if (!res.ok) {
-      setLoadError(data.error || "Could not load that exercise.")
-      setView(null)
-      return
+    const controller = new AbortController()
+    viewAbortRef.current = controller
+    try {
+      const res = await fetch(`/api/exercise/${encodeURIComponent(id)}`, { signal: controller.signal })
+      const data = (await res.json().catch(() => ({}))) as ExerciseView & { error?: string }
+      if (seq !== viewRequestSeqRef.current) return
+      if (!res.ok) {
+        setLoadError(data.error || "Could not load that exercise.")
+        setView(null)
+        return
+      }
+      setLoadError(null)
+      setView(data)
+      setClockDisplayMs(data.exercise.elapsedMs)
+      setCtrlRangeId(data.exercise.controlRangeId || "")
+      setCtrlCalderaUrl(data.exercise.controlCalderaUrl || "")
+      setCtrlCalderaTransport(data.exercise.controlCalderaTransport || "guest_agent")
+      setCtrlCalderaVmId(
+        data.exercise.controlCalderaVmProxmoxId != null ? String(data.exercise.controlCalderaVmProxmoxId) : "",
+      )
+      const firstSlot = data.slots[0]?.id ?? ""
+      const keepSlot = (cur: string) => (cur && data.slots.some((s) => s.id === cur) ? cur : firstSlot)
+      setVmSlotId(keepSlot)
+      setCalderaSlotId(keepSlot)
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return
+      if (seq !== viewRequestSeqRef.current) return
+      setLoadError(err instanceof Error ? err.message : "Could not load that exercise.")
     }
-    setLoadError(null)
-    setView(data)
-    setClockDisplayMs(data.exercise.elapsedMs)
-    setCtrlRangeId(data.exercise.controlRangeId || "")
-    setCtrlCalderaUrl(data.exercise.controlCalderaUrl || "")
-    setCtrlCalderaTransport(data.exercise.controlCalderaTransport || "guest_agent")
-    setCtrlCalderaVmId(
-      data.exercise.controlCalderaVmProxmoxId != null ? String(data.exercise.controlCalderaVmProxmoxId) : "",
-    )
-    const firstSlot = data.slots[0]?.id ?? ""
-    const keepSlot = (cur: string) => (cur && data.slots.some((s) => s.id === cur) ? cur : firstSlot)
-    setVmSlotId(keepSlot)
-    setCalderaSlotId(keepSlot)
   }, [])
 
   const loadScenariosAndGateways = useCallback(async () => {
@@ -345,10 +366,13 @@ export function ExercisePageClient() {
 
   useEffect(() => {
     void loadList()
+    return () => viewAbortRef.current?.abort()
   }, [loadList])
 
   useEffect(() => {
     seenPendingNotifIdsRef.current.clear()
+    setView((cur) => (cur && cur.exercise.id !== selectedId ? null : cur))
+    setCaldera(null)
     void loadView(selectedId)
   }, [loadView, selectedId])
 
@@ -1416,7 +1440,9 @@ export function ExercisePageClient() {
       await Promise.all([loadScenariosAndGateways(), loadOptions()])
       showSuccessToast(
         `Saved ${data.scenario?.name || "scenario"} v${data.scenario?.version ?? 1}`,
-        data.scenario?.status === "in_review" ? "Submitted for review." : "Saved as draft.",
+        data.scenario?.status === "archived"
+          ? "Saved as archived."
+          : "Ready to attach to any draft or paused exercise.",
       )
     })
   }
@@ -1661,7 +1687,10 @@ export function ExercisePageClient() {
                   size="sm"
                   className={cn(pendingRoeCount > 0 && cn("border", statusSurface("warning")))}
                 >
-                  <Link href="/exercise/grading" className="flex items-center gap-1.5">
+                  <Link
+                    href={selectedId ? `/exercise/grading?exerciseId=${encodeURIComponent(selectedId)}` : "/exercise/grading"}
+                    className="flex items-center gap-1.5"
+                  >
                     Grading &amp; AAR
                     {pendingRoeCount > 0 && (
                       <Badge className={cn("px-1.5 py-0 text-[10px]", statusBadge("warning"))}>
@@ -2059,7 +2088,7 @@ export function ExercisePageClient() {
                   onFetchLinkOutput={fetchCalderaLinkOutput}
                   onCopyText={handleCopyText}
                   onJumpToScenarios={() => setTab("scenarios")}
-                  onJumpToSetup={() => setTab("setup")}
+                  onJumpToSetup={view.canControl ? () => setTab("setup") : undefined}
                 />
               </div>
             )
@@ -2764,6 +2793,7 @@ export function ExercisePageClient() {
           {/* ── TAB: SCENARIOS ──────────────────────────────────────────────── */}
           {tab === "scenarios" && view.canManageScenarios && (
             <ScenarioBuilderWizard
+              key={view.exercise.id}
               scenarios={scenarios}
               activeScenarioId={view.exercise.scenarioId}
               exerciseStatus={view.exercise.status}

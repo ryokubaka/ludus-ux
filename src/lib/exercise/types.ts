@@ -19,6 +19,9 @@ export type ExerciseSlotStatus = (typeof EXERCISE_SLOT_STATUSES)[number]
 export const EXERCISE_CALDERA_TRANSPORTS = ["direct", "ssh_tunnel", "guest_agent"] as const
 export type ExerciseCalderaTransport = (typeof EXERCISE_CALDERA_TRANSPORTS)[number]
 
+export const EXERCISE_RED_OPS_MODES = ["caldera", "manual"] as const
+export type ExerciseRedOpsMode = (typeof EXERCISE_RED_OPS_MODES)[number]
+
 export const EXERCISE_EFFECT_STATUSES = [
   "pending",
   "approved",
@@ -102,6 +105,7 @@ export type ExerciseRecord = {
   clockRunning: boolean
   clockStartedAt: number | null
   clockElapsedMs: number
+  redOpsMode: ExerciseRedOpsMode
   controlRangeId: string | null
   controlCalderaUrl: string | null
   controlCalderaHasApiKey: boolean
@@ -378,11 +382,11 @@ export function isExerciseCell(value: unknown): value is ExerciseCell {
 }
 
 export function isExerciseVmCell(value: unknown): value is ExerciseVmCell {
-  return value === "blue" || value === "red"
+  return value === "blue" || value === "red" || value === "control"
 }
 
 export function isExerciseVmZone(value: unknown): value is ExerciseVmZone {
-  return value === "red" || value === "it" || value === "soc" || value === "ot"
+  return value === "red" || value === "it" || value === "soc" || value === "ot" || value === "inet"
 }
 
 export function isExerciseVmOs(value: unknown): value is ExerciseVmOs {
@@ -405,6 +409,10 @@ export function isExerciseSlotStatus(value: unknown): value is ExerciseSlotStatu
 
 export function isExerciseCalderaTransport(value: unknown): value is ExerciseCalderaTransport {
   return value === "direct" || value === "ssh_tunnel" || value === "guest_agent"
+}
+
+export function isExerciseRedOpsMode(value: unknown): value is ExerciseRedOpsMode {
+  return value === "caldera" || value === "manual"
 }
 
 export function isExerciseGradeStatus(value: unknown): value is ExerciseGradeStatus {

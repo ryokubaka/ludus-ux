@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
-import { Loader2, Plus, RefreshCw, Server } from "lucide-react"
+import { ClipboardCheck, Loader2, Plus, RefreshCw, Rocket, Server } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -21,6 +21,8 @@ import {
   CalderaConnectorPanel,
   type CalderaSlotState,
 } from "@/components/exercise/caldera-connector-panel"
+import { ManualRedOpsPanel } from "@/components/exercise/manual-red-ops-panel"
+import { RedInfraPanel } from "@/components/exercise/red-infra-panel"
 import {
   isQueuedNotificationDue,
   NotificationsQueuePanel,
@@ -49,6 +51,7 @@ import type {
   ExerciseInjectAudience,
   ExerciseMember,
   ExerciseRecord,
+  ExerciseRedOpsMode,
   ExerciseRoeViolation,
   ExerciseScenarioRecord,
   ExerciseScenarioStatus,
@@ -102,7 +105,7 @@ type ExerciseView = {
   roeViolations?: ExerciseRoeViolation[]
 }
 
-type TabId = "vms" | "effects" | "injects" | "emulation" | "setup" | "scenarios"
+type TabId = "vms" | "effects" | "red-infra" | "injects" | "emulation" | "setup" | "scenarios"
 
 const SELECT_CLASS =
   "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
@@ -360,10 +363,16 @@ export function ExercisePageClient() {
   }, [isAdmin, view?.canSeeGrading, view?.canManageScenarios, loadScenariosAndGateways])
 
   useEffect(() => {
-    if (tab === "effects" && selectedId && calderaSlotId && view?.canSeeEffects) {
+    if (
+      tab === "effects" &&
+      selectedId &&
+      calderaSlotId &&
+      view?.canSeeEffects &&
+      view.exercise.redOpsMode !== "manual"
+    ) {
       void loadCaldera(selectedId, calderaSlotId)
     }
-  }, [tab, selectedId, calderaSlotId, view?.canSeeEffects, loadCaldera])
+  }, [tab, selectedId, calderaSlotId, view?.canSeeEffects, view?.exercise.redOpsMode, loadCaldera])
 
   useEffect(() => {
     if (listLoaded && isAdmin && exercises.length === 0) setShowWizard(true)
@@ -687,6 +696,80 @@ export function ExercisePageClient() {
       } else {
         showSuccessToast("Shared Control Range Caldera saved")
       }
+    })
+  }
+
+  async function updateRedOpsMode(nextMode: ExerciseRedOpsMode) {
+    if (!selectedId || view?.exercise.redOpsMode === nextMode) return
+    await runAction("update-red-ops-mode", async () => {
+      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ redOpsMode: nextMode }),
+      })
+      const data = (await res.json().catch(() => ({}))) as { error?: string }
+      if (!res.ok) {
+        showErrorToast(data.error || "Could not update Red operations mode.")
+        return
+      }
+      await loadView(selectedId)
+      showSuccessToast(
+        nextMode === "manual"
+          ? "Switched to Human-Led / Manual Red Cell mode"
+          : "Switched to Caldera Automated mode",
+      )
+    })
+  }
+
+  async function deployControlZone() {
+    const targetRangeId = setupOptions?.controlZone.suggestedNewRangeId || "CTRL1"
+    const targetBlueprintId = setupOptions?.controlZone.blueprintId || undefined
+    await runAction("deploy-control-zone", async () => {
+      const res = await fetch("/api/exercise/control-zone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          rangeId: targetRangeId,
+          blueprintId: targetBlueprintId,
+          exerciseId: selectedId || undefined,
+        }),
+      })
+      const data = (await res.json().catch(() => ({}))) as { rangeId?: string; error?: string }
+      if (!res.ok || !data.rangeId) {
+        showErrorToast(data.error || "Could not deploy Control Zone range.")
+        return
+      }
+      calderaCacheRef.current.clear()
+      await Promise.all([loadOptions(), selectedId ? loadView(selectedId) : Promise.resolve()])
+      showSuccessToast(
+        `Control Zone ${data.rangeId} deploy started`,
+        selectedId
+          ? "Attached to this exercise. Click Auto-discover Caldera once deployment completes."
+          : "Monitor deployment under Ranges.",
+      )
+    })
+  }
+
+  async function attachDetectedControlZone(rangeId: string) {
+    if (!selectedId || !rangeId) return
+    await runAction("attach-control-zone", async () => {
+      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          controlRangeId: rangeId,
+          discoverControlCaldera: true,
+        }),
+      })
+      const data = (await res.json().catch(() => ({}))) as { error?: string }
+      if (!res.ok) {
+        showErrorToast(data.error || `Could not attach Control Zone ${rangeId}.`)
+        return
+      }
+      calderaCacheRef.current.clear()
+      await loadView(selectedId)
+      if (calderaSlotId) void loadCaldera(selectedId, calderaSlotId, { fresh: true })
+      showSuccessToast(`Attached Control Zone ${rangeId}`)
     })
   }
 
@@ -1059,6 +1142,9 @@ export function ExercisePageClient() {
   async function proposeCatalogEffect(input: {
     slotId: string | null
     catalogId: string
+    label?: string
+    mitreTactic?: string | null
+    mitreTechnique?: string | null
     targetProxmoxId: number | null
     params?: Record<string, string>
   }) {
@@ -1498,6 +1584,9 @@ export function ExercisePageClient() {
               >
                 {view.exercise.status}
               </Badge>
+              <Badge variant="outline">
+                {view.exercise.redOpsMode === "manual" ? "Manual Red Ops" : "Caldera Mode"}
+              </Badge>
               {view.canManageScenarios ? (
                 <button
                   type="button"
@@ -1605,6 +1694,8 @@ export function ExercisePageClient() {
               onSyncAllSlots={() => void runAllSlotsLifecycle("sync_vms")}
               onSnapshotAllSlots={() => void runAllSlotsLifecycle("clean_snapshot")}
               onStartExercise={() => void controlClock("start")}
+              onDeployControlZone={() => void deployControlZone()}
+              onAttachControlZone={(rid) => void attachDetectedControlZone(rid)}
             />
           )}
 
@@ -1625,7 +1716,7 @@ export function ExercisePageClient() {
                 onClick={() => setTab("effects")}
               >
                 <span className="flex items-center gap-1.5">
-                  Red Effects &amp; Caldera
+                  {view.exercise.redOpsMode === "manual" ? "Red Operations & Approvals" : "Red Effects & Caldera"}
                   {pendingEffectCount > 0 && (
                     <Badge className={cn("px-1.5 py-0 text-[10px]", statusBadge("warning"))}>
                       {pendingEffectCount} pending
@@ -1637,6 +1728,16 @@ export function ExercisePageClient() {
                     </Badge>
                   )}
                 </span>
+              </Button>
+            )}
+            {view.canSeeEffects && (
+              <Button
+                type="button"
+                size="sm"
+                variant={tab === "red-infra" ? "default" : "ghost"}
+                onClick={() => setTab("red-infra")}
+              >
+                Red Infrastructure
               </Button>
             )}
             <Button
@@ -1842,33 +1943,106 @@ export function ExercisePageClient() {
             </div>
           )}
 
-          {/* ── TAB: RED EFFECTS & CALDERA ──────────────────────────────────── */}
+          {/* ── TAB: RED EFFECTS & CALDERA / MANUAL RED OPS ─────────────────── */}
           {tab === "effects" && view.canSeeEffects && (
-            <CalderaConnectorPanel
+            view.exercise.redOpsMode === "manual" ? (
+              <ManualRedOpsPanel
+                slots={view.slots}
+                selectedSlotId={calderaSlotId}
+                onSelectSlotId={setCalderaSlotId}
+                catalog={view.catalog}
+                effectTargets={view.effectTargets}
+                effects={view.effects}
+                cell={view.cell}
+                canChooseEffect={view.canChooseEffect}
+                canApproveEffect={view.canApproveEffect}
+                canSendApprovedEffect={view.canSendApprovedEffect}
+                canKillCaldera={view.canKillCaldera}
+                canSeeGrading={view.canSeeGrading}
+                busy={busy}
+                onProposeEffect={proposeCatalogEffect}
+                onEffectAction={handleEffectAction}
+              />
+            ) : (
+              <div className="space-y-4">
+                {!view.exercise.controlRangeId && !view.exercise.controlCalderaUrl && view.canManage && (
+                  <div
+                    className={cn(
+                      "flex flex-wrap items-center justify-between gap-3 rounded-md border px-4 py-3 text-sm",
+                      statusSurface("warning"),
+                    )}
+                  >
+                    <div>
+                      <p className="font-medium text-foreground">
+                        Control Zone prerequisite: no shared Caldera Control Zone is attached
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        Deploy or attach a <code className="font-mono">training-control-zone</code> range for automated Caldera operations, or switch this exercise to Human-Led / Manual Red mode under Slots &amp; Cells.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {setupOptions?.controlZone.recommendedRangeId && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={busy !== null}
+                          onClick={() => void attachDetectedControlZone(setupOptions.controlZone.recommendedRangeId!)}
+                        >
+                          <Server className="mr-1.5 h-3.5 w-3.5" />
+                          Attach {setupOptions.controlZone.recommendedRangeId}
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={setupOptions?.controlZone.recommendedRangeId ? "outline" : "default"}
+                        disabled={busy !== null || setupOptions?.controlZone.blueprintInstalled === false}
+                        onClick={() => void deployControlZone()}
+                      >
+                        <Rocket className="mr-1.5 h-3.5 w-3.5" />
+                        Deploy Control Zone ({setupOptions?.controlZone.suggestedNewRangeId || "CTRL1"})
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                <CalderaConnectorPanel
+                  slots={view.slots}
+                  selectedSlotId={calderaSlotId}
+                  onSelectSlotId={setCalderaSlotId}
+                  catalog={view.catalog}
+                  effectTargets={view.effectTargets}
+                  effects={view.effects}
+                  caldera={caldera}
+                  calderaLoading={calderaLoading}
+                  cell={view.cell}
+                  isAdmin={isAdmin}
+                  canChooseEffect={view.canChooseEffect}
+                  canApproveEffect={view.canApproveEffect}
+                  canSendApprovedEffect={view.canSendApprovedEffect}
+                  canKillCaldera={view.canKillCaldera}
+                  canManageScenarios={view.canManageScenarios}
+                  busy={busy}
+                  onRefreshCaldera={(slotId, fresh) => loadCaldera(selectedId, slotId, { fresh })}
+                  onProposeCatalogEffect={proposeCatalogEffect}
+                  onProposeCalderaAbility={proposeCalderaAbility}
+                  onEffectAction={handleEffectAction}
+                  onCalderaAction={handleCalderaAction}
+                  onFetchLinkOutput={fetchCalderaLinkOutput}
+                  onCopyText={handleCopyText}
+                  onJumpToScenarios={() => setTab("scenarios")}
+                />
+              </div>
+            )
+          )}
+
+          {/* ── TAB: RED INFRASTRUCTURE (ADAPTIX / REDIRECTOR / REFLECTRA) ─── */}
+          {tab === "red-infra" && view.canSeeEffects && (
+            <RedInfraPanel
+              exerciseId={selectedId}
               slots={view.slots}
               selectedSlotId={calderaSlotId}
               onSelectSlotId={setCalderaSlotId}
-              catalog={view.catalog}
-              effectTargets={view.effectTargets}
-              effects={view.effects}
-              caldera={caldera}
-              calderaLoading={calderaLoading}
-              cell={view.cell}
-              isAdmin={isAdmin}
-              canChooseEffect={view.canChooseEffect}
-              canApproveEffect={view.canApproveEffect}
-              canSendApprovedEffect={view.canSendApprovedEffect}
-              canKillCaldera={view.canKillCaldera}
-              canManageScenarios={view.canManageScenarios}
-              busy={busy}
-              onRefreshCaldera={(slotId, fresh) => loadCaldera(selectedId, slotId, { fresh })}
-              onProposeCatalogEffect={proposeCatalogEffect}
-              onProposeCalderaAbility={proposeCalderaAbility}
-              onEffectAction={handleEffectAction}
-              onCalderaAction={handleCalderaAction}
-              onFetchLinkOutput={fetchCalderaLinkOutput}
-              onCopyText={handleCopyText}
-              onJumpToScenarios={() => setTab("scenarios")}
+              canAct={view.canChooseEffect}
             />
           )}
 
@@ -1914,8 +2088,47 @@ export function ExercisePageClient() {
           {/* ── TAB: SLOTS & CELLS ──────────────────────────────────────────── */}
           {tab === "setup" && view.canControl && (
             <div className="space-y-6">
-              {/* SHARED OUT-OF-SCOPE CONTROL RANGE (CALDERA) */}
+              {/* RED OPERATIONS MODE SWITCHER */}
               {view.canManage && (
+                <Card>
+                  <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
+                    <div>
+                      <CardTitle className="flex items-center gap-2 text-base font-semibold">
+                        <ClipboardCheck className="h-4 w-4 text-muted-foreground" />
+                        Red Cell Operations Mode
+                      </CardTitle>
+                      <p className="text-xs text-muted-foreground">
+                        Caldera mode requires a dedicated Control Zone range. Human-Led / Manual Red mode skips the Control Zone and tracks White Cell approvals and execution logs directly in LUX.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={view.exercise.redOpsMode !== "manual" ? "default" : "outline"}
+                        disabled={busy !== null}
+                        onClick={() => void updateRedOpsMode("caldera")}
+                      >
+                        <Server className="mr-1.5 h-3.5 w-3.5" />
+                        Caldera Automated
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={view.exercise.redOpsMode === "manual" ? "default" : "outline"}
+                        disabled={busy !== null}
+                        onClick={() => void updateRedOpsMode("manual")}
+                      >
+                        <ClipboardCheck className="mr-1.5 h-3.5 w-3.5" />
+                        Human-Led / Manual Red
+                      </Button>
+                    </div>
+                  </CardHeader>
+                </Card>
+              )}
+
+              {/* SHARED OUT-OF-SCOPE CONTROL RANGE (CALDERA) */}
+              {view.canManage && view.exercise.redOpsMode !== "manual" && (
                 <Card>
                   <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
                     <div>
@@ -1924,16 +2137,32 @@ export function ExercisePageClient() {
                         Shared Control Range — Out-of-Scope Caldera
                       </CardTitle>
                       <p className="text-xs text-muted-foreground">
-                        Optional: point this exercise at a dedicated <code className="font-mono">training-control-zone</code> range hosting Caldera so Blue Teams performing recon inside their own ranges never discover a Caldera VM.
+                        Prerequisite for Caldera mode: point this exercise at a dedicated <code className="font-mono">training-control-zone</code> range hosting Caldera so Blue Teams performing recon inside their own ranges never discover a Caldera VM.
                       </p>
                     </div>
-                    {view.exercise.controlCalderaUrl ? (
-                      <Badge className={statusBadge("success")}>
-                        Connected ({view.exercise.controlRangeId || "custom"})
-                      </Badge>
-                    ) : (
-                      <Badge variant="outline">Using per-slot Caldera</Badge>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {view.exercise.controlCalderaUrl ? (
+                        <Badge className={statusBadge("success")}>
+                          Connected ({view.exercise.controlRangeId || "custom"})
+                        </Badge>
+                      ) : view.exercise.controlRangeId ? (
+                        <Badge className={statusBadge("info")}>
+                          Attached ({view.exercise.controlRangeId})
+                        </Badge>
+                      ) : (
+                        <Badge className={statusBadge("warning")}>Control Zone not attached</Badge>
+                      )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={view.exercise.controlRangeId ? "outline" : "default"}
+                        disabled={busy !== null || setupOptions?.controlZone.blueprintInstalled === false}
+                        onClick={() => void deployControlZone()}
+                      >
+                        <Rocket className="mr-1.5 h-3.5 w-3.5" />
+                        Deploy Control Zone ({setupOptions?.controlZone.suggestedNewRangeId || "CTRL1"})
+                      </Button>
+                    </div>
                   </CardHeader>
                   <CardContent className="space-y-4">
                     <div className="grid gap-4 md:grid-cols-3">

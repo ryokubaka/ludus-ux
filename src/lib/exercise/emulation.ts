@@ -125,10 +125,18 @@ const PROFILE_URLS: Record<EmulationProfileId, string[]> = {
   ],
 }
 
+function isRedirectorVm(vm: ExerciseVm): boolean {
+  return (
+    vm.roleTag === "redirector" ||
+    /(^|[-_])(cdn|redirector)\d*(?=$|[-_])/i.test(vm.name) ||
+    /\bcdn-edge\b/i.test(vm.name)
+  )
+}
+
 export function findFakeInternetVm(vms: ExerciseVm[]): ExerciseVm | null {
   return (
-    vms.find((v) => v.roleTag === "inet") ??
-    vms.find((v) => v.zone === "inet" && !/ghosts/i.test(v.name)) ??
+    vms.find((v) => v.roleTag === "inet" && !isRedirectorVm(v)) ??
+    vms.find((v) => v.zone === "inet" && v.cell !== "red" && !isRedirectorVm(v) && !/ghosts/i.test(v.name)) ??
     vms.find((v) => /-(inet|hollownet|fakeinet)\b/i.test(v.name)) ??
     null
   )

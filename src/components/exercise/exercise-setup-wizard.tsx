@@ -6,9 +6,11 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  ClipboardCheck,
   Flame,
   Loader2,
   RefreshCw,
+  Rocket,
   Server,
   Shield,
   Users,
@@ -34,6 +36,7 @@ import type {
   ExerciseCalderaTransport,
   ExerciseCell,
   ExerciseRecord,
+  ExerciseRedOpsMode,
 } from "@/lib/exercise/types"
 
 const WIZARD_STEPS = [
@@ -123,6 +126,14 @@ export function ExerciseSetupWizard({
   const [startingScore, setStartingScore] = useState<number>(() => initialScenarioMeta.startingScore)
   const [checkIntervalSeconds, setCheckIntervalSeconds] = useState<number>(
     () => initialScenarioMeta.checkIntervalSeconds,
+  )
+  const [redOpsMode, setRedOpsMode] = useState<ExerciseRedOpsMode>("caldera")
+  const [controlRangeId, setControlRangeId] = useState<string>(
+    () => options.controlZone.recommendedRangeId || options.controlZone.detectedRanges[0]?.rangeId || "",
+  )
+  const [deployingControlZone, setDeployingControlZone] = useState(false)
+  const [controlZoneMessage, setControlZoneMessage] = useState<{ tone: "success" | "error"; text: string } | null>(
+    null,
   )
 
   // Step 2: Blue Team Ranges
@@ -402,6 +413,37 @@ export function ExerciseSetupWizard({
     return null
   }, [rangeMode, selectedHotcloneSource, selectedBlueprint])
 
+  async function handleDeployControlZone() {
+    setDeployingControlZone(true)
+    setControlZoneMessage(null)
+    try {
+      const res = await fetch("/api/exercise/control-zone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          rangeId: options.controlZone.suggestedNewRangeId,
+          blueprintId: options.controlZone.blueprintId || undefined,
+        }),
+      })
+      const data = (await res.json().catch(() => ({}))) as { rangeId?: string; error?: string }
+      if (!res.ok || !data.rangeId) {
+        setControlZoneMessage({
+          tone: "error",
+          text: data.error || "Could not start Control Zone deployment.",
+        })
+        return
+      }
+      setControlRangeId(data.rangeId)
+      setControlZoneMessage({
+        tone: "success",
+        text: `Control Zone ${data.rangeId} deploy started on Ludus and selected for this exercise.`,
+      })
+      if (onRefreshOptions) await onRefreshOptions()
+    } finally {
+      setDeployingControlZone(false)
+    }
+  }
+
   async function handleSubmit(autoProvision: boolean) {
     if (step0Error || step1Error) {
       setSubmitError(step0Error || step1Error)
@@ -416,6 +458,8 @@ export function ExerciseSetupWizard({
         body: JSON.stringify({
           name: name.trim(),
           description: description.trim(),
+          redOpsMode,
+          controlRangeId: redOpsMode === "caldera" ? controlRangeId.trim() || null : null,
           scenarioId:
             scenarioChoice !== "__seed_default__" && scenarioChoice !== "__builtin__"
               ? scenarioChoice
@@ -644,6 +688,158 @@ export function ExerciseSetupWizard({
                 />
               </div>
             </div>
+
+            {/* Red Operations Mode + Control Zone Prerequisite */}
+            <div className="space-y-3 rounded-md border border-border p-4">
+              <div>
+                <h3 className="text-sm font-semibold">Red Cell operations mode</h3>
+                <p className="text-xs text-muted-foreground">
+                  Choose whether Red Cell dispatches automated adversary actions through a dedicated Caldera Control Zone or runs human-led operations outside LUX with White Cell approval tracking.
+                </p>
+              </div>
+              <div className="grid gap-3 md:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => setRedOpsMode("caldera")}
+                  className={cn(
+                    "rounded-md border p-3 text-left transition-colors",
+                    redOpsMode === "caldera"
+                      ? "border-primary bg-accent"
+                      : "border-border bg-card hover:bg-accent/40",
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2 text-sm font-medium">
+                      <Server className="h-4 w-4 text-primary" />
+                      Caldera Automated
+                    </span>
+                    <Badge
+                      className={statusBadge(
+                        options.controlZone.detectedRanges.length > 0 || controlRangeId ? "success" : "warning",
+                      )}
+                    >
+                      {options.controlZone.detectedRanges.length > 0 || controlRangeId
+                        ? "Control Zone ready"
+                        : "Requires Control Zone"}
+                    </Badge>
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Uses a dedicated out-of-scope <code className="font-mono">training-control-zone</code> range hosting Caldera with two-stage White Cell approval and Sandcat execution.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setRedOpsMode("manual")}
+                  className={cn(
+                    "rounded-md border p-3 text-left transition-colors",
+                    redOpsMode === "manual"
+                      ? "border-primary bg-accent"
+                      : "border-border bg-card hover:bg-accent/40",
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2 text-sm font-medium">
+                      <ClipboardCheck className="h-4 w-4 text-primary" />
+                      Human-Led / Manual Red Cell
+                    </span>
+                    <Badge className={statusBadge("success")}>No Control Zone needed</Badge>
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Red Cell operates independently outside LUX; LUX provides White Cell deconfliction approvals, timestamped execution logging, QEMU grading checks, and AARs.
+                  </p>
+                </button>
+              </div>
+
+              {redOpsMode === "caldera" ? (
+                <div
+                  className={cn(
+                    "space-y-3 rounded-md border p-3 text-xs",
+                    options.controlZone.detectedRanges.length > 0 || controlRangeId
+                      ? "border-border bg-muted/20"
+                      : statusSurface("warning"),
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="font-medium text-foreground">
+                        {options.controlZone.detectedRanges.length > 0 || controlRangeId
+                          ? "Shared Control Zone (Caldera prerequisite)"
+                          : "Prerequisite: no Control Zone range detected on Ludus"}
+                      </p>
+                      <p className="mt-0.5 text-muted-foreground">
+                        {options.controlZone.detectedRanges.length > 0
+                          ? "Caldera runs in an isolated Control Zone outside Blue Team subnets so defender recon never discovers it."
+                          : "Deploy a dedicated training-control-zone range once and share it across all Caldera-backed exercises."}
+                      </p>
+                    </div>
+                    {options.controlZone.blueprintInstalled ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={options.controlZone.detectedRanges.length > 0 ? "outline" : "default"}
+                        disabled={deployingControlZone}
+                        onClick={() => void handleDeployControlZone()}
+                      >
+                        {deployingControlZone ? (
+                          <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Rocket className="mr-1.5 h-3.5 w-3.5" />
+                        )}
+                        Deploy Control Zone ({options.controlZone.suggestedNewRangeId})
+                      </Button>
+                    ) : (
+                      <Link href="/blueprints" className="font-medium text-primary underline">
+                        Install training-control-zone blueprint
+                      </Link>
+                    )}
+                  </div>
+
+                  {(options.controlZone.detectedRanges.length > 0 || controlRangeId) && (
+                    <div className="grid gap-2 sm:grid-cols-2 sm:items-end">
+                      <div className="space-y-1">
+                        <Label htmlFor="wiz-control-range" className="text-xs">
+                          Attached Control Zone range
+                        </Label>
+                        <select
+                          id="wiz-control-range"
+                          className={COMPACT_SELECT_CLASS}
+                          value={controlRangeId}
+                          onChange={(e) => setControlRangeId(e.target.value)}
+                        >
+                          <option value="">Attach later in Slots &amp; Cells</option>
+                          {controlRangeId &&
+                            !options.controlZone.detectedRanges.some((r) => r.rangeId === controlRangeId) && (
+                              <option value={controlRangeId}>{controlRangeId} (deploying)</option>
+                            )}
+                          {options.controlZone.detectedRanges.map((r) => (
+                            <option key={r.rangeId} value={r.rangeId}>
+                              {r.rangeId} — {r.name} ({r.rangeState}
+                              {r.calderaUrl ? ` · ${r.calderaUrl}` : ""})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  )}
+
+                  {controlZoneMessage && (
+                    <p
+                      className={cn(
+                        "text-xs font-medium",
+                        statusText(controlZoneMessage.tone === "success" ? "success" : "error"),
+                      )}
+                    >
+                      {controlZoneMessage.text}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className={cn("rounded-md border px-3 py-2 text-xs text-foreground", statusSurface("info"))}>
+                  Control Zone is not required for Human-Led / Manual Red Cell mode. Red Cell can submit objectives for White Cell approval and log execution timestamps directly in LUX.
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -838,32 +1034,36 @@ export function ExerciseSetupWizard({
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <Label>Blue team slot configuration</Label>
-                <button
-                  type="button"
-                  className="text-xs text-muted-foreground underline hover:text-foreground"
-                  onClick={() => setShowAdvancedCaldera((v) => !v)}
-                >
-                  {showAdvancedCaldera ? "Hide Caldera override fields" : "Optional: custom Caldera URL/key"}
-                </button>
+                {redOpsMode === "caldera" && (
+                  <button
+                    type="button"
+                    className="text-xs text-muted-foreground underline hover:text-foreground"
+                    onClick={() => setShowAdvancedCaldera((v) => !v)}
+                  >
+                    {showAdvancedCaldera ? "Hide Caldera override fields" : "Optional: custom Caldera URL/key"}
+                  </button>
+                )}
               </div>
               <p className="text-xs text-muted-foreground sm:hidden">
-                Columns: Team name, Range ID, Caldera transport.
+                {redOpsMode === "caldera"
+                  ? "Columns: Team name, Range ID, Caldera transport."
+                  : "Columns: Team name, Range ID."}
               </p>
 
               <div className="rounded-md border border-border">
                 <div className="hidden grid-cols-12 gap-3 border-b border-border bg-muted/30 px-3 py-2 text-xs font-medium text-muted-foreground sm:grid">
-                  <div className="col-span-4">Team name</div>
-                  <div className="col-span-4">
+                  <div className={redOpsMode === "caldera" ? "col-span-4" : "col-span-6"}>Team name</div>
+                  <div className={redOpsMode === "caldera" ? "col-span-4" : "col-span-6"}>
                     {rangeMode === "existing" ? "Existing Ludus range" : "Ludus range ID (auto-assigned)"}
                   </div>
-                  <div className="col-span-4">Caldera transport</div>
+                  {redOpsMode === "caldera" && <div className="col-span-4">Caldera transport</div>}
                 </div>
 
                 <div className="divide-y divide-border">
                   {slots.map((slot, idx) => (
                     <div key={idx} className="space-y-2.5 p-3">
                       <div className="grid gap-3 sm:grid-cols-12 sm:items-center">
-                        <div className="sm:col-span-4">
+                        <div className={redOpsMode === "caldera" ? "sm:col-span-4" : "sm:col-span-6"}>
                           <Input
                             aria-label={`Team ${idx + 1} name`}
                             className="h-8 text-sm"
@@ -872,7 +1072,7 @@ export function ExerciseSetupWizard({
                           />
                         </div>
 
-                        <div className="sm:col-span-4">
+                        <div className={redOpsMode === "caldera" ? "sm:col-span-4" : "sm:col-span-6"}>
                           {rangeMode !== "existing" ? (
                             <div className="flex items-center gap-1.5">
                               <Input
@@ -913,25 +1113,27 @@ export function ExerciseSetupWizard({
                           )}
                         </div>
 
-                        <div className="sm:col-span-4">
-                          <select
-                            aria-label={`Team ${idx + 1} Caldera transport`}
-                            className={COMPACT_SELECT_CLASS}
-                            value={slot.calderaTransport}
-                            onChange={(e) =>
-                              updateSlot(idx, {
-                                calderaTransport: e.target.value as ExerciseCalderaTransport,
-                              })
-                            }
-                          >
-                            <option value="direct">Direct HTTP(S) (auto-discovered on VLAN 99)</option>
-                            <option value="ssh_tunnel">SSH tunnel via Ludus host</option>
-                            <option value="guest_agent">QEMU guest-agent relay (air-gapped)</option>
-                          </select>
-                        </div>
+                        {redOpsMode === "caldera" && (
+                          <div className="sm:col-span-4">
+                            <select
+                              aria-label={`Team ${idx + 1} Caldera transport`}
+                              className={COMPACT_SELECT_CLASS}
+                              value={slot.calderaTransport}
+                              onChange={(e) =>
+                                updateSlot(idx, {
+                                  calderaTransport: e.target.value as ExerciseCalderaTransport,
+                                })
+                              }
+                            >
+                              <option value="direct">Direct HTTP(S) (auto-discovered on VLAN 99)</option>
+                              <option value="ssh_tunnel">SSH tunnel via Ludus host</option>
+                              <option value="guest_agent">QEMU guest-agent relay (air-gapped)</option>
+                            </select>
+                          </div>
+                        )}
                       </div>
 
-                      {showAdvancedCaldera && (
+                      {redOpsMode === "caldera" && showAdvancedCaldera && (
                         <div className="grid gap-3 rounded border border-border/60 bg-muted/20 p-2.5 sm:grid-cols-2">
                           <div className="space-y-1">
                             <Label className="text-xs">Caldera URL override (optional — auto-detected on Sync VMs)</Label>
@@ -1187,6 +1389,16 @@ export function ExerciseSetupWizard({
                     <dd className="font-medium text-right">{activeScenarioPreview?.label || "Default"}</dd>
                   </div>
                   <div className="flex justify-between gap-2">
+                    <dt className="text-muted-foreground">Red operations</dt>
+                    <dd className="font-medium text-right">
+                      {redOpsMode === "manual"
+                        ? "Human-Led / Manual Red Cell"
+                        : controlRangeId
+                          ? `Caldera (${controlRangeId})`
+                          : "Caldera (Control Zone pending)"}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
                     <dt className="text-muted-foreground">Scoring</dt>
                     <dd className="font-mono text-xs">
                       {startingScore} pts · sweep every {checkIntervalSeconds}s
@@ -1248,6 +1460,23 @@ export function ExerciseSetupWizard({
                           (or <code>LUX_EXERCISE_PROXMOX_PASSWORD</code>) before running view-only consoles or auto-grading.
                         </>
                       )}
+                    </span>
+                  </li>
+                  <li className="flex items-start gap-2">
+                    {redOpsMode === "manual" || controlRangeId || options.preflight.controlZoneReady ? (
+                      <CheckCircle2 className={cn("mt-0.5 h-4 w-4 shrink-0", statusText("success"))} />
+                    ) : (
+                      <AlertTriangle className={cn("mt-0.5 h-4 w-4 shrink-0", statusText("warning"))} />
+                    )}
+                    <span>
+                      <strong>Control Zone (Caldera):</strong>{" "}
+                      {redOpsMode === "manual"
+                        ? "Not required in Human-Led / Manual Red Cell mode."
+                        : controlRangeId
+                          ? `Attached to ${controlRangeId}.`
+                          : options.preflight.controlZoneReady
+                            ? "Ready on Ludus (select in Step 1 or attach in Slots & Cells)."
+                            : "No Control Zone deployed yet — deploy one from Step 1 or the Launch Checklist before running automated Caldera ops."}
                     </span>
                   </li>
                   <li className="flex items-start gap-2">

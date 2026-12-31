@@ -92,11 +92,29 @@ export interface ExerciseInjectTemplate {
   body: string
 }
 
+export interface ExerciseControlZoneRangeOption {
+  rangeId: string
+  name: string
+  rangeNumber: number
+  rangeState: string
+  calderaVmProxmoxId: number | null
+  calderaUrl: string | null
+}
+
+export interface ExerciseControlZoneOptions {
+  blueprintInstalled: boolean
+  blueprintId: string | null
+  detectedRanges: ExerciseControlZoneRangeOption[]
+  recommendedRangeId: string | null
+  suggestedNewRangeId: string
+}
+
 export interface ExercisePreflightStatus {
   ludusServiceKeyReady: boolean
   proxmoxServiceCredsReady: boolean
   proxmoxServiceError: string | null
   trainingBlueprintInstalled: boolean
+  controlZoneReady: boolean
   hotcloneReady: boolean
   nonAdminUsersCount: number
 }
@@ -107,6 +125,7 @@ export interface ExerciseSetupOptions {
   users: ExerciseUserOption[]
   blueprints: ExerciseBlueprintOption[]
   hotclone: ExerciseHotcloneOptions
+  controlZone: ExerciseControlZoneOptions
   existingRanges: ExerciseExistingRangeOption[]
   usedRangeIds: string[]
   scenarios: ExerciseScenarioSummary[]

@@ -1,6 +1,6 @@
 "use client"
 
-import { CheckCircle2, Circle, Play, RefreshCw, Camera, Rocket, Users } from "lucide-react"
+import { CheckCircle2, Circle, Play, RefreshCw, Camera, Rocket, Server, Users } from "lucide-react"
 import { HostCapacityBanner } from "@/components/host-resources/host-capacity-banner"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -24,6 +24,8 @@ interface ExerciseLaunchChecklistProps {
   onSyncAllSlots: () => void
   onSnapshotAllSlots: () => void
   onStartExercise: () => void
+  onDeployControlZone?: () => void
+  onAttachControlZone?: (rangeId: string) => void
 }
 
 export function ExerciseLaunchChecklist({
@@ -40,6 +42,8 @@ export function ExerciseLaunchChecklist({
   onSyncAllSlots,
   onSnapshotAllSlots,
   onStartExercise,
+  onDeployControlZone,
+  onAttachControlZone,
 }: ExerciseLaunchChecklistProps) {
   if (exercise.status === "running" || exercise.status === "ended") {
     return null
@@ -65,39 +69,100 @@ export function ExerciseLaunchChecklist({
   const slotVmCount = pendingHotclone ? pendingHotclone.vmCount : pendingBlueprint?.vmCount
   const showCapacity = pendingSlots.length > 0 && slotRamGb != null && slotRamGb > 0
 
-  // Highlight ONLY the single next recommended step as primary per docs/DESIGN.md
-  const nextPrimaryStep = !hasSlots ? 1 : !hasVms ? 2 : !slotsReady ? 3 : !hasMembers ? 4 : 5
+  const needsControlZone = exercise.redOpsMode !== "manual"
+  const controlZoneAttached = Boolean(exercise.controlRangeId || exercise.controlCalderaUrl)
+  const detectedControlRangeId =
+    setupOptions?.controlZone.recommendedRangeId || setupOptions?.controlZone.detectedRanges[0]?.rangeId || null
+  const suggestedControlRangeId = setupOptions?.controlZone.suggestedNewRangeId || "CTRL1"
+  const controlBlueprintReady = setupOptions?.controlZone.blueprintInstalled ?? true
 
-  const steps = [
+  // Highlight ONLY the single next recommended step as primary per docs/DESIGN.md
+  const controlStepDone = !needsControlZone || controlZoneAttached
+  const nextPrimaryKey = !controlStepDone
+    ? "control"
+    : !hasSlots
+      ? "slots"
+      : !hasVms
+        ? "deploy"
+        : !slotsReady
+          ? "snapshot"
+          : !hasMembers
+            ? "members"
+            : "start"
+
+  const rawSteps = [
+    ...(needsControlZone
+      ? [
+          {
+            key: "control",
+            title: "Connect shared Control Zone (Caldera prerequisite)",
+            done: controlZoneAttached,
+            detail: controlZoneAttached
+              ? `Attached to ${exercise.controlRangeId || exercise.controlCalderaUrl} so Caldera runs out-of-scope of Blue Team subnets.`
+              : detectedControlRangeId
+                ? `Detected Control Zone ${detectedControlRangeId} on Ludus. Attach it or deploy a fresh Control Zone.`
+                : "Automated Caldera exercises require a dedicated training-control-zone range so Blue recon never discovers Caldera.",
+            action:
+              !controlZoneAttached && canManage ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {detectedControlRangeId && onAttachControlZone && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={nextPrimaryKey === "control" ? "default" : "outline"}
+                      disabled={busy !== null}
+                      onClick={() => onAttachControlZone(detectedControlRangeId)}
+                    >
+                      <Server className="mr-1.5 h-3.5 w-3.5" />
+                      Attach {detectedControlRangeId}
+                    </Button>
+                  )}
+                  {onDeployControlZone && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={!detectedControlRangeId && nextPrimaryKey === "control" ? "default" : "outline"}
+                      disabled={busy !== null || !controlBlueprintReady}
+                      onClick={onDeployControlZone}
+                    >
+                      <Rocket className="mr-1.5 h-3.5 w-3.5" />
+                      Deploy Control Zone ({suggestedControlRangeId})
+                    </Button>
+                  )}
+                </div>
+              ) : null,
+          },
+        ]
+      : []),
     {
-      num: 1,
+      key: "slots",
       title: "Define blue-team ranges",
       done: hasSlots,
       detail: hasSlots
         ? `${slots.length} team slot${slots.length === 1 ? "" : "s"} configured (${slots.map((s) => s.rangeId).join(", ")}).`
         : "Add at least one blue-team slot range before deploying or assigning users.",
       action: !hasSlots && canManage ? (
-        <Button type="button" size="sm" variant={nextPrimaryStep === 1 ? "default" : "outline"} onClick={onJumpToSetup}>
+        <Button type="button" size="sm" variant={nextPrimaryKey === "slots" ? "default" : "outline"} onClick={onJumpToSetup}>
           Add Blue Team Slot
         </Button>
       ) : null,
     },
     {
-      num: 2,
+      key: "deploy",
       title: "Deploy ranges, isolate Internet & sync VMs",
       done: hasSlots && hasVms,
       detail: hasVms
         ? `${vms.length} VM${vms.length === 1 ? "" : "s"} mapped across ${slots.length} slot${slots.length === 1 ? "" : "s"} · Testing mode (no external Internet): ${slots.filter((s) => s.testingEnabled).length}/${slots.length} active.`
         : hasSlots
           ? "Deploy the blueprint or Hot Clone to each slot range. LUX automatically places deployed Blue ranges into Ludus testing mode (no external Internet) and syncs VMs."
-          : "Waiting on Step 1.",
+          : "Waiting on blue-team slots.",
       action:
         hasSlots && canManage ? (
           <div className="flex flex-wrap gap-1.5">
             <Button
               type="button"
               size="sm"
-              variant={nextPrimaryStep === 2 ? "default" : "outline"}
+              variant={nextPrimaryKey === "deploy" ? "default" : "outline"}
               disabled={busy !== null}
               onClick={onProvisionAllSlots}
             >
@@ -118,7 +183,7 @@ export function ExerciseLaunchChecklist({
         ) : null,
     },
     {
-      num: 3,
+      key: "snapshot",
       title: "Take clean baseline snapshots",
       done: hasVms && slotsReady,
       detail: hasVms
@@ -129,7 +194,7 @@ export function ExerciseLaunchChecklist({
           <Button
             type="button"
             size="sm"
-            variant={nextPrimaryStep === 3 ? "default" : "outline"}
+            variant={nextPrimaryKey === "snapshot" ? "default" : "outline"}
             disabled={busy !== null}
             onClick={onSnapshotAllSlots}
           >
@@ -139,29 +204,29 @@ export function ExerciseLaunchChecklist({
         ) : null,
     },
     {
-      num: 4,
+      key: "members",
       title: "Assign Blue, Red & White cells",
       done: hasMembers,
       detail: hasMembers
         ? `${blueCount} Blue · ${redCount} Red · ${whiteCount} White assigned.`
         : "Assign Ludus users to Blue (per team), Red, and White cells.",
       action: (
-        <Button type="button" size="sm" variant={nextPrimaryStep === 4 ? "default" : "outline"} onClick={onJumpToSetup}>
+        <Button type="button" size="sm" variant={nextPrimaryKey === "members" ? "default" : "outline"} onClick={onJumpToSetup}>
           <Users className="mr-1.5 h-3.5 w-3.5" />
           {hasMembers ? "Edit Roster" : "Assign Cells"}
         </Button>
       ),
     },
     {
-      num: 5,
+      key: "start",
       title: "Launch exercise clock",
       done: false,
-      detail: "Starts the session timer and enables scheduled scenario injects and automatic grading sweeps.",
+      detail: "Starts the session timer and enables scenario notifications and automatic grading sweeps.",
       action: canManageClock ? (
         <Button
           type="button"
           size="sm"
-          variant={nextPrimaryStep === 5 ? "default" : "outline"}
+          variant={nextPrimaryKey === "start" ? "default" : "outline"}
           disabled={busy !== null || !hasSlots}
           onClick={onStartExercise}
         >
@@ -172,7 +237,9 @@ export function ExerciseLaunchChecklist({
     },
   ]
 
+  const steps = rawSteps.map((s, idx) => ({ ...s, num: idx + 1 }))
   const completedCount = steps.filter((s) => s.done).length
+  const totalSetupSteps = steps.length - 1
 
   return (
     <Card className="border-border">
@@ -183,8 +250,8 @@ export function ExerciseLaunchChecklist({
             Complete each stage in order to bring this exercise live.
           </p>
         </div>
-        <Badge className={statusBadge(completedCount >= 4 ? "success" : "info")}>
-          {completedCount} of {steps.length - 1} setup steps ready
+        <Badge className={statusBadge(completedCount >= totalSetupSteps ? "success" : "info")}>
+          {completedCount} of {totalSetupSteps} setup steps ready
         </Badge>
       </CardHeader>
       <CardContent className="space-y-3">

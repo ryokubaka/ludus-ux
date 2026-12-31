@@ -13,7 +13,7 @@ import {
 } from "@/lib/exercise/store"
 import { discoverControlRangeCaldera } from "@/lib/exercise/slot-lifecycle"
 import { invalidateCalderaSlotSnapshotCache } from "@/lib/exercise/caldera-client"
-import { isExerciseCalderaTransport } from "@/lib/exercise/types"
+import { isExerciseCalderaTransport, isExerciseRedOpsMode } from "@/lib/exercise/types"
 import { exerciseView } from "@/lib/exercise/view"
 import { revokeExerciseCellVncSessions } from "@/lib/proxmox/vnc-token-store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
@@ -56,6 +56,7 @@ export async function PATCH(
     scenarioId?: unknown
     startingScore?: unknown
     checkIntervalSeconds?: unknown
+    redOpsMode?: unknown
     controlRangeId?: unknown
     controlCalderaUrl?: unknown
     controlCalderaApiKey?: unknown
@@ -138,6 +139,7 @@ export async function PATCH(
             : undefined,
       startingScore: body.startingScore != null ? Number(body.startingScore) : undefined,
       checkIntervalSeconds: body.checkIntervalSeconds != null ? Number(body.checkIntervalSeconds) : undefined,
+      redOpsMode: isExerciseRedOpsMode(body.redOpsMode) ? body.redOpsMode : undefined,
       controlRangeId:
         body.controlRangeId === null
           ? null

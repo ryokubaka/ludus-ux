@@ -15,6 +15,7 @@ import {
   isExerciseCell,
   isExerciseGradeStatus,
   isExerciseInjectAudience,
+  isExerciseRedOpsMode,
   isExerciseSlotStatus,
   isExerciseStatus,
   isExerciseVmCell,
@@ -37,6 +38,7 @@ import {
   type ExerciseInjectStatus,
   type ExerciseMember,
   type ExerciseRecord,
+  type ExerciseRedOpsMode,
   type ExerciseRoeViolation,
   type ExerciseRoeViolationStatus,
   type ExerciseSlot,
@@ -64,6 +66,7 @@ type ExerciseRow = {
   clock_running: number
   clock_started_at: number | null
   clock_elapsed_ms: number
+  red_ops_mode?: string | null
   control_range_id: string | null
   control_caldera_url: string | null
   control_caldera_api_key_enc: string | null
@@ -231,6 +234,7 @@ function asExercise(row: ExerciseRow): ExerciseRecord {
     clockRunning: row.clock_running === 1,
     clockStartedAt: row.clock_started_at,
     clockElapsedMs: row.clock_elapsed_ms ?? 0,
+    redOpsMode: isExerciseRedOpsMode(row.red_ops_mode) ? row.red_ops_mode : "caldera",
     controlRangeId: row.control_range_id ?? null,
     controlCalderaUrl: row.control_caldera_url ?? null,
     controlCalderaHasApiKey: !!row.control_caldera_api_key_enc,
@@ -464,6 +468,8 @@ export function createExerciseRecord(input: {
   scenarioId?: string | null
   startingScore?: number
   checkIntervalSeconds?: number
+  redOpsMode?: ExerciseRedOpsMode
+  controlRangeId?: string | null
   createdBy: string
 }): ExerciseRecord {
   const name = input.name.trim()
@@ -487,6 +493,9 @@ export function createExerciseRecord(input: {
   }
 
   const now = Date.now()
+  const redOpsMode: ExerciseRedOpsMode =
+    input.redOpsMode && isExerciseRedOpsMode(input.redOpsMode) ? input.redOpsMode : "caldera"
+  const controlRangeId = input.controlRangeId?.trim() || null
   const exercise: ExerciseRecord = {
     id: `ex_${randomUUID()}`,
     name,
@@ -499,7 +508,8 @@ export function createExerciseRecord(input: {
     clockRunning: false,
     clockStartedAt: null,
     clockElapsedMs: 0,
-    controlRangeId: null,
+    redOpsMode,
+    controlRangeId,
     controlCalderaUrl: null,
     controlCalderaHasApiKey: false,
     controlCalderaTransport: "guest_agent",
@@ -515,8 +525,9 @@ export function createExerciseRecord(input: {
       `INSERT INTO exercises (
          id, name, description, range_id, status, scenario_id,
          starting_score, check_interval_s, clock_running, clock_started_at, clock_elapsed_ms,
+         red_ops_mode, control_range_id,
          created_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?, ?, ?, ?)`,
     ).run(
       exercise.id,
       exercise.name,
@@ -526,6 +537,8 @@ export function createExerciseRecord(input: {
       exercise.scenarioId,
       exercise.startingScore,
       exercise.checkIntervalSeconds,
+      exercise.redOpsMode,
+      exercise.controlRangeId,
       exercise.createdBy,
       exercise.createdAt,
       exercise.updatedAt,
@@ -655,6 +668,7 @@ export function updateExerciseSettings(
     scenarioId?: string | null
     startingScore?: number
     checkIntervalSeconds?: number
+    redOpsMode?: ExerciseRedOpsMode
     controlRangeId?: string | null
     controlCalderaUrl?: string | null
     controlCalderaApiKey?: string | null
@@ -687,6 +701,10 @@ export function updateExerciseSettings(
         ? encryptSettingsValueAtRest(patch.controlCalderaApiKey.trim(), appSecret())
         : null
   }
+  const redOpsMode: ExerciseRedOpsMode =
+    patch.redOpsMode !== undefined && isExerciseRedOpsMode(patch.redOpsMode)
+      ? patch.redOpsMode
+      : current.redOpsMode
   const controlRangeId =
     patch.controlRangeId !== undefined ? patch.controlRangeId?.trim() || null : current.controlRangeId
   const controlCalderaUrl =
@@ -703,7 +721,7 @@ export function updateExerciseSettings(
     .prepare(
       `UPDATE exercises
        SET name = ?, description = ?, scenario_id = ?, starting_score = ?, check_interval_s = ?,
-           control_range_id = ?, control_caldera_url = ?, control_caldera_api_key_enc = ?,
+           red_ops_mode = ?, control_range_id = ?, control_caldera_url = ?, control_caldera_api_key_enc = ?,
            control_caldera_transport = ?, control_caldera_vm_proxmox_id = ?, updated_at = ?
        WHERE id = ?`,
     )
@@ -713,6 +731,7 @@ export function updateExerciseSettings(
       scenarioId,
       startingScore,
       checkIntervalSeconds,
+      redOpsMode,
       controlRangeId,
       controlCalderaUrl,
       apiKeyEnc,
@@ -1173,7 +1192,8 @@ export function chooseExerciseEffect(input: {
   const item = exerciseCatalogItem(input.catalogId, scenarioCatalog)
   const isCalderaCustom =
     input.catalogId.startsWith("caldera:") || !!input.calderaLinkId || !!input.calderaAbilityId || !!input.calderaAdversaryId
-  if (!item && !isCalderaCustom) throw new Error("Unknown effect.")
+  const isManualCustom = input.catalogId.startsWith("manual:")
+  if (!item && !isCalderaCustom && !isManualCustom) throw new Error("Unknown effect.")
 
   let resolvedSlotId: string | null = input.slotId?.trim() || null
   if (input.targetProxmoxId != null) {

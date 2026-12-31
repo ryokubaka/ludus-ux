@@ -14,6 +14,7 @@ import {
 import {
   isExerciseCalderaTransport,
   isExerciseCell,
+  isExerciseRedOpsMode,
   type ExerciseSlot,
 } from "@/lib/exercise/types"
 import { exercisesForActor } from "@/lib/exercise/view"
@@ -59,6 +60,8 @@ export async function POST(request: NextRequest) {
     seedDefaultScenario?: unknown
     startingScore?: unknown
     checkIntervalSeconds?: unknown
+    redOpsMode?: unknown
+    controlRangeId?: unknown
     slots?: unknown
     members?: unknown
     autoProvision?: unknown
@@ -92,6 +95,11 @@ export async function POST(request: NextRequest) {
       startingScore: body.startingScore != null ? Number(body.startingScore) : undefined,
       checkIntervalSeconds:
         body.checkIntervalSeconds != null ? Number(body.checkIntervalSeconds) : undefined,
+      redOpsMode: isExerciseRedOpsMode(body.redOpsMode) ? body.redOpsMode : "caldera",
+      controlRangeId:
+        typeof body.controlRangeId === "string" && body.controlRangeId.trim()
+          ? body.controlRangeId.trim()
+          : null,
       createdBy: admin.session.username,
     })
     createdExerciseId = exercise.id

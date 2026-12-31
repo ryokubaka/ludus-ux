@@ -123,6 +123,65 @@ describe("exercise infrastructure classification & emulation helpers", () => {
     expect(findEmulationWorkstations(vms).map((v) => v.proxmoxId)).toEqual([102])
   })
 
+  it("classifies the grey-space redirector as red/inet and never as the Fake Internet VM", () => {
+    const redirector = classifyLudusVmForExercise({
+      name: "EX1-cdn01",
+      ip: "10.9.50.20",
+      os: "linux",
+    })
+    expect(redirector).toEqual({
+      cell: "red",
+      zone: "inet",
+      os: "linux",
+      roleTag: "redirector",
+      vlan: 50,
+    })
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: false,
+        cell: "blue",
+        vmCell: redirector.cell,
+        action: "console",
+        memberSlotId: "slot-1",
+        vmSlotId: "slot-1",
+        exerciseStatus: "running",
+      }).allowed,
+    ).toBe(false)
+
+    const vms: ExerciseVm[] = [
+      {
+        exerciseId: "ex1",
+        slotId: "s1",
+        rangeId: "EX1",
+        proxmoxId: 110,
+        ludusId: 10,
+        name: "EX1-cdn01",
+        ip: "10.9.50.20",
+        vlan: 50,
+        os: "linux",
+        zone: "inet",
+        roleTag: "redirector",
+        cell: "red",
+      },
+      {
+        exerciseId: "ex1",
+        slotId: "s1",
+        rangeId: "EX1",
+        proxmoxId: 111,
+        ludusId: 11,
+        name: "EX1-inet",
+        ip: "10.9.50.10",
+        vlan: 50,
+        os: "linux",
+        zone: "inet",
+        roleTag: "inet",
+        cell: "control",
+      },
+    ]
+    expect(findFakeInternetVm(vms)?.proxmoxId).toBe(111)
+    expect(findFakeInternetVm([vms[0]])).toBeNull()
+  })
+
   it("builds valid GHOSTS timeline JSON with browser + Office activity on Windows", () => {
     const raw = buildGhostsTimelineJson({
       os: "windows",

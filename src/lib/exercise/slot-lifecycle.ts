@@ -54,15 +54,26 @@ export function classifyLudusVmForExercise(vm: {
     if (Number.isInteger(oct) && oct >= 0 && oct <= 255) vlan = oct
   }
 
+  const isRedirector =
+    /-(cdn|redirector)\d*\b/.test(name) ||
+    /\b(cdn-edge|cdn|redirector)\b/.test(name)
   const isControlInfra =
-    vlan === 50 ||
-    /-(inet|hollownet|fakeinet|ghosts-server|ghosts)\b/.test(name) ||
-    /\b(hollownet|fakeinet)\b/.test(name)
+    !isRedirector &&
+    (vlan === 50 ||
+      /-(inet|hollownet|fakeinet|ghosts-server|ghosts)\b/.test(name) ||
+      /\b(hollownet|fakeinet)\b/.test(name))
   const isRedByName = /\b(kali|caldera|red|adaptix|sliver|c2)\b/.test(name) || /-(kali|caldera|red)\d*/.test(name)
-  const cell: ExerciseVmCell = isControlInfra ? "control" : vlan === 99 || isRedByName ? "red" : "blue"
+  const cell: ExerciseVmCell = isRedirector
+    ? "red"
+    : isControlInfra
+      ? "control"
+      : vlan === 99 || isRedByName
+        ? "red"
+        : "blue"
 
   let zone: ExerciseVmZone = "it"
-  if (cell === "control" || vlan === 50) zone = "inet"
+  if (isRedirector) zone = "inet"
+  else if (cell === "control" || vlan === 50) zone = "inet"
   else if (cell === "red" || vlan === 99) zone = "red"
   else if (vlan === 20 || /(-so\b|-so\d|securityonion)/.test(name)) zone = "soc"
   else if (vlan === 40 || /-(hmi|plc|sim|scada|ot)\b/.test(name)) zone = "ot"
@@ -75,12 +86,13 @@ export function classifyLudusVmForExercise(vm: {
     os = "linux"
   } else if (/-(dc\d*|ws\d*|win\d*|analyst\d*)\b/.test(name) && !rawOs.includes("linux")) {
     os = "windows"
-  } else if (/-(kali\d*|caldera|so\d*|velo|openvas|hmi|plc|sim|target\d*|inet|hollownet|ghosts)\b/.test(name)) {
+  } else if (/-(kali\d*|caldera|so\d*|velo|openvas|hmi|plc|sim|target\d*|inet|hollownet|ghosts|cdn\d*|redirector\d*)\b/.test(name)) {
     os = "linux"
   }
 
   let roleTag: string | null = null
-  if (/-(inet|hollownet|fakeinet)\b|\bhollownet\b/.test(name)) roleTag = "inet"
+  if (isRedirector) roleTag = "redirector"
+  else if (/-(inet|hollownet|fakeinet)\b|\bhollownet\b/.test(name)) roleTag = "inet"
   else if (/ghosts/.test(name)) roleTag = "ghosts_server"
   else if (/caldera/.test(name)) roleTag = "caldera"
   else if (/kali/.test(name)) roleTag = "kali"

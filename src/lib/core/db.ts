@@ -1130,6 +1130,14 @@ function runMigrations(db: BetterSqlite3.Database): void {
         db.exec(`ALTER TABLE exercise_slots ADD COLUMN testing_checked_at INTEGER`)
       }
     },
+
+    // v31 — Red operations mode ('caldera' | 'manual') per exercise.
+    (db) => {
+      const exCols = db.prepare("PRAGMA table_info(exercises)").all() as Array<{ name: string }>
+      if (!exCols.some((c) => c.name === "red_ops_mode")) {
+        db.exec(`ALTER TABLE exercises ADD COLUMN red_ops_mode TEXT NOT NULL DEFAULT 'caldera'`)
+      }
+    },
   ]
 
   for (let v = current; v < migrations.length; v++) {

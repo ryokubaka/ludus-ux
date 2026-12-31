@@ -2608,6 +2608,19 @@ paths:
       operationId: runSlotEmulationAction
       security:
         - sessionCookie: []
+  /api/exercise/{id}/slots/{slotId}/red-infra:
+    get:
+      tags: [Range]
+      summary: Inspect the slot's OPSEC Adaptix red infrastructure — Hollownet redirector domains, BeaconHTTP listeners, and Reflectra payload artifacts (red, white, control, admin; scoped red members see only their slot)
+      operationId: getSlotRedInfra
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Deploy or remove a Hollownet redirector, start or stop an Adaptix BeaconHTTP listener, generate a Reflectra payload, or publish/deliver a payload artifact to an in-range target (red or admin, scoped to the member's slot)
+      operationId: runSlotRedInfraAction
+      security:
+        - sessionCookie: []
   /api/exercise/{id}/members:
     post:
       tags: [Range]
@@ -2737,6 +2750,13 @@ paths:
       tags: [Range]
       summary: List brokered exercise VMs the caller may open, or with `vmId` the view-only decision for one VM
       operationId: listExerciseConsoleVms
+      security:
+        - sessionCookie: []
+  /api/exercise/control-zone:
+    post:
+      tags: [Range]
+      summary: Deploy the shared out-of-scope Control Range (`training-control-zone`) blueprint — the prerequisite for Caldera-driven red actions (LUX admins)
+      operationId: deployExerciseControlZone
       security:
         - sessionCookie: []
   /api/exercise/me:

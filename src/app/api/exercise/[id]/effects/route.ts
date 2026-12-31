@@ -77,9 +77,9 @@ export async function POST(
   }
 
   const catalogId = typeof body.catalogId === "string" ? body.catalogId : ""
-  const directCalderaAbility = catalogId.startsWith("caldera:")
+  const allowCustomMitre = catalogId.startsWith("caldera:") || catalogId.startsWith("manual:")
   const mitreField = (value: unknown) =>
-    directCalderaAbility && typeof value === "string" ? value.trim().slice(0, 120) || null : null
+    allowCustomMitre && typeof value === "string" ? value.trim().slice(0, 120) || null : null
 
   try {
     const effect = chooseExerciseEffect({

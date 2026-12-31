@@ -98,8 +98,11 @@ export interface ResolvedCalderaTarget {
  * Resolve Caldera connection credentials for a blue-team slot:
  * 1. Per-slot Caldera if the slot has its own URL and API key.
  * 2. Otherwise the exercise's shared out-of-scope Control Range Caldera.
+ * Manual Red exercises never resolve a target, even when credentials remain saved.
  */
 export function resolveCalderaTargetForSlot(slot: ExerciseSlot): ResolvedCalderaTarget | null {
+  const ex = getExerciseRecord(slot.exerciseId)
+  if (ex?.redOpsMode === "manual") return null
   if (slot.calderaUrl && slot.calderaHasApiKey) {
     const apiKey = getExerciseSlotCalderaApiKey(slot.id)
     if (apiKey) {
@@ -113,7 +116,6 @@ export function resolveCalderaTargetForSlot(slot: ExerciseSlot): ResolvedCaldera
       }
     }
   }
-  const ex = getExerciseRecord(slot.exerciseId)
   if (ex?.controlCalderaUrl && ex.controlCalderaHasApiKey) {
     const apiKey = getExerciseControlCalderaApiKey(ex.id)
     if (apiKey) {

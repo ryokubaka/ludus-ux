@@ -57,7 +57,7 @@ export async function POST(
     if (!canKillCaldera(actor.isAdmin, cell)) {
       return NextResponse.json({ error: "Only white cell, exercise control, or admins can kill an effect." }, { status: 403 })
     }
-    if (!isManualRed && slot && effect.calderaOperationId && resolveCalderaTargetForSlot(slot)) {
+    if (slot && effect.calderaOperationId && resolveCalderaTargetForSlot(slot)) {
       await calderaKillOperation(slot, effect.calderaOperationId).catch(() => {})
       invalidateCalderaSlotSnapshotCache(slot.id)
       invalidateCalderaSlotSnapshotCache(id)
@@ -122,7 +122,7 @@ export async function POST(
 
   try {
     if (action === "reject") {
-      if (!isManualRed && slot && effect.calderaOperationId && effect.calderaLinkId && resolveCalderaTargetForSlot(slot)) {
+      if (slot && effect.calderaOperationId && effect.calderaLinkId && resolveCalderaTargetForSlot(slot)) {
         await calderaDecideLink(slot, effect.calderaOperationId, effect.calderaLinkId, "discard").catch(() => {})
         invalidateCalderaSlotSnapshotCache(slot.id)
         invalidateCalderaSlotSnapshotCache(id)

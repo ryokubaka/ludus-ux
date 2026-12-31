@@ -94,6 +94,12 @@ export async function POST(
   if (!memberCanActOnSlot(actor.isAdmin, member, slotId)) {
     return NextResponse.json({ error: "That slot is outside your exercise assignment." }, { status: 403 })
   }
+  if (!resolveCalderaTargetForSlot(slot)) {
+    return NextResponse.json(
+      { error: "Caldera is not configured for this slot, or the exercise uses Manual Red mode." },
+      { status: 409 },
+    )
+  }
   const body = await parseJsonBody<{
     action?: unknown
     operationId?: unknown

@@ -4,7 +4,7 @@ import path from "path"
 import { NextRequest } from "next/server"
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { resetDbForTests } from "@/lib/core/db"
-import { invalidateCalderaSlotSnapshotCache } from "@/lib/exercise/caldera-client"
+import { invalidateCalderaSlotSnapshotCache, resolveCalderaTargetForSlot } from "@/lib/exercise/caldera-client"
 import {
   chooseExerciseEffect,
   createExerciseInject,
@@ -504,5 +504,49 @@ describe("Manual Red Cell objectives and Control Zone settings over the API", ()
       controlCalderaHasApiKey: false,
       controlCalderaVmProxmoxId: null,
     })
+  })
+  it("treats saved Caldera credentials as unconfigured once the exercise is in Manual Red mode", async () => {
+    const ex = createExerciseRecord({ name: "Manual Red", createdBy: "admin" })
+    updateExerciseSettings(ex.id, {
+      controlRangeId: "CTRL3",
+      controlCalderaUrl: "http://10.3.99.10:8888",
+      controlCalderaApiKey: "ctrl-secret-3",
+      controlCalderaTransport: "direct",
+    })
+    const slot = createExerciseSlot({
+      exerciseId: ex.id,
+      name: "Blue Team 1",
+      rangeId: "EX4",
+      calderaUrl: "http://10.4.0.10:8888",
+      calderaApiKey: "slot-secret-4",
+      calderaTransport: "direct",
+    })
+    expect(resolveCalderaTargetForSlot(slot)?.source).toBe("slot")
+
+    updateExerciseSettings(ex.id, { redOpsMode: "manual" })
+    expect(resolveCalderaTargetForSlot(slot)).toBeNull()
+
+    setExerciseMember(ex.id, "red1", "red", null)
+    sessionState.username = "red1"
+    sessionState.isAdmin = false
+    const params = { params: Promise.resolve({ id: ex.id, slotId: slot.id }) }
+
+    const getRes = await getCaldera(jsonReq(`http://localhost/api/exercise/${ex.id}/slots/${slot.id}/caldera`, "GET"), params)
+    expect(getRes.status).toBe(200)
+    expect(await getRes.json()).toMatchObject({ configured: false, source: null, calderaUrl: null })
+
+    for (const body of [
+      { action: "start_manual_operation", adversaryId: "adv-1" },
+      { action: "sync_pending_links" },
+      { action: "import_link", operationId: "op-1", linkId: "lk-1" },
+    ]) {
+      const res = await postCaldera(
+        jsonReq(`http://localhost/api/exercise/${ex.id}/slots/${slot.id}/caldera`, "POST", body),
+        { params: Promise.resolve({ id: ex.id, slotId: slot.id }) },
+      )
+      expect(res.status).toBe(409)
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(listExerciseEffects(ex.id, slot.id)).toHaveLength(0)
   })
 })

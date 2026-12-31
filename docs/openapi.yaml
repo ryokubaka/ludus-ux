@@ -2572,7 +2572,7 @@ paths:
         - sessionCookie: []
     post:
       tags: [Range]
-      summary: Run slot lifecycle action (sync_vms, provision, clean_snapshot, reset)
+      summary: Run slot lifecycle action (sync_vms, provision, clean_snapshot, reset, enable_testing)
       operationId: runExerciseSlotAction
       security:
         - sessionCookie: []
@@ -2593,6 +2593,19 @@ paths:
       tags: [Range]
       summary: Start manual Caldera operation, sync or import paused links, fetch link output, or kill operations
       operationId: runSlotCalderaAction
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/slots/{slotId}/emulation:
+    get:
+      tags: [Range]
+      summary: Live Fake Internet (Hollownet), GHOSTS workstation emulation, and Ludus testing mode status for one slot (white, control, admin)
+      operationId: getSlotEmulationState
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Enable Ludus testing mode, restart Hollownet, publish custom Fake Internet site overlays, or start/stop/reconfigure GHOSTS workstation emulation (white, control, admin)
+      operationId: runSlotEmulationAction
       security:
         - sessionCookie: []
   /api/exercise/{id}/members:

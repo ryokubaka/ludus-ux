@@ -8,6 +8,7 @@ import {
   updateExerciseSlot,
 } from "@/lib/exercise/store"
 import {
+  ensureExerciseSlotTestingMode,
   provisionExerciseSlotRange,
   resetExerciseSlotToClean,
   snapshotExerciseSlotClean,
@@ -119,8 +120,25 @@ export async function POST(
       logLuxRouteAction(request, admin.session, { detail: `slot=${slotId} reset` })
       return finishAdminResponse(NextResponse.json(result), admin)
     }
+    if (action === "enable_testing") {
+      const result = await ensureExerciseSlotTestingMode(slot, fallbackKey)
+      logLuxRouteAction(request, admin.session, {
+        outcome: result.ok ? "success" : "failure",
+        detail: `slot=${slotId} enable_testing ok=${result.ok}${result.error ? ` err=${result.error}` : ""}`,
+      })
+      if (!result.ok) {
+        return finishAdminResponse(
+          NextResponse.json({ error: result.error || "Could not enable testing mode.", ...result }, { status: 502 }),
+          admin,
+        )
+      }
+      return finishAdminResponse(NextResponse.json(result), admin)
+    }
     return finishAdminResponse(
-      NextResponse.json({ error: "Action must be sync_vms, provision, clean_snapshot, or reset." }, { status: 400 }),
+      NextResponse.json(
+        { error: "Action must be sync_vms, provision, clean_snapshot, reset, or enable_testing." },
+        { status: 400 },
+      ),
       admin,
     )
   } catch (err) {

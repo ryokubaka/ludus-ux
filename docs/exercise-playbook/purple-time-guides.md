@@ -22,6 +22,9 @@
 3. **`16:20 – 16:35` (15 min) — "What You Should Have Seen" & Live Hunt Demo:** Red + White walk through exact Security Onion, Sysmon, Velociraptor, and host artifacts side-by-side.
 4. **`16:35 – 16:45` (10 min) — Tuning, Q&A & Non-Spoiler Readiness:** Agree on 2–3 concrete detection/process upgrades Blue can apply first thing tomorrow morning.
 
+### Separating Real Users from the Adversary (All Days)
+`WS01`/`WS02` have live GHOSTS domain users browsing the Fake Internet (VLAN 50) and editing Word and PowerPoint files, so browser, Office, DNS, and HTTPS events are constant. When debriefing, show how Red's activity differed from that baseline (process, parent chain, account, destination, timing) and call out any containment that would have cut off legitimate users. Do not reveal the AD CS findings before Day 3.
+
 ---
 
 ## Day 1 Purple Time — *Quiet Storm* (Baseline, Recon & Initial Staging)
@@ -96,6 +99,7 @@
 - **`10:15` (`MSEL-303`):** Created rogue account `svc_backup_ops` on `DC01` (`T1136.001`/`T1136.002`).
 - **`11:15` (`MSEL-304`):** Staged `C:\ProgramData\ad_sync_audit.ps1` on `DC01` (`T1105`).
 - **`13:30` (`MSEL-305`):** Authenticated to Linux infrastructure host `velo` (`10.X.10.20`) via SSH (`T1021.004`) and staged `/tmp/sysupdate.sh` (`T1105`).
+- **`14:00` (`MSEL-307`):** Abused a misconfigured AD CS certificate template (`ESC1`) to obtain a certificate as a Domain Admin and authenticated with PKINIT (`T1649`). Mention `ESC8` relay only if Red actually ran it.
 
 ### 2. What Blue Team Should Have Seen
 - **Lateral Movement & Credential Access (`DC01`):**
@@ -105,10 +109,16 @@
 - **Linux Infrastructure Blind Spot (`velo`):**
   - Zeek `ssh.log` in Security Onion: `event.dataset: "zeek.ssh" AND destination.ip: "10.X.10.20"`
   - Host triage on `velo`: `grep -E "Accepted|Failed" /var/log/auth.log`, `ls -la /tmp/`, `last -n 10`.
+- **AD CS Abuse (`ESC1` / `ESC8`):**
+  - Security Onion KQL (CA requests and issuance): `winlog.event_id: ("4886" OR "4887" OR "4898") AND host.name: "DC01*"`
+  - Security Onion KQL (certificate logon): `winlog.event_id: "4768" AND winlog.event_data.PreAuthType: "16"`
+  - Hunt: `certipy find -vulnerable`, BloodHound AD CS edges, and `certutil -view -restrict "Disposition=20"` on `DC01` to list issued certificates.
+  - Remediation check: template no longer lets the enrollee supply the subject (or needs manager approval, or is unpublished), the certificate is revoked, and web enrollment is hardened. A password reset alone does **not** invalidate an issued certificate.
 - **Forensic Intel Clue:** Teams that read `C:\ProgramData\ad_sync_audit.ps1` before deleting it spotted references to `10.X.40.0/24`!
 
 ### 3. Common Misses & Tuning Takeaways
 - **Common Miss #1:** 100% focus on Windows endpoints while leaving Linux servers (`velo`, `openvas`) unmonitored with default credentials.
+- **Common Miss (AD CS):** Resetting passwords but leaving the issued certificate and the vulnerable template in place.
 - **Common Miss #2:** Deleting `ad_sync_audit.ps1` without reading its contents—incident response is intelligence gathering, not just janitorial cleanup!
 - **Tomorrow's Non-Spoiler Focus:** Review your full network map across **all** VLANs (not just VLAN 10) and verify where Security Onion does and does *not* have visibility.
 

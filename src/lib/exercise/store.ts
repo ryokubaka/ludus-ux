@@ -88,6 +88,8 @@ type SlotRow = {
   caldera_api_key_enc: string | null
   caldera_transport: string
   caldera_vm_proxmox_id: number | null
+  testing_enabled: number
+  testing_checked_at: number | null
   status: string
   last_error: string | null
   created_at: number
@@ -257,6 +259,8 @@ function asSlot(row: SlotRow): ExerciseSlot {
     calderaHasApiKey: !!row.caldera_api_key_enc,
     calderaTransport: isExerciseCalderaTransport(row.caldera_transport) ? row.caldera_transport : "guest_agent",
     calderaVmProxmoxId: row.caldera_vm_proxmox_id,
+    testingEnabled: row.testing_enabled === 1,
+    testingCheckedAt: row.testing_checked_at ?? null,
     status: isExerciseSlotStatus(row.status) ? row.status : "ready",
     lastError: row.last_error,
     createdAt: row.created_at,
@@ -838,6 +842,8 @@ export function updateExerciseSlot(
     calderaApiKey?: string | null
     calderaTransport?: ExerciseCalderaTransport
     calderaVmProxmoxId?: number | null
+    testingEnabled?: boolean
+    testingCheckedAt?: number | null
     status?: ExerciseSlotStatus
     lastError?: string | null
   },
@@ -867,6 +873,8 @@ export function updateExerciseSlot(
        caldera_api_key_enc = ?,
        caldera_transport = ?,
        caldera_vm_proxmox_id = ?,
+       testing_enabled = ?,
+       testing_checked_at = ?,
        status = ?,
        last_error = ?,
        updated_at = ?
@@ -886,6 +894,8 @@ export function updateExerciseSlot(
       ? patch.calderaTransport
       : existing.calderaTransport,
     patch.calderaVmProxmoxId !== undefined ? patch.calderaVmProxmoxId : existing.calderaVmProxmoxId,
+    patch.testingEnabled !== undefined ? (patch.testingEnabled ? 1 : 0) : existing.testingEnabled ? 1 : 0,
+    patch.testingCheckedAt !== undefined ? patch.testingCheckedAt : existing.testingCheckedAt,
     patch.status !== undefined && isExerciseSlotStatus(patch.status) ? patch.status : existing.status,
     patch.lastError !== undefined ? patch.lastError : existing.lastError,
     Date.now(),

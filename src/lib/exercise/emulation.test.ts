@@ -1,0 +1,150 @@
+import { describe, expect, it } from "vitest"
+import { decideExerciseVmAccess } from "@/lib/exercise/access"
+import {
+  buildGhostsTimelineJson,
+  findEmulationWorkstations,
+  findFakeInternetVm,
+} from "@/lib/exercise/emulation"
+import { classifyLudusVmForExercise } from "@/lib/exercise/slot-lifecycle"
+import type { ExerciseVm } from "@/lib/exercise/types"
+
+describe("exercise infrastructure classification & emulation helpers", () => {
+  it("classifies VLAN 50 / *-inet VMs as control infrastructure inaccessible to Blue and Red", () => {
+    const inet = classifyLudusVmForExercise({
+      name: "EX1-inet",
+      ip: "10.9.50.10",
+      os: "linux",
+    })
+    expect(inet).toEqual({
+      cell: "control",
+      zone: "inet",
+      os: "linux",
+      roleTag: "inet",
+      vlan: 50,
+    })
+
+    // Blue and Red must NEVER see or open consoles on control infrastructure VMs
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: false,
+        cell: "blue",
+        vmCell: inet.cell,
+        action: "list",
+        memberSlotId: "slot-1",
+        vmSlotId: "slot-1",
+        exerciseStatus: "running",
+      }).allowed,
+    ).toBe(false)
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: false,
+        cell: "red",
+        vmCell: inet.cell,
+        action: "console",
+        memberSlotId: null,
+        vmSlotId: "slot-1",
+        exerciseStatus: "running",
+      }).allowed,
+    ).toBe(false)
+    expect(
+      decideExerciseVmAccess({
+        isAdmin: true,
+        cell: null,
+        vmCell: inet.cell,
+        action: "console",
+        memberSlotId: null,
+        vmSlotId: "slot-1",
+        exerciseStatus: "running",
+      }).allowed,
+    ).toBe(true)
+  })
+
+  it("discovers Hollownet Fake Internet VM and GHOSTS workstations in a slot", () => {
+    const vms: ExerciseVm[] = [
+      {
+        exerciseId: "ex1",
+        slotId: "s1",
+        rangeId: "EX1",
+        proxmoxId: 101,
+        ludusId: 1,
+        name: "EX1-dc01",
+        ip: "10.9.10.10",
+        vlan: 10,
+        os: "windows",
+        zone: "it",
+        roleTag: "dc",
+        cell: "blue",
+      },
+      {
+        exerciseId: "ex1",
+        slotId: "s1",
+        rangeId: "EX1",
+        proxmoxId: 102,
+        ludusId: 2,
+        name: "EX1-ws01",
+        ip: "10.9.10.11",
+        vlan: 10,
+        os: "windows",
+        zone: "it",
+        roleTag: "workstation",
+        cell: "blue",
+      },
+      {
+        exerciseId: "ex1",
+        slotId: "s1",
+        rangeId: "EX1",
+        proxmoxId: 103,
+        ludusId: 3,
+        name: "EX1-inet",
+        ip: "10.9.50.10",
+        vlan: 50,
+        os: "linux",
+        zone: "inet",
+        roleTag: "inet",
+        cell: "control",
+      },
+      {
+        exerciseId: "ex1",
+        slotId: "s1",
+        rangeId: "EX1",
+        proxmoxId: 104,
+        ludusId: 4,
+        name: "EX1-analyst01",
+        ip: "10.9.10.13",
+        vlan: 10,
+        os: "windows",
+        zone: "it",
+        roleTag: "analyst",
+        cell: "blue",
+      },
+    ]
+
+    expect(findFakeInternetVm(vms)?.proxmoxId).toBe(103)
+    expect(findEmulationWorkstations(vms).map((v) => v.proxmoxId)).toEqual([102])
+  })
+
+  it("builds valid GHOSTS timeline JSON with browser + Office activity on Windows", () => {
+    const raw = buildGhostsTimelineJson({
+      os: "windows",
+      profile: "office_worker",
+      browseEnabled: true,
+      officeEnabled: true,
+      intervalMinutes: 5,
+    })
+    const parsed = JSON.parse(raw) as {
+      Id: string
+      Status: string
+      TimeLineHandlers: Array<{ HandlerType: string; TimeLineEvents: Array<{ Command: string; CommandArgs: string[] }> }>
+    }
+    expect(parsed.Id).toBe("lux-office_worker")
+    expect(parsed.Status).toBe("Run")
+    expect(parsed.TimeLineHandlers.some((h) => h.HandlerType === "BrowserChrome")).toBe(true)
+    expect(
+      parsed.TimeLineHandlers.some(
+        (h) =>
+          h.HandlerType === "Command" &&
+          h.TimeLineEvents.some((e) => e.CommandArgs.some((a) => a.includes("Invoke-OfficeActivity.ps1"))),
+      ),
+    ).toBe(true)
+  })
+})

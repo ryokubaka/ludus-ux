@@ -53,7 +53,7 @@ export interface ExerciseExistingRangeVmOption {
   proxmoxId: number
   name: string
   ip: string | null
-  cell: "blue" | "red"
+  cell: "blue" | "red" | "control"
   zone: string
   roleTag: string | null
 }

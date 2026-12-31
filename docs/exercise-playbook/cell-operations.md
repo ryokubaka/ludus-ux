@@ -21,6 +21,7 @@ LUX enforces cell isolation at the server level (`src/lib/exercise/access.ts`):
 | Kill Switch (`Kill op` / `Kill all`) | Hidden (`403`) | No | **Yes** | **Yes** | **Yes** |
 | Automated QEMU Grading & Scoreboard | Hidden (`403`) | Hidden (`403`) | **Full view + Run checks + Manual grade** | Full view | Full access |
 | Notifications Queue | Receive Blue/All + Ack/Rescind | Receive Red/All | Send/Deliver + View MTTA + Rescind | Send/Deliver + View MTTA | Full access |
+| Emulation & Fake Internet Panel | Hidden (`403`) | Hidden (`403`) | **Adjust user noise, publish pages** | Manage | Full manage |
 | Scenario Builder & Slot Lifecycle | Hidden (`403`) | Hidden (`403`) | View | Manage clock/injects | Full manage |
 
 > [!IMPORTANT]
@@ -62,6 +63,8 @@ Run this exact schedule each day (adjust wall-clock hours to your training site 
    - Assign all participants under **Slots & Cells**: pin every Blue user to their specific `slotId`, assign Red/White/Control roles across all slots (or per-slot assessors for large cohorts).
 3. **Provision, Sync & Snapshot:**
    - Click **Provision** on each slot, wait for `ready`, click **Sync VMs from Ludus**, verify Caldera connectivity (`guest_agent` transport auto-configured), verify all 4 Sandcat agents (`DC01`, `WS01`, `WS02`, `hmi`), and click **Take clean snapshot** (`exercise_clean_snapshot`).
+   - LUX automatically places deployed Blue ranges into Ludus **Testing Mode** (`block_internet: true`), so no external Internet traffic can leak while Hollownet simulates web and DNS inside the range. Confirm the **Testing Mode: Active** pill on the **Emulation & Fake Internet** panel for every slot.
+   - On the same panel, confirm Hollownet (VLAN 50) is `Active` and GHOSTS is `Running` on `WS01`/`WS02` before taking the snapshot.
 4. **Optional Air-Gapped Gateway Bridge:**
    - If the exercise server is air-gapped and receives external threat-intel or Red proposals via a separate Gateway mini PC, issue a scoped token under **Scenarios & Gateway → Gateway Bridge**, set a daily proposal cap, and verify **Unplug / Revoke** works before STARTEX.
 
@@ -79,7 +82,7 @@ White Cell is the **referee, safety officer, narrator, and grader**. White Cell 
 ### Approval Gate Protocol (`Red Effects & Caldera` Tab)
 Before clicking **Approve** on any pending Red proposal, verify four checks (takes ~15 seconds):
 1. **Timing:** Does the proposal align with the current Day/Wave window in [msel-and-grading.md](msel-and-grading.md)?
-2. **Target & Scope:** Is the target VM a valid Blue asset for today's phase (e.g., **do NOT approve VLAN 40 OT effects before Day 4**)?
+2. **Target & Scope:** Is the target VM a valid Blue asset for today's phase (e.g., **do NOT approve VLAN 40 OT effects before Day 4**, or the AD CS effect before Day 3)?
 3. **Fairness Across Slots:** If running multiple Blue Teams, confirm Red has proposed the equivalent wave across *all* slots within a ±10-minute window.
 4. **Slot Stability:** Confirm the target slot isn't currently recovering from a technical outage or hypervisor issue.
 
@@ -96,6 +99,12 @@ Before clicking **Approve** on any pending Red proposal, verify four checks (tak
 - **Automated Sweeps:** LUX's background scheduler runs out-of-band QEMU guest-agent checks every `checkIntervalSeconds` (default `60s`), serialized per VM so probes never contend. Use **Grading → Run checks now** before Purple Time and before ENDEX to capture an exact point-in-time snapshot.
 - **Manual Grades:** For non-automated objectives (e.g., quality of an Incident Report, OT safety communication before changing a PLC state, or hands-on-keyboard Kali/Adaptix actions without a catalog check), record a manual grade note in LUX's Grading view.
 - **Notifications & MTTA:** Queued notifications stay in the **Notifications** send queue until White/Control/Admin clicks **Send now** (highlighted with a **Ready to send · T+Xm** badge when due) or **Send early** to override timing. Once sent, monitor Blue acknowledgement latency; if a Blue Team leaves a critical notification unacknowledged for >30 minutes, check whether they missed the tab badge or are tunnel-visioned on a single host—note it for Purple Time.
+
+### Emulation & Fake Internet (`Emulation & Fake Internet` Panel)
+- **User noise:** GHOSTS domain users on `WS01`/`WS02` browse the Fake Internet and work in Word and PowerPoint continuously. Per workstation, choose a profile, toggle web and Office activity, set the interval, then **Apply Profile**, **Start**, or **Stop**. Raise noise to hide less in a strong team's view; use **Quiet (Low Noise)** for a team that is stuck.
+- **Fairness:** apply the same profile and interval to every slot at about the same time, and note each change in the AAR.
+- **Scenario pages:** use **Publish Custom Website Overlay** to put breaking news or a vendor advisory on a Fake Internet domain (for example `epa-water-alerts.gov` or `scada-vendor-updates.com`) to reinforce an MSEL inject. Pages go live within 5 seconds. They exist only inside that team's range, so publish to each slot.
+- **Recovery:** if users stop generating web traffic, check the Hollownet status and use **Restart Fake Internet**.
 
 ---
 
@@ -132,6 +141,7 @@ Red Cell's job is to be a **disciplined, realistic, instructive adversary**—no
 | **Security Onion (`so33`) RAM spikes or Kibana sluggish** | Check LUX header resource pill; SSH to `so33` (`onion`) and check `so-status`. Pause exercise clock if telemetry is down >10 minutes so Blue is not penalized during sensor recovery. | Range Admin / ExCon |
 | **Sandcat agent stops beaconing (Blue killed `sandcat.exe`)** | Expected defensive win if Blue discovered and terminated it! Log Blue's detection credit. For subsequent days' MSEL waves, Red either uses an approved alternate host (`WS02`/`DC01`), uses hands-on `kali01`/Adaptix, or ExCon authorizes a scheduled re-entry phish inject. | Red + White Cell |
 | **Blue Team completely breaks a VM (unbootable / deleted AD)** | Pause that slot's clock/Red wave; Range Admin restores the single VM from `exercise_clean_snapshot` (or full slot rollback via LUX **Reset to clean snapshot** if catastrophic) and documents the availability penalty in White Cell notes. | Range Admin / ExCon |
+| **Emulated users stop, or web traffic fails on workstations** | Open **Emulation & Fake Internet**: confirm Testing Mode is Active, restart Hollownet if `Stopped`, then **Start** GHOSTS on the affected workstation. Tell Blue with a `NO DUFF — Technical` notification if telemetry was affected. | White Cell / Admin |
 | **Red Team accidentally runs an unapproved or off-day action** | White Cell immediately triggers **Kill all Caldera ops** in LUX and calls `FREEZE RED`. ExCon pauses clock, assesses impact, cleans up the out-of-scope artifact, and logs an incident note. | White Cell + ExCon |
 | **One Blue Team is far ahead / far behind in a multi-team cohort** | Keep the core MSEL timing identical for scoring fairness. Give ahead teams optional **Bonus Hunt Injects** (e.g., open-ended Velociraptor threat hunt or OpenVAS remediation report); give struggling teams structured **Help Desk / ISAC Tip Notifications** (noted by White Cell for qualitative context). | White Cell + ExCon |
 | **Host RAM hits `tight` or `insufficient` in LUX header** | Do not provision new slots; stop unused non-exercise ranges in LUX Dashboard; check `so33` (20 GB) and `openvas` (8 GB) memory usage. | Range Admin |

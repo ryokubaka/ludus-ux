@@ -84,12 +84,12 @@ export function ExerciseLaunchChecklist({
     },
     {
       num: 2,
-      title: "Deploy ranges & sync VMs",
+      title: "Deploy ranges, isolate Internet & sync VMs",
       done: hasSlots && hasVms,
       detail: hasVms
-        ? `${vms.length} VM${vms.length === 1 ? "" : "s"} mapped across ${slots.length} slot${slots.length === 1 ? "" : "s"}.`
+        ? `${vms.length} VM${vms.length === 1 ? "" : "s"} mapped across ${slots.length} slot${slots.length === 1 ? "" : "s"} · Testing mode (no external Internet): ${slots.filter((s) => s.testingEnabled).length}/${slots.length} active.`
         : hasSlots
-          ? "Deploy the blueprint to each slot range, then sync VMs to classify Blue/Red/OT hosts and auto-discover Caldera."
+          ? "Deploy the blueprint or Hot Clone to each slot range. LUX automatically places deployed Blue ranges into Ludus testing mode (no external Internet) and syncs VMs."
           : "Waiting on Step 1.",
       action:
         hasSlots && canManage ? (

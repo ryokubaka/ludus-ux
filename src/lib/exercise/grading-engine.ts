@@ -18,6 +18,7 @@ import {
   raiseExerciseRoeViolation,
   recordExerciseGrade,
 } from "@/lib/exercise/store"
+import { syncSlotVmsFromLudus } from "@/lib/exercise/slot-lifecycle"
 import {
   normalizeExerciseUsername,
   notificationAckLatencyMs,
@@ -342,6 +343,7 @@ export async function runExerciseCheckSweep(
 type SchedulerState = {
   timer: ReturnType<typeof setInterval> | null
   lastSweepByExercise: Map<string, number>
+  lastProvisionCheckBySlot?: Map<string, number>
   inflight: Set<string>
   vmLocks?: Map<number, Promise<void>>
 }
@@ -391,13 +393,42 @@ async function withVmGuestExecLock<T>(proxmoxId: number, fn: () => Promise<T>): 
 async function schedulerTick(): Promise<void> {
   if (!getSettings().exerciseEnabled) return
   const state = schedulerState()
+  if (!state.lastProvisionCheckBySlot) state.lastProvisionCheckBySlot = new Map()
   const now = Date.now()
-  let exercises: ExerciseRecord[]
+  let allExercises: ExerciseRecord[]
   try {
-    exercises = listExerciseRecords().filter((ex) => ex.status === "running")
+    allExercises = listExerciseRecords()
   } catch {
     return
   }
+
+  // Watch provisioning blue-team slots (even while the exercise is still in draft):
+  // as soon as Ludus reports SUCCESS, sync VMs and automatically place the range into
+  // Ludus testing mode (no external Internet).
+  for (const ex of allExercises) {
+    if (ex.status === "ended") continue
+    let slots: ExerciseSlot[]
+    try {
+      slots = listExerciseSlots(ex.id)
+    } catch {
+      continue
+    }
+    for (const slot of slots) {
+      if (slot.status !== "provisioning") continue
+      const lockKey = `slot:${slot.id}`
+      const lastCheck = state.lastProvisionCheckBySlot.get(slot.id) ?? 0
+      if (now - lastCheck < 30_000 || state.inflight.has(lockKey)) continue
+      state.inflight.add(lockKey)
+      state.lastProvisionCheckBySlot.set(slot.id, now)
+      void syncSlotVmsFromLudus(slot, undefined, { autoEnableTesting: true })
+        .catch(() => null)
+        .finally(() => {
+          state.inflight.delete(lockKey)
+        })
+    }
+  }
+
+  const exercises = allExercises.filter((ex) => ex.status === "running")
 
   for (const ex of exercises) {
     // Queued notifications (status="scheduled") are NOT auto-delivered; White Cell,

@@ -1119,6 +1119,17 @@ function runMigrations(db: BetterSqlite3.Database): void {
           ON exercise_roe_violations(slot_id, status);
       `)
     },
+
+    // v30 — Track Ludus testing mode (internet isolation) status per exercise slot.
+    (db) => {
+      const slotCols = db.prepare("PRAGMA table_info(exercise_slots)").all() as Array<{ name: string }>
+      if (!slotCols.some((c) => c.name === "testing_enabled")) {
+        db.exec(`ALTER TABLE exercise_slots ADD COLUMN testing_enabled INTEGER NOT NULL DEFAULT 0`)
+      }
+      if (!slotCols.some((c) => c.name === "testing_checked_at")) {
+        db.exec(`ALTER TABLE exercise_slots ADD COLUMN testing_checked_at INTEGER`)
+      }
+    },
   ]
 
   for (let v = current; v < migrations.length; v++) {

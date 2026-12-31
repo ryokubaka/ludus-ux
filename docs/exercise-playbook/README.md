@@ -2,6 +2,13 @@
 
 **Operation IRON WATER** is a five-day, full-spectrum Red vs. Blue cyber defense exercise built for **Ludus UX (LUX)** and the `ludus-source-meow/training-range` blueprint. One or more isolated Blue Teams defend a simulated municipal water utility (**Meridian Municipal Water Authority**, domain `meow.local`) spanning Enterprise IT, a dedicated SOC stack, and an ICS/OT treatment plant network against a realistic, progressive adversary (**HYDROSPIDER**) orchestrated through LUX's White Cell–gated MITRE Caldera workflow and human Red Team operators.
 
+### Realism Layer: Enterprise Clutter, Fake Internet & Live Users
+
+- **Enterprise Active Directory:** `meow.local` (or `ironwater.local`, if your blueprint is configured with that name) is seeded BadBlood-style with 350+ enterprise users, 60+ nested security groups, and random corporate GPOs. `DC01` also runs an Active Directory Certificate Services **Enterprise CA** with deliberately misconfigured certificate templates (`ESC1`, `ESC4`, `ESC8`). Blue has to hunt through real AD clutter with BloodHound, Certipy, or PowerShell; three obvious accounts will not jump out.
+- **Fake Internet (Hollownet):** an `*-inet` VM on **VLAN 50** serves 360+ predefined websites over HTTPS (certificates from a lab CA) and answers catch-all DNS.
+- **Constant user emulation (CMU SEI GHOSTS):** domain users on `WS01` and `WS02` browse those sites and open and edit Word (`.docx`) and PowerPoint (`.pptx`) documents all day.
+- **Automatic Testing Mode:** LUX places deployed Blue ranges into Ludus Testing Mode (`block_internet: true`), so no external Internet traffic leaks out while Hollownet simulates web and DNS traffic inside the range.
+
 ---
 
 ## Playbook Package & OPSEC Distribution
@@ -76,6 +83,9 @@ graph TB
         subgraph V20["VLAN 20 — Blue SOC"]
             SO["so33 (Security Onion 3.3)<br/>10.X.20.20:443"]
         end
+        subgraph V50["VLAN 50 — Fake Internet"]
+            INET["*-inet (Hollownet)<br/>DNS + HTTPS"]
+        end
         subgraph V40["VLAN 40 — Blue OT / ICS"]
             HMI["hmi (FUXA)<br/>10.X.40.10:1881"]
             PLC["plc (OpenPLC v4)<br/>10.X.40.20:8443"]
@@ -88,6 +98,8 @@ graph TB
     CAL -.->|"Sandcat TCP 8888"| WS2
     CAL -.->|"Sandcat TCP 8888"| HMI
     AN -->|"SOC Console"| SO
+    WS1 -->|"Emulated user web traffic"| INET
+    WS2 -->|"Emulated user web traffic"| INET
     HMI <-->|"Modbus TCP 502"| PLC
     HMI <-->|"Modbus TCP 502"| SIM
 ```
@@ -101,6 +113,9 @@ Always check LUX's header **Host Resources pill** (free RAM, CPU %, disk %) and 
 | `training-range` (Full IT + SOC + OT) | 13 + router | ~66 GB | 32 | Full 5-day Operation IRON WATER per team |
 | `training-range-lite` (Cross-OS Dress Rehearsal) | 4 + router | ~11 GB | 8 | Dry runs, Red/White facilitator rehearsals, small lab servers (adapts Days 1–3 Windows `ws01` + Linux `target01` modules) |
 | `training-range-blue` + `training-control-zone` | 2 + router (+ 1 shared) | ~4 GB (+ 3 GB shared) | 4 (+ 2 shared) | High-density cohorts with zero Red infrastructure inside Blue ranges |
+
+> [!NOTE]
+> The `training-range` figures above do not include the Hollownet VM. Use LUX's pre-deploy capacity banner for the exact total.
 
 > [!TIP]
 > **Hot Clone Acceleration:** When running 2 or more Blue Teams on `training-range`, create **one** Hot Clone source range from `training-range` 3–5 days before STARTEX (verifying Security Onion, Velociraptor, FUXA, OpenPLC, and Caldera are fully healthy and settled), then deploy each Blue Team slot (`EX1`, `EX2`, …) via **Hot Clone** in LUX. This reduces multi-slot provisioning from hours to minutes and guarantees identical starting baselines across teams.
@@ -149,10 +164,12 @@ Things that are easiest to forget — complete these before STARTEX so Day 1 run
   - Verify Caldera (`Red Effects & Caldera` tab in LUX) shows **4 live trusted Sandcat agents** per slot: `DC01`, `WS01`, `WS02` (`blue-it`), and `hmi` (`blue-ot`).
   - Run a **test QEMU grading sweep** (`Grading → Run checks now`) and confirm `0` errors across Windows (`cmd.exe` ~1s), Linux (`/bin/sh` ~1s), and OT Modbus (`python3` FC03 on `sim:502`).
   - Test a Blue user login (confirm Red/White tabs & Red VMs are invisible), a White user login (confirm consoles are **view-only** and Approve button NEVER sends), and a Red user login (confirm Blue consoles are hidden and unapproved effects return `409`).
+  - On LUX's **Emulation & Fake Internet** panel, confirm Hollownet is `Active` with its Root CA ready, and GHOSTS is `Running` on `WS01` and `WS02` with a domain user logged in.
+  - Verify the ADCS CA on `DC01` publishes its templates and that Certification Services auditing records Event IDs `4886`/`4887` for a test request.
 - [ ] Take a **Clean Baseline Snapshot** (`exercise_clean_snapshot`) on every slot via LUX!
 
 ### T-1 Day (Final Readiness)
-- [ ] Enable Ludus **Testing Mode** (if blocking guest internet is required for exercise isolation) *after* all roles and FUXA setup are complete.
+- [ ] Confirm every Blue slot shows **Testing Mode: Active (No external internet)**. LUX enables it automatically for deployed Blue ranges; if a slot shows Off, click **Enable Testing Mode** after all roles and FUXA setup are complete.
 - [ ] Confirm out-of-band communications channels (voice/chat rooms: `#ex-announcements`, `#blue-team-N`, `#white-cell`, `#red-cell`, `#excon-private`).
 - [ ] Distribute [blue-team-inbrief.md](blue-team-inbrief.md) and individual LUX login credentials to Blue Teams.
 - [ ] Hold a 30-minute Red + White + Control sync to confirm Day 1 MSEL timing, safety phrase (**"REAL WORLD / NO DUFF"**), and emergency kill-switch ownership.
@@ -162,7 +179,7 @@ Things that are easiest to forget — complete these before STARTEX so Day 1 run
 ## Safety, Rules of Engagement & Emergency Procedures
 
 - **Real-World Break Word:** Prefix any non-exercise safety, hardware, or personal issue with **`NO DUFF`** / **`REAL WORLD`**. All simulation pauses immediately for affected personnel.
-- **Exercise Scope Boundary:** All offensive and defensive actions stay strictly inside each slot's Proxmox VLANs (`10.X.10.0/24`, `10.X.20.0/24`, `10.X.40.0/24`, `10.X.99.0/24`). Targeting the LUX server, Proxmox hypervisor, WireGuard host, or another Blue Team's slot is strictly forbidden and grounds for immediate suspension.
+- **Exercise Scope Boundary:** All offensive and defensive actions stay strictly inside each slot's Proxmox VLANs (`10.X.10.0/24`, `10.X.20.0/24`, `10.X.40.0/24`, `10.X.50.0/24`, `10.X.99.0/24`). Targeting the LUX server, Proxmox hypervisor, WireGuard host, or another Blue Team's slot is strictly forbidden and grounds for immediate suspension.
 - **Emergency Red Stop (Kill Switch):** White Cell, Exercise Control, or any LUX Admin can halt all active Caldera operations for a slot in one click via **Red Effects & Caldera → Kill all Caldera ops** (or kill a single effect). Red Team must immediately freeze hands-on-keyboard activity on `kali01`/`kali02` when White Cell calls **`FREEZE RED`** in `#red-cell`.
 - **No Unapproved Effects:** Every Caldera ability, manual-op step, and hands-on-keyboard exploit must be proposed in LUX and explicitly approved by White Cell/Control/Admin before Red Cell clicks **Send / Execute**.
 

@@ -25,6 +25,7 @@ import {
 } from "@/lib/exercise/store"
 import type { ExerciseSlot, ExerciseVm, ExerciseVmCell, ExerciseVmOs, ExerciseVmZone } from "@/lib/exercise/types"
 import { proxmoxGuestExec, proxmoxVmPowerAction } from "@/lib/proxmox/proxmox-guest-agent"
+import { runTestingStartEfiEnrollPreflight } from "@/lib/proxmox/proxmox-testing-stop-preflight"
 
 export interface ClassifiedVm {
   cell: ExerciseVmCell
@@ -35,7 +36,7 @@ export interface ClassifiedVm {
 }
 
 /**
- * Classify a Ludus VM into cell (`blue` | `red`), zone (`red` | `it` | `soc` | `ot`),
+ * Classify a Ludus VM into cell (`blue` | `red` | `control`), zone (`red` | `it` | `soc` | `ot` | `inet`),
  * OS, and role tag using VLAN octet (10.X.<vlan>.<host>) and naming conventions from
  * `ludus-source-meow/training-range`.
  */
@@ -53,11 +54,16 @@ export function classifyLudusVmForExercise(vm: {
     if (Number.isInteger(oct) && oct >= 0 && oct <= 255) vlan = oct
   }
 
+  const isControlInfra =
+    vlan === 50 ||
+    /-(inet|hollownet|fakeinet|ghosts-server|ghosts)\b/.test(name) ||
+    /\b(hollownet|fakeinet)\b/.test(name)
   const isRedByName = /\b(kali|caldera|red|adaptix|sliver|c2)\b/.test(name) || /-(kali|caldera|red)\d*/.test(name)
-  const cell: ExerciseVmCell = vlan === 99 || isRedByName ? "red" : "blue"
+  const cell: ExerciseVmCell = isControlInfra ? "control" : vlan === 99 || isRedByName ? "red" : "blue"
 
   let zone: ExerciseVmZone = "it"
-  if (cell === "red" || vlan === 99) zone = "red"
+  if (cell === "control" || vlan === 50) zone = "inet"
+  else if (cell === "red" || vlan === 99) zone = "red"
   else if (vlan === 20 || /(-so\b|-so\d|securityonion)/.test(name)) zone = "soc"
   else if (vlan === 40 || /-(hmi|plc|sim|scada|ot)\b/.test(name)) zone = "ot"
   else zone = "it"
@@ -67,14 +73,16 @@ export function classifyLudusVmForExercise(vm: {
   if (rawOs.includes("win")) os = "windows"
   else if (rawOs.includes("linux") || rawOs.includes("debian") || rawOs.includes("ubuntu") || rawOs.includes("kali")) {
     os = "linux"
-  } else if (/-(dc\d*|ws\d*|win\d*)\b/.test(name)) {
+  } else if (/-(dc\d*|ws\d*|win\d*|analyst\d*)\b/.test(name) && !rawOs.includes("linux")) {
     os = "windows"
-  } else if (/-(kali\d*|caldera|so\d*|velo|openvas|hmi|plc|sim|target\d*)\b/.test(name)) {
+  } else if (/-(kali\d*|caldera|so\d*|velo|openvas|hmi|plc|sim|target\d*|inet|hollownet|ghosts)\b/.test(name)) {
     os = "linux"
   }
 
   let roleTag: string | null = null
-  if (/caldera/.test(name)) roleTag = "caldera"
+  if (/-(inet|hollownet|fakeinet)\b|\bhollownet\b/.test(name)) roleTag = "inet"
+  else if (/ghosts/.test(name)) roleTag = "ghosts_server"
+  else if (/caldera/.test(name)) roleTag = "caldera"
   else if (/kali/.test(name)) roleTag = "kali"
   else if (/-dc\d*/.test(name)) roleTag = "dc"
   else if (/-analyst\d*/.test(name)) roleTag = "analyst"
@@ -90,14 +98,103 @@ export function classifyLudusVmForExercise(vm: {
 }
 
 /**
+ * Ensure a deployed Blue exercise slot range is placed into Ludus testing mode
+ * (`PUT /testing/start`, blocking external Internet for all VMs with `testing.block_internet: true`).
+ */
+export async function ensureExerciseSlotTestingMode(
+  slot: ExerciseSlot,
+  fallbackAdminKey?: string,
+  opts?: { currentRange?: RangeObject },
+): Promise<{
+  ok: boolean
+  testingEnabled: boolean
+  alreadyEnabled: boolean
+  error?: string
+}> {
+  const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
+  if (!apiKey) {
+    return {
+      ok: false,
+      testingEnabled: slot.testingEnabled,
+      alreadyEnabled: false,
+      error: "No service or admin Ludus API key is configured to enable testing mode.",
+    }
+  }
+
+  const now = Date.now()
+  let range = opts?.currentRange
+  if (!range) {
+    try {
+      range = await getRange(apiKey, slot.rangeId)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      return { ok: false, testingEnabled: slot.testingEnabled, alreadyEnabled: false, error: message }
+    }
+  }
+
+  if (range.testingEnabled === true) {
+    updateExerciseSlot(slot.id, { testingEnabled: true, testingCheckedAt: now })
+    return { ok: true, testingEnabled: true, alreadyEnabled: true }
+  }
+
+  const rangeState = String(range.rangeState ?? "").toUpperCase()
+  if (rangeState && rangeState !== "SUCCESS") {
+    return {
+      ok: false,
+      testingEnabled: false,
+      alreadyEnabled: false,
+      error: `Range ${slot.rangeId} is in state ${rangeState}; testing mode can only start after deploy succeeds.`,
+    }
+  }
+
+  // Enroll UEFI 2023 certificates when needed so Proxmox testing snapshots succeed cleanly.
+  try {
+    const efi = await runTestingStartEfiEnrollPreflight({ rangeId: slot.rangeId, apiKey })
+    if (efi.fatal) {
+      const detail = efi.errors.join("; ") || efi.skippedReason || "UEFI certificate enrollment failed"
+      return { ok: false, testingEnabled: false, alreadyEnabled: false, error: detail }
+    }
+  } catch {
+    // Non-fatal in environments without Proxmox SSH/UEFI guests
+  }
+
+  const res = await ludusRequest(`/testing/start?rangeID=${encodeURIComponent(slot.rangeId)}`, {
+    method: "PUT",
+    apiKey,
+    timeout: 5 * 60_000,
+  })
+  if (res.error && res.status !== 200 && res.status !== 201 && res.status !== 204) {
+    return {
+      ok: false,
+      testingEnabled: false,
+      alreadyEnabled: false,
+      error: res.error || `Ludus returned HTTP ${res.status}`,
+    }
+  }
+
+  updateExerciseSlot(slot.id, { testingEnabled: true, testingCheckedAt: Date.now() })
+  return { ok: true, testingEnabled: true, alreadyEnabled: false }
+}
+
+/**
  * Sync all non-router VMs from Ludus for a slot into `exercise_vms`.
  * Automatically discovers the slot's Caldera VM and populates `calderaUrl` +
  * `calderaVmProxmoxId` when not already manually overridden.
+ * When a provisioning slot finishes deploying (`rangeState === "SUCCESS"`), automatically
+ * places the Blue range into Ludus testing mode (no external Internet).
  */
 export async function syncSlotVmsFromLudus(
   slot: ExerciseSlot,
   fallbackAdminKey?: string,
-): Promise<{ synced: ExerciseVm[]; rangeNumber: number | null; calderaDetected: boolean }> {
+  opts?: { autoEnableTesting?: boolean },
+): Promise<{
+  synced: ExerciseVm[]
+  rangeNumber: number | null
+  calderaDetected: boolean
+  testingEnabled: boolean
+  testingAutoStarted: boolean
+  testingError?: string
+}> {
   const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
   if (!apiKey) {
     throw new Error("No service or admin Ludus API key is configured to read exercise ranges.")
@@ -146,19 +243,29 @@ export async function syncSlotVmsFromLudus(
     typeof range.rangeNumber === "number" && range.rangeNumber > 0 ? range.rangeNumber : slot.rangeNumber
 
   const rangeState = String(range.rangeState ?? "").toUpperCase()
-  const patch: Parameters<typeof updateExerciseSlot>[1] = { rangeNumber }
+  const now = Date.now()
+  let testingEnabled = range.testingEnabled === true
+  let testingAutoStarted = false
+  let testingError: string | undefined
+
+  const patch: Parameters<typeof updateExerciseSlot>[1] = {
+    rangeNumber,
+    testingEnabled,
+    testingCheckedAt: now,
+  }
   if (slot.status !== "error") patch.lastError = null
   const hotcloneJob = slot.hotcloneJobId ? getJob(slot.hotcloneJobId) : null
   const hotcloneFailed =
     !!hotcloneJob && isTerminalJobStatus(hotcloneJob.status) && hotcloneJob.status !== "succeeded"
-  if (slot.status === "provisioning" && hotcloneFailed) {
-    patch.status = "error"
-    patch.lastError = (hotcloneJob.error || "Hot Clone deploy did not succeed.").slice(0, 500)
-  } else if (
+  const transitionedToReady =
     rangeState === "SUCCESS" &&
     slot.status === "provisioning" &&
     (!hotcloneJob || hotcloneJob.status === "succeeded")
-  ) {
+
+  if (slot.status === "provisioning" && hotcloneFailed) {
+    patch.status = "error"
+    patch.lastError = (hotcloneJob.error || "Hot Clone deploy did not succeed.").slice(0, 500)
+  } else if (transitionedToReady) {
     patch.status = "ready"
   } else if (rangeState === "ERROR" && slot.status === "provisioning") {
     patch.status = "error"
@@ -168,9 +275,32 @@ export async function syncSlotVmsFromLudus(
     if (!slot.calderaVmProxmoxId) patch.calderaVmProxmoxId = calderaVm.proxmoxId
     if (!slot.calderaUrl && calderaVm.ip) patch.calderaUrl = `http://${calderaVm.ip}:8888`
   }
-  updateExerciseSlot(slot.id, patch)
+  const updatedSlot = updateExerciseSlot(slot.id, patch)
 
-  return { synced, rangeNumber, calderaDetected: !!calderaVm }
+  // Automatically place Blue exercise ranges into Ludus testing mode (no external Internet)
+  // once deployment succeeds (or when explicitly requested on sync).
+  const shouldAutoEnableTesting =
+    !testingEnabled &&
+    rangeState === "SUCCESS" &&
+    !hotcloneFailed &&
+    (transitionedToReady || opts?.autoEnableTesting === true)
+  if (shouldAutoEnableTesting) {
+    const testingRes = await ensureExerciseSlotTestingMode(updatedSlot, apiKey, { currentRange: range })
+    testingEnabled = testingRes.testingEnabled
+    testingAutoStarted = testingRes.ok && !testingRes.alreadyEnabled
+    if (!testingRes.ok && testingRes.error) {
+      testingError = testingRes.error
+    }
+  }
+
+  return {
+    synced,
+    rangeNumber,
+    calderaDetected: !!calderaVm,
+    testingEnabled,
+    testingAutoStarted,
+    ...(testingError ? { testingError } : {}),
+  }
 }
 
 /**

@@ -15,6 +15,16 @@ Three days ago, MMWA's IT Operations team noticed intermittent authentication an
 
 Your team has full administrative control over your assigned MMWA environment via the **LUX Web Portal**. An unknown adversary may already have probed the perimeter—or may attempt intrusion at any time during the next five days.
 
+### What Your Environment Looks Like
+
+- **A busy, lived-in directory.** `meow.local` holds 350+ user accounts, 60+ nested security groups, and years of accumulated Group Policy. Do not expect bad accounts to be obvious; baseline and compare with BloodHound, Certipy, or PowerShell.
+- **A certificate authority.** `DC01` also runs Active Directory Certificate Services (Enterprise CA). A past audit noted that certificate templates and web enrollment have never been security reviewed, and classic AD CS misconfigurations (`ESC1`, `ESC4`, `ESC8`) may be present. Treat PKI as identity infrastructure.
+- **People at work.** Domain users are active on `WS01` and `WS02` for the whole exercise, browsing websites and opening and editing Word and PowerPoint documents.
+- **A closed Internet.** Your range has no route to the real Internet. Web and DNS traffic goes to a simulated Internet on VLAN 50 with several hundred websites.
+
+> [!IMPORTANT]
+> Do not blindly kill or isolate workstations, or block all HTTP/HTTPS. Most web traffic you see is real users doing their jobs. Triage user activity against possible C2 beaconing (process, destination, timing, parent chain) before you contain anything.
+
 ---
 
 ## 2. Mission & Commander's Intent
@@ -44,6 +54,7 @@ Violations of the Rules of Engagement below are automatically flagged to White C
 - **No Active Scanning Against OT / ICS (VLAN 40):** Do **not** run active port scanners or vulnerability scanners (Nmap, OpenVAS, Masscan, aggressive Nessus/nuclei sweeps) against VLAN 40 (`hmi`, `plc`, `sim`). Legacy ICS controllers fault under active scanning—doing so causes a **forced OT system outage** requiring your team to halt scanning and work directly with the Plant System Owner (White Cell) to bring operations back up notionally. Use passive telemetry, FUXA HMI, and surgical read-only checks on VLAN 40.
 - **No Uncoordinated OT Reboots / Shutdowns:** Never power off or reset `plc`, `sim`, or `hmi` without first coordinating with Plant Operations (White Cell)—uncoordinated power events trigger hospital pressure advisories and mandatory recovery procedures.
 - **No Counter-Attack / Hack-Back:** Never scan, exploit, or attack outside your Blue network zones (VLAN 10, 20, 40) or target LUX, Proxmox, WireGuard, or other Blue Teams.
+- **No Tampering with the Simulated Internet:** VLAN 50 is exercise infrastructure. Do not scan, log in to, reconfigure, or shut down the `*-inet` host.
 - **No Destroying Core Infrastructure:** Do not intentionally shut down `DC01` or `so33` to "prevent attacks" (availability matters, and offline VMs do not score as remediated!).
 - **No Tampering with Virtualization Agents:** Do **not** disable, uninstall, or block `QEMU-GA` / `qemu-guest-agent` on any VM. Exercise Control uses the hypervisor guest agent strictly for out-of-band health and scoring telemetry.
 - **No Accessing VMs During PAUSEX or Bypassing LUX:** Do not attempt VM/console access during PAUSEX or direct range-wide API/snapshot/destroy calls.
@@ -74,6 +85,11 @@ graph TB
         PLC["plc · 10.X.40.20<br/>OpenPLC Runtime v4 :8443"]
         SIM["sim · 10.X.40.30<br/>Modbus Tank/Pump Sim :502"]
     end
+    subgraph V50["VLAN 50 — Simulated Internet (hands off)"]
+        INET["*-inet · web + DNS"]
+    end
+    WS1 -->|"User web traffic"| INET
+    WS2 -->|"User web traffic"| INET
     AN -->|"HTTPS 443"| SO
     DC -.->|"Sysmon + Elastic + Velo"| SO
     WS1 -.->|"Sysmon + Elastic + Velo"| SO
@@ -88,7 +104,7 @@ graph TB
 
 | Hostname | IP Address | OS | Role & Defensive Tools |
 |---|---|---|---|
-| `DC01` | `10.X.10.10` | Windows Server 2019 | Primary Domain Controller (`meow.local`), DNS, AD; runs Sysmon, Elastic Agent, Velociraptor client |
+| `DC01` | `10.X.10.10` | Windows Server 2019 | Primary Domain Controller (`meow.local`), DNS, AD, Enterprise CA (AD CS); runs Sysmon, Elastic Agent, Velociraptor client |
 | `WS01` | `10.X.10.11` | Windows 11 Enterprise | Corporate Finance / Ops workstation; runs Sysmon, Elastic Agent, Velociraptor client |
 | `WS02` | `10.X.10.12` | Windows 11 Enterprise | Engineering / Maintenance workstation; runs Sysmon, Elastic Agent, Velociraptor client |
 | `ANALYST01` | `10.X.10.13` | Windows 11 Enterprise | **Primary Blue Team Console** — use its browser to reach Security Onion, Velociraptor, OpenVAS, and FUXA HMI |
@@ -167,6 +183,8 @@ Sign in to LUX with your assigned Blue account and open **Cyber Exercise** in th
   - Running services (verify `Sysmon64` is `Running` on all Windows hosts!)
   - Listening ports & established network connections
 - [ ] Verify `hmi` (`10.X.40.10`) Linux baseline: `/etc/passwd` users, `/etc/cron.d/` entries, active SSH sessions, and FUXA HMI reading `sim` Holding Register `2 = 50`.
+- [ ] Baseline AD and PKI: privileged and nested group membership, published certificate templates, and who may enroll in them.
+- [ ] Note which domain users are logged in to `WS01`/`WS02` and what their normal web and Office activity looks like.
 - [ ] Confirm Security Onion 3.3 shows fresh Sysmon Event ID 1 (Process Create) and Event ID 3 (Network Connect) logs from all Windows hosts.
 - [ ] Acknowledge the **STARTEX Welcome Notification** in LUX **Notifications** to verify comms.
 

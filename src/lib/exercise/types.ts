@@ -1,10 +1,10 @@
 export const EXERCISE_CELLS = ["blue", "red", "white", "control"] as const
 export type ExerciseCell = (typeof EXERCISE_CELLS)[number]
 
-export const EXERCISE_VM_CELLS = ["blue", "red"] as const
+export const EXERCISE_VM_CELLS = ["blue", "red", "control"] as const
 export type ExerciseVmCell = (typeof EXERCISE_VM_CELLS)[number]
 
-export const EXERCISE_VM_ZONES = ["red", "it", "soc", "ot"] as const
+export const EXERCISE_VM_ZONES = ["red", "it", "soc", "ot", "inet"] as const
 export type ExerciseVmZone = (typeof EXERCISE_VM_ZONES)[number]
 
 export const EXERCISE_VM_OS = ["windows", "linux", "unknown"] as const
@@ -126,6 +126,8 @@ export type ExerciseSlot = {
   calderaHasApiKey: boolean
   calderaTransport: ExerciseCalderaTransport
   calderaVmProxmoxId: number | null
+  testingEnabled: boolean
+  testingCheckedAt: number | null
   status: ExerciseSlotStatus
   lastError: string | null
   createdAt: number

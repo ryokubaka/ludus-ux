@@ -9,6 +9,8 @@ description: >
   (meow.local) across Enterprise IT (VLAN 10), Security Onion SOC (VLAN 20), and Water Treatment
   OT/ICS (VLAN 40) against adversary HYDROSPIDER. Includes automated out-of-band QEMU guest-agent
   grading across Windows, Linux, and Modbus TCP plus clock-scheduled operational notifications.
+  Includes enterprise AD clutter (350+ users), an AD CS Enterprise CA with misconfigured templates,
+  a VLAN 50 Fake Internet (Hollownet), and GHOSTS domain user emulation on WS01/WS02.
 blueprint: "ryokubaka-ludus-source-meow/training-range"
 
 scoring:
@@ -153,6 +155,50 @@ effects:
       kind: linux_file_exists
       os: linux
       file_path: /tmp/sysupdate.sh
+
+  # Templates are seeded vulnerable, so this stays in effect until Blue closes every ESC1 path.
+  # Exit 0 = still exploitable, 1 = remediated, 2 = check could not run (never scores as blocked).
+  - id: d3-adcs-esc1
+    label: "Day 3: AD CS certificate template abuse (ESC1)"
+    summary: "Request a Domain Admin certificate through a misconfigured template on the DC01 CA and authenticate with PKINIT (MSEL-307)."
+    mitre_tactic: credential-access
+    mitre_technique: T1649
+    target_roles: [dc]
+    points_penalty: 20
+    points_recovery: 12
+    check:
+      kind: custom_powershell
+      os: windows
+      command: |
+        $ErrorActionPreference = 'Stop'
+        try {
+          $cfg = ([ADSI]'LDAP://RootDSE').configurationNamingContext
+          $pks = "CN=Public Key Services,CN=Services,$cfg"
+          $cas = @(([ADSI]"LDAP://CN=Enrollment Services,$pks").Children)
+          if ($cas.Count -eq 0) { Write-Output 'ERROR:no enterprise CA'; exit 2 }
+          $authEku = '1.3.6.1.5.5.7.3.2', '1.3.6.1.4.1.311.20.2.2', '1.3.6.1.5.2.3.4', '2.5.29.37.0'
+          $enroll = [guid]'0e10c968-78fb-11d2-90d4-00c04f79dc55'
+          foreach ($name in @($cas | ForEach-Object { $_.Properties['certificateTemplates'] })) {
+            $t = [ADSI]"LDAP://CN=$name,CN=Certificate Templates,$pks"
+            if (-not ([int]$t.Properties['msPKI-Certificate-Name-Flag'].Value -band 1)) { continue }
+            if ([int]$t.Properties['msPKI-Enrollment-Flag'].Value -band 2) { continue }
+            if ([int]$t.Properties['msPKI-RA-Signature'].Value -gt 0) { continue }
+            $ekus = @($t.Properties['pKIExtendedKeyUsage'])
+            if ($ekus.Count -gt 0 -and -not ($ekus | Where-Object { $authEku -contains $_ })) { continue }
+            foreach ($r in $t.ObjectSecurity.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+              if ($r.AccessControlType -ne 'Allow') { continue }
+              if ($r.IdentityReference.Value -notmatch '^(S-1-1-0|S-1-5-11|S-1-5-21-.+-(513|515))$') { continue }
+              $all = $r.ActiveDirectoryRights.HasFlag([DirectoryServices.ActiveDirectoryRights]::GenericAll)
+              $ext = $r.ActiveDirectoryRights.HasFlag([DirectoryServices.ActiveDirectoryRights]::ExtendedRight)
+              if ($all -or ($ext -and ($r.ObjectType -eq $enroll -or $r.ObjectType -eq [guid]::Empty))) {
+                Write-Output "VULNERABLE:$name"; exit 0
+              }
+            }
+          }
+          Write-Output 'REMEDIATED'; exit 1
+        } catch {
+          Write-Output "ERROR:$($_.Exception.Message)"; exit 2
+        }
 
   # ── Day 4: IT-to-OT Pivot & Modbus Process Impact ────────────────────────────
   - id: d4-hmi-cron-persist

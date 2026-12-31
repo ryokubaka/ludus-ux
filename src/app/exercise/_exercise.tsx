@@ -28,6 +28,11 @@ import {
 import { ScenarioBuilderWizard } from "@/components/exercise/scenario-builder-wizard"
 import { GatewayBridgeCard } from "@/components/exercise/gateway-bridge-card"
 import {
+  EmulationPanel,
+  type EmulationProfileId,
+  type SlotEmulationStatus,
+} from "@/components/exercise/emulation-panel"
+import {
   EXERCISE_INJECT_TEMPLATES,
   generateNextRangeId,
   type ExerciseSetupOptions,
@@ -49,6 +54,7 @@ import type {
   ExerciseScenarioStatus,
   ExerciseSlot,
   ExerciseVm,
+  ExerciseVmCell,
 } from "@/lib/exercise/types"
 
 type ExerciseListItem = ExerciseRecord
@@ -96,7 +102,7 @@ type ExerciseView = {
   roeViolations?: ExerciseRoeViolation[]
 }
 
-type TabId = "vms" | "effects" | "injects" | "setup" | "scenarios"
+type TabId = "vms" | "effects" | "injects" | "emulation" | "setup" | "scenarios"
 
 const SELECT_CLASS =
   "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
@@ -168,7 +174,7 @@ export function ExercisePageClient() {
   const [showManualVmOverride, setShowManualVmOverride] = useState(false)
   const [vmSlotId, setVmSlotId] = useState("")
   const [vmSelectedProxmoxId, setVmSelectedProxmoxId] = useState("")
-  const [vmCell, setVmCell] = useState<"blue" | "red">("blue")
+  const [vmCell, setVmCell] = useState<ExerciseVmCell>("blue")
 
   // Active Caldera slot state + client cache
   const [calderaSlotId, setCalderaSlotId] = useState("")
@@ -176,6 +182,11 @@ export function ExercisePageClient() {
   const [calderaLoading, setCalderaLoading] = useState(false)
   const calderaCacheRef = useRef<Map<string, CalderaSlotState>>(new Map())
   const calderaRequestSeqRef = useRef(0)
+
+  // Emulation (GHOSTS) & Fake Internet (Hollownet) state
+  const [emulationSlotId, setEmulationSlotId] = useState("")
+  const [emulationStatus, setEmulationStatus] = useState<SlotEmulationStatus | null>(null)
+  const [emulationLoading, setEmulationLoading] = useState(false)
 
   // Track pending notification IDs already toasted so we pop a toast when new ones arrive
   const seenPendingNotifIdsRef = useRef<Set<string>>(new Set())
@@ -722,7 +733,40 @@ export function ExercisePageClient() {
     })
   }
 
-  async function slotLifecycle(slotId: string, action: "sync_vms" | "provision" | "clean_snapshot" | "reset") {
+  const loadEmulationStatus = useCallback(async (exerciseId: string, slotId: string) => {
+    if (!exerciseId || !slotId) return
+    setEmulationLoading(true)
+    try {
+      const res = await fetch(
+        `/api/exercise/${encodeURIComponent(exerciseId)}/slots/${encodeURIComponent(slotId)}/emulation`,
+      )
+      const data = (await res.json().catch(() => ({}))) as { status?: SlotEmulationStatus; error?: string }
+      if (res.ok && data.status) {
+        setEmulationStatus(data.status)
+      }
+    } finally {
+      setEmulationLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!view || view.slots.length === 0) {
+      setEmulationSlotId("")
+      setEmulationStatus(null)
+      return
+    }
+    setEmulationSlotId((cur) => (cur && view.slots.some((s) => s.id === cur) ? cur : view.slots[0].id))
+  }, [view])
+
+  useEffect(() => {
+    if (tab !== "emulation" || !selectedId || !emulationSlotId || !view?.canSeeGrading) return
+    void loadEmulationStatus(selectedId, emulationSlotId)
+  }, [tab, selectedId, emulationSlotId, view?.canSeeGrading, loadEmulationStatus])
+
+  async function slotLifecycle(
+    slotId: string,
+    action: "sync_vms" | "provision" | "clean_snapshot" | "reset" | "enable_testing",
+  ) {
     if (!selectedId) return
     if (action === "reset" && !window.confirm("Roll back every VM in this slot to its clean baseline snapshot?")) {
       return
@@ -740,6 +784,8 @@ export function ExercisePageClient() {
         error?: string
         synced?: unknown[]
         hotcloneJobId?: string
+        testingAutoStarted?: boolean
+        alreadyEnabled?: boolean
       }
       if (!res.ok) {
         showErrorToast(data.error || `Slot ${action} failed.`)
@@ -748,16 +794,131 @@ export function ExercisePageClient() {
       await Promise.all([loadView(selectedId), loadOptions()])
       showSuccessToast(
         action === "sync_vms"
-          ? `Synced ${data.synced?.length ?? 0} VM(s) from Ludus`
+          ? `Synced ${data.synced?.length ?? 0} VM(s) from Ludus${data.testingAutoStarted ? " · Testing mode enabled" : ""}`
           : action === "provision"
             ? data.hotcloneJobId
-              ? "Hot Clone deploy started"
-              : "Ludus blueprint deploy started"
+              ? "Hot Clone deploy started (testing mode will auto-enable on completion)"
+              : "Ludus blueprint deploy started (testing mode will auto-enable on completion)"
             : action === "clean_snapshot"
               ? "Clean baseline snapshot captured"
-              : "Slot rolled back to clean baseline",
+              : action === "enable_testing"
+                ? data.alreadyEnabled
+                  ? "Testing mode is already active (external Internet blocked)"
+                  : "Testing mode enabled (external Internet blocked)"
+                : "Slot rolled back to clean baseline",
       )
     })
+  }
+
+  async function handleEmulationEnableTesting(slotId: string) {
+    if (!selectedId) return
+    await runAction(`emul-testing-${slotId}`, async () => {
+      const res = await fetch(
+        `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(slotId)}/emulation`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "enable_testing" }),
+        },
+      )
+      const data = (await res.json().catch(() => ({}))) as { error?: string; alreadyEnabled?: boolean }
+      if (!res.ok) {
+        showErrorToast(data.error || "Could not enable testing mode.")
+        return
+      }
+      await Promise.all([loadView(selectedId), loadEmulationStatus(selectedId, slotId)])
+      showSuccessToast(
+        data.alreadyEnabled ? "Testing mode already active" : "Testing mode enabled (no external Internet)",
+      )
+    })
+  }
+
+  async function handleRestartFakeInternet(slotId: string) {
+    if (!selectedId) return
+    await runAction(`emul-restart-inet-${slotId}`, async () => {
+      const res = await fetch(
+        `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(slotId)}/emulation`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "restart_fake_internet" }),
+        },
+      )
+      const data = (await res.json().catch(() => ({}))) as { error?: string }
+      if (!res.ok) {
+        showErrorToast(data.error || "Could not restart Hollownet Fake Internet.")
+        return
+      }
+      await loadEmulationStatus(selectedId, slotId)
+      showSuccessToast("Fake Internet restarted")
+    })
+  }
+
+  async function handlePublishCustomSite(
+    slotId: string,
+    payload: { domain: string; title: string; headline: string; body: string },
+  ): Promise<boolean> {
+    if (!selectedId) return false
+    let ok = false
+    await runAction(`emul-publish-${slotId}`, async () => {
+      const res = await fetch(
+        `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(slotId)}/emulation`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "publish_custom_site", ...payload }),
+        },
+      )
+      const data = (await res.json().catch(() => ({}))) as { error?: string; domain?: string }
+      if (!res.ok) {
+        showErrorToast(data.error || "Could not publish custom Fake Internet page.")
+        return
+      }
+      ok = true
+      await loadEmulationStatus(selectedId, slotId)
+      showSuccessToast(`Published https://${data.domain || payload.domain}/`, "Hollownet serves the overlay within 5 seconds.")
+    })
+    return ok
+  }
+
+  async function handleWorkstationEmulationAction(
+    slotId: string,
+    payload: {
+      vmProxmoxId: number
+      action: "start" | "stop" | "update_profile"
+      profile?: EmulationProfileId
+      browseEnabled?: boolean
+      officeEnabled?: boolean
+      intervalMinutes?: number
+    },
+  ): Promise<boolean> {
+    if (!selectedId) return false
+    let ok = false
+    await runAction(`emul-ws-${payload.vmProxmoxId}-${payload.action}`, async () => {
+      const res = await fetch(
+        `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(slotId)}/emulation`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+      )
+      const data = (await res.json().catch(() => ({}))) as { error?: string }
+      if (!res.ok) {
+        showErrorToast(data.error || `Workstation emulation ${payload.action} failed.`)
+        return
+      }
+      ok = true
+      await loadEmulationStatus(selectedId, slotId)
+      showSuccessToast(
+        payload.action === "stop"
+          ? "User emulation paused"
+          : payload.action === "start"
+            ? "User emulation started"
+            : "GHOSTS emulation profile updated",
+      )
+    })
+    return ok
   }
 
   async function runAllSlotsLifecycle(action: "sync_vms" | "provision" | "clean_snapshot") {
@@ -1511,6 +1672,11 @@ export function ExercisePageClient() {
                 ) : null}
               </span>
             </Button>
+            {view.canSeeGrading && (
+              <Button type="button" size="sm" variant={tab === "emulation" ? "default" : "ghost"} onClick={() => setTab("emulation")}>
+                Emulation &amp; Fake Internet
+              </Button>
+            )}
             {view.canControl && (
               <Button type="button" size="sm" variant={tab === "setup" ? "default" : "ghost"} onClick={() => setTab("setup")}>
                 Slots &amp; Cells ({view.slots.length})
@@ -1721,6 +1887,27 @@ export function ExercisePageClient() {
               busy={busy}
               onCreateNotification={createNotification}
               onUpdateNotification={updateNotification}
+            />
+          )}
+
+          {/* ── TAB: EMULATION & FAKE INTERNET ──────────────────────────────── */}
+          {tab === "emulation" && view.canSeeGrading && (
+            <EmulationPanel
+              slots={view.slots}
+              selectedSlotId={emulationSlotId}
+              onSelectSlot={(sid) => {
+                setEmulationSlotId(sid)
+                if (selectedId) void loadEmulationStatus(selectedId, sid)
+              }}
+              status={emulationStatus}
+              loading={emulationLoading}
+              busyAction={busy}
+              canManage={view.canManageClockAndInjects}
+              onRefresh={(sid) => (selectedId ? loadEmulationStatus(selectedId, sid) : Promise.resolve())}
+              onEnableTesting={handleEmulationEnableTesting}
+              onRestartFakeInternet={handleRestartFakeInternet}
+              onPublishCustomSite={handlePublishCustomSite}
+              onWorkstationAction={handleWorkstationEmulationAction}
             />
           )}
 
@@ -2081,6 +2268,9 @@ export function ExercisePageClient() {
                                 <Badge className={statusBadge(slot.hotcloneSourceId ? "success" : "neutral")}>
                                   {slot.hotcloneSourceId ? "Hot Clone" : "Blueprint"}
                                 </Badge>
+                                <Badge className={statusBadge(slot.testingEnabled ? "success" : "warning")}>
+                                  {slot.testingEnabled ? "Testing Mode (No Internet)" : "Testing Mode Off"}
+                                </Badge>
                                 <Badge variant="secondary">{slot.calderaTransport}</Badge>
                                 {slot.calderaUrl ? (
                                   <span className="font-mono text-xs text-muted-foreground">{slot.calderaUrl}</span>
@@ -2095,6 +2285,11 @@ export function ExercisePageClient() {
                                 <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void slotLifecycle(slot.id, "sync_vms")}>
                                   Sync VMs
                                 </Button>
+                                {!slot.testingEnabled && (
+                                  <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void slotLifecycle(slot.id, "enable_testing")}>
+                                    Enable Testing Mode
+                                  </Button>
+                                )}
                                 <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void slotLifecycle(slot.id, "clean_snapshot")}>
                                   Clean snapshot
                                 </Button>
@@ -2281,10 +2476,11 @@ export function ExercisePageClient() {
                             id="exercise-vm-cell"
                             className={SELECT_CLASS}
                             value={vmCell}
-                            onChange={(e) => setVmCell(e.target.value as "blue" | "red")}
+                            onChange={(e) => setVmCell(e.target.value as ExerciseVmCell)}
                           >
                             <option value="blue">Blue</option>
                             <option value="red">Red</option>
+                            <option value="control">Control Infra (Fake Internet / GHOSTS)</option>
                           </select>
                         </div>
                         <Button type="button" disabled={busy !== null || !vmSelectedProxmoxId} onClick={() => void addDiscoveredVm()}>

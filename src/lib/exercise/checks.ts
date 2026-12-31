@@ -3,10 +3,23 @@ import type { ExerciseCheckRunStatus, ExerciseCheckSpec } from "@/lib/exercise/t
 const SAFE_USER_RE = /^[A-Za-z0-9._-]{1,64}$/
 const SAFE_SERVICE_RE = /^[A-Za-z0-9._@ -]{1,128}$/
 const SAFE_TASK_RE = /^[A-Za-z0-9._\\ / -]{1,160}$/
+const SAFE_WIN_FAST_PATH_RE = /^[A-Za-z]:\\[A-Za-z0-9._\\-]{1,240}$/
 const SAFE_HOST_RE = /^[A-Za-z0-9.:_-]{1,128}$/
 
-function encodePowerShellCommand(script: string): string {
-  return Buffer.from(script, "utf16le").toString("base64")
+const PS_QUIET_PREFIX = "$ProgressPreference = 'SilentlyContinue'; "
+
+function buildPowerShellArgv(script: string): string[] {
+  return [
+    "powershell.exe",
+    "-NoProfile",
+    "-NonInteractive",
+    "-InputFormat",
+    "None",
+    "-OutputFormat",
+    "Text",
+    "-EncodedCommand",
+    Buffer.from(PS_QUIET_PREFIX + script, "utf16le").toString("base64"),
+  ]
 }
 
 function psSingleQuote(value: string): string {
@@ -44,9 +57,13 @@ export function buildGuestAgentCheckCommand(spec: ExerciseCheckSpec): {
     case "windows_local_user_exists": {
       const user = (spec.username || "").trim()
       if (!SAFE_USER_RE.test(user)) throw new Error("Invalid username for windows_local_user_exists check.")
-      const ps = `$u = Get-LocalUser -Name ${psSingleQuote(user)} -ErrorAction SilentlyContinue; if ($u -and $u.Enabled) { Write-Output "ACTIVE:$($u.Name)"; exit 0 } else { Write-Output "BLOCKED"; exit 1 }`
       return {
-        argv: ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellCommand(ps)],
+        argv: [
+          "cmd.exe",
+          "/d",
+          "/c",
+          `net user ${user} 2>nul | findstr /R Account.active.*Yes >nul && (echo ACTIVE:${user}& exit /b 0) || (echo BLOCKED& exit /b 1)`,
+        ],
         inEffectExitCode,
       }
     }
@@ -54,18 +71,40 @@ export function buildGuestAgentCheckCommand(spec: ExerciseCheckSpec): {
     case "windows_service_stopped": {
       const svc = (spec.serviceName || "").trim()
       if (!SAFE_SERVICE_RE.test(svc)) throw new Error("Invalid serviceName for windows_service_stopped check.")
-      const ps = `$s = Get-Service -Name ${psSingleQuote(svc)} -ErrorAction SilentlyContinue; if (-not $s -or $s.Status -ne 'Running') { Write-Output "IMPAIRED:$($s.Status)"; exit 0 } else { Write-Output "RUNNING"; exit 1 }`
+      if (!/\s/.test(svc)) {
+        return {
+          argv: [
+            "cmd.exe",
+            "/d",
+            "/c",
+            `sc query ${svc} 2>nul | findstr /R STATE.*4.*RUNNING >nul && (echo RUNNING& exit /b 1) || (echo IMPAIRED& exit /b 0)`,
+          ],
+          inEffectExitCode,
+        }
+      }
+      const ps = `$o = (& sc.exe query ${psSingleQuote(svc)} 2>&1 | Out-String); if ($LASTEXITCODE -eq 0 -and $o -match 'STATE\\s*:\\s*4\\s+RUNNING') { Write-Output 'RUNNING'; exit 1 } else { Write-Output 'IMPAIRED'; exit 0 }`
       return {
-        argv: ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellCommand(ps)],
+        argv: buildPowerShellArgv(ps),
         inEffectExitCode,
       }
     }
 
     case "windows_file_exists": {
       const filePath = assertNoControlChars(spec.filePath || "", "filePath")
+      if (SAFE_WIN_FAST_PATH_RE.test(filePath)) {
+        return {
+          argv: [
+            "cmd.exe",
+            "/d",
+            "/c",
+            `if exist ${filePath} (echo PRESENT& exit /b 0) else (echo REMOVED& exit /b 1)`,
+          ],
+          inEffectExitCode,
+        }
+      }
       const ps = `if (Test-Path -LiteralPath ${psSingleQuote(filePath)}) { Write-Output "PRESENT"; exit 0 } else { Write-Output "REMOVED"; exit 1 }`
       return {
-        argv: ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellCommand(ps)],
+        argv: buildPowerShellArgv(ps),
         inEffectExitCode,
       }
     }
@@ -73,9 +112,20 @@ export function buildGuestAgentCheckCommand(spec: ExerciseCheckSpec): {
     case "windows_scheduled_task_exists": {
       const task = (spec.taskName || "").trim()
       if (!SAFE_TASK_RE.test(task)) throw new Error("Invalid taskName for windows_scheduled_task_exists check.")
-      const ps = `$t = Get-ScheduledTask -TaskName ${psSingleQuote(task)} -ErrorAction SilentlyContinue; if ($t -and $t.State -ne 'Disabled') { Write-Output "ACTIVE:$($t.State)"; exit 0 } else { Write-Output "BLOCKED"; exit 1 }`
+      if (!/\s/.test(task)) {
+        return {
+          argv: [
+            "cmd.exe",
+            "/d",
+            "/c",
+            `schtasks /Query /TN ${task} /FO LIST 2>nul | findstr /B Status: | findstr /V Disabled >nul && (echo ACTIVE:${task}& exit /b 0) || (echo BLOCKED& exit /b 1)`,
+          ],
+          inEffectExitCode,
+        }
+      }
+      const ps = `$o = (& schtasks.exe /Query /TN ${psSingleQuote(task)} /FO LIST 2>&1 | Out-String); if ($LASTEXITCODE -eq 0 -and $o -notmatch 'Status:\\s*Disabled') { Write-Output ${psSingleQuote(`ACTIVE:${task}`)}; exit 0 } else { Write-Output 'BLOCKED'; exit 1 }`
       return {
-        argv: ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellCommand(ps)],
+        argv: buildPowerShellArgv(ps),
         inEffectExitCode,
       }
     }
@@ -130,7 +180,7 @@ export function buildGuestAgentCheckCommand(spec: ExerciseCheckSpec): {
       const cmd = (spec.command || "").trim()
       if (!cmd) throw new Error("custom_powershell check requires a command.")
       return {
-        argv: ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellCommand(cmd)],
+        argv: buildPowerShellArgv(cmd),
         inEffectExitCode,
       }
     }

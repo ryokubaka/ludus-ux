@@ -157,9 +157,19 @@ describe("Out-of-band QEMU guest-agent checks and scoring", () => {
       os: "windows",
       username: "svc_diag",
     })
-    expect(winUser.argv[0]).toBe("powershell.exe")
-    expect(winUser.argv[3]).toBe("-EncodedCommand")
+    expect(winUser.argv[0]).toBe("cmd.exe")
     expect(winUser.inEffectExitCode).toBe(0)
+
+    const customPs = buildGuestAgentCheckCommand({
+      kind: "custom_powershell",
+      os: "windows",
+      command: "Write-Output OK; exit 0",
+    })
+    expect(customPs.argv[0]).toBe("powershell.exe")
+    expect(customPs.argv).toContain("-InputFormat")
+    expect(customPs.argv).toContain("-EncodedCommand")
+    const decodedCustomPs = Buffer.from(customPs.argv[customPs.argv.length - 1]!, "base64").toString("utf16le")
+    expect(decodedCustomPs.startsWith("$ProgressPreference = 'SilentlyContinue'; ")).toBe(true)
 
     const modbus = buildGuestAgentCheckCommand({
       kind: "modbus_register_changed",
@@ -283,5 +293,46 @@ describe("Out-of-band QEMU guest-agent checks and scoring", () => {
     const html = renderExerciseReportHtml(ex.id)!
     expect(html).toContain("<!doctype html>")
     expect(html).toContain("Cyber Assessment")
+  })
+
+  it("serializes guest-agent checks targeting the same VM so concurrent PowerShell probes cannot contend", async () => {
+    const ex = createExerciseRecord({
+      name: "Per-VM Serialization",
+      rangeId: "SER1",
+      initialSlotName: "Blue Team 1",
+      startingScore: 100,
+      createdBy: "admin",
+    })
+    const slot = listExerciseSlots(ex.id)[0]!
+    upsertExerciseVm({ exerciseId: ex.id, slotId: slot.id, proxmoxId: 501, name: "SER1-ws01", cell: "blue", os: "windows" })
+
+    const fxA = chooseExerciseEffect({ exerciseId: ex.id, slotId: slot.id, catalogId: "drop-blue-file", chosenBy: "red1", targetProxmoxId: 501 })
+    const fxB = chooseExerciseEffect({ exerciseId: ex.id, slotId: slot.id, catalogId: "create-blue-account", chosenBy: "red1", targetProxmoxId: 501 })
+    const fxC = chooseExerciseEffect({ exerciseId: ex.id, slotId: slot.id, catalogId: "create-scheduled-task", chosenBy: "red1", targetProxmoxId: 501 })
+    approveAndSendExerciseEffect(fxA.id, "white1")
+    approveAndSendExerciseEffect(fxB.id, "white1")
+    approveAndSendExerciseEffect(fxC.id, "white1")
+
+    let activeOn501 = 0
+    let maxConcurrentOn501 = 0
+    const mockExec = async (_creds: unknown, vmid: number): Promise<ProxmoxGuestExecResult> => {
+      if (vmid === 501) {
+        activeOn501++
+        maxConcurrentOn501 = Math.max(maxConcurrentOn501, activeOn501)
+      }
+      await new Promise((r) => setTimeout(r, 15))
+      if (vmid === 501) activeOn501--
+      return { ok: true, exitCode: 1, stdout: "BLOCKED", stderr: "", durationMs: 15 }
+    }
+
+    const sweep = await runExerciseCheckSweep(ex.id, {
+      source: "manual",
+      triggeredBy: "white1",
+      execOverride: mockExec as never,
+    })
+
+    expect(sweep.checked).toBe(3)
+    expect(sweep.errors).toBe(0)
+    expect(maxConcurrentOn501).toBe(1)
   })
 })

@@ -283,6 +283,37 @@ describe("Slot VM classification and per-slot Caldera connector", () => {
     expect(added.data?.id).toBe("link-resolved")
     expect(fetchMock).toHaveBeenCalledTimes(3)
     expect(JSON.parse(String((fetchMock.mock.calls[2]![1] as RequestInit).body)).executor.name).toBe("sh")
+
+    // Ability + agent executor fallback when potential-links/{paw} omits the requested ability
+    fetchMock.mockReset()
+    fetchMock
+      .mockResolvedValueOnce({ ok: false, status: 400, text: async () => "executor required" })
+      .mockResolvedValueOnce({ ok: true, status: 200, text: async () => JSON.stringify([]) })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            ability_id: "ab-win",
+            name: "Whoami",
+            executors: [{ name: "psh", platform: "windows", command: "$env:username" }],
+          }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ paw: "win1", host: "WS01", platform: "windows", executors: ["cmd", "psh"] }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ id: "link-win", paw: "win1", status: -1 }),
+      })
+
+    const addedWin = await calderaAddPotentialLink(slot, "op-1", "win1", "ab-win")
+    expect(addedWin.ok).toBe(true)
+    expect(addedWin.data?.id).toBe("link-win")
+    expect(JSON.parse(String((fetchMock.mock.calls[4]![1] as RequestInit).body)).executor.name).toBe("psh")
   })
 
   it("falls back to the exercise shared Control Range Caldera and decodes base64 link results", async () => {

@@ -821,9 +821,109 @@ export async function calderaDecideLink(
 }
 
 /**
+ * Resolve and submit a single ability link inside the Caldera VM over localhost HTTP.
+ * Avoids pulling the full `/potential-links/{paw}` payload (often >1 MiB on Windows
+ * agents with Stockpile + Atomic Red Team) across Proxmox QEMU guest-agent's stdout cap.
+ */
+async function calderaAddPotentialLinkViaGuestAgent(
+  vmProxmoxId: number | null,
+  baseUrl: URL,
+  apiKey: string,
+  operationId: string,
+  paw: string,
+  abilityId: string,
+): Promise<CalderaResponse<CalderaLink>> {
+  if (!vmProxmoxId) {
+    return {
+      ok: false,
+      status: 0,
+      error: "Caldera VM Proxmox ID is required for guest_agent Caldera transport.",
+    }
+  }
+  const creds = resolveExerciseProxmoxCredentials()
+  const port = baseUrl.port ? Number(baseUrl.port) : baseUrl.protocol === "https:" ? 443 : 80
+  const base = `${baseUrl.protocol}//127.0.0.1:${port}${baseUrl.pathname.replace(/\/$/, "")}`
+
+  const script = [
+    "import json, ssl, sys, urllib.error, urllib.parse, urllib.request",
+    "cfg = json.loads(sys.stdin.read())",
+    "base = cfg['base']",
+    "op = urllib.parse.quote(cfg['op'], safe='')",
+    "paw = urllib.parse.quote(cfg['paw'], safe='')",
+    "ab_id = cfg['ability_id']",
+    "headers = {'KEY': cfg['key'], 'Content-Type': 'application/json', 'Accept': 'application/json'}",
+    "ctx = ssl._create_unverified_context() if base.startswith('https://') else None",
+    "def call(method, path, body=None):",
+    "  data = json.dumps(body).encode('utf-8') if body is not None else None",
+    "  req = urllib.request.Request(base + path, data=data, headers=headers, method=method)",
+    "  try:",
+    "    with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:",
+    "      txt = resp.read().decode('utf-8', 'replace')",
+    "      return resp.status, (json.loads(txt) if txt else None), None",
+    "  except urllib.error.HTTPError as e:",
+    "    return e.code, None, e.read().decode('utf-8', 'replace')[:400]",
+    "  except Exception as e:",
+    "    return 0, None, str(e)[:400]",
+    "def emit(status, data=None, err=None):",
+    "  print(json.dumps({'status': status, 'data': data, 'error': err}))",
+    "  sys.exit(0)",
+    "payload = None",
+    "st_pl, links, _ = call('GET', f'/api/v2/operations/{op}/potential-links/{paw}')",
+    "if 200 <= st_pl < 300 and isinstance(links, list):",
+    "  for item in links:",
+    "    if isinstance(item, dict) and isinstance(item.get('ability'), dict) and item['ability'].get('ability_id') == ab_id:",
+    "      payload = item",
+    "      break",
+    "if payload is None:",
+    "  st_ab, ab, e_ab = call('GET', f'/api/v2/abilities/{urllib.parse.quote(ab_id, safe=\"\")}')",
+    "  st_ag, ag, e_ag = call('GET', f'/api/v2/agents/{paw}')",
+    "  if 200 <= st_ab < 300 and isinstance(ab, dict) and 200 <= st_ag < 300 and isinstance(ag, dict):",
+    "    plat = (ag.get('platform') or '').lower()",
+    "    ag_execs = [str(x).lower() for x in (ag.get('executors') or [])]",
+    "    chosen = None",
+    "    for ex in (ab.get('executors') or []):",
+    "      if isinstance(ex, dict) and (ex.get('platform') or '').lower() == plat and (ex.get('name') or '').lower() in ag_execs:",
+    "        chosen = ex",
+    "        break",
+    "    if chosen is not None:",
+    "      payload = {'paw': cfg['paw'], 'ability': {'ability_id': ab_id}, 'executor': chosen}",
+    "    else:",
+    "      avail = sorted({f\"{e.get('platform')}:{e.get('name')}\" for e in (ab.get('executors') or []) if isinstance(e, dict)})",
+    "      emit(400, None, f\"Caldera agent {cfg['paw']} ({plat}, executors={','.join(ag_execs)}) has no compatible executor for ability {ab_id} (available: {', '.join(avail)})\")",
+    "  else:",
+    "    emit(400, None, e_ab or e_ag or f\"Caldera agent {cfg['paw']} has no compatible executor for ability {ab_id}.\")",
+    "st_post, created, err_post = call('POST', f'/api/v2/operations/{op}/potential-links', payload)",
+    "if 200 <= st_post < 300 and isinstance(created, dict):",
+    "  slim = {'id': created.get('id'), 'paw': created.get('paw'), 'status': created.get('status'), 'host': created.get('host')}",
+    "  emit(st_post, slim, None)",
+    "emit(st_post, None, err_post or f'Caldera returned HTTP {st_post}')",
+  ].join("\n")
+
+  const execRes = await proxmoxGuestExec(creds, vmProxmoxId, ["/usr/bin/python3", "-c", script], {
+    inputData: JSON.stringify({ base, key: apiKey, op: operationId, paw, ability_id: abilityId }),
+    timeoutMs: 30_000,
+  })
+  if (!execRes.ok) {
+    return { ok: false, status: 0, error: execRes.error || "Caldera guest-agent potential-link relay failed." }
+  }
+  try {
+    const parsed = JSON.parse(execRes.stdout.trim()) as { status?: number; data?: CalderaLink | null; error?: string | null }
+    const status = typeof parsed.status === "number" ? parsed.status : 0
+    if (status >= 200 && status < 300 && parsed.data) {
+      return { ok: true, status, data: parsed.data }
+    }
+    return { ok: false, status, error: parsed.error || `Caldera returned HTTP ${status}` }
+  } catch {
+    return { ok: false, status: 0, error: `Unreadable Caldera potential-link response: ${execRes.stdout.slice(0, 200)}` }
+  }
+}
+
+/**
  * Add a specific ability link to an operation on a specific target agent `paw`.
- * If Caldera 5.x rejects the minimal payload (requiring a rendered executor/command),
- * fall back to resolving the full potential link from Caldera's own potential-links endpoint.
+ * On `guest_agent` transport, resolves and posts the matching potential link inside the
+ * Caldera VM so large Windows ability catalogs never exceed Proxmox's guest-agent stdout cap.
+ * On direct/SSH transports, falls back to resolving the full potential link when Caldera 5.x
+ * rejects the minimal payload.
  */
 export async function calderaAddPotentialLink(
   slot: ExerciseSlot,
@@ -831,6 +931,24 @@ export async function calderaAddPotentialLink(
   paw: string,
   abilityId: string,
 ): Promise<CalderaResponse<CalderaLink>> {
+  const target = resolveCalderaTargetForSlot(slot)
+  if (target?.transport === "guest_agent") {
+    let baseUrl: URL
+    try {
+      baseUrl = validateCalderaUrl(target.url)
+    } catch (err) {
+      return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) }
+    }
+    return calderaAddPotentialLinkViaGuestAgent(
+      target.vmProxmoxId,
+      baseUrl,
+      target.apiKey,
+      operationId,
+      paw,
+      abilityId,
+    )
+  }
+
   const direct = await calderaRequest<CalderaLink>(
     slot,
     "POST",
@@ -848,13 +966,29 @@ export async function calderaAddPotentialLink(
     "GET",
     `/api/v2/operations/${encodeURIComponent(operationId)}/potential-links/${encodeURIComponent(paw)}`,
   )
-  if (!available.ok || !Array.isArray(available.data)) {
-    return direct
+  let matched: Record<string, unknown> | undefined
+  if (available.ok && Array.isArray(available.data)) {
+    matched = available.data.find((item) => {
+      const ab = item?.ability as { ability_id?: string } | undefined
+      return ab?.ability_id === abilityId
+    })
   }
-  const matched = available.data.find((item) => {
-    const ab = item?.ability as { ability_id?: string } | undefined
-    return ab?.ability_id === abilityId
-  })
+  if (!matched) {
+    const [abRes, agRes] = await Promise.all([
+      calderaRequest<CalderaAbility>(slot, "GET", `/api/v2/abilities/${encodeURIComponent(abilityId)}`),
+      calderaRequest<CalderaAgent>(slot, "GET", `/api/v2/agents/${encodeURIComponent(paw)}`),
+    ])
+    if (abRes.ok && abRes.data && agRes.ok && agRes.data) {
+      const plat = (agRes.data.platform || "").toLowerCase()
+      const agExecs = new Set((agRes.data.executors || []).map((e) => e.toLowerCase()))
+      const chosen = (abRes.data.executors || []).find(
+        (ex) => (ex.platform || "").toLowerCase() === plat && agExecs.has((ex.name || "").toLowerCase()),
+      )
+      if (chosen) {
+        matched = { paw, ability: { ability_id: abilityId }, executor: chosen }
+      }
+    }
+  }
   if (!matched) {
     return {
       ok: false,

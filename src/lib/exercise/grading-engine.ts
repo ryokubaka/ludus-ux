@@ -216,73 +216,89 @@ export async function runExerciseCheckSweep(
   const source = options?.source ?? "auto"
   const actorName = options?.triggeredBy || "grading-engine"
 
-  // Bounded concurrency (4 VMs in parallel)
-  const concurrency = 4
-  let idx = 0
+  // Bounded concurrency: up to 4 DIFFERENT VMs in parallel, strictly serialized per VM
+  // so multiple checks targeting the same VM never saturate its QEMU guest-agent channel
+  // or spawn simultaneous PowerShell instances on a Windows guest.
+  const effectsByVm = new Map<number, ExerciseEffect[]>()
+  for (const fx of effects) {
+    const vmid = fx.targetProxmoxId!
+    const list = effectsByVm.get(vmid)
+    if (list) list.push(fx)
+    else effectsByVm.set(vmid, [fx])
+  }
+  const vmQueues = Array.from(effectsByVm.values())
+  const concurrency = Math.min(4, vmQueues.length)
+  let queueIdx = 0
+
   async function worker() {
-    while (idx < effects.length) {
-      const fx = effects[idx++]!
-      const vm = getExerciseVmByProxmoxId(fx.targetProxmoxId!)
-      if (!vm || !fx.checkSpec || !fx.slotId) continue
-      let argv: string[]
-      let inEffectExitCode: number
-      try {
-        const built = buildGuestAgentCheckCommand(fx.checkSpec)
-        argv = built.argv
-        inEffectExitCode = built.inEffectExitCode
-      } catch (err) {
+    while (queueIdx < vmQueues.length) {
+      const vmEffects = vmQueues[queueIdx++]!
+      for (const fx of vmEffects) {
+        const vm = getExerciseVmByProxmoxId(fx.targetProxmoxId!)
+        if (!vm || !fx.checkSpec || !fx.slotId) continue
+        let argv: string[]
+        let inEffectExitCode: number
+        try {
+          const built = buildGuestAgentCheckCommand(fx.checkSpec)
+          argv = built.argv
+          inEffectExitCode = built.inEffectExitCode
+        } catch (err) {
+          const run = insertExerciseCheckRun({
+            exerciseId,
+            slotId: fx.slotId,
+            effectId: fx.id,
+            targetProxmoxId: vm.proxmoxId,
+            status: "error",
+            exitCode: null,
+            outputSnippet: err instanceof Error ? err.message : String(err),
+            durationMs: 0,
+            source,
+          })
+          summary.checked++
+          summary.errors++
+          summary.runs.push(run)
+          continue
+        }
+
+        const timeoutMs = fx.checkSpec.os === "windows" ? 45_000 : 20_000
+        const res = await withVmGuestExecLock(vm.proxmoxId, () =>
+          execFn(creds, vm.proxmoxId, argv, { auth, timeoutMs }),
+        )
+        const interpreted = interpretGuestCheckResult(res, inEffectExitCode)
         const run = insertExerciseCheckRun({
           exerciseId,
           slotId: fx.slotId,
           effectId: fx.id,
           targetProxmoxId: vm.proxmoxId,
-          status: "error",
-          exitCode: null,
-          outputSnippet: err instanceof Error ? err.message : String(err),
-          durationMs: 0,
+          status: interpreted.status,
+          exitCode: res.exitCode,
+          outputSnippet: interpreted.snippet,
+          durationMs: res.durationMs,
           source,
         })
         summary.checked++
-        summary.errors++
         summary.runs.push(run)
-        continue
-      }
 
-      const res = await execFn(creds, vm.proxmoxId, argv, { auth })
-      const interpreted = interpretGuestCheckResult(res, inEffectExitCode)
-      const run = insertExerciseCheckRun({
-        exerciseId,
-        slotId: fx.slotId,
-        effectId: fx.id,
-        targetProxmoxId: vm.proxmoxId,
-        status: interpreted.status,
-        exitCode: res.exitCode,
-        outputSnippet: interpreted.snippet,
-        durationMs: res.durationMs,
-        source,
-      })
-      summary.checked++
-      summary.runs.push(run)
-
-      if (interpreted.status === "in_effect" || interpreted.status === "blocked") {
-        if (interpreted.status === "in_effect") summary.inEffect++
-        else summary.blocked++
-        recordExerciseGrade({
-          exerciseId,
-          slotId: fx.slotId,
-          effectId: fx.id,
-          status: interpreted.status,
-          recordedBy: actorName,
-          source,
-          output: interpreted.snippet,
-        })
-      } else {
-        summary.errors++
+        if (interpreted.status === "in_effect" || interpreted.status === "blocked") {
+          if (interpreted.status === "in_effect") summary.inEffect++
+          else summary.blocked++
+          recordExerciseGrade({
+            exerciseId,
+            slotId: fx.slotId,
+            effectId: fx.id,
+            status: interpreted.status,
+            recordedBy: actorName,
+            source,
+            output: interpreted.snippet,
+          })
+        } else {
+          summary.errors++
+        }
       }
     }
   }
 
-  await Promise.all(Array.from({ length: Math.min(concurrency, effects.length) }, () => worker()))
+  await Promise.all(Array.from({ length: concurrency }, () => worker()))
   return summary
 }
 
@@ -292,6 +308,7 @@ type SchedulerState = {
   timer: ReturnType<typeof setInterval> | null
   lastSweepByExercise: Map<string, number>
   inflight: Set<string>
+  vmLocks?: Map<number, Promise<void>>
 }
 
 const g = globalThis as typeof globalThis & { __luxExerciseScheduler?: SchedulerState }
@@ -302,9 +319,38 @@ function schedulerState(): SchedulerState {
       timer: null,
       lastSweepByExercise: new Map(),
       inflight: new Set(),
+      vmLocks: new Map(),
     }
   }
+  if (!g.__luxExerciseScheduler.vmLocks) {
+    g.__luxExerciseScheduler.vmLocks = new Map()
+  }
   return g.__luxExerciseScheduler
+}
+
+/**
+ * Serialize QEMU guest-agent checks targeting the same Proxmox VM across both
+ * manual and background sweeps so concurrent sweeps cannot pile up PowerShell
+ * processes on a single guest.
+ */
+async function withVmGuestExecLock<T>(proxmoxId: number, fn: () => Promise<T>): Promise<T> {
+  const locks = schedulerState().vmLocks!
+  const prev = locks.get(proxmoxId) ?? Promise.resolve()
+  let release!: () => void
+  const next = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const tail = prev.then(() => next)
+  locks.set(proxmoxId, tail)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (locks.get(proxmoxId) === tail) {
+      locks.delete(proxmoxId)
+    }
+  }
 }
 
 async function schedulerTick(): Promise<void> {

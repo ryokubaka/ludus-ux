@@ -12,6 +12,8 @@ import {
   updateExerciseLifecycle,
   updateExerciseSettings,
 } from "@/lib/exercise/store"
+import { assertExerciseOpen } from "@/lib/exercise/platform/closure-state"
+import { checkStartGate } from "@/lib/exercise/start-gate"
 import { setPauseDetails } from "@/lib/exercise/flow-store"
 import { discoverControlRangeCaldera } from "@/lib/exercise/slot-lifecycle"
 import { invalidateCalderaSlotSnapshotCache } from "@/lib/exercise/caldera-client"
@@ -91,9 +93,12 @@ export async function PATCH(
         return NextResponse.json({ error: "clockAction must be start, pause, resume, end, or reset_clock." }, { status: 400 })
       }
       const before = getExerciseRecord(id)!
+      assertExerciseOpen(id)
+      const ready = await checkStartGate(before, action, body.preflightOverride, actor.isAdmin ? gate.session.apiKey : undefined)
+      if (!ready.ok) return NextResponse.json({ error: ready.error, preflight: ready.preflight }, { status: ready.status })
       let exercise = updateExerciseLifecycle(id, action)
-      if (action === "start" && typeof body.preflightOverride === "string") {
-        logLuxRouteAction(request, gate.session, { detail: `exercise=${id} started despite readiness check: ${body.preflightOverride.slice(0, 300)}` })
+      if (ready.override) {
+        logLuxRouteAction(request, gate.session, { detail: `exercise=${id} started despite readiness check: ${ready.override}` })
       }
       if (action === "pause" && (body.pauseReason !== undefined || body.pauseResumeAt !== undefined)) {
         exercise = setPauseDetails(

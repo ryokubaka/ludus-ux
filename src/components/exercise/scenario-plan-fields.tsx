@@ -7,7 +7,8 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import type { ScenarioDraft, ScenarioEffectDraft } from "@/lib/exercise/scenario-builder"
-import { DEFAULT_SCORING, type ObjectiveScoring, type ScenarioScoring } from "@/lib/exercise/scoring-model"
+import { EXERCISE_ROE_RULES } from "@/lib/exercise/roe"
+import { DEFAULT_SCORING, defaultRoeScale, roePenalty, type ObjectiveScoring, type ScenarioScoring } from "@/lib/exercise/scoring-model"
 
 function Num({ label, hint, value, min, max, onChange, placeholder }: { label: string; hint?: string; value: number | null; min: number; max: number; onChange: (n: number | null) => void; placeholder?: string }) {
   const id = useId()
@@ -112,6 +113,37 @@ export function ScenarioPlanFields({ draft, onUpdate }: { draft: ScenarioDraft; 
         />
       )}
       <Num label="Rubric share of combined score (%)" hint="0 keeps the assessment rubric separate." value={pct(scoring.rubricWeight)} min={0} max={100} onChange={(n) => n != null && set({ rubricWeight: n / 100 })} />
+      <details className="md:col-span-2">
+        <summary className="cursor-pointer text-sm font-medium">Rules of engagement deductions</summary>
+        <p className="mt-2 text-xs text-muted-foreground">Points a confirmed violation costs. Reviewers can change the amount each time. Clear a field to use the default.</p>
+        <div className="mt-3 grid gap-4 md:grid-cols-2">
+          <Num
+            label="Scale of default deductions (%)"
+            hint="Applies to every rule left blank below."
+            value={scoring.roeScale == null ? null : pct(scoring.roeScale)}
+            min={0}
+            max={1000}
+            placeholder={String(pct(defaultRoeScale(scoring.model)))}
+            onChange={(n) => set({ roeScale: n == null ? undefined : n / 100 })}
+          />
+          {EXERCISE_ROE_RULES.map((r) => (
+            <Num
+              key={r.id}
+              label={r.label}
+              value={scoring.roePenalties?.[r.id] ?? null}
+              min={0}
+              max={500}
+              placeholder={String(roePenalty({ ...scoring, roePenalties: undefined }, r.id))}
+              onChange={(n) => {
+                const next = { ...scoring.roePenalties }
+                if (n == null) delete next[r.id]
+                else next[r.id] = n
+                set({ roePenalties: Object.keys(next).length ? next : undefined })
+              }}
+            />
+          ))}
+        </div>
+      </details>
     </div>
   )
 }

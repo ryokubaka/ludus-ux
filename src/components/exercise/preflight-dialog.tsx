@@ -28,7 +28,7 @@ export function PreflightDialog({
   slots: ExerciseSlot[]
   open: boolean
   onOpenChange: (open: boolean) => void
-  onStart: (override?: string) => Promise<void>
+  onStart: (override?: string) => Promise<PreflightResult | void>
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -39,7 +39,7 @@ export function PreflightDialog({
   )
 }
 
-function Body({ exerciseId, slots, onClose, onStart }: { exerciseId: string; slots: ExerciseSlot[]; onClose: () => void; onStart: (override?: string) => Promise<void> }) {
+function Body({ exerciseId, slots, onClose, onStart }: { exerciseId: string; slots: ExerciseSlot[]; onClose: () => void; onStart: (override?: string) => Promise<PreflightResult | void> }) {
   const [result, setResult] = useState<PreflightResult | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
@@ -125,9 +125,12 @@ function Body({ exerciseId, slots, onClose, onStart }: { exerciseId: string; slo
           onClick={async () => {
             setStarting(true)
             const why = error ?? (result?.items ?? []).filter((i) => i.level === "fail").map((i) => `${i.area}: ${i.message}`).join("; ")
-            await onStart(blocked ? why : undefined)
+            const refused = await onStart(blocked ? why || "Readiness check did not pass" : undefined)
             setStarting(false)
-            onClose()
+            if (refused) {
+              setResult(refused)
+              setOverride(false)
+            } else onClose()
           }}
         >
           {blocked ? "Start anyway" : "Start exercise"}

@@ -54,6 +54,7 @@ import { DesktopAlertsToggle, useDesktopAlerts, useTitleCount } from "@/componen
 import { canAcknowledgeInject } from "@/lib/exercise/access"
 import type { ExerciseCapabilities } from "@/lib/exercise/capabilities"
 import { formatOffset, isQueuedNotificationDue } from "@/lib/exercise/clock-format"
+import type { PreflightResult } from "@/lib/exercise/preflight-types"
 import type { EffectEvent } from "@/lib/exercise/flow-types"
 import type { ScenarioScoring } from "@/lib/exercise/scoring-model"
 import type { ExerciseSubmission, RubricScore } from "@/lib/exercise/submission-types"
@@ -756,8 +757,10 @@ export function ExercisePageClient() {
         error?: string
         disconnectedBlueConsoles?: number
         warning?: string
+        preflight?: PreflightResult
       }
       if (!res.ok) {
+        if (data.preflight) return data.preflight
         showErrorToast(data.error || "Could not update exercise clock.")
         return
       }
@@ -1732,7 +1735,7 @@ export function ExercisePageClient() {
                       size="sm"
                       variant={view.exercise.status === "ended" ? "outline" : "default"}
                       disabled={clockBusy !== null}
-                      onClick={() => (view.exercise.status === "draft" ? setStarting(true) : void controlClock(view.exercise.status === "paused" ? "resume" : "start"))}
+                      onClick={() => (view.exercise.status === "paused" ? void controlClock("resume") : setStarting(true))}
                     >
                       {{ draft: "Start", paused: "Resume", ended: "Start again" }[view.exercise.status]}
                     </Button>
@@ -2317,7 +2320,10 @@ export function ExercisePageClient() {
                 open={pausing}
                 onOpenChange={setPausing}
                 onSubmit={async (reason, resumeAt) => {
-                  if (view.exercise.status !== "paused") return controlClock("pause", { pauseReason: reason, pauseResumeAt: resumeAt })
+                  if (view.exercise.status !== "paused") {
+                    await controlClock("pause", { pauseReason: reason, pauseResumeAt: resumeAt })
+                    return
+                  }
                   try {
                     await postExercise(view.exercise.id, "flow", { action: "pause_details", reason, resumeAt })
                   } catch (err) {

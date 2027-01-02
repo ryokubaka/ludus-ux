@@ -2555,6 +2555,10 @@ paths:
     patch:
       tags: [Range]
       summary: Update the name, description, scoring, red cell mode, and blue access policy (`accessPolicy`), the shared Control Zone Caldera connection, or the exercise clock (`pause` takes optional `pauseReason` and `pauseResumeAt`)
+      description: >-
+        Starting a draft or ended exercise runs the readiness check unless one passed in the last two minutes.
+        Failures answer 409 with `preflight`, and a check that cannot run answers 503. A non-empty
+        `preflightOverride` string skips the check and is logged. `pause` needs a running exercise.
       operationId: updateExerciseRecord
       security:
         - sessionCookie: []
@@ -2779,6 +2783,9 @@ paths:
     post:
       tags: [Range]
       summary: Raise an observed Blue off-limit action / ROE violation for white cell review (white, control, red, admin)
+      description: >-
+        Without `pointsPenalty` the deduction comes from the scenario's `scoring.roe_penalties`, or the
+        built-in default multiplied by `scoring.roe_scale`.
       operationId: raiseExerciseRoeViolation
       security:
         - sessionCookie: []

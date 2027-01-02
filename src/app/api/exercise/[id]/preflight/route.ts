@@ -1,11 +1,8 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { requireSession } from "@/lib/session/require-session"
 import { canActExerciseWide, canManageClockAndInjects } from "@/lib/exercise/access"
-import { runExercisePreflight } from "@/lib/exercise/preflight"
 import { errorText, exerciseRouteContext, routeError } from "@/lib/exercise/route-context"
-import { sharedRead } from "@/lib/exercise/shared-read"
-
-const runs = sharedRead<Awaited<ReturnType<typeof runExercisePreflight>>>(10_000)
+import { checkReadiness } from "@/lib/exercise/start-gate"
 
 /** Probe whether the exercise is ready to start. Changes nothing. */
 export async function POST(request: NextRequest, context: { params: Promise<{ id: string }> }) {
@@ -17,7 +14,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     return routeError("Only white cell, exercise control, or admins can run the readiness check.", 403)
   }
   try {
-    const preflight = await runs.get(ctx.exercise.id, () => runExercisePreflight(ctx.exercise.id, { adminKey: ctx.adminKey }))
+    const preflight = await checkReadiness(ctx.exercise.id, ctx.adminKey)
     ctx.audit(`preflight failures=${preflight.failures} warnings=${preflight.warnings}`)
     return NextResponse.json({ preflight })
   } catch (err) {

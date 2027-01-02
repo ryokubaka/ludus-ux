@@ -15,7 +15,7 @@ import { useViewLoader, viewPollMs } from "@/components/exercise/exercise-client
 import { ReasonForm } from "@/components/exercise/effect-flow-actions"
 import { checkChanges, ScoreChart } from "@/components/exercise/score-chart"
 import { isPrevented } from "@/lib/exercise/objective-score"
-import { isAdhocEffect, type ScenarioScoring } from "@/lib/exercise/scoring-model"
+import { isAdhocEffect, roePenalty, type ScenarioScoring } from "@/lib/exercise/scoring-model"
 import { EXERCISE_ROE_RULES, getExerciseRoeRule } from "@/lib/exercise/roe"
 import { calderaLinkOutcome, effectHasAutoCheck } from "@/lib/exercise/types"
 import type {
@@ -98,7 +98,9 @@ export function ExerciseGradingPageClient() {
   const [roeSlotId, setRoeSlotId] = useState("")
   const [roeRuleId, setRoeRuleId] = useState(EXERCISE_ROE_RULES[0]!.id)
   const [roeHost, setRoeHost] = useState("")
-  const [roePenalty, setRoePenalty] = useState(String(EXERCISE_ROE_RULES[0]!.defaultPenalty))
+  // Null follows the scenario default for the chosen rule.
+  const [roePenaltyEdit, setRoePenaltyEdit] = useState<string | null>(null)
+  const roePenaltyValue = roePenaltyEdit ?? String(roePenalty(view?.scoring, roeRuleId))
   const [roeDetails, setRoeDetails] = useState("")
   const [raisingRoe, setRaisingRoe] = useState(false)
   const [showRoeForm, setShowRoeForm] = useState(false)
@@ -229,8 +231,7 @@ export function ExerciseGradingPageClient() {
 
   function handleSelectRoeRule(nextRuleId: string) {
     setRoeRuleId(nextRuleId)
-    const rule = getExerciseRoeRule(nextRuleId)
-    if (rule) setRoePenalty(String(rule.defaultPenalty))
+    setRoePenaltyEdit(null)
   }
 
   async function reportRoeViolation() {
@@ -244,7 +245,7 @@ export function ExerciseGradingPageClient() {
           slotId: roeSlotId,
           ruleId: roeRuleId,
           targetHost: roeHost || null,
-          pointsPenalty: Number(roePenalty),
+          pointsPenalty: roePenaltyEdit == null ? undefined : Number(roePenaltyEdit),
           details: roeDetails.trim() || undefined,
         }),
       })
@@ -254,6 +255,7 @@ export function ExerciseGradingPageClient() {
         return
       }
       setRoeDetails("")
+      setRoePenaltyEdit(null)
       setShowRoeForm(false)
       say("Violation reported. Confirm or dismiss it below.")
       await loadView(selectedId)
@@ -698,7 +700,7 @@ export function ExerciseGradingPageClient() {
                   >
                     {EXERCISE_ROE_RULES.map((r) => (
                       <option key={r.id} value={r.id}>
-                        {r.label} (-{r.defaultPenalty})
+                        {r.label} (-{roePenalty(view.scoring, r.id)})
                       </option>
                     ))}
                   </select>
@@ -725,8 +727,8 @@ export function ExerciseGradingPageClient() {
                     min={0}
                     max={500}
                     className="h-9 text-sm"
-                    value={roePenalty}
-                    onChange={(e) => setRoePenalty(e.target.value)}
+                    value={roePenaltyValue}
+                    onChange={(e) => setRoePenaltyEdit(e.target.value)}
                   />
                   <Button
                     type="button"

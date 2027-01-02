@@ -12,7 +12,7 @@ import { editableEffectParams, effectTargetProblem, resolveCheckForTarget } from
 import { canonicalExerciseUsername } from "@/lib/exercise/identity"
 import { getExerciseRoeRule } from "@/lib/exercise/roe"
 import { parseScenarioYaml, type ParsedScenarioDocument } from "@/lib/exercise/scenario"
-import { DEFAULT_SCORING, isAdhocEffect } from "@/lib/exercise/scoring-model"
+import { DEFAULT_SCORING, isAdhocEffect, roePenalty } from "@/lib/exercise/scoring-model"
 import {
   decryptSettingsValueAtRest,
   encryptSettingsValueAtRest,
@@ -2361,7 +2361,7 @@ export function raiseExerciseRoeViolation(input: {
   const severity = input.severity ?? rule?.severity ?? "high"
   const pointsPenalty = Math.max(
     0,
-    Math.min(500, Math.round(input.pointsPenalty ?? rule?.defaultPenalty ?? 15)),
+    Math.min(500, Math.round(input.pointsPenalty ?? roePenalty(getExercisePlan(input.exerciseId).scoring, ruleId))),
   )
   const actorUsername = input.actorUsername ? normalizeExerciseUsername(input.actorUsername) : null
   const targetHost = input.targetHost?.trim().slice(0, 120) || null

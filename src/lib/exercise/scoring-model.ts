@@ -3,6 +3,8 @@
  * returns its recovery. `objectives` scores a fixed set of scenario objectives as a percentage.
  */
 
+import { getExerciseRoeRule } from "@/lib/exercise/roe"
+
 export interface ObjectiveScoring {
   /** Share of an objective's weight earned for a prompt recovery, 0..1. Prevention earns all of it. */
   recoveryCredit: number
@@ -26,6 +28,10 @@ export interface ScenarioScoring {
   objectives: ObjectiveScoring
   /** What a direct Caldera step or a delivery costs. Unset keeps the default of 10 and 5. */
   adhocPoints?: { penalty: number; recovery: number }
+  /** Multiplier on the built-in ROE deductions. Unset keeps `defaultRoeScale`. */
+  roeScale?: number
+  /** Exact ROE deduction per rule id. These are not scaled. */
+  roePenalties?: Record<string, number>
   rubric: RubricCriterion[]
   /** Share of the combined score that comes from the rubric, 0..1. */
   rubricWeight: number
@@ -61,6 +67,33 @@ function num(value: unknown, fallback: number, min: number, max: number): number
 
 function rec(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+}
+
+/** Built-in ROE deductions were sized for points. A quarter of them suits a 100-point objective score. */
+export function defaultRoeScale(model: ScenarioScoring["model"]): number {
+  return model === "objectives" ? 0.25 : 1
+}
+
+/** Points a violation of `ruleId` costs before a reviewer changes it. */
+export function roePenalty(scoring: ScenarioScoring | null | undefined, ruleId: string): number {
+  const rule = getExerciseRoeRule(ruleId)
+  const exact = rule ? scoring?.roePenalties?.[rule.id] : undefined
+  if (exact != null) return exact
+  const scale = scoring?.roeScale ?? defaultRoeScale(scoring?.model ?? "points")
+  if (scale === 0) return 0
+  return Math.min(500, Math.max(1, Math.round((rule?.defaultPenalty ?? 15) * scale)))
+}
+
+function parseRoePenalties(raw: unknown): Record<string, number> | undefined {
+  if (raw == null) return undefined
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new Error("scoring.roe_penalties must map rule ids to points.")
+  const out: Record<string, number> = {}
+  for (const [id, value] of Object.entries(raw)) {
+    if (!getExerciseRoeRule(id)) throw new Error(`scoring.roe_penalties has an unknown rule "${id}".`)
+    if (value == null || value === "") throw new Error(`scoring.roe_penalties.${id} needs a number.`)
+    out[id] = Math.round(num(value, 0, 0, 500))
+  }
+  return Object.keys(out).length ? out : undefined
 }
 
 export function parseScenarioScoring(rawScoring: unknown, rawRubric: unknown): ScenarioScoring {
@@ -99,10 +132,13 @@ export function parseScenarioScoring(rawScoring: unknown, rawRubric: unknown): S
       return { id, label, max: num(c.max, 25, 1, 1000), ...(description ? { description } : {}) }
     })
   }
+  const roePenalties = parseRoePenalties(s.roe_penalties)
   return {
     model,
     objectives,
     ...(adhocPoints ? { adhocPoints } : {}),
+    ...(s.roe_scale == null || s.roe_scale === "" ? {} : { roeScale: num(s.roe_scale, 1, 0, 10) }),
+    ...(roePenalties ? { roePenalties } : {}),
     rubric,
     rubricWeight: num(s.rubric_weight, 0, 0, 1),
   }
@@ -122,6 +158,8 @@ export function scoringToYaml(scoring: ScenarioScoring | undefined): { scoring: 
   if (scoring.adhocPoints && !(scoring.model === "objectives" && !scoring.adhocPoints.penalty && !scoring.adhocPoints.recovery)) {
     out.adhoc_points = { ...scoring.adhocPoints }
   }
+  if (scoring.roeScale != null) out.roe_scale = scoring.roeScale
+  if (scoring.roePenalties && Object.keys(scoring.roePenalties).length) out.roe_penalties = { ...scoring.roePenalties }
   if (scoring.rubricWeight > 0) out.rubric_weight = scoring.rubricWeight
   const custom = JSON.stringify(scoring.rubric) !== JSON.stringify(DEFAULT_RUBRIC)
   return { scoring: out, ...(custom ? { rubric: scoring.rubric.map((c) => ({ ...c })) } : {}) }

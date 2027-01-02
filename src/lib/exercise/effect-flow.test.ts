@@ -6,6 +6,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { POST as bulk } from "@/app/api/exercise/[id]/effects/bulk/route"
 import { POST as act } from "@/app/api/exercise/[id]/effects/[effectId]/route"
 import { POST as flow } from "@/app/api/exercise/[id]/flow/route"
+import { POST as preflight } from "@/app/api/exercise/[id]/preflight/route"
 import { PATCH as patchExercise } from "@/app/api/exercise/[id]/route"
 import { POST as submit } from "@/app/api/exercise/[id]/submissions/route"
 import { getDb, resetDbForTests } from "@/lib/core/db"
@@ -23,7 +24,7 @@ import { exerciseVmGuard } from "@/lib/exercise/guard"
 import { buildExerciseReportData, renderExerciseReportHtml, renderExerciseReportMarkdown } from "@/lib/exercise/report"
 import { parseScenarioYaml } from "@/lib/exercise/scenario"
 import { scenarioDraftToYaml, yamlToScenarioDraft } from "@/lib/exercise/scenario-builder"
-import { DEFAULT_OBJECTIVE_SCORING, recoveryCredit } from "@/lib/exercise/scoring-model"
+import { DEFAULT_OBJECTIVE_SCORING, DEFAULT_SCORING, parseScenarioScoring, recoveryCredit, roePenalty } from "@/lib/exercise/scoring-model"
 import {
   approveAndSendExerciseEffect,
   chooseExerciseEffect,
@@ -40,6 +41,7 @@ import {
   listExercisePauses,
   listExerciseVms,
   markExerciseEffectFailed,
+  raiseExerciseRoeViolation,
   recordExerciseGrade,
   removeExerciseMember,
   setExerciseMember,
@@ -51,6 +53,7 @@ import { fillTeamText } from "@/lib/exercise/team-text"
 import { activeDurationMs, computeExerciseElapsedMs, type ExerciseSlot } from "@/lib/exercise/types"
 import { exerciseView } from "@/lib/exercise/view"
 import { exerciseViewResponse } from "@/lib/exercise/view-etag"
+import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 const fetchMock = vi.hoisted(() => vi.fn())
 const who = vi.hoisted(() => ({ username: "admin", isAdmin: true }))
@@ -61,6 +64,8 @@ vi.mock("@/lib/session/require-session", () => ({
 }))
 vi.mock("@/lib/exercise/actor", () => ({ resolveExerciseActor: async () => ({ ...who, impersonating: false }) }))
 vi.mock("@/lib/exercise/enabled", () => ({ exerciseDisabledResponse: () => null }))
+const readiness = vi.hoisted(() => vi.fn())
+vi.mock("@/lib/exercise/preflight", () => ({ runExercisePreflight: (...args: unknown[]) => readiness(...args) }))
 vi.mock("@/lib/lux/lux-api-audit", () => ({ logLuxRouteAction: vi.fn() }))
 
 const SCENARIO = `
@@ -433,5 +438,90 @@ describe("view", () => {
     expect(exerciseCapabilities([alpha, bravo], vms)).toEqual({ redInfra: true, emulation: false })
     expect(exerciseCapabilities([bravo], vms.filter((v) => v.slotId === bravo.id)).redInfra).toBe(false)
     expect(exerciseCapabilities([alpha], [])).toEqual({ redInfra: true, emulation: true })
+  })
+})
+
+describe("start gate", () => {
+  const result = (failures: number) => ({
+    checkedAt: Date.now(),
+    failures,
+    warnings: 0,
+    items: failures ? [{ slotId: null, area: "Staffing", level: "fail", message: "No blue members." }] : [],
+  })
+  const clock = (clockAction: string, extra: object = {}) => patchExercise(req({ clockAction, ...extra }, "PATCH"), ctx())
+  const status = () => getExerciseRecord(exId)?.status
+
+  beforeEach(() => {
+    readiness.mockReset().mockImplementation(async () => result(1))
+    vi.mocked(logLuxRouteAction).mockClear()
+    updateExerciseLifecycle(exId, "reset_clock")
+  })
+
+  it("refuses every way into a running exercise while the check fails", async () => {
+    const res = await clock("start")
+    expect(res.status).toBe(409)
+    expect(await res.json()).toMatchObject({ error: expect.stringContaining("No blue members."), preflight: { failures: 1 } })
+    expect((await clock("resume")).status).toBe(409)
+    expect((await clock("start", { preflightOverride: "  " })).status).toBe(409)
+    expect((await clock("pause")).status).toBe(409)
+    expect(status()).toBe("draft")
+    updateExerciseLifecycle(exId, "end")
+    expect((await clock("start")).status).toBe(409)
+    expect((await clock("pause")).status).toBe(409)
+    expect(status()).toBe("ended")
+  })
+
+  it("logs an override and does not check a resume", async () => {
+    expect((await clock("start", { preflightOverride: "Staffing: No blue members." })).status).toBe(200)
+    expect(status()).toBe("running")
+    expect(vi.mocked(logLuxRouteAction).mock.calls[0]![2]).toEqual({ detail: `exercise=${exId} started despite readiness check: Staffing: No blue members.` })
+    await clock("pause")
+    expect((await clock("resume")).status).toBe(200)
+    expect(readiness).not.toHaveBeenCalled()
+  })
+
+  it("starts on a passed check and reuses the one just shown", async () => {
+    readiness.mockImplementation(async () => result(0))
+    await preflight(req({}), ctx())
+    expect((await clock("start")).status).toBe(200)
+    expect(readiness).toHaveBeenCalledTimes(1)
+  })
+
+  it("refuses when the check cannot run", async () => {
+    readiness.mockRejectedValue(new Error("Host down."))
+    expect((await clock("start")).status).toBe(503)
+    expect(status()).toBe("draft")
+  })
+})
+
+describe("ROE deductions", () => {
+  const raise = (exerciseId: string, ruleId: string, pointsPenalty?: number) =>
+    raiseExerciseRoeViolation({ exerciseId, ruleId, pointsPenalty, createdBy: "white1" }).pointsPenalty
+
+  it("scales defaults under objective scoring only", () => {
+    const plain = createExerciseRecord({ name: "Plain", createdBy: "admin" }).id
+    expect(raise(plain, "ot_active_scan")).toBe(25)
+    expect(raise(exId, "ot_active_scan")).toBe(6)
+    expect(raise(exId, "pausex_access_attempt")).toBe(1)
+    expect(raise(exId, "ot_active_scan", 12)).toBe(12)
+  })
+
+  it("uses the scenario's values and keeps them through the builder", () => {
+    const yaml = SCENARIO.replace("rubric_weight: 0.5", "roe_scale: 0.5, roe_penalties: { ot_active_scan: 8, pausex_access_attempt: 0 }")
+    const scenario = createExerciseScenarioVersion({ yamlContent: yaml, createdBy: "admin", status: "approved" })
+    const id = createExerciseRecord({ name: "Custom", scenarioId: scenario.id, createdBy: "admin" }).id
+    expect(raise(id, "ot_active_scan")).toBe(8)
+    expect(raise(id, "pausex_access_attempt")).toBe(0)
+    expect(raise(id, "scope_boundary_violation")).toBe(15)
+    const draft = yamlToScenarioDraft(yaml)
+    if (!draft.ok) throw new Error(draft.error)
+    expect(parseScenarioYaml(scenarioDraftToYaml(draft.draft)).scoring).toEqual(parseScenarioYaml(yaml).scoring)
+  })
+
+  it("bounds the scale and rejects unknown rules", () => {
+    expect(roePenalty({ ...DEFAULT_SCORING, roeScale: 0 }, "ot_active_scan")).toBe(0)
+    expect(roePenalty({ ...DEFAULT_SCORING, roeScale: 0.01 }, "ot_active_scan")).toBe(1)
+    expect(() => parseScenarioScoring({ roe_penalties: { nope: 3 } }, null)).toThrow(/unknown rule/)
+    expect(() => parseScenarioScoring({ roe_penalties: [3] }, null)).toThrow(/must map/)
   })
 })

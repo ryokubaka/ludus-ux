@@ -358,4 +358,3 @@ describe("Slot VM classification and per-slot Caldera connector", () => {
     )
   })
 })
-

@@ -153,4 +153,3 @@ describe("exerciseView slot visibility", () => {
     expect(names("lux-admin", true)).toEqual(everyone)
   })
 })
-

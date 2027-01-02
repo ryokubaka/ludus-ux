@@ -1,11 +1,17 @@
 import "server-only"
 
+import { exerciseProxmoxNodeResolver } from "@/lib/exercise/proxmox-scope"
+import { parseProxmoxApiToken, proxmoxTokenId, type ProxmoxAuth } from "@/lib/proxmox/proxmox-auth"
 import { getSettings } from "@/lib/settings/settings-store"
 
 export interface ExerciseProxmoxCredentials {
   host: string
   user: string
   password: string
+  /** Scoped API token. When set, `password` is empty. */
+  apiToken?: string
+  /** Finds a VM's node and refuses VMs outside the exercise ranges. */
+  resolveNode?: (auth: ProxmoxAuth, vmid: number) => Promise<string>
 }
 
 /**
@@ -28,7 +34,7 @@ export function resolveExerciseLudusApiKey(fallbackAdminKey?: string): string {
  * 2. Execute out-of-band QEMU guest-agent grading checks on blue VMs.
  * 3. Relay Caldera REST calls over guest-agent when configured.
  */
-export function resolveExerciseProxmoxCredentials(): ExerciseProxmoxCredentials {
+export function resolveExerciseProxmoxCredentials(opts?: { onlyPool?: string }): ExerciseProxmoxCredentials {
   const settings = getSettings()
   const host = (process.env.LUX_EXERCISE_PROXMOX_HOST || settings.sshHost || "").trim()
   const user = (process.env.LUX_EXERCISE_PROXMOX_USER || settings.proxmoxSshUser || "root").trim()
@@ -36,9 +42,16 @@ export function resolveExerciseProxmoxCredentials(): ExerciseProxmoxCredentials 
   if (!host) {
     throw new Error("Proxmox host is not configured (set LUDUS_SSH_HOST / sshHost in Settings).")
   }
+  const rawToken = (process.env.LUX_EXERCISE_PROXMOX_TOKEN || "").trim()
+  if (rawToken) {
+    // A broken token must not fall back to a broader password login.
+    const apiToken = parseProxmoxApiToken(rawToken)
+    if (!apiToken) throw new Error("LUX_EXERCISE_PROXMOX_TOKEN must look like user@pve!tokenid=secret.")
+    return { host, user: proxmoxTokenId(apiToken), password: "", apiToken, resolveNode: exerciseProxmoxNodeResolver(host, opts?.onlyPool) }
+  }
   if (!password) {
     throw new Error(
-      "Exercise consoles and grading need a Proxmox password. An SSH key is not enough. Set LUX_EXERCISE_PROXMOX_USER and LUX_EXERCISE_PROXMOX_PASSWORD in .env and restart LUX.",
+      "Exercise consoles and grading need a Proxmox API token or password. An SSH key is not enough. Set LUX_EXERCISE_PROXMOX_TOKEN, or LUX_EXERCISE_PROXMOX_USER and LUX_EXERCISE_PROXMOX_PASSWORD, in .env and restart LUX.",
     )
   }
   return { host, user, password }

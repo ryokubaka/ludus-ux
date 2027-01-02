@@ -173,7 +173,7 @@ function emptyText(slot: ExerciseSlot, canManage: boolean): string {
       return canManage ? `${slot.rangeId} is not on Ludus.` : "This team's VMs are not deployed yet."
     case "provisioning":
       return slot.deployQueuedAt
-        ? "The deploy starts by itself once the Control Zone is ready."
+        ? "The deploy starts by itself once the Control Zone is ready and earlier deploys have made room."
         : "VMs appear here when the deploy finishes."
     case "error":
       return slot.lastError || "This range has a problem. Ask a LUX admin to check it."

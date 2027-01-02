@@ -1,0 +1,130 @@
+# Exercise contract for LUX. Schema: docs/exercise-manifest.md
+# Checked by scripts/check-exercise-manifests.py
+schema_version: 1
+blueprint: training-range-lite
+blueprint_version: 0.5.0
+kind: team_range
+resources:
+  vms: 3
+  ram_gb: 8
+  cpus: 6
+vms:
+- name: target01
+  hostname: target01
+  vlan: 10
+  ip_last_octet: 10
+  os: linux
+  cell: blue
+  zone: it
+  role: target
+  targetable: true
+  caldera_agent: true
+  accepts_roles:
+  - velociraptor
+  - openvas
+  - hmi
+  capabilities:
+  - audit_logs
+- name: analyst01
+  hostname: analyst01
+  vlan: 10
+  ip_last_octet: 11
+  os: linux
+  cell: blue
+  zone: it
+  role: analyst
+  targetable: false
+  caldera_agent: false
+- name: ws01
+  hostname: WS01
+  vlan: 10
+  ip_last_octet: 12
+  os: windows
+  cell: blue
+  zone: it
+  role: workstation
+  targetable: true
+  caldera_agent: true
+  accepts_roles:
+  - dc
+  capabilities:
+  - audit_logs
+caldera:
+  control_blueprint: training-control-zone
+  agent_role: ryokubaka.ludus_caldera_agent
+  url_var: ludus_caldera_server_url
+  url_placeholder: http://10.CTRL.99.10:8888
+  group_var: ludus_caldera_agent_group
+  group: '{range_id}-blue'
+  group_lowercase: true
+  agent:
+    linux:
+      service: caldera-sandcat
+      path: /opt/caldera-agent/sandcat
+    windows:
+      scheduled_task: CalderaSandcatAgent
+      path: C:\ProgramData\Caldera\sandcat.exe
+analyst_seats:
+  template_vm: analyst01
+  default: 1
+  min: 1
+  max: 6
+  name_pattern: analyst{nn}
+  hostname_pattern: analyst{nn}
+  vlan: 10
+  extra_ip_last_octet_start: 30
+  per_seat:
+    ram_gb: 2
+    cpus: 2
+  scale_before_deploy: true
+hotclone:
+  supported: true
+  source_build:
+    caldera_url: keep_placeholder
+  post_clone:
+    tags:
+    - user-defined-roles
+    only_roles:
+    - ryokubaka.ludus_analyst_desktop
+    - ryokubaka.ludus_caldera_agent
+    requires_internet: true
+    before_testing_mode: true
+markers:
+- key: marker-file-a
+  ability_id: d4c3f9a7-a195-4cc3-a2c6-6e135fc64b45
+  name: 'Exercise marker: create file A'
+  technique: T1105
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\ProgramData\exercise-marker-a.txt
+  - os: linux
+    kind: linux_file_exists
+    file_path: /var/tmp/exercise-marker-a.txt
+- key: marker-file-b
+  ability_id: 5b3fcab9-5c85-44db-905c-5cdbe12014ba
+  name: 'Exercise marker: create file B'
+  technique: T1105
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\ProgramData\exercise-marker-b.txt
+  - os: linux
+    kind: linux_file_exists
+    file_path: /var/tmp/exercise-marker-b.txt
+- key: marker-task
+  ability_id: 716001ca-fd41-4a4e-b9aa-667c0a49ad59
+  name: 'Exercise marker: create no-op scheduled task'
+  technique: T1053.005
+  checks:
+  - os: windows
+    kind: windows_scheduled_task_exists
+    task_name: ExerciseMarkerTask
+- key: marker-service-stop
+  ability_id: f729143d-0faa-4a7b-b69b-38b1c1817933
+  name: 'Exercise marker: stop dummy service'
+  technique: T1489
+  checks:
+  - os: linux
+    kind: linux_service_stopped
+    service_name: exercise-marker

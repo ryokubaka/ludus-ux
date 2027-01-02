@@ -1,3 +1,6 @@
+import { assertExerciseOpen } from "@/lib/exercise/platform/closure-state"
+import { withManifestTargets } from "@/lib/exercise/platform/manifest-cache"
+import { isParticipantCell, isParticipantName } from "@/lib/exercise/platform/access-policy"
 import "server-only"
 
 import { randomUUID } from "crypto"
@@ -657,6 +660,7 @@ export function updateExerciseLifecycle(
 ): ExerciseRecord {
   const current = getExerciseRecord(id)
   if (!current) throw new Error("Exercise not found.")
+  assertExerciseOpen(id)
   const now = Date.now()
   let status = current.status
   let clockRunning = current.clockRunning
@@ -768,6 +772,7 @@ export function updateExerciseSettings(
 ): ExerciseRecord {
   const current = getExerciseRecord(id)
   if (!current) throw new Error("Exercise not found.")
+  assertExerciseOpen(id)
   const name = patch.name !== undefined ? patch.name.trim() : current.name
   if (!name) throw new Error("Exercise name is required.")
   const description = patch.description !== undefined ? patch.description.trim() : current.description
@@ -916,6 +921,7 @@ export function createExerciseSlot(input: {
   status?: ExerciseSlotStatus
 }): ExerciseSlot {
   if (!getExerciseRecord(input.exerciseId)) throw new Error("Exercise not found.")
+  assertExerciseOpen(input.exerciseId)
   const name = input.name.trim()
   const rangeId = input.rangeId.trim()
   if (!name) throw new Error("Team / slot name is required.")
@@ -1111,6 +1117,13 @@ export function setExerciseMember(
   const name = canonicalExerciseUsername(username)
   if (!name) throw new Error("Username is required.")
   if (!getExerciseRecord(exerciseId)) throw new Error("Exercise not found.")
+  if (isParticipantName(name)) {
+    const owner = getDb().prepare("SELECT exercise_id FROM exercise_accounts WHERE username = ?").get(name) as
+      | { exercise_id: string }
+      | undefined
+    if (owner?.exercise_id !== exerciseId) throw new Error("Names starting with ex. are reserved for this exercise's own accounts.")
+    if (!isParticipantCell(cell)) throw new Error("Exercise control needs a LUX account.")
+  }
   let resolvedSlotId: string | null = slotId?.trim() || null
   if (cell === "blue") {
     if (resolvedSlotId) {
@@ -1518,8 +1531,8 @@ export function chooseExerciseEffect(input: {
   let checkSpec = input.checkSpec ?? mergeCheckParams(item?.check, hasParams ? mergedParams : undefined)
 
   if (item && target) {
-    const teamVms = listExerciseVms(input.exerciseId, target.slotId).filter((vm) => vm.cell === "blue")
-    const problem = effectTargetProblem({ ...item, check: checkSpec ?? undefined }, target, teamVms)
+    const teamVms = withManifestTargets(listExerciseVms(input.exerciseId, target.slotId).filter((vm) => vm.cell === "blue"))
+    const problem = effectTargetProblem({ ...item, check: checkSpec ?? undefined }, withManifestTargets([target])[0]!, teamVms)
     if (problem) throw new Error(problem)
     if (checkSpec) checkSpec = resolveCheckForTarget(checkSpec, target, teamVms)
   }

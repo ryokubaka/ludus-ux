@@ -45,7 +45,7 @@ export function EffectWaiting({
 }
 
 export function SlotStatusBadge({ status, queued }: { status: ExerciseSlotStatus; queued?: boolean }) {
-  const { label, tone } = queued ? { label: "Waiting for Control Zone", tone: "warning" as const } : SLOT_STATUS[status]
+  const { label, tone } = queued ? { label: "Queued", tone: "warning" as const } : SLOT_STATUS[status]
   return <Badge className={statusBadge(tone)}>{label}</Badge>
 }
 

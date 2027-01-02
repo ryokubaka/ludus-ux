@@ -27,6 +27,7 @@
  * so it never creates a phantom duplicate row even on repeated startups.
  */
 
+import { createExercisePlatformTables } from "@/lib/exercise/platform/schema"
 import fs from "fs"
 import path from "path"
 import type BetterSqlite3 from "better-sqlite3"
@@ -1230,6 +1231,8 @@ function runMigrations(db: BetterSqlite3.Database): void {
     },
     // v35 — Exercise holds, scheduled runs, effect history, and blue submissions.
     migrateExerciseFlow,
+    // v36 — Exercise-only accounts, background jobs, and closed exercises.
+    createExercisePlatformTables,
   ]
 
   for (let v = current; v < migrations.length; v++) {

@@ -2533,7 +2533,7 @@ paths:
         - sessionCookie: []
     post:
       tags: [Range]
-      summary: Create an exercise (admin)
+      summary: Create an exercise (admin). `background` deploys in a background job and `slots[].analystSeats` sets seats per team
       operationId: createExerciseRecord
       security:
         - sessionCookie: []
@@ -2770,6 +2770,105 @@ paths:
       tags: [Range]
       summary: Record a blue candidate alert (never feeds red ground truth)
       operationId: createExerciseCandidateAlert
+      security:
+        - sessionCookie: []
+  /api/auth/exercise/login:
+    post:
+      tags: [Range]
+      summary: Sign in with an exercise-only account (rate limited per account)
+      operationId: exerciseAccountLogin
+  /api/auth/exercise/logout:
+    post:
+      tags: [Range]
+      summary: Sign out of an exercise-only account
+      operationId: exerciseAccountLogout
+  /api/auth/exercise/session:
+    get:
+      tags: [Range]
+      summary: Whether the exercise-only session is still active
+      operationId: exerciseAccountSession
+  /api/exercise/{id}/accounts:
+    get:
+      tags: [Range]
+      summary: List exercise-only accounts (control, admin)
+      operationId: listExerciseAccounts
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Create exercise-only accounts and return their passwords once
+      operationId: createExerciseAccounts
+      security:
+        - sessionCookie: []
+    patch:
+      tags: [Range]
+      summary: Reset, disable, enable, or change the expiry of exercise-only accounts
+      operationId: updateExerciseAccount
+      security:
+        - sessionCookie: []
+    delete:
+      tags: [Range]
+      summary: Delete an exercise-only account (`accountId`)
+      operationId: deleteExerciseAccount
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/jobs:
+    get:
+      tags: [Range]
+      summary: List recent background jobs (admin)
+      operationId: listExerciseJobs
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Start a background team action, or cancel or retry a job (admin)
+      operationId: startExerciseJob
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/close:
+    get:
+      tags: [Range]
+      summary: Closure state and the debriefs the caller may read
+      operationId: getExerciseClosure
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Start closing out the exercise (admin)
+      operationId: closeExercise
+      security:
+        - sessionCookie: []
+    patch:
+      tags: [Range]
+      summary: Release or withdraw the debrief (control, admin)
+      operationId: releaseExerciseDebrief
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/range-plan:
+    get:
+      tags: [Range]
+      summary: Analyst seats, post-clone state, and manifests, or with `part=ingress` Control Zone access (admin)
+      operationId: getExerciseRangePlan
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Set analyst seats, retry post-clone setup, or change Control Zone access (admin)
+      operationId: updateExerciseRangePlan
+      security:
+        - sessionCookie: []
+  /api/exercise/manifest:
+    get:
+      tags: [Range]
+      summary: Exercise manifest of a blueprint, or whether a Hot Clone source can be used (admin)
+      operationId: getExerciseManifest
+      security:
+        - sessionCookie: []
+  /api/exercise/proxmox-scope:
+    get:
+      tags: [Range]
+      summary: What the exercise Proxmox credential may do (admin)
+      operationId: getExerciseProxmoxScope
       security:
         - sessionCookie: []
   /api/exercise/console:

@@ -1,3 +1,4 @@
+import { withManifestTargets } from "@/lib/exercise/platform/manifest-cache"
 import "server-only"
 
 import {
@@ -322,9 +323,9 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
     catalog: showChoose || showApprove ? activeCatalog : [],
     effectTargets:
       showChoose || showApprove
-        ? allVms
-            .filter((vm) => vm.cell === "blue" && visibleSlotIds.has(vm.slotId))
+        ? withManifestTargets(allVms.filter((vm) => vm.cell === "blue" && visibleSlotIds.has(vm.slotId)))
             .map((vm) => ({
+              ...(vm.targetable !== undefined ? { targetable: vm.targetable, acceptsRoles: vm.acceptsRoles } : {}),
               proxmoxId: vm.proxmoxId,
               slotId: vm.slotId,
               name: vm.name,

@@ -1,0 +1,105 @@
+# yaml-language-server: $schema=https://docs.ludus.cloud/schemas/range-config.json
+# Cyber training exercise range (lite) — 2 Debian 13 VMs + 1 Windows Server 2019 VM on VLAN 10.
+# No local Caldera VM: Sandcat agents on target01 and ws01 enroll against the shared
+# `training-control-zone` Caldera. Replace CTRL in `ludus_caldera_server_url` with that
+# Control Zone range number (example: range 1 -> http://10.1.99.10:8888).
+# Left as is, agents are installed but stay stopped until the address is set and the role reruns.
+
+defaults:
+  enable_dynamic_wallpaper: false
+
+network:
+  inter_vlan_default: DROP
+  rules:
+    - name: Allow IT Sandcat beacon to shared Control Zone Caldera
+      vlan_src: 10
+      ip_last_octet_src: 10
+      vlan_dst: public
+      protocol: tcp
+      ports: "8888"
+      action: ACCEPT
+    - name: Allow Windows Sandcat beacon to shared Control Zone Caldera
+      vlan_src: 10
+      ip_last_octet_src: 12
+      vlan_dst: public
+      protocol: tcp
+      ports: "8888"
+      action: ACCEPT
+    - name: Allow WireGuard to IT SSH
+      vlan_src: wireguard
+      vlan_dst: 10
+      protocol: tcp
+      ports: 22
+      action: ACCEPT
+    - name: Allow WireGuard to IT RDP
+      vlan_src: wireguard
+      vlan_dst: 10
+      protocol: tcp
+      ports: 3389
+      action: ACCEPT
+
+ludus:
+  - vm_name: "{{ range_id }}-target01"
+    hostname: "target01"
+    template: debian-13-x64-server-template
+    vlan: 10
+    ip_last_octet: 10
+    ram_gb: 2
+    cpus: 2
+    linux: true
+    ansible_groups:
+      - exercise_cell_blue
+      - exercise_zone_it
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_exercise_telemetry
+      - name: ryokubaka.ludus_caldera_agent
+      - name: ryokubaka.ludus_exercise_wallpaper
+    role_vars:
+      # Placeholder: replace CTRL with the training-control-zone range number.
+      ludus_caldera_server_url: "http://10.CTRL.99.10:8888"
+      ludus_caldera_agent_group: "{{ range_id }}-blue"
+
+  - vm_name: "{{ range_id }}-analyst01"
+    hostname: "analyst01"
+    template: debian-13-x64-server-template
+    vlan: 10
+    ip_last_octet: 11
+    ram_gb: 2
+    cpus: 2
+    linux: true
+    ansible_groups:
+      - exercise_cell_blue
+      - exercise_zone_it
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_exercise_wallpaper
+      - name: ryokubaka.ludus_analyst_desktop
+
+  - vm_name: "{{ range_id }}-ws01"
+    hostname: "WS01"
+    template: win2019-server-x64-template
+    vlan: 10
+    ip_last_octet: 12
+    ram_gb: 4
+    cpus: 2
+    windows:
+      sysprep: false
+    ansible_groups:
+      - exercise_cell_blue
+      - exercise_zone_it
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_exercise_telemetry
+      - name: ryokubaka.ludus_caldera_agent
+      - name: ryokubaka.ludus_exercise_wallpaper
+    role_vars:
+      # Placeholder: replace CTRL with the training-control-zone range number.
+      ludus_caldera_server_url: "http://10.CTRL.99.10:8888"
+      ludus_caldera_agent_group: "{{ range_id }}-blue"

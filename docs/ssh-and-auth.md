@@ -19,7 +19,9 @@ Both use the Proxmox HTTP API on `https://<LUDUS_SSH_HOST>:8006`. LUX logs in as
 
 Green **Settings → Test host SSH & admin API** results do not prove a console will work. That test validates host SSH and the Ludus admin API, not the user's Proxmox PAM login on port 8006.
 
-VMs mapped into a cyber training exercise are the exception. LUX brokers their consoles with the exercise service Proxmox credential (`LUX_EXERCISE_PROXMOX_*`, falling back to `PROXMOX_SSH_USER` / `PROXMOX_SSH_PASSWORD`; see [Environment](environment.md#cyber-training-exercise)) after checking the caller's cell and slot. White-cell consoles are view-only: the WebSocket proxy drops keyboard, pointer, clipboard, and resize frames, and SPICE / `.vv` is refused.
+VMs mapped into a cyber training exercise are the exception. LUX brokers their consoles with the exercise service Proxmox credential (a scoped API token in `LUX_EXERCISE_PROXMOX_TOKEN`, or a password in `LUX_EXERCISE_PROXMOX_*` falling back to `PROXMOX_SSH_USER` / `PROXMOX_SSH_PASSWORD`; see [Environment](environment.md#cyber-training-exercise)) after checking the caller's cell and slot. White-cell consoles are view-only: the WebSocket proxy drops keyboard, pointer, clipboard, and resize frames, and SPICE / `.vv` is limited to LUX admins.
+
+Exercise accounts sign in at `/login/exercise` with a separate cookie that only routes of their own exercise and the brokered console accept. Every other LUX route treats them as signed out.
 
 If a console fails with `Proxmox login failed (HTTP 401)`:
 

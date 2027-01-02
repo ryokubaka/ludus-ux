@@ -315,6 +315,11 @@ export default function LoginPage() {
         </Card>
 
         <p className="text-center text-xs text-muted-foreground mt-4">
+          <a href="/login/exercise" className="underline">
+            Have an exercise account? Sign in here
+          </a>
+        </p>
+        <p className="text-center text-xs text-muted-foreground mt-2">
           Ludus UX · Open Source · Apache 2.0 License
         </p>
       </div>

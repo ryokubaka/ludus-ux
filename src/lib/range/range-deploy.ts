@@ -46,3 +46,23 @@ export async function startRangeDeploy(apiKey: string, rangeId: string, configYa
   })
   if (deploy.error) throw new Error(`Could not start deploy for ${rangeId}: ${deploy.error}`)
 }
+
+/** Start a deploy limited to some tags, and optionally some roles. */
+export async function startPartialRangeDeploy(
+  apiKey: string,
+  rangeId: string,
+  opts: { tags: string[]; onlyRoles?: string[]; configYaml?: string },
+): Promise<void> {
+  // Ludus reads an empty role list as every role.
+  if (opts.tags.length === 0 || opts.onlyRoles?.length === 0) throw new Error("A partial deploy needs tags and roles.")
+  const body = {
+    tags: opts.tags.join(","),
+    force: false,
+    verbose: getSettings().ludusAnsibleVerbose,
+    ...(opts.onlyRoles ? { only_roles: opts.onlyRoles } : {}),
+  }
+  const prepared = await prepareRangeDeploy(apiKey, body, { configYaml: opts.configYaml || undefined })
+  if (!prepared.ok) throw new Error(`Could not start deploy for ${rangeId}: ${prepared.body.error}`)
+  const deploy = await ludusRequest(`/range/deploy?rangeID=${encodeURIComponent(rangeId)}`, { method: "POST", apiKey, body, timeout: 60_000 })
+  if (deploy.error) throw new Error(`Could not start deploy for ${rangeId}: ${deploy.error}`)
+}

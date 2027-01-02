@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server"
 import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { parseJsonBody } from "@/lib/session/require-session"
+import { checkCloneSource } from "@/lib/exercise/platform/clone-source"
+import { resolveExerciseLudusApiKey } from "@/lib/exercise/service-auth"
 import { assertExerciseHotcloneAllowed } from "@/lib/exercise/hotclone-support"
 import { assertRangesAttachable } from "@/lib/exercise/range-attach"
 import { createExerciseSlot, getExerciseRecord } from "@/lib/exercise/store"
@@ -35,13 +37,19 @@ export async function POST(
   }>(request)
 
   try {
-    if (typeof body.hotcloneSourceId === "string" && body.hotcloneSourceId.trim()) assertExerciseHotcloneAllowed()
+    let cloneBlueprint: string | undefined
+    if (typeof body.hotcloneSourceId === "string" && body.hotcloneSourceId.trim()) {
+      assertExerciseHotcloneAllowed()
+      const check = await checkCloneSource(body.hotcloneSourceId.trim(), resolveExerciseLudusApiKey(admin.session.apiKey))
+      if (check.problem) throw new Error(check.problem)
+      cloneBlueprint = check.blueprintId ?? undefined
+    }
     if (typeof body.rangeId === "string") await assertRangesAttachable([body.rangeId], admin.session.apiKey)
     const slot = createExerciseSlot({
       exerciseId: id,
       name: typeof body.name === "string" ? body.name : "",
       rangeId: typeof body.rangeId === "string" ? body.rangeId : "",
-      blueprintId: typeof body.blueprintId === "string" ? body.blueprintId : undefined,
+      blueprintId: cloneBlueprint ?? (typeof body.blueprintId === "string" ? body.blueprintId : undefined),
       hotcloneSourceId: typeof body.hotcloneSourceId === "string" && body.hotcloneSourceId.trim() ? body.hotcloneSourceId.trim() : null,
       cleanSnapshotName: typeof body.cleanSnapshotName === "string" ? body.cleanSnapshotName : undefined,
       calderaUrl: typeof body.calderaUrl === "string" ? body.calderaUrl : null,

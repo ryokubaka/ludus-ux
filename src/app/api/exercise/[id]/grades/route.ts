@@ -3,6 +3,7 @@ import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { canRecordGrade, canSeeGrading, memberCanActOnSlot } from "@/lib/exercise/access"
+import { isExerciseClosed } from "@/lib/exercise/platform/closure-state"
 import { computeExerciseScoreboard, runExerciseCheckSweep } from "@/lib/exercise/grading-engine"
 import {
   clearExerciseGradeOverride,
@@ -54,6 +55,7 @@ export async function POST(
   if (!canRecordGrade(actor.isAdmin, member?.cell ?? null)) {
     return NextResponse.json({ error: "Only white cell, exercise control, or LUX admins can record grades." }, { status: 403 })
   }
+  if (isExerciseClosed(id)) return NextResponse.json({ error: "This exercise is closed and archived." }, { status: 409 })
   const inScope = (row: { slotId: string | null }) => memberCanActOnSlot(actor.isAdmin, member, row.slotId)
   const outOfScope = NextResponse.json({ error: "That slot is outside your exercise assignment." }, { status: 403 })
 

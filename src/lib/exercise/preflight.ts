@@ -14,7 +14,7 @@ import type { VmKitConfig } from "@/lib/exercise/team-kit"
 import { loadKitConfig } from "@/lib/exercise/team-kit-store"
 import type { ExerciseCatalogItem, ExerciseCheckSpec, ExerciseRecord, ExerciseSlot, ExerciseVm } from "@/lib/exercise/types"
 import { proxmoxGuestExec } from "@/lib/proxmox/proxmox-guest-agent"
-import { proxmoxLogin } from "@/lib/proxmox/proxmox-http"
+import { exerciseProxmoxAuth } from "@/lib/exercise/proxmox-scope"
 
 type Exec = (vm: ExerciseVm, argv: string[]) => Promise<GuestCheckResult>
 type Add = (area: PreflightItem["area"], level: PreflightLevel, message: string) => void
@@ -198,7 +198,7 @@ export async function runExercisePreflight(
   if (!exec) {
     try {
       const creds = resolveExerciseProxmoxCredentials()
-      const auth = await proxmoxLogin(creds.host, creds.user, creds.password)
+      const auth = await exerciseProxmoxAuth(creds)
       exec = (vm, argv) =>
         withVmGuestExecLock(vm.proxmoxId, () => proxmoxGuestExec(creds, vm.proxmoxId, argv, { auth, timeoutMs: vm.os === "windows" ? 45_000 : 20_000 }))
     } catch (err) {

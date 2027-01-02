@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
+import { participantGate } from "@/lib/exercise/platform/participant-session"
 import { resolveSession, type ResolvedSession } from "@/lib/session/session"
 
 export type RequireSessionResult =
@@ -13,6 +14,9 @@ export async function requireSession(
 ): Promise<RequireSessionResult> {
   const session = await resolveSession(request)
   if (!session) {
+    // Exercise-only accounts are accepted on their own exercise's routes and nowhere else.
+    const participant = participantGate(request)
+    if (participant) return participant
     return {
       ok: false,
       response: NextResponse.json({ error: "Not authenticated" }, { status: 401 }),

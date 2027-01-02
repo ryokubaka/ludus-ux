@@ -3,6 +3,7 @@ import "server-only"
 import type { NextRequest } from "next/server"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { canonicalExerciseUsername, exerciseUserIdForKey, hasExerciseMembers } from "@/lib/exercise/identity"
+import { isParticipantName, isParticipantSession } from "@/lib/exercise/platform/access-policy"
 import { liveSessionIsAdmin, pageGateIsAdmin } from "@/lib/session/session-admin-check"
 import type { ResolvedSession } from "@/lib/session/session"
 import type { ExerciseActor } from "@/lib/exercise/types"
@@ -12,7 +13,13 @@ import { normalizeExerciseUsername } from "@/lib/exercise/types"
 async function memberName(apiKey: string | null | undefined, login: string, fallback: string): Promise<string> {
   const key = (apiKey || "").trim()
   const userId = key && hasExerciseMembers() ? await exerciseUserIdForKey(key, login) : null
-  return userId ?? canonicalExerciseUsername(fallback)
+  const name = userId ?? canonicalExerciseUsername(fallback)
+  // A LUX login never inherits the membership of an exercise-only account.
+  return isParticipantName(name) ? `lux:${name}` : name
+}
+
+function participantActor(session: ResolvedSession): ExerciseActor {
+  return { username: normalizeExerciseUsername(session.username), isAdmin: false, impersonating: false }
 }
 
 /**
@@ -23,6 +30,7 @@ export async function resolveExerciseActor(
   session: ResolvedSession,
   request: NextRequest,
 ): Promise<ExerciseActor> {
+  if (isParticipantSession(session)) return participantActor(session)
   const liveAdmin = await liveSessionIsAdmin(session)
   const impersonation = await resolveAdminImpersonationFromRequest(session, request)
   if (impersonation?.apiKey) {
@@ -47,6 +55,7 @@ export async function resolveExerciseActor(
 export async function resolveExerciseActorFromLayoutSession(
   session: ResolvedSession,
 ): Promise<ExerciseActor> {
+  if (isParticipantSession(session)) return participantActor(session)
   const liveAdmin = await pageGateIsAdmin(session)
   if (session.impersonationApiKey) {
     const login = session.impersonationSshLogin || session.impersonationUserId || session.username

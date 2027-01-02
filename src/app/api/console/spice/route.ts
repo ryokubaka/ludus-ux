@@ -13,7 +13,8 @@ import { CONSOLE_PAM_PASSWORD_REQUIRED, resolveSessionProxmoxUser } from "@/lib/
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { isNumericId } from "@/lib/core/validate-id"
 import { denyExerciseConsoleIfNeeded } from "@/lib/exercise/guard"
-import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
+import { exerciseProxmoxAuth, exerciseProxmoxNode } from "@/lib/exercise/proxmox-scope"
+import { resolveExerciseProxmoxCredentials, type ExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 
 /** Strip CR, LF, NUL, and ASCII control characters to prevent INI line/section injection in `.vv` files. */
 function sanitizeVvValue(value: string): string {
@@ -125,8 +126,9 @@ export async function GET(request: NextRequest) {
     let sshHost: string
     let user: string
     let password: string
+    let creds: ExerciseProxmoxCredentials | null = null
     if (spiceConsole.isExerciseVm) {
-      const creds = resolveExerciseProxmoxCredentials()
+      creds = resolveExerciseProxmoxCredentials()
       sshHost = creds.host
       user = creds.user
       password = creds.password
@@ -139,8 +141,8 @@ export async function GET(request: NextRequest) {
       user = await resolveSessionProxmoxUser(session)
     }
 
-    const auth = await proxmoxLogin(sshHost, user, password)
-    const node = await proxmoxGetNodeForVmid(sshHost, auth, vmId)
+    const auth = creds ? await exerciseProxmoxAuth(creds) : await proxmoxLogin(sshHost, user, password)
+    const node = creds ? await exerciseProxmoxNode(creds, auth, vmId) : await proxmoxGetNodeForVmid(sshHost, auth, vmId)
     if (!/^[a-zA-Z0-9._-]+$/.test(node)) throw new Error("Invalid Proxmox node name")
 
     const safeFileBase = vmName.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "") || `vm-${vmId}`

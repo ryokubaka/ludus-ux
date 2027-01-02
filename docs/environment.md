@@ -41,16 +41,31 @@ All configuration is in `.env`. See [`.env.example`](../.env.example) for the fu
 
 ## Cyber training exercise
 
-Credentials LUX uses to broker exercise ranges, so cell users need no Ludus or Proxmox rights on them. Set `LUX_EXERCISE_API_KEY` to the key of a dedicated Ludus admin account. Without it, exercise ranges belong to whichever admin last signed in, and background grading and deploy tracking stop if that key is revoked. Exercise consoles and grading also need a Proxmox password, even when host SSH uses a key.
+Credentials LUX uses to broker exercise ranges, so cell users need no Ludus or Proxmox rights on them. Set `LUX_EXERCISE_API_KEY` to the key of a dedicated Ludus admin account. Without it, exercise ranges belong to whichever admin last signed in, and background grading and deploy tracking stop if that key is revoked. Exercise consoles and grading also need a Proxmox API token or password, even when host SSH uses a key.
 
 | Variable | Description | Default |
 |---|---|---|
 | `LUX_EXERCISE_API_KEY` | Ludus API key used to list and power exercise VMs and to create, deploy, snapshot, and reset slot ranges. | The key of the last admin who signed in, then the signed-in admin's key. A `ROOT.` key is skipped because Ludus does not accept it for ranges |
 | `LUX_EXERCISE_PROXMOX_HOST` | Proxmox host for brokered exercise consoles, QEMU guest-agent grading checks, and the Caldera guest-agent relay. | `LUDUS_SSH_HOST` |
+| `LUX_EXERCISE_PROXMOX_TOKEN` | Proxmox API token as `user@pve!tokenid=secret`. Takes precedence over the user and password below. LUX uses it only on VMs in the Proxmox pool of an exercise range. | None |
 | `LUX_EXERCISE_PROXMOX_USER` | PAM user for that Proxmox HTTP API login. | `PROXMOX_SSH_USER` (`root`) |
-| `LUX_EXERCISE_PROXMOX_PASSWORD` | Password for that user. Exercise consoles and grading fail without it. An SSH key cannot replace it. | `PROXMOX_SSH_PASSWORD` |
+| `LUX_EXERCISE_PROXMOX_PASSWORD` | Password for that user when no token is set. An SSH key cannot replace either. | `PROXMOX_SSH_PASSWORD` |
+| `LUX_EXERCISE_SESSION_HOURS` | How long an exercise account stays signed in, up to 24. | `12` |
+| `LUX_EXERCISE_MAX_PARALLEL_DEPLOYS` | Team deploys that run at once across all exercises. `0` removes the limit. | `2` |
+| `LUX_EXERCISE_DEPLOY_GAP_SECONDS` | Minimum time between the starts of two team deploys. | `60` |
 | `LUX_EXERCISE_SOURCE_URL` | Git source that Exercise setup adds when the exercise blueprints are not installed on Ludus. | `https://github.com/ryokubaka/ludus-source-meow` |
 | `LUX_EXERCISE_SOURCE_REF` | Branch or tag of that source. | `main` if it holds `training-range`, else `cursor/cpt-range-blueprint-ffce` |
+
+To create a scoped Proxmox token, run this on the Proxmox host. On Proxmox VE 8 use `VM.Monitor` in place of `VM.GuestAgent.Unrestricted`.
+
+```bash
+pveum role add LuxExercise --privs "VM.Audit,VM.Console,VM.PowerMgmt,VM.GuestAgent.Unrestricted"
+pveum user add lux-exercise@pve
+pveum user token add lux-exercise@pve lux --privsep 0
+pveum acl modify /pool/EX1 --users lux-exercise@pve --roles LuxExercise
+```
+
+Grant the role on the pool of each team range and of the Control Zone. A pool exists only once its range has been deployed, so for ranges LUX creates you can grant `/vms` instead. LUX then still refuses VMs outside exercise ranges, and **Teams & users** warns that the token is broader than needed.
 
 ## GOAD
 

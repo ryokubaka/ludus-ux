@@ -11,7 +11,7 @@ import { describe, expect, it } from "vitest"
 const API_ROOT = path.join(process.cwd(), "src", "app", "api")
 
 /** Calls that resolve the server-side session (cookie plus credential vault) or gateway bearer token. */
-const GATE_CALL = /\b(requireSession|requireAdmin|requireSourceAdmin|resolveSession|requireSourcesSession|resolveLudushoundSession|requireLudushoundSession|authenticateGatewayToken)\s*\(/
+const GATE_CALL = /\b(requireSession|requireAdmin|requireSourceAdmin|resolveSession|requireSourcesSession|resolveLudushoundSession|requireLudushoundSession|authenticateGatewayToken|exerciseRouteGate)\s*\(/
 /** A path that refuses the caller: 401/403, or the gate helper's prepared response. */
 const DENY_EXIT = /status:\s*40[13]\b|\b\w+\.response\b/
 
@@ -20,6 +20,9 @@ const PUBLIC_HANDLERS: Record<string, string> = {
   "auth/login POST": "The login itself.",
   "auth/logout POST": "Clears only the caller's own cookie and vault row; needs no live session.",
   "auth/revoke GET": "Clears only a cookie whose vault row is already gone (see auth/revoke route test).",
+  "auth/exercise/login POST": "Sign-in for exercise-only accounts, rate limited per account.",
+  "auth/exercise/logout POST": "Ends only the caller's own exercise session.",
+  "auth/exercise/session GET": "Says whether the caller's own exercise session is active and clears a dead cookie.",
   "health GET": "Container health check; returns no data.",
   "metrics GET": "Process-local cache counters; no keys or user data.",
   "logo GET": "Branding image shown on the login page.",

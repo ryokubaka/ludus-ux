@@ -1,25 +1,28 @@
 import "server-only"
 
 import { proxmoxGuestExec } from "@/lib/proxmox/proxmox-guest-agent"
+import { cachedControlManifest } from "@/lib/exercise/platform/manifest-cache"
 import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import { getExerciseControlCalderaApiKey, getExerciseRecord, updateExerciseSettings } from "@/lib/exercise/store"
 
-const READ_KEY = [
+const readKeyScript = (path = "/opt/caldera/conf/local.yml", field = "api_key_red") => [
   "import re, pathlib",
-  "for p in ['/opt/caldera/conf/local.yml', '/opt/caldera/conf/default.yml']:",
+  `for p in ['${path}', '/opt/caldera/conf/default.yml']:`,
   "  fp = pathlib.Path(p)",
   "  if fp.exists():",
   "    txt = fp.read_text('utf-8', 'ignore')",
-  "    m = re.search(r'^\\s*api_key_red\\s*:\\s*[\"\\']?([^\\s\"\\'#]+)', txt, re.M)",
+  "    m = re.search(r'^\\s*" + field + "\\s*:\\s*[\"\\']?([^\\s\"\\'#]+)', txt, re.M)",
   "    if m:",
   "      print(m.group(1))",
   "      break",
 ].join("\n")
 
 /** The red API key from Caldera's config on its VM, or null when it cannot be read. */
-export async function readCalderaKeyFromGuest(vmid: number): Promise<string | null> {
+export async function readCalderaKeyFromGuest(vmid: number, onlyPool?: string): Promise<string | null> {
   try {
-    const res = await proxmoxGuestExec(resolveExerciseProxmoxCredentials(), vmid, ["/usr/bin/python3", "-c", READ_KEY], {
+    const contract = cachedControlManifest()?.controlCaldera
+    const script = readKeyScript(contract?.configPath, contract?.apiKeyField)
+    const res = await proxmoxGuestExec(resolveExerciseProxmoxCredentials({ onlyPool }), vmid, ["/usr/bin/python3", "-c", script], {
       timeoutMs: 12_000,
     })
     return res.ok && res.stdout.trim() ? res.stdout.trim().split(/\s+/)[0] || null : null

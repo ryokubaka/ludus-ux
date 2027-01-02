@@ -10,12 +10,16 @@ export type EffectTargetVm = {
   os?: ExerciseVmOs
   hostname?: string | null
   ip?: string | null
+  /** Other roles this VM stands in for, from the blueprint's manifest. */
+  acceptsRoles?: string[]
+  targetable?: boolean
 }
 
 /** Hosts defenders work from. Effects reach them only when a scenario names them. */
 const DEFENDER_ROLES = new Set(["analyst", "so"])
 
-export function isDefenderHost(vm: Pick<EffectTargetVm, "roleTag" | "zone">): boolean {
+export function isDefenderHost(vm: Pick<EffectTargetVm, "roleTag" | "zone" | "targetable">): boolean {
+  if (vm.targetable === false) return true
   return DEFENDER_ROLES.has((vm.roleTag || "").toLowerCase()) || vm.zone === "soc"
 }
 
@@ -76,6 +80,8 @@ export function allowedEffectTargets<T extends EffectTargetVm>(
   const roles = rolesOf(effect)
   const inRole = fitting.filter((vm) => hasRole(vm, roles))
   if (inRole.length > 0) return inRole
+  const standIns = fitting.filter((vm) => vm.acceptsRoles?.some((r) => roles.includes(r)))
+  if (standIns.length > 0) return standIns
   return fitting.filter((vm) => !isDefenderHost(vm))
 }
 

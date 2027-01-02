@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
-import { resolveSession } from "@/lib/session/session"
+import { requireSession } from "@/lib/session/require-session"
 import { getSettings } from "@/lib/settings/settings-store"
 import { proxmoxLogin, proxmoxGetNodeForVmid, proxmoxCreateVncProxy } from "@/lib/proxmox/proxmox-http"
 import { CONSOLE_PAM_PASSWORD_REQUIRED, resolveSessionProxmoxUser } from "@/lib/session/session-proxmox-user"
@@ -8,11 +8,13 @@ import { logAndSafeError } from "@/lib/ui/safe-client-error"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { isNumericId } from "@/lib/core/validate-id"
 import { denyExerciseConsoleIfNeeded } from "@/lib/exercise/guard"
-import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
+import { exerciseProxmoxAuth, exerciseProxmoxNode } from "@/lib/exercise/proxmox-scope"
+import { resolveExerciseProxmoxCredentials, type ExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 
 export async function GET(request: NextRequest) {
-  const session = await resolveSession(request)
-  if (!session) return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
+  const gate = await requireSession(request)
+  if (!gate.ok) return gate.response
+  const { session } = gate
 
   const vmId = request.nextUrl.searchParams.get("vmId")
   const vmName = request.nextUrl.searchParams.get("vmName") || `vm-${vmId}`
@@ -27,11 +29,12 @@ export async function GET(request: NextRequest) {
     let pveHost: string
     let pveUser: string
     let pvePassword: string
+    let creds: ExerciseProxmoxCredentials | null = null
 
     if (exerciseConsole.isExerciseVm) {
       // Broker exercise VMs using LUX's service Proxmox credential so cell users
       // never need direct Proxmox or Ludus permissions on exercise ranges.
-      const creds = resolveExerciseProxmoxCredentials()
+      creds = resolveExerciseProxmoxCredentials()
       pveHost = creds.host
       pveUser = creds.user
       pvePassword = creds.password
@@ -46,8 +49,8 @@ export async function GET(request: NextRequest) {
       pvePassword = password
     }
 
-    const auth = await proxmoxLogin(pveHost, pveUser, pvePassword)
-    const node = await proxmoxGetNodeForVmid(pveHost, auth, vmId)
+    const auth = creds ? await exerciseProxmoxAuth(creds) : await proxmoxLogin(pveHost, pveUser, pvePassword)
+    const node = creds ? await exerciseProxmoxNode(creds, auth, vmId) : await proxmoxGetNodeForVmid(pveHost, auth, vmId)
     const vnc = await proxmoxCreateVncProxy(pveHost, auth, node, vmId)
 
     // Store connection data under a short-lived one-time token.
@@ -59,6 +62,7 @@ export async function GET(request: NextRequest) {
       port: vnc.port,
       vncticket: vnc.ticket,
       pveAuthCookie: auth.cookie,
+      pveApiToken: auth.apiToken,
       pveUser,
       pvePassword,
       node,

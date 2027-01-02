@@ -10,6 +10,7 @@
 
 import { createHash } from "node:crypto"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
+import { proxmoxAuthHeaders, proxmoxTokenAuth } from "@/lib/proxmox/proxmox-auth"
 import { proxmoxGetNodeForVmid, proxmoxLogin, type ProxmoxAuth } from "@/lib/proxmox/proxmox-http"
 import type { ExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 
@@ -68,11 +69,20 @@ function authKey(creds: ExerciseProxmoxCredentials): string {
   return `${creds.host}\n${creds.user}\n${secret}`
 }
 
+function serviceAuth(creds: ExerciseProxmoxCredentials): Promise<ProxmoxAuth> {
+  return creds.apiToken ? Promise.resolve(proxmoxTokenAuth(creds.apiToken)) : proxmoxLogin(creds.host, creds.user, creds.password)
+}
+
+function nodeFor(creds: ExerciseProxmoxCredentials, auth: ProxmoxAuth, vmid: number): Promise<string> {
+  return creds.resolveNode ? creds.resolveNode(auth, vmid) : proxmoxGetNodeForVmid(creds.host, auth, String(vmid))
+}
+
 function cachedLogin(creds: ExerciseProxmoxCredentials): Promise<ProxmoxAuth> {
+  if (creds.apiToken) return serviceAuth(creds)
   const key = authKey(creds)
   const hit = authCache.get(key)
   if (hit && Date.now() - hit.at < AUTH_TTL_MS) return hit.auth
-  const auth = proxmoxLogin(creds.host, creds.user, creds.password)
+  const auth = serviceAuth(creds)
   authCache.set(key, { at: Date.now(), auth })
   auth.catch(() => {
     if (authCache.get(key)?.auth === auth) authCache.delete(key)
@@ -80,11 +90,13 @@ function cachedLogin(creds: ExerciseProxmoxCredentials): Promise<ProxmoxAuth> {
   return auth
 }
 
-async function cachedNode(host: string, auth: ProxmoxAuth, vmid: number): Promise<{ node: string; cached: boolean }> {
-  const key = `${host}\n${vmid}`
+async function cachedNode(creds: ExerciseProxmoxCredentials, auth: ProxmoxAuth, vmid: number): Promise<{ node: string; cached: boolean }> {
+  const key = `${creds.host}\n${vmid}`
+  // A scoped lookup is the access check, so it is never served from the cache.
+  if (creds.resolveNode) return { node: await nodeFor(creds, auth, vmid), cached: false }
   const hit = nodeCache.get(key)
   if (hit && Date.now() - hit.at < NODE_TTL_MS) return { node: hit.node, cached: true }
-  const node = await proxmoxGetNodeForVmid(host, auth, String(vmid))
+  const node = await nodeFor(creds, auth, vmid)
   nodeCache.set(key, { at: Date.now(), node })
   return { node, cached: false }
 }
@@ -153,7 +165,7 @@ export async function proxmoxGuestExec(
 
     const launch = async () => {
       const auth = options?.auth ?? (await cachedLogin(creds))
-      const found = options?.node ? { node: options.node, cached: false } : await cachedNode(creds.host, auth, vmid)
+      const found = options?.node && !creds.resolveNode ? { node: options.node, cached: false } : await cachedNode(creds, auth, vmid)
       const { node } = found
       if (!/^[a-zA-Z0-9._-]+$/.test(node)) {
         throw new Error("Invalid Proxmox node name returned for VM.")
@@ -165,8 +177,7 @@ export async function proxmoxGuestExec(
         {
           method: "POST",
           headers: {
-            Cookie: `PVEAuthCookie=${auth.cookie}`,
-            CSRFPreventionToken: auth.csrf,
+            ...proxmoxAuthHeaders(auth),
             "Content-Type": "application/json",
           },
           body: JSON.stringify(execBody),
@@ -225,8 +236,7 @@ export async function proxmoxGuestExec(
         `https://${creds.host}:8006/api2/json/nodes/${encodeURIComponent(node)}/qemu/${vmid}/agent/exec-status?pid=${pid}`,
         {
           headers: {
-            Cookie: `PVEAuthCookie=${auth.cookie}`,
-            CSRFPreventionToken: auth.csrf,
+            ...proxmoxAuthHeaders(auth),
           },
         },
       )
@@ -295,8 +305,8 @@ export async function proxmoxVmPowerAction(
   action: "start" | "stop" | "shutdown" | "reset" | "reboot",
 ): Promise<{ ok: boolean; upid?: string; error?: string }> {
   try {
-    const auth = await proxmoxLogin(creds.host, creds.user, creds.password)
-    const node = await proxmoxGetNodeForVmid(creds.host, auth, String(vmid))
+    const auth = await serviceAuth(creds)
+    const node = await nodeFor(creds, auth, vmid)
     if (!/^[a-zA-Z0-9._-]+$/.test(node)) {
       return { ok: false, error: "Invalid Proxmox node name." }
     }
@@ -305,8 +315,7 @@ export async function proxmoxVmPowerAction(
       {
         method: "POST",
         headers: {
-          Cookie: `PVEAuthCookie=${auth.cookie}`,
-          CSRFPreventionToken: auth.csrf,
+          ...proxmoxAuthHeaders(auth),
         },
       },
     )

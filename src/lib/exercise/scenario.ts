@@ -44,7 +44,7 @@ function asPositiveInt(v: unknown, fallback: number, min: number, max: number): 
   return Math.min(max, Math.max(min, Math.round(n)))
 }
 
-function parseCheckSpec(raw: unknown): ExerciseCheckSpec | undefined {
+export function parseCheckSpec(raw: unknown): ExerciseCheckSpec | undefined {
   const obj = asRecord(raw)
   if (!obj) return undefined
   const kind = asString(obj.kind)

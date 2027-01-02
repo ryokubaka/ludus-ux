@@ -1,0 +1,107 @@
+# Exercise contract for LUX. Schema: docs/exercise-manifest.md
+# Checked by scripts/check-exercise-manifests.py
+schema_version: 1
+blueprint: training-control-zone
+blueprint_version: 0.2.0
+kind: control_zone
+resources:
+  vms: 1
+  ram_gb: 3
+  cpus: 2
+vms:
+- name: caldera
+  hostname: caldera
+  vlan: 99
+  ip_last_octet: 10
+  os: linux
+  cell: red
+  zone: control
+  role: caldera
+  targetable: false
+  caldera_agent: false
+  services:
+  - name: caldera
+    protocol: http
+    port: 8888
+caldera:
+  vm: caldera
+  port: 8888
+  config_path: /opt/caldera/conf/local.yml
+  api_key_field: api_key_red
+  credentials_path: /etc/caldera/credentials.json
+  service: caldera
+  admin_sources:
+  - 127.0.0.0/8
+  - 192.0.2.254/32
+  - 198.51.100.0/24
+  agent_endpoints:
+  - /beacon
+  - /file/download
+  - /file/upload
+  inbound_rule_comment: Allow other ranges to Caldera 8888
+  inbound_source: 10.0.0.0/8
+markers:
+- key: marker-file-a
+  ability_id: d4c3f9a7-a195-4cc3-a2c6-6e135fc64b45
+  name: 'Exercise marker: create file A'
+  technique: T1105
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\ProgramData\exercise-marker-a.txt
+  - os: linux
+    kind: linux_file_exists
+    file_path: /var/tmp/exercise-marker-a.txt
+- key: marker-file-b
+  ability_id: 5b3fcab9-5c85-44db-905c-5cdbe12014ba
+  name: 'Exercise marker: create file B'
+  technique: T1105
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\ProgramData\exercise-marker-b.txt
+  - os: linux
+    kind: linux_file_exists
+    file_path: /var/tmp/exercise-marker-b.txt
+- key: marker-task
+  ability_id: 716001ca-fd41-4a4e-b9aa-667c0a49ad59
+  name: 'Exercise marker: create no-op scheduled task'
+  technique: T1053.005
+  checks:
+  - os: windows
+    kind: windows_scheduled_task_exists
+    task_name: ExerciseMarkerTask
+- key: marker-service-stop
+  ability_id: f729143d-0faa-4a7b-b69b-38b1c1817933
+  name: 'Exercise marker: stop dummy service'
+  technique: T1489
+  checks:
+  - os: linux
+    kind: linux_service_stopped
+    service_name: exercise-marker
+- key: marker-setpoint-high
+  ability_id: 0a7aa7dc-ce61-4b6b-970c-bc55eb1015f1
+  name: 'Exercise marker: set simulator setpoint to 85'
+  technique: T0836
+  checks:
+  - os: linux
+    kind: modbus_register_changed
+    modbus_host: sim
+    modbus_port: 502
+    modbus_register: 2
+    expected_baseline_value: 50
+  requires: process_sim
+  value: 85
+- key: marker-setpoint-low
+  ability_id: 6052d47c-46a7-440e-8c58-d5584751e24d
+  name: 'Exercise marker: set simulator setpoint to 15'
+  technique: T0836
+  checks:
+  - os: linux
+    kind: modbus_register_changed
+    modbus_host: sim
+    modbus_port: 502
+    modbus_register: 2
+    expected_baseline_value: 50
+  requires: process_sim
+  value: 15

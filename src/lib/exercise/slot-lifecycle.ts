@@ -22,6 +22,22 @@ import { calderaKillAllOperations, invalidateCalderaSlotSnapshotCache, resolveCa
 import { readCalderaKeyFromGuest } from "@/lib/exercise/caldera-key"
 import { assertExerciseHotcloneAllowed } from "@/lib/exercise/hotclone-support"
 import { noteRangeEmulation } from "@/lib/exercise/capabilities"
+import { checkCloneSource } from "@/lib/exercise/platform/clone-source"
+import { deployStaggerHold } from "@/lib/exercise/platform/deploy-stagger"
+import { manifestVmFor } from "@/lib/exercise/platform/manifest"
+import { cachedControlManifest } from "@/lib/exercise/platform/manifest-cache"
+import { loadControlManifest, loadManifest } from "@/lib/exercise/platform/manifest-source"
+import { expandAnalystSeats } from "@/lib/exercise/platform/range-config"
+import {
+  admitTeamToControlZone,
+  assertPostCloneDone,
+  getSlotPlan,
+  postCloneOutstanding,
+  recordDeployStart,
+  setPostClone,
+  setSlotAnalystSeats,
+  startPostClone,
+} from "@/lib/exercise/platform/slot-plans"
 import { parseRangeVmConfig, type RangeVmConfig } from "@/lib/exercise/vm-config"
 import { startRangeDeploy } from "@/lib/range/range-deploy"
 import {
@@ -31,6 +47,7 @@ import {
   listManuallyMappedVmIds,
   setSlotTestingRetry,
   getExerciseSlot,
+  getExerciseSlotByRangeId,
   listExerciseVms,
   listUnmappedExerciseVms,
   removeExerciseVm,
@@ -195,12 +212,21 @@ export async function loadSlotConfig(apiKey: string, rangeId: string, fresh = fa
   if (read.error && (read.status === 0 || read.status >= 500)) return hit ? hit.config : undefined
   const config = read.yaml ? parseRangeVmConfig(read.yaml, rangeId) : null
   if (config) noteRangeEmulation(rangeId, read.yaml)
+  const owner = config ? getExerciseSlotByRangeId(rangeId) : null
+  const manifest = owner ? (await loadManifest(owner.blueprintId, apiKey)).manifest : null
+  if (config && manifest?.kind === "team_range") {
+    for (const [name, vm] of config.vms) {
+      const entry = manifestVmFor(manifest, rangeId, name)
+      // The config's own groups win, since an admin may have edited them.
+      if (entry) Object.assign(vm, { roleTag: entry.role, cell: vm.cell ?? entry.cell, zone: vm.zone ?? entry.zone, os: vm.os === "unknown" ? entry.os : vm.os })
+    }
+  }
   if (configCache.size > 500) configCache.clear()
   configCache.set(rangeId, { at: Date.now(), ttl: config ? CONFIG_TTL_MS : CONFIG_RETRY_MS, config })
   return config
 }
 
-async function resolveExerciseControlCalderaTarget(
+export async function resolveExerciseControlCalderaTarget(
   exerciseId: string,
   apiKey: string,
 ): Promise<{
@@ -275,6 +301,9 @@ export async function ensureExerciseSlotTestingMode(
   fallbackAdminKey?: string,
   opts?: { currentRange?: RangeObject },
 ): Promise<TestingResult> {
+  if (postCloneOutstanding(slot.id)) {
+    return { ok: false, testingEnabled: slot.testingEnabled, alreadyEnabled: false, error: "Testing mode starts after the post-clone setup finishes." }
+  }
   const result = await startTestingMode(slot, fallbackAdminKey, opts).catch(
     (err: unknown): TestingResult => ({
       ok: false,
@@ -407,6 +436,7 @@ export function markSlotRangeMissing(slot: ExerciseSlot, now = Date.now()): Exer
   const deployFailed = slot.status === "provisioning" && !!job && job.status !== "succeeded"
   // A slot that never had a range is simply waiting for its first deploy.
   const wasDeployed = vms.length > 0 || slot.testingEnabled || slot.rangeNumber != null
+  if (postCloneOutstanding(slot.id)) setPostClone(slot.id, null, null, null)
   // The range was never created. Keep the error that says why.
   if (slot.status === "error" && !wasDeployed) return slot
   const status = deployFailed ? "error" : "not_deployed"
@@ -538,10 +568,13 @@ export function applyLudusRangeToSlot(
 
   if (slot.status === "provisioning") {
     if (slot.deployQueuedAt) {
-      // Waiting for the Control Zone. Ludus has not been asked to deploy yet.
+      // Waiting for the Control Zone or a free deploy place. Ludus has not been asked to deploy yet.
     } else if (hotcloneFailed) {
+      setPostClone(slot.id, null, null, null)
       patch.status = "error"
       patch.lastError = (job.error || "Hot Clone deploy did not succeed.").slice(0, 500)
+    } else if (postCloneOutstanding(slot.id)) {
+      // The post-clone job owns the status until it ends.
     } else if (rangeState === "SUCCESS" && (!job || job.status === "succeeded")) {
       patch.status = "ready"
       patch.lastError = null
@@ -638,6 +671,9 @@ export async function syncSlotVmsFromLudus(
   }
 
   const applied = applyLudusRangeToSlot(current, read, { manual: opts?.manual, config })
+  if (applied.slot.status === "provisioning" && applied.slot.hotcloneJobId && getSlotPlan(slot.id).postClone === "pending") {
+    if (getJob(applied.slot.hotcloneJobId)?.status === "succeeded") startPostClone(slot.id, apiKey)
+  }
   let testingEnabled = read.range.testingEnabled === true
   let testingAutoStarted = false
   let testingError: string | undefined
@@ -689,13 +725,15 @@ export async function discoverControlRangeCaldera(
       : []
 
   let calderaVm: { name: string; proxmoxId: number; ip: string | null } | null = null
+  const contract = (cachedControlManifest() ?? (await loadControlManifest(undefined, apiKey)))?.controlCaldera
+  const contractName = contract ? `${rangeId.trim()}-${contract.vm}`.toLowerCase() : ""
   for (const raw of rawVms) {
     const ext = raw as VMObject & { vmid?: number }
     const name = (raw.name || raw.vmName || "").trim()
     if (!name || isLudusRangeRouterVmName(name)) continue
     const proxmoxId = Number(raw.proxmoxID ?? ext.vmid)
     if (!Number.isInteger(proxmoxId) || proxmoxId <= 0) continue
-    if (/caldera/i.test(name)) {
+    if (/caldera/i.test(name) || name.toLowerCase() === contractName) {
       const rawIp =
         typeof raw.ip === "string" && raw.ip.trim() && raw.ip.trim().toLowerCase() !== "null"
           ? raw.ip.trim()
@@ -709,11 +747,11 @@ export async function discoverControlRangeCaldera(
   }
 
   // A missing key is not fatal: an admin can still enter it.
-  const calderaApiKey = await readCalderaKeyFromGuest(calderaVm.proxmoxId)
+  const calderaApiKey = await readCalderaKeyFromGuest(calderaVm.proxmoxId, rangeId)
 
   return {
     found: true,
-    calderaUrl: calderaVm.ip ? `http://${calderaVm.ip}:8888` : null,
+    calderaUrl: calderaVm.ip ? `http://${calderaVm.ip}:${contract?.port ?? 8888}` : null,
     calderaVmProxmoxId: calderaVm.proxmoxId,
     calderaApiKey,
     vmName: calderaVm.name,
@@ -721,7 +759,7 @@ export async function discoverControlRangeCaldera(
 }
 
 /** Whether the shared Control Zone can accept agents from a team range deployed now. */
-async function controlZoneAcceptsAgents(exerciseId: string, apiKey: string): Promise<boolean> {
+export async function controlZoneAcceptsAgents(exerciseId: string, apiKey: string): Promise<boolean> {
   const exercise = getExerciseRecord(exerciseId)
   if (!exercise?.controlRangeId) return !!resolveControlCalderaUrl({ controlCalderaUrl: exercise?.controlCalderaUrl })
   const read = await readLudusRange(apiKey, exercise.controlRangeId)
@@ -733,6 +771,11 @@ async function controlZoneAcceptsAgents(exerciseId: string, apiKey: string): Pro
 }
 
 async function blueprintNeedsControlZone(slot: ExerciseSlot, apiKey: string): Promise<boolean> {
+  if (slot.hotcloneSourceId) {
+    if (getExerciseRecord(slot.exerciseId)?.redOpsMode !== "caldera") return false
+    const { manifest } = await checkCloneSource(slot.hotcloneSourceId, apiKey)
+    return !!manifest?.vms.some((vm) => vm.calderaAgent)
+  }
   if (!slot.blueprintId || getExerciseRecord(slot.exerciseId)?.redOpsMode !== "caldera") return false
   const res = await ludusRequest<unknown>(ludusBlueprintApiPath(slot.blueprintId, "config"), { apiKey, timeout: 30_000 }).catch(() => null)
   return !!res && !res.error && hasControlZonePlaceholder(configText(res.data))
@@ -753,18 +796,19 @@ export function cancelQueuedDeploy(slot: ExerciseSlot): ExerciseSlot {
   return updateExerciseSlot(slot.id, { status: "not_deployed", deployQueuedAt: null, lastError: null })
 }
 
-/** Start a queued deploy once the Control Zone is ready. */
+/** Start a queued deploy once the Control Zone is ready and a deploy place is free. */
 export async function startQueuedDeployIfReady(slot: ExerciseSlot, fallbackAdminKey?: string): Promise<boolean> {
   const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
   if (!apiKey || !slot.deployQueuedAt) return false
-  if (!(await controlZoneAcceptsAgents(slot.exerciseId, apiKey))) return false
+  if (deployStaggerHold(slot.id)) return false
+  if (!(await controlZoneAcceptsAgents(slot.exerciseId, apiKey)) && (await blueprintNeedsControlZone(slot, apiKey))) return false
   const current = getExerciseSlot(slot.id)
   if (!current?.deployQueuedAt) return false
   await provisionExerciseSlotRange(current, apiKey, "system")
   return true
 }
 
-async function uploadRangeConfig(apiKey: string, rangeId: string, configYaml: string): Promise<string | null> {
+export async function uploadRangeConfig(apiKey: string, rangeId: string, configYaml: string): Promise<string | null> {
   const formData = new FormData()
   formData.append("file", new Blob([configYaml], { type: "application/x-yaml" }), "range-config.yml")
   formData.append("force", "true")
@@ -792,23 +836,33 @@ export async function provisionExerciseSlotRange(
   blueprintApplied: boolean
   deployStarted: boolean
   hotcloneJobId?: string
-  /** The deploy waits for the shared Control Zone and starts by itself. */
+  /** The deploy waits for the shared Control Zone or a free deploy place, and starts by itself. */
   queued?: boolean
 }> {
   const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
   if (!apiKey) {
     throw new Error("No service or admin Ludus API key is configured.")
   }
-  if (slot.hotcloneSourceId) assertExerciseHotcloneAllowed()
+  if (slot.hotcloneSourceId) {
+    assertExerciseHotcloneAllowed()
+    const check = await checkCloneSource(slot.hotcloneSourceId, apiKey)
+    if (check.problem) throw new Error(check.problem)
+    if (getSlotPlan(slot.id).postClone === "running") throw new Error("This team's post-clone setup is still running.")
+    if (check.blueprintId && check.blueprintId !== slot.blueprintId) slot = updateExerciseSlot(slot.id, { blueprintId: check.blueprintId })
+    setSlotAnalystSeats(slot.id, check.seats)
+  }
 
   // The agent role needs a live Caldera server while the team range deploys.
   if (
-    !slot.hotcloneSourceId &&
     (await blueprintNeedsControlZone(slot, apiKey)) &&
     !(await controlZoneAcceptsAgents(slot.exerciseId, apiKey))
   ) {
     return queueDeploy(slot, false)
   }
+  // Checked and claimed without an await in between, so parallel callers cannot both pass.
+  if (deployStaggerHold(slot.id)) return queueDeploy(slot, false)
+  recordDeployStart(slot.id)
+  setPostClone(slot.id, slot.hotcloneSourceId ? "pending" : null, null, null)
 
   updateExerciseSlot(slot.id, {
     status: "provisioning",
@@ -951,6 +1005,18 @@ export async function provisionExerciseSlotRange(
         if (patched.changed) {
           configYaml = patched.yaml
           needsUpload = true
+          if (patched.reason === "substituted_control_url") await admitTeamToControlZone(slot.exerciseId, slot.rangeId, apiKey)
+        }
+      }
+      const seats = getSlotPlan(slot.id).analystSeats
+      const { manifest, problem } = await loadManifest(slot.blueprintId, apiKey)
+      if (problem) console.warn(`[exercise] ignoring the manifest of ${slot.blueprintId}: ${problem}`)
+      if (seats > 1) {
+        if (!manifest?.seats) throw new Error(problem ?? `LUX could not read how ${slot.blueprintId} adds analyst seats. Try again, or use one seat.`)
+        const expanded = expandAnalystSeats(configYaml, manifest.seats, seats)
+        if (expanded !== configYaml) {
+          configYaml = expanded
+          needsUpload = true
         }
       }
       if (needsUpload) {
@@ -968,6 +1034,7 @@ export async function provisionExerciseSlotRange(
     return { slot: updated, created, blueprintApplied, deployStarted }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
+    setPostClone(slot.id, null, null, null)
     updateExerciseSlot(slot.id, { status: "error", lastError: msg.slice(0, 500) })
     throw err
   }
@@ -979,9 +1046,11 @@ export async function provisionExerciseSlotRange(
 export async function snapshotExerciseSlotClean(
   slot: ExerciseSlot,
   fallbackAdminKey?: string,
+  timeoutMs = 120_000,
 ): Promise<{ slot: ExerciseSlot; snapshotName: string; vmids: number[] }> {
   const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
   if (!apiKey) throw new Error("No service or admin Ludus API key is configured.")
+  assertPostCloneDone(slot.id)
 
   const vms = listExerciseVms(slot.exerciseId, slot.id)
   const vmids = vms.map((v) => v.proxmoxId)
@@ -998,7 +1067,7 @@ export async function snapshotExerciseSlotClean(
       vmids,
       includeRAM: false,
     }),
-    timeout: 120_000,
+    timeout: timeoutMs,
   })
   if (res.error) {
     updateExerciseSlot(slot.id, { lastError: res.error.slice(0, 500) })
@@ -1015,6 +1084,7 @@ export async function snapshotExerciseSlotClean(
 export async function resetExerciseSlotToClean(
   slot: ExerciseSlot,
   fallbackAdminKey?: string,
+  opts: { timeoutMs?: number; keepHistory?: boolean } = {},
 ): Promise<{ slot: ExerciseSlot; snapshotName: string; vmids: number[]; calderaKilled: string[]; archivedEffects: number }> {
   const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
   if (!apiKey) throw new Error("No service or admin Ludus API key is configured.")
@@ -1052,14 +1122,14 @@ export async function resetExerciseSlotToClean(
       snapshotName: slot.cleanSnapshotName,
       vmids,
     }),
-    timeout: 120_000,
+    timeout: opts.timeoutMs ?? 120_000,
   }).catch((err: unknown) => ({ error: err instanceof Error ? err.message : String(err) }))
   if (res.error) {
     updateExerciseSlot(slot.id, { status: "error", lastError: res.error.slice(0, 500) })
     throw new Error(`Reset rollback failed for ${slot.rangeId}: ${res.error}`)
   }
 
-  const archivedEffects = archiveSlotEffects(slot.exerciseId, slot.id)
+  const archivedEffects = opts.keepHistory ? 0 : archiveSlotEffects(slot.exerciseId, slot.id)
   const updated = updateExerciseSlot(slot.id, { status: "ready", lastError: warning })
   return { slot: updated, snapshotName: slot.cleanSnapshotName, vmids, calderaKilled, archivedEffects }
 }

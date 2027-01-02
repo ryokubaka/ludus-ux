@@ -91,6 +91,16 @@ import type {
 import { SELECT_CLASS } from "@/components/exercise/select-class"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { effectChangeNotice, effectStatuses } from "@/lib/exercise/effect-changes"
+import {
+  CloseExerciseButton,
+  ClosedExercise,
+  PlatformSetup,
+  PlatformStatus,
+  announceJobs,
+  runsInBackground,
+  startBackgroundSlotJob,
+  useClosure,
+} from "@/components/exercise/platform"
 
 type ExerciseListItem = ExerciseRecord
 
@@ -442,6 +452,8 @@ export function ExercisePageClient() {
   }, [loadView, selectedId])
 
   const liveExercise = view?.exercise.status === "running" || view?.exercise.status === "paused"
+  const { view: closeView, reload: reloadClosure } = useClosure(selectedId, view?.exercise.status ?? "")
+  const closure = closeView?.closure ?? null
   useVisibleInterval(
     () => {
       // A move that is still saving is shown already. A re-read now would undo it on screen.
@@ -678,6 +690,11 @@ export function ExercisePageClient() {
     setTab(null)
 
     const results = result.slotResults || []
+    if (result.jobId) {
+      announceJobs()
+      showSuccessToast(`${result.exercise.name} created`, "Deploys are starting in the background.")
+      return
+    }
     const failed = results.filter((r) => !r.ok)
     const queued = results.filter((r) => r.ok && r.queued).length
     const deploying = results.filter((r) => r.ok && !r.queued && r.action !== "sync_vms").length
@@ -690,7 +707,7 @@ export function ExercisePageClient() {
       showSuccessToast(
         `${result.exercise.name} created`,
         queued > 0
-          ? `${plural(queued, "deploy")} will start once the Control Zone is ready.`
+          ? `${plural(queued, "deploy")} will start once the Control Zone is ready and earlier deploys have made room.`
           : deploying > 0 ? `${deploying} range${deploying === 1 ? " is" : "s are"} deploying.` : undefined,
       )
     }
@@ -949,6 +966,16 @@ export function ExercisePageClient() {
   async function slotLifecycle(slotIds: readonly string[], action: SlotAction) {
     const teams = (view?.slots ?? []).filter((s) => slotIds.includes(s.id))
     if (!selectedId || teams.length === 0) return
+    if (runsInBackground(action, teams.length)) {
+      await runAction(`slots-${action}`, async () => {
+        try {
+          await startBackgroundSlotJob(selectedId, action, teams.map((s) => s.id))
+        } catch (err) {
+          showErrorToast(err instanceof Error ? err.message : "That did not work.", "Action failed")
+        }
+      })
+      return
+    }
     await runAction(teams.length === 1 ? `slot-${teams[0]!.id}-${action}` : `slots-${action}`, async () => {
       const problems: string[] = []
       let vmCount = 0
@@ -975,7 +1002,7 @@ export function ExercisePageClient() {
       if (problems.length > 0) {
         showErrorToast(problems.join(" "), action === "sync_vms" ? "Range not found" : "Action failed")
       } else if (queued) {
-        showSuccessToast("Deploy queued", "It starts by itself once the Control Zone is ready.")
+        showSuccessToast("Deploy queued", "It starts by itself once the Control Zone is ready and earlier deploys have made room.")
       } else {
         showSuccessToast(
           action === "sync_vms" ? `Found ${plural(vmCount, "VM")}` : SLOT_ACTION_DONE[action],
@@ -1686,7 +1713,7 @@ export function ExercisePageClient() {
               {view.exercise.status !== "draft" && (
                 <ExerciseClock anchor={clock} dayMinutes={view.dayMinutes} />
               )}
-              {view.canManageClock && (
+              {view.canManageClock && !closure && (
                 <div className="flex items-center gap-1">
                   {view.exercise.status === "running" ? (
                     <Button
@@ -1729,6 +1756,9 @@ export function ExercisePageClient() {
                     </Button>
                   )}
                 </div>
+              )}
+              {view.canManage && closeView && !closure && view.exercise.status !== "draft" && (
+                <CloseExerciseButton exercise={view.exercise} slots={view.slots} />
               )}
               {view.canKillCaldera &&
                 view.exercise.redOpsMode !== "manual" &&
@@ -1806,8 +1836,25 @@ export function ExercisePageClient() {
       {!showWizard && view && (
         <MemberNamesContext.Provider value={view.displayNames ?? {}}>
           <ExerciseFlowContext.Provider value={flow}>
-          <FlowBanner exercise={view.exercise} slots={view.slots} cell={view.cell} onEdit={view.canManageClock ? () => setPausing(true) : undefined} />
-          {view.canControl && (
+          {!closure && <FlowBanner exercise={view.exercise} slots={view.slots} cell={view.cell} onEdit={view.canManageClock ? () => setPausing(true) : undefined} />}
+          {view.canManage && (
+            <PlatformStatus
+              exerciseId={view.exercise.id}
+              slots={view.slots}
+              onChanged={() => void Promise.all([loadView(view.exercise.id, { background: true }), loadList()])}
+            />
+          )}
+          {closure && (
+            <ClosedExercise
+              exerciseId={view.exercise.id}
+              closure={closure}
+              staff={view.canSeeGrading && !view.memberSlotId}
+              canRelease={view.canControl}
+              onChanged={() => void reloadClosure()}
+              onOpen={(id) => void loadList().then(() => setSelectedId(id))}
+            />
+          )}
+          {view.canControl && !closure && (
             <ExerciseLaunchChecklist
               exercise={view.exercise}
               controlZone={view.controlZone}
@@ -1830,6 +1877,7 @@ export function ExercisePageClient() {
 
           {/* At least a screen tall, so switching to a shorter tab cannot pull the page out from under the pointer. */}
           <Tabs
+            hidden={!!closure}
             value={tab}
             onValueChange={(next) => setTab(next as TabId)}
             className="min-h-[calc(100dvh-4rem)] space-y-6"
@@ -2208,6 +2256,15 @@ export function ExercisePageClient() {
                 void saveCaldera("save-caldera", { discoverControlCaldera: true }, "Caldera connection updated")
               }
             />
+            {view.canManageScenarios && (
+              <PlatformSetup
+                exercise={view.exercise}
+                slots={view.slots}
+                members={view.members}
+                isAdmin={view.canManage}
+                onChanged={() => void loadView(view.exercise.id)}
+              />
+            )}
             </TabsContent>
           )}
 

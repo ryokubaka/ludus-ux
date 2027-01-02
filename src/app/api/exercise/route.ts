@@ -4,6 +4,10 @@ import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { requireAdmin, finishAdminResponse } from "@/lib/session/require-admin"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { assertExerciseHotcloneAllowed } from "@/lib/exercise/hotclone-support"
+import { checkCloneSource } from "@/lib/exercise/platform/clone-source"
+import { startSlotJob } from "@/lib/exercise/platform/slot-jobs"
+import { setSlotAnalystSeats } from "@/lib/exercise/platform/slot-plans"
+import { resolveExerciseLudusApiKey } from "@/lib/exercise/service-auth"
 import { assertRangesAttachable } from "@/lib/exercise/range-attach"
 import { seedDefaultTrainingScenario } from "@/lib/exercise/gateway-store"
 import {
@@ -38,6 +42,7 @@ interface WizardSlotInput {
   calderaUrl?: unknown
   calderaApiKey?: unknown
   mode?: unknown
+  analystSeats?: unknown
 }
 
 interface WizardMemberInput {
@@ -74,6 +79,7 @@ export async function POST(request: NextRequest) {
     slots?: unknown
     members?: unknown
     autoProvision?: unknown
+    background?: unknown
   }>(request)
 
   const name = typeof body.name === "string" ? body.name : ""
@@ -85,6 +91,11 @@ export async function POST(request: NextRequest) {
   let createdExerciseId: string | null = null
   try {
     if (rawSlots.some((s) => s.mode === "hotclone")) assertExerciseHotcloneAllowed()
+    for (const sourceId of new Set(rawSlots.flatMap((s) => (s.mode === "hotclone" && typeof s.hotcloneSourceId === "string" ? [s.hotcloneSourceId.trim()] : [])))) {
+      if (!sourceId) continue
+      const { problem } = await checkCloneSource(sourceId, resolveExerciseLudusApiKey(admin.session.apiKey))
+      if (problem) throw new Error(problem)
+    }
     await assertRangesAttachable(
       rawSlots.length === 0 ? [rangeId] : rawSlots.map((s) => (typeof s.rangeId === "string" ? s.rangeId : "")),
       admin.session.apiKey,
@@ -162,6 +173,7 @@ export async function POST(request: NextRequest) {
         calderaUrl: typeof s.calderaUrl === "string" && s.calderaUrl.trim() ? s.calderaUrl.trim() : null,
         calderaApiKey: typeof s.calderaApiKey === "string" && s.calderaApiKey.trim() ? s.calderaApiKey.trim() : null,
       })
+      if (mode === "new" && s.analystSeats != null && Number(s.analystSeats) !== 1) setSlotAnalystSeats(slot.id, Number(s.analystSeats))
       createdSlots.push({ slot, mode })
     }
 
@@ -190,7 +202,11 @@ export async function POST(request: NextRequest) {
       error?: string
     }> = []
 
-    if (autoProvision && createdSlots.length > 0) {
+    let jobId: string | undefined
+    const toDeploy = createdSlots.filter((c) => c.mode !== "existing").map((c) => c.slot.id)
+    if (autoProvision && body.background === true && toDeploy.length > 0) {
+      jobId = startSlotJob(exercise.id, "provision", toDeploy, admin.session.username, admin.session.apiKey).id
+    } else if (autoProvision && createdSlots.length > 0) {
       for (const entry of createdSlots) {
         if (entry.mode === "existing") {
           try {
@@ -249,6 +265,7 @@ export async function POST(request: NextRequest) {
         slots: createdSlots.map((c) => getExerciseSlot(c.slot.id) ?? c.slot),
         members: assignedMembers,
         slotResults,
+        ...(jobId ? { jobId } : {}),
       }),
       admin,
     )

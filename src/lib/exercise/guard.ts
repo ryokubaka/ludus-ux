@@ -1,4 +1,5 @@
 import "server-only"
+import { isParticipantSession } from "@/lib/exercise/platform/access-policy"
 
 import { NextResponse } from "next/server"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
@@ -491,6 +492,15 @@ export async function denyExerciseConsoleIfNeeded(
 }> {
   const actor = await resolveExerciseActor(session, request)
   const vm = await getLiveExerciseVm(proxmoxId, actor.isAdmin ? session.apiKey : undefined)
+  if (!vm && isParticipantSession(session)) {
+    return {
+      response: NextResponse.json({ error: "This VM is not part of your exercise." }, { status: 403 }),
+      viewOnly: false,
+      isExerciseVm: false,
+      vm: null,
+      cell: null,
+    }
+  }
   if (vm && !actor.isAdmin && !getSettings().exerciseEnabled) {
     return {
       response: NextResponse.json({ error: "The exercise module is disabled." }, { status: 403 }),

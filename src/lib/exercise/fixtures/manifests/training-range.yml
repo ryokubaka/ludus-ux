@@ -1,0 +1,408 @@
+# Exercise contract for LUX. Schema: docs/exercise-manifest.md
+# Checked by scripts/check-exercise-manifests.py
+schema_version: 1
+blueprint: training-range
+blueprint_version: 0.7.0
+kind: team_range
+resources:
+  vms: 14
+  ram_gb: 67
+  cpus: 34
+domain: meow.local
+vms:
+- name: inet
+  hostname: inet
+  vlan: 50
+  ip_last_octet: 10
+  os: linux
+  cell: control
+  zone: inet
+  role: inet
+  targetable: false
+  caldera_agent: false
+  services:
+  - name: fake_internet
+    protocol: http
+    port: 80
+- name: cdn01
+  hostname: cdn-edge
+  vlan: 50
+  ip_last_octet: 20
+  os: linux
+  cell: red
+  zone: inet
+  role: redirector
+  targetable: false
+  caldera_agent: false
+- name: so
+  hostname: so35
+  vlan: 20
+  ip_last_octet: 20
+  os: linux
+  cell: blue
+  zone: soc
+  role: so
+  targetable: false
+  caldera_agent: false
+  services:
+  - name: security_onion
+    protocol: https
+    port: 443
+- name: dc01
+  hostname: DC01
+  vlan: 10
+  ip_last_octet: 10
+  os: windows
+  cell: blue
+  zone: it
+  role: dc
+  targetable: true
+  caldera_agent: true
+  capabilities:
+  - sysmon
+  - audit_logs
+  - elastic_agent
+  - velociraptor_client
+  - adcs
+- name: ws01
+  hostname: WS01
+  vlan: 10
+  ip_last_octet: 11
+  os: windows
+  cell: blue
+  zone: it
+  role: workstation
+  targetable: true
+  caldera_agent: true
+  capabilities:
+  - sysmon
+  - audit_logs
+  - elastic_agent
+  - velociraptor_client
+  - user_emulation
+- name: ws02
+  hostname: WS02
+  vlan: 10
+  ip_last_octet: 12
+  os: windows
+  cell: blue
+  zone: it
+  role: workstation
+  targetable: true
+  caldera_agent: true
+  capabilities:
+  - sysmon
+  - audit_logs
+  - elastic_agent
+  - velociraptor_client
+  - user_emulation
+- name: analyst01
+  hostname: ANALYST01
+  vlan: 10
+  ip_last_octet: 13
+  os: windows
+  cell: blue
+  zone: it
+  role: analyst
+  targetable: false
+  caldera_agent: false
+  capabilities:
+  - sysmon
+  - audit_logs
+  - elastic_agent
+  - velociraptor_client
+- name: velo
+  hostname: velo
+  vlan: 10
+  ip_last_octet: 20
+  os: linux
+  cell: blue
+  zone: it
+  role: velociraptor
+  targetable: true
+  caldera_agent: false
+  capabilities:
+  - audit_logs
+  services:
+  - name: velociraptor
+    protocol: https
+    port: 8889
+  - name: bloodhound
+    protocol: http
+    port: 8080
+- name: openvas
+  hostname: openvas
+  vlan: 10
+  ip_last_octet: 21
+  os: linux
+  cell: blue
+  zone: it
+  role: openvas
+  targetable: true
+  caldera_agent: false
+  capabilities:
+  - audit_logs
+  services:
+  - name: openvas
+    protocol: https
+    port: 443
+- name: hmi
+  hostname: hmi
+  vlan: 40
+  ip_last_octet: 10
+  os: linux
+  cell: blue
+  zone: ot
+  role: hmi
+  targetable: true
+  caldera_agent: true
+  capabilities:
+  - audit_logs
+  services:
+  - name: fuxa
+    protocol: http
+    port: 1881
+- name: plc
+  hostname: plc
+  vlan: 40
+  ip_last_octet: 20
+  os: linux
+  cell: blue
+  zone: ot
+  role: plc
+  targetable: true
+  caldera_agent: false
+  capabilities:
+  - audit_logs
+  services:
+  - name: openplc_api
+    protocol: https
+    port: 8443
+  - name: plc_modbus
+    protocol: modbus
+    port: 502
+- name: sim
+  hostname: sim
+  vlan: 40
+  ip_last_octet: 30
+  os: linux
+  cell: blue
+  zone: ot
+  role: sim
+  targetable: true
+  caldera_agent: false
+  capabilities:
+  - audit_logs
+  services:
+  - name: modbus
+    protocol: modbus
+    port: 502
+- name: kali01
+  hostname: kali01
+  vlan: 99
+  ip_last_octet: 1
+  os: linux
+  cell: red
+  zone: red
+  role: kali
+  targetable: false
+  caldera_agent: false
+- name: kali02
+  hostname: kali02
+  vlan: 99
+  ip_last_octet: 2
+  os: linux
+  cell: red
+  zone: red
+  role: kali
+  targetable: false
+  caldera_agent: false
+caldera:
+  control_blueprint: training-control-zone
+  agent_role: ryokubaka.ludus_caldera_agent
+  url_var: ludus_caldera_server_url
+  url_placeholder: http://10.CTRL.99.10:8888
+  group_var: ludus_caldera_agent_group
+  group: '{range_id}-blue'
+  group_lowercase: true
+  agent:
+    linux:
+      service: caldera-sandcat
+      path: /opt/caldera-agent/sandcat
+    windows:
+      scheduled_task: CalderaSandcatAgent
+      path: C:\ProgramData\Caldera\sandcat.exe
+analyst_seats:
+  template_vm: analyst01
+  default: 1
+  min: 1
+  max: 6
+  name_pattern: analyst{nn}
+  hostname_pattern: ANALYST{nn}
+  vlan: 10
+  extra_ip_last_octet_start: 30
+  per_seat:
+    ram_gb: 4
+    cpus: 2
+  scale_before_deploy: true
+hotclone:
+  supported: true
+  source_build:
+    caldera_url: keep_placeholder
+  post_clone:
+    tags:
+    - user-defined-roles
+    only_roles:
+    - ryokubaka.ludus_fake_internet
+    - ryokubaka.ludus_securityonion
+    - ryokubaka.ludus_so_elastic_agent
+    - ryokubaka.ludus_fuxa_hmi
+    - ryokubaka.ludus_openplc
+    - ryokubaka.ludus_analyst_desktop
+    - ryokubaka.ludus_caldera_agent
+    requires_internet: true
+    before_testing_mode: true
+markers:
+- key: marker-file-a
+  ability_id: d4c3f9a7-a195-4cc3-a2c6-6e135fc64b45
+  name: 'Exercise marker: create file A'
+  technique: T1105
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\ProgramData\exercise-marker-a.txt
+  - os: linux
+    kind: linux_file_exists
+    file_path: /var/tmp/exercise-marker-a.txt
+- key: marker-file-b
+  ability_id: 5b3fcab9-5c85-44db-905c-5cdbe12014ba
+  name: 'Exercise marker: create file B'
+  technique: T1105
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\ProgramData\exercise-marker-b.txt
+  - os: linux
+    kind: linux_file_exists
+    file_path: /var/tmp/exercise-marker-b.txt
+- key: marker-task
+  ability_id: 716001ca-fd41-4a4e-b9aa-667c0a49ad59
+  name: 'Exercise marker: create no-op scheduled task'
+  technique: T1053.005
+  checks:
+  - os: windows
+    kind: windows_scheduled_task_exists
+    task_name: ExerciseMarkerTask
+- key: marker-service-stop
+  ability_id: f729143d-0faa-4a7b-b69b-38b1c1817933
+  name: 'Exercise marker: stop dummy service'
+  technique: T1489
+  checks:
+  - os: linux
+    kind: linux_service_stopped
+    service_name: exercise-marker
+- key: marker-setpoint-high
+  ability_id: 0a7aa7dc-ce61-4b6b-970c-bc55eb1015f1
+  name: 'Exercise marker: set simulator setpoint to 85'
+  technique: T0836
+  checks:
+  - os: linux
+    kind: modbus_register_changed
+    modbus_host: sim
+    modbus_port: 502
+    modbus_register: 2
+    expected_baseline_value: 50
+  requires: process_sim
+  run_from: hmi
+  value: 85
+- key: marker-setpoint-low
+  ability_id: 6052d47c-46a7-440e-8c58-d5584751e24d
+  name: 'Exercise marker: set simulator setpoint to 15'
+  technique: T0836
+  checks:
+  - os: linux
+    kind: modbus_register_changed
+    modbus_host: sim
+    modbus_port: 502
+    modbus_register: 2
+    expected_baseline_value: 50
+  requires: process_sim
+  run_from: hmi
+  value: 15
+monitoring:
+  sensor_vm: so
+  sniffed_vlans:
+  - 10
+  unsniffed_vlans:
+  - 20
+  - 40
+  - 50
+  - 99
+process_sim:
+  vm: sim
+  port: 502
+  unit_id: 1
+  alias: exercise-sim
+  service: ludus-process-sim
+  write_log: /var/log/ludus-process-sim/modbus-writes.log
+  registers:
+  - address: 0
+    name: tank_level
+    initial: 40
+    writable: false
+  - address: 1
+    name: pump_state
+    initial: 0
+    writable: false
+  - address: 2
+    name: setpoint
+    initial: 50
+    writable: true
+  - address: 3
+    name: inlet_valve
+    initial: 1
+    writable: true
+plc:
+  vm: plc
+  port: 502
+  mode: read_only_supervisor
+  registers:
+  - address: 0
+    name: tank_level
+  - address: 1
+    name: pump_state
+  - address: 2
+    name: setpoint
+  - address: 3
+    name: inlet_valve
+  - address: 4
+    name: high_level_alarm
+  - address: 5
+    name: low_level_alarm
+  - address: 6
+    name: setpoint_out_of_band
+  - address: 7
+    name: heartbeat
+fake_internet:
+  vm: inet
+  service: hollownet
+  state_dir: /var/lib/hollownet/state
+  custom_dir: /var/lib/hollownet/custom
+user_emulation:
+  dir: C:\opt\ghosts
+  scheduled_task: LUX-GHOSTS-Emulation
+red_infra:
+  redirector_vm: cdn01
+  teamserver_vm: kali01
+  teamserver_port: 4321
+  teamserver_profile: /opt/adaptix/profile.yaml
+  listener_ports:
+    min: 8080
+    max: 8099
+    default: 8080
+  listener_rule: Allow Fake Internet Redirector to Adaptix Listeners
+  redirector_apply: /usr/local/sbin/lux-redirector-apply
+  redirector_state: /opt/lux-redirector/state.json
+  redirector_artifacts: /opt/lux-redirector/artifacts
+  build_wrapper: /usr/local/bin/lux-reflectra
+  build_artifacts: /opt/lux-reflectra-artifacts

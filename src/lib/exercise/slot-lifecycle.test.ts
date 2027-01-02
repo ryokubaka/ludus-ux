@@ -169,7 +169,7 @@ describe("deploying", () => {
     expect(cancelQueuedDeploy(slot())).toMatchObject({ status: "not_deployed", deployQueuedAt: null })
   })
 
-  it("refuses Hot Clone sources", async () => {
+  it("refuses unknown Hot Clone sources", async () => {
     updateExerciseSlot(slotId, { hotcloneSourceId: "src" })
     await expect(provisionExerciseSlotRange(slot())).rejects.toThrow(/Hot Clone/)
     expect(slot().status).toBe("not_deployed")

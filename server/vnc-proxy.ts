@@ -5,6 +5,7 @@ import { WebSocketServer, WebSocket } from "ws"
 import { requestOriginAllowed } from "@/lib/core/request-origin"
 import { consumeVncSession, registerActiveVncConsole, type VncSession } from "@/lib/proxmox/vnc-token-store"
 import { RfbViewOnlyFilter } from "@/lib/proxmox/rfb-view-only-filter"
+import { proxmoxAuthHeaders, proxmoxTokenAuth } from "@/lib/proxmox/proxmox-auth"
 import { proxmoxCreateVncProxy, proxmoxLogin } from "@/lib/proxmox/proxmox-http"
 import { isLudusTlsInsecure } from "@/lib/settings/tls-insecure-env"
 
@@ -89,11 +90,12 @@ function shouldRetryUpstream(code: number): boolean {
 }
 
 async function refreshUpstreamSession(session: VncSession) {
-  if (!session.pveUser || !session.pvePassword || !session.node || !session.vmid) {
-    return null
-  }
+  if (!session.node || !session.vmid) return null
+  if (!session.pveApiToken && (!session.pveUser || !session.pvePassword)) return null
 
-  const auth = await proxmoxLogin(session.pveHost, session.pveUser, session.pvePassword)
+  const auth = session.pveApiToken
+    ? proxmoxTokenAuth(session.pveApiToken)
+    : await proxmoxLogin(session.pveHost, session.pveUser!, session.pvePassword!)
   const vnc = await proxmoxCreateVncProxy(session.pveHost, auth, session.node, session.vmid)
   return {
     ...session,
@@ -137,7 +139,7 @@ export function handleVncProxy(clientWs: WebSocket, token: string): void {
   }
 
   const { pveHost, node, vmid, viewOnly } = session
-  console.log(`[VNC proxy] new session — host=${pveHost} node=${node ?? "?"} vmid=${vmid ?? "?"} viewOnly=${!!viewOnly} canRefresh=${!!(session.pveUser && session.pvePassword && node && vmid)}`)
+  console.log(`[VNC proxy] new session — host=${pveHost} node=${node ?? "?"} vmid=${vmid ?? "?"} viewOnly=${!!viewOnly} canRefresh=${!!((session.pveApiToken || (session.pveUser && session.pvePassword)) && node && vmid)}`)
 
   let currentSession = session
   let upstreamWs: WebSocket | null = null
@@ -171,7 +173,9 @@ export function handleVncProxy(clientWs: WebSocket, token: string): void {
       `wss://${targetSession.pveHost}:8006${targetSession.wsPath}?port=${targetSession.port}&vncticket=${encodeURIComponent(targetSession.vncticket)}`
     console.log(`[VNC upstream] connecting → ${targetSession.pveHost}:8006${targetSession.wsPath} (attempt ${retryCount + 1}/${MAX_UPSTREAM_RETRIES + 1})`)
     const ws = new WebSocket(upstreamUrl, {
-      headers: { Cookie: `PVEAuthCookie=${targetSession.pveAuthCookie}` },
+      headers: targetSession.pveApiToken
+        ? proxmoxAuthHeaders(proxmoxTokenAuth(targetSession.pveApiToken))
+        : { Cookie: `PVEAuthCookie=${targetSession.pveAuthCookie}` },
       rejectUnauthorized: !isLudusTlsInsecure(),
       maxPayload: UPSTREAM_MAX_PAYLOAD,
       handshakeTimeout: UPSTREAM_HANDSHAKE_TIMEOUT_MS,

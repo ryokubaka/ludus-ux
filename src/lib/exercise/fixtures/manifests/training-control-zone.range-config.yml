@@ -1,0 +1,51 @@
+# yaml-language-server: $schema=https://docs.ludus.cloud/schemas/range-config.json
+# Dedicated out-of-scope Control Zone range for a shared MITRE Caldera 5.2.0 server.
+# VLAN 99 only. Blue-team ranges enroll Sandcat against 10.X.99.10:8888.
+# Caldera uses 3 GB: Magma npm run build peaked at a 2 GiB cgroup cap in testing.
+
+network:
+  inter_vlan_default: DROP
+  rules:
+    - name: Allow WireGuard to Caldera REST API
+      vlan_src: wireguard
+      vlan_dst: 99
+      protocol: tcp
+      ports: "8888"
+      action: ACCEPT
+    - name: Allow WireGuard to Caldera SSH
+      vlan_src: wireguard
+      vlan_dst: 99
+      protocol: tcp
+      ports: 22
+      action: ACCEPT
+
+# Only other Ludus ranges may open 8888 from outside. To admit known team ranges
+# only, replace 10.0.0.0/8 with one rule per team (for example -s 10.5.0.0/16).
+router:
+  iptables_commands:
+    - >-
+      iptables -I LUDUS_DEFAULTS 1 -p tcp
+      -s 10.0.0.0/8 -d 10.{{ range_second_octet }}.99.10 --dport 8888
+      -m comment --comment "Allow other ranges to Caldera 8888"
+      -j ACCEPT
+
+ludus:
+  - vm_name: "{{ range_id }}-caldera"
+    hostname: "caldera"
+    template: debian-12-x64-server-template
+    vlan: 99
+    ip_last_octet: 10
+    ram_gb: 3
+    cpus: 2
+    linux: true
+    ansible_groups:
+      - exercise_cell_red
+      - exercise_zone_control
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_caldera_server
+    role_vars:
+      ludus_caldera_version: "5.2.0"
+      ludus_caldera_port: 8888

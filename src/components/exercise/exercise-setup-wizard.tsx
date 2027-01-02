@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
+import { AnalystSeatsField, CloneSourceNotice } from "@/components/exercise/platform/range-plan"
 import {
   AlertTriangle,
   Check,
@@ -85,12 +86,14 @@ interface WizardDraft {
   rangeMode: RangeMode
   blueprintId: string
   hotcloneSourceId: string
+  analystSeats?: number
   slots: DraftSlot[]
   members: DraftMember[]
 }
 
 export interface ExerciseWizardCreatedResult {
   exercise: ExerciseRecord
+  jobId?: string
   slotResults?: Array<{
     slotId: string
     rangeId: string
@@ -161,10 +164,8 @@ export function ExerciseSetupWizard({
     [options.existingRanges, controlRangeId],
   )
   const hotcloneAvailable = options.hotclone.pluginReady && options.hotclone.sources.length > 0
-  const hotcloneHasRecommended = hotcloneAvailable && options.hotclone.sources.some((s) => s.recommended)
   const [rangeMode, setRangeMode] = useState<RangeMode>(() => {
     if (saved.rangeMode && (saved.rangeMode !== "hotclone" || hotcloneAvailable)) return saved.rangeMode
-    if (hotcloneHasRecommended) return "hotclone"
     if (options.blueprints.length > 0 || availableExistingRanges.length === 0) return "new"
     return "existing"
   })
@@ -185,6 +186,7 @@ export function ExerciseSetupWizard({
       return selected && (selected.recommended || !recommended.recommended) ? current : recommended.id
     })
   }, [options.blueprints, options.recommendedBlueprintId, suggestedBlueprint, saved.blueprintId])
+  const [seats, setSeats] = useState<{ count: number; extra: { ramGb: number; cpus: number } | null; for?: string }>({ count: saved.analystSeats ?? 1, extra: null })
   const [hotcloneSourceId, setHotcloneSourceId] = useState<string>(
     () => saved.hotcloneSourceId || options.hotclone.recommendedSourceId || options.hotclone.sources[0]?.id || "",
   )
@@ -196,7 +198,7 @@ export function ExerciseSetupWizard({
 
   // Step 3: Cell Assignments
   const [members, setMembers] = useState<DraftMember[]>(saved.members ?? [])
-  useWizardDraft({ step, name, scenarioChoice, description, startingScore, checkIntervalSeconds, redOpsMode, controlRangeId, rangeMode, blueprintId, hotcloneSourceId, slots, members } satisfies WizardDraft)
+  useWizardDraft({ step, name, scenarioChoice, description, startingScore, checkIntervalSeconds, redOpsMode, controlRangeId, rangeMode, blueprintId, hotcloneSourceId, analystSeats: seats.count, slots, members } satisfies WizardDraft)
   const objectiveScoring = approvedScenarios.find((s) => s.id === scenarioChoice)?.scoringModel === "objectives"
   const userName = (id: string) => options.users.find((u) => u.username.toLowerCase() === id.toLowerCase())?.displayName ?? id
 
@@ -412,14 +414,15 @@ export function ExerciseSetupWizard({
       }
     }
     if (rangeMode === "new" && selectedBlueprint?.ramGb != null) {
+      const more = seats.extra ? seats.count - 1 : 0
       return {
-        ramGb: selectedBlueprint.ramGb,
-        cpus: selectedBlueprint.cpus,
-        vmCount: selectedBlueprint.vmCount,
+        ramGb: selectedBlueprint.ramGb + more * (seats.extra?.ramGb ?? 0),
+        cpus: selectedBlueprint.cpus != null ? selectedBlueprint.cpus + more * (seats.extra?.cpus ?? 0) : selectedBlueprint.cpus,
+        vmCount: selectedBlueprint.vmCount != null ? selectedBlueprint.vmCount + more : selectedBlueprint.vmCount,
       }
     }
     return null
-  }, [rangeMode, selectedHotcloneSource, selectedBlueprint])
+  }, [rangeMode, selectedHotcloneSource, selectedBlueprint, seats])
 
   const controlZoneState = controlZoneSetupState({
     detectedRanges: options.controlZone.detectedRanges,
@@ -434,7 +437,7 @@ export function ExerciseSetupWizard({
     options.preflight.proxmoxServiceCredsReady
       ? null
       : (options.preflight.proxmoxServiceError ||
-        "Consoles and automatic grading need a Proxmox password. Set LUX_EXERCISE_PROXMOX_PASSWORD in .env."),
+        "Consoles and automatic grading need a Proxmox API token. Set LUX_EXERCISE_PROXMOX_TOKEN in .env."),
     redOpsMode === "manual" || controlZoneState === "ready"
       ? null
       : controlZoneState === "deploying"
@@ -500,6 +503,7 @@ export function ExerciseSetupWizard({
           startingScore,
           checkIntervalSeconds,
           autoProvision,
+          background: true,
           slots: slots.map((s) => ({
             name: s.name.trim(),
             rangeId: s.rangeId.trim(),
@@ -511,6 +515,7 @@ export function ExerciseSetupWizard({
                   : undefined,
             hotcloneSourceId: rangeMode === "hotclone" ? hotcloneSourceId : null,
             mode: rangeMode,
+            ...(rangeMode === "new" && seats.extra && seats.for === blueprintId ? { analystSeats: seats.count } : {}),
           })),
           members: members.map((m) => ({
             username: m.username,
@@ -961,6 +966,7 @@ export function ExerciseSetupWizard({
                       </option>
                     ))}
                   </select>
+                  <CloneSourceNotice sourceId={hotcloneSourceId} />
                 </div>
               )}
 
@@ -1024,6 +1030,7 @@ export function ExerciseSetupWizard({
                       .
                     </div>
                   )}
+                  <AnalystSeatsField blueprintId={blueprintId} value={seats.count} onChange={(count, extra) => setSeats({ count, extra, for: blueprintId })} />
                 </div>
               )}
             </div>
@@ -1171,6 +1178,7 @@ export function ExerciseSetupWizard({
                       <dt className="text-muted-foreground">Blueprint</dt>
                       <dd className="truncate font-mono text-xs" title={blueprintId}>
                         {selectedBlueprint?.name || blueprintId}
+                        {seats.extra && seats.count > 1 ? ` · ${seats.count} analyst seats` : ""}
                       </dd>
                     </div>
                   )}
@@ -1183,6 +1191,7 @@ export function ExerciseSetupWizard({
                     </div>
                   )}
                 </dl>
+                {rangeMode === "hotclone" && <CloneSourceNotice sourceId={hotcloneSourceId} />}
               </div>
 
               <div className="space-y-2 rounded-md border border-border p-4 text-sm">

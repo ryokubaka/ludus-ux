@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState, type FormEvent } from "react"
 import Link from "next/link"
+import { CloneSourceNotice } from "@/components/exercise/platform/range-plan"
 import { Camera, Loader2, MoreVertical, Pencil, Plus, RefreshCw, Rocket, RotateCcw, ShieldCheck } from "lucide-react"
 import { CellBoard, type CellBoardTarget } from "@/components/exercise/cell-board"
 import { ControlZoneBadge, SlotStatusBadge, controlZoneDetail, isSlotDeployed } from "@/components/exercise/exercise-status"
@@ -202,7 +203,8 @@ function TeamRow({
   onRemove: () => void
 }) {
   const [draftName, setDraftName] = useState<string | null>(null)
-  const deployed = isSlotDeployed(slot, vmCount)
+  const cloneFailed = slot.status === "error" && !!slot.lastError?.startsWith("Post-clone setup failed.")
+  const deployed = !cloneFailed && isSlotDeployed(slot, vmCount)
   const deploying = slot.status === "provisioning"
   const queued = !!slot.deployQueuedAt
   const working = busy?.startsWith(`slot-${slot.id}-`) || (deploying && !queued) || slot.status === "resetting"
@@ -251,7 +253,7 @@ function TeamRow({
           </div>
         )}
         <p className="text-xs text-muted-foreground">{facts.join(" · ")}</p>
-        {queued && <p className="text-xs text-muted-foreground">The deploy starts by itself once the Control Zone is ready.</p>}
+        {queued && <p className="text-xs text-muted-foreground">The deploy starts by itself once the Control Zone is ready and earlier deploys have made room.</p>}
         {slot.status === "error" ? (
           <SlotFailureDetails exerciseId={slot.exerciseId} slotId={slot.id} lastError={slot.lastError} />
         ) : (
@@ -269,7 +271,7 @@ function TeamRow({
             Cancel deploy
           </Button>
         )}
-        {!deployed && !deploying && (
+        {!deployed && !deploying && !cloneFailed && (
           <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => onAction("provision")}>
             <Rocket /> Deploy
           </Button>
@@ -439,6 +441,7 @@ function AddTeamForm({
                 </option>
               ))}
             </select>
+            <CloneSourceNotice sourceId={chosenSource} />
           </div>
         )}
         <div className="space-y-2">

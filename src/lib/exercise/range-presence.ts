@@ -1,4 +1,5 @@
 import "server-only"
+import { isExerciseClosed } from "@/lib/exercise/platform/closure-state"
 
 /**
  * Keeps exercises honest about what exists on Ludus.
@@ -248,6 +249,7 @@ export function refreshExercisePresence(
   const state = presenceState()
   const running = state.inflight.get(exerciseId)
   if (running) return running
+  if (isExerciseClosed(exerciseId)) return Promise.resolve()
   const maxAgeMs = opts.maxAgeMs ?? DEFAULT_MAX_AGE_MS
   if (Date.now() - (state.checkedAt.get(exerciseId) ?? 0) < maxAgeMs) return Promise.resolve()
   const apiKey = resolveExerciseLudusApiKey(opts.fallbackAdminKey)

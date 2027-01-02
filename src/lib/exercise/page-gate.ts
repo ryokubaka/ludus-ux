@@ -10,11 +10,22 @@ import { getLayoutSession } from "@/lib/session/session-layout"
 import { getSettings } from "@/lib/settings/settings-store"
 import { resolveExerciseActorFromLayoutSession } from "@/lib/exercise/actor"
 import { canSeeGrading } from "@/lib/exercise/access"
+import { PARTICIPANT_COOKIE, PARTICIPANT_LOGIN_PAGE } from "@/lib/exercise/platform/access-policy"
+import { getLayoutParticipant } from "@/lib/exercise/platform/participant-session"
 import { listExerciseMembershipsForUser } from "@/lib/exercise/store"
+
+async function participantOrLogin() {
+  const participant = await getLayoutParticipant()
+  if (participant) return participant
+  redirect((await cookies()).has(PARTICIPANT_COOKIE) ? `${PARTICIPANT_LOGIN_PAGE}?ended=1` : "/login")
+}
 
 export async function requireExercisePage(): Promise<void> {
   const { resolved } = await getLayoutSession()
-  if (!resolved) redirect("/login")
+  if (!resolved) {
+    await participantOrLogin()
+    return
+  }
   if (!getSettings().exerciseEnabled) redirect("/")
   const actor = await resolveExerciseActorFromLayoutSession(resolved)
   if (actor.isAdmin) return
@@ -23,7 +34,11 @@ export async function requireExercisePage(): Promise<void> {
 
 export async function requireExerciseGradingPage(): Promise<void> {
   const { resolved } = await getLayoutSession()
-  if (!resolved) redirect("/login")
+  if (!resolved) {
+    const participant = await participantOrLogin()
+    if (!canSeeGrading(false, participant.cell)) redirect("/exercise")
+    return
+  }
   if (!getSettings().exerciseEnabled) redirect("/")
   const actor = await resolveExerciseActorFromLayoutSession(resolved)
   if (actor.isAdmin) return

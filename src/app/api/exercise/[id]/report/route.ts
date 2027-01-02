@@ -9,6 +9,7 @@ import {
   renderExerciseReportHtml,
   renderExerciseReportMarkdown,
 } from "@/lib/exercise/report"
+import { archivedReport } from "@/lib/exercise/platform/closure-state"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function GET(
@@ -35,8 +36,9 @@ export async function GET(
   const safeSlug = exercise.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "exercise"
   logLuxRouteAction(request, gate.session, { detail: `exercise=${id} report format=${format}` })
 
+  const archived = archivedReport(id)
   if (format === "markdown" || format === "md") {
-    const md = renderExerciseReportMarkdown(id)
+    const md = archived?.markdown ?? renderExerciseReportMarkdown(id)
     if (!md) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
     return new Response(md, {
       headers: {
@@ -48,7 +50,7 @@ export async function GET(
   }
 
   if (format === "html") {
-    const html = renderExerciseReportHtml(id)
+    const html = archived?.html ?? renderExerciseReportHtml(id)
     if (!html) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
     return new Response(html, {
       headers: {
@@ -59,7 +61,7 @@ export async function GET(
     })
   }
 
-  const data = buildExerciseReportData(id)
+  const data = archived ? (JSON.parse(archived.json) as unknown) : buildExerciseReportData(id)
   if (!data) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   return NextResponse.json(data)
 }

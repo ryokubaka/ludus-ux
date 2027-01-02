@@ -1,4 +1,5 @@
 import "server-only"
+import { archivedScoreboard, listClosedExerciseIds } from "@/lib/exercise/platform/closure-state"
 import { getSettings } from "@/lib/settings/settings-store"
 
 import {
@@ -15,6 +16,7 @@ import type { RubricScore } from "@/lib/exercise/submission-types"
 import { listRubricScores } from "@/lib/exercise/submissions"
 import { runDueScheduledEffects } from "@/lib/exercise/effect-flow"
 import { maintainExerciseEffects } from "@/lib/exercise/effect-actions"
+import { exerciseProxmoxAuth } from "@/lib/exercise/proxmox-scope"
 import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import {
   getCatalogForExercise,
@@ -63,7 +65,6 @@ import {
   type SlotScoreSummary,
 } from "@/lib/exercise/types"
 import { proxmoxGuestExec } from "@/lib/proxmox/proxmox-guest-agent"
-import { proxmoxLogin } from "@/lib/proxmox/proxmox-http"
 
 /**
  * Pure, deterministic per-slot score calculator.
@@ -309,6 +310,8 @@ export function computeSlotScore(
 export function computeExerciseScoreboard(exerciseId: string): SlotScoreSummary[] {
   const exercise = getExerciseRecord(exerciseId)
   if (!exercise) return []
+  const archived = archivedScoreboard(exerciseId)
+  if (archived) return archived
   const slots = listExerciseSlots(exerciseId)
   const effects = listExerciseEffects(exerciseId)
   const grades = listExerciseGrades(exerciseId)
@@ -407,7 +410,7 @@ export async function runExerciseCheckSweep(
   const creds = options?.execOverride
     ? { host: "mock", user: "mock", password: "mock" }
     : resolveExerciseProxmoxCredentials()
-  const auth = options?.execOverride ? undefined : await proxmoxLogin(creds.host, creds.user, creds.password)
+  const auth = options?.execOverride ? undefined : await exerciseProxmoxAuth(creds)
 
   function record(fx: ExerciseEffect, vm: ExerciseVm, result: GuestCheckResult, inEffectExitCode: number, durationMs: number) {
     // The team may have been reset, or the grade overridden, while the check ran.
@@ -610,7 +613,8 @@ async function schedulerTick(): Promise<void> {
   const now = Date.now()
   let allExercises: ExerciseRecord[]
   try {
-    allExercises = listExerciseRecords()
+    const closed = listClosedExerciseIds()
+    allExercises = listExerciseRecords().filter((ex) => !closed.has(ex.id))
   } catch {
     return
   }

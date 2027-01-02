@@ -342,6 +342,15 @@ async function calderaRequestDirect<T>(
     } catch {
       parsed = text
     }
+    if (res.status === 403) {
+      return {
+        ok: false,
+        status: 403,
+        error:
+          "The Caldera server refused a direct connection from LUX (HTTP 403). Its proxy admits the API only from trusted addresses. " +
+          "Switch the Caldera connection to guest agent or SSH tunnel, or add this LUX host's address to ludus_caldera_admin_cidrs and redeploy the Control Zone.",
+      }
+    }
     if (!res.ok) {
       return {
         ok: false,

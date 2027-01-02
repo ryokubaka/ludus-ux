@@ -18,6 +18,8 @@ export interface VncSession {
   vncticket: string
   /** PVEAuthCookie value — authenticates the upstream Proxmox WebSocket */
   pveAuthCookie: string
+  /** Proxmox API token used in place of the cookie and password. */
+  pveApiToken?: string
   /** Proxmox auth user for refresh/re-auth (e.g. root or root@pam) */
   pveUser?: string
   /** Proxmox auth password for refresh/re-auth */

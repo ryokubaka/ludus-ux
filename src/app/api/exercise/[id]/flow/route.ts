@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { canActExerciseWide, canManageClockAndInjects, memberCanActOnSlot } from "@/lib/exercise/access"
+import { isExerciseClosed } from "@/lib/exercise/platform/closure-state"
 import { freezeRed, holdTeam } from "@/lib/exercise/effect-flow"
 import { setExerciseClock, setPauseDetails } from "@/lib/exercise/flow-store"
 import { bodyText, errorText, exerciseRouteContext, routeError } from "@/lib/exercise/route-context"
@@ -12,6 +13,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
   if (ctx instanceof NextResponse) return ctx
   const { exercise, actor, member, cell } = ctx
   if (!canManageClockAndInjects(actor.isAdmin, cell)) return routeError("Only white cell, exercise control, or admins can do that.", 403)
+  if (isExerciseClosed(exercise.id)) return routeError("This exercise is closed and archived.", 409)
   const body = await parseJsonBody<Record<string, unknown>>(request)
   const reason = bodyText(body.reason, 300)
   const action = String(body.action ?? "")

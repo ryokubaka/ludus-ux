@@ -1116,7 +1116,10 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
           import("@/lib/exercise/slot-lifecycle"),
         ])
         const exSlot = getExerciseSlotByRangeId(tgt)
-        if (exSlot) {
+        const { postCloneOutstanding } = await import("@/lib/exercise/platform/slot-plans")
+        if (exSlot && postCloneOutstanding(exSlot.id)) {
+          ctx.log(`Testing mode on ${tgt} starts after the exercise post-clone setup.`)
+        } else if (exSlot) {
           ctx.log(`Enabling Ludus testing mode (blocking external Internet) on exercise range ${tgt}…`)
           const tRes = await ensureExerciseSlotTestingMode(exSlot, apiKey)
           if (tRes.ok) {

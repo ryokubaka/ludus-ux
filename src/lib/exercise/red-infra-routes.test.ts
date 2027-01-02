@@ -259,7 +259,7 @@ describe("Red infrastructure API route mutations", () => {
         {
           domain: "cdn.example",
           listenerName: "cdn-edge",
-          listenerPort: 8443,
+          listenerPort: 8080,
           allowedPaths: "/api/v1/status",
           userAgents: "UA",
         },
@@ -269,7 +269,7 @@ describe("Red infrastructure API route mutations", () => {
           {
             domain: "cdn.example",
             listenerName: "cdn-edge",
-            listenerPort: 8443,
+            listenerPort: 8080,
             allowedPaths: "/api/v1/status",
             userAgents: "UA",
           },

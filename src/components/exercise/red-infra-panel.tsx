@@ -1,5 +1,6 @@
 "use client"
 
+import { RED_INFRA_DEFAULT_LISTENER_PORT } from "@/lib/exercise/red-infra-schema"
 import { useCallback, useEffect, useMemo, useState, useRef } from "react"
 import { Download, Loader2, RefreshCw, Rocket, ShieldAlert, Square, Trash2, Upload } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -196,7 +197,7 @@ function DeployRedirectorForm({
   const [domain, setDomain] = useState("")
   const [mode, setMode] = useState<"https-terminate" | "redirect">("https-terminate")
   const [listenerName, setListenerName] = useState("cdn-edge")
-  const [listenerPort, setListenerPort] = useState("8443")
+  const [listenerPort, setListenerPort] = useState(String(RED_INFRA_DEFAULT_LISTENER_PORT))
   const [allowedPaths, setAllowedPaths] = useState("/api/v1/status")
   const [userAgents, setUserAgents] = useState("")
   const [createListener, setCreateListener] = useState(true)

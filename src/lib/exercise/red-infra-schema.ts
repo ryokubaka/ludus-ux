@@ -12,9 +12,10 @@ export const RED_INFRA_ARTIFACT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
 export const RED_INFRA_FILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/
 export const RED_INFRA_REDIRECT_URL_RE = /^https?:\/\/[^\s"'<>{};]+$/
 
+/** The only ports `training-range` admits from VLAN 50 to VLAN 99 (`ports: "8080:8099"`). */
 export const RED_INFRA_LISTENER_PORT_MIN = 8080
 export const RED_INFRA_LISTENER_PORT_MAX = 8099
-export const RED_INFRA_DEFAULT_LISTENER_PORT = 8443
+export const RED_INFRA_DEFAULT_LISTENER_PORT = 8080
 export const RED_INFRA_MAX_ALLOWED_PATHS = 16
 
 export const DEFAULT_BEACON_USER_AGENTS = [
@@ -124,10 +125,10 @@ export function validateListenerPort(raw: unknown): ValidationResult<{ port: num
   const port =
     raw === undefined || raw === null || raw === "" ? RED_INFRA_DEFAULT_LISTENER_PORT : Number(raw)
   const inRange = port >= RED_INFRA_LISTENER_PORT_MIN && port <= RED_INFRA_LISTENER_PORT_MAX
-  if (!Number.isInteger(port) || (port !== RED_INFRA_DEFAULT_LISTENER_PORT && !inRange)) {
+  if (!Number.isInteger(port) || !inRange) {
     return {
       ok: false,
-      error: `Listener port must be ${RED_INFRA_DEFAULT_LISTENER_PORT} or between ${RED_INFRA_LISTENER_PORT_MIN} and ${RED_INFRA_LISTENER_PORT_MAX} (the blueprint firewall only admits redirector-to-Adaptix traffic on those ports).`,
+      error: `Listener port must be between ${RED_INFRA_LISTENER_PORT_MIN} and ${RED_INFRA_LISTENER_PORT_MAX} (the blueprint firewall only admits redirector-to-Adaptix traffic on those ports).`,
     }
   }
   return { ok: true, port }

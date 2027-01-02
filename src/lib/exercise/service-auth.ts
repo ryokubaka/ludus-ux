@@ -17,9 +17,9 @@ export function resolveExerciseLudusApiKey(fallbackAdminKey?: string): string {
   const envKey = (process.env.LUX_EXERCISE_API_KEY || "").trim()
   if (envKey) return envKey
   const settings = getSettings()
-  if (settings.blueprintOperatorApiKey.trim()) return settings.blueprintOperatorApiKey.trim()
-  if (settings.rootApiKey.trim()) return settings.rootApiKey.trim()
-  return (fallbackAdminKey || "").trim()
+  // Ludus accepts a `ROOT.` key only for user actions, so it cannot broker ranges.
+  const candidates = [settings.blueprintOperatorApiKey, settings.rootApiKey, fallbackAdminKey ?? ""]
+  return candidates.map((key) => key.trim()).find((key) => key && !key.startsWith("ROOT.")) ?? ""
 }
 
 /**
@@ -38,7 +38,7 @@ export function resolveExerciseProxmoxCredentials(): ExerciseProxmoxCredentials 
   }
   if (!password) {
     throw new Error(
-      "Exercise brokering and guest-agent checks require a Proxmox service password (set LUX_EXERCISE_PROXMOX_PASSWORD or PROXMOX_SSH_PASSWORD in Settings).",
+      "Exercise consoles and grading need a Proxmox password. An SSH key is not enough. Set LUX_EXERCISE_PROXMOX_USER and LUX_EXERCISE_PROXMOX_PASSWORD in .env and restart LUX.",
     )
   }
   return { host, user, password }

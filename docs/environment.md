@@ -41,14 +41,14 @@ All configuration is in `.env`. See [`.env.example`](../.env.example) for the fu
 
 ## Cyber training exercise
 
-Credentials LUX uses to broker exercise ranges, so cell users need no Ludus or Proxmox rights on them. All are optional.
+Credentials LUX uses to broker exercise ranges, so cell users need no Ludus or Proxmox rights on them. Set `LUX_EXERCISE_API_KEY` to the key of a dedicated Ludus admin account. Without it, exercise ranges belong to whichever admin last signed in, and background grading and deploy tracking stop if that key is revoked. Exercise consoles and grading also need a Proxmox password, even when host SSH uses a key.
 
 | Variable | Description | Default |
 |---|---|---|
-| `LUX_EXERCISE_API_KEY` | Ludus API key used to list and power exercise VMs and to create, deploy, snapshot, and reset slot ranges. | Settings blueprint operator key, then the root API key |
+| `LUX_EXERCISE_API_KEY` | Ludus API key used to list and power exercise VMs and to create, deploy, snapshot, and reset slot ranges. | The key of the last admin who signed in, then the signed-in admin's key. A `ROOT.` key is skipped because Ludus does not accept it for ranges |
 | `LUX_EXERCISE_PROXMOX_HOST` | Proxmox host for brokered exercise consoles, QEMU guest-agent grading checks, and the Caldera guest-agent relay. | `LUDUS_SSH_HOST` |
 | `LUX_EXERCISE_PROXMOX_USER` | PAM user for that Proxmox HTTP API login. | `PROXMOX_SSH_USER` (`root`) |
-| `LUX_EXERCISE_PROXMOX_PASSWORD` | Password for that user. Exercise consoles and grading fail without it. | `PROXMOX_SSH_PASSWORD` |
+| `LUX_EXERCISE_PROXMOX_PASSWORD` | Password for that user. Exercise consoles and grading fail without it. An SSH key cannot replace it. | `PROXMOX_SSH_PASSWORD` |
 | `LUX_EXERCISE_SOURCE_URL` | Git source that Exercise setup adds when the exercise blueprints are not installed on Ludus. | `https://github.com/ryokubaka/ludus-source-meow` |
 | `LUX_EXERCISE_SOURCE_REF` | Branch or tag of that source. | `main` if it holds `training-range`, else `cursor/cpt-range-blueprint-ffce` |
 

@@ -51,12 +51,14 @@ describe("red-infra schema helpers", () => {
   })
 
   it("validates listener port, redirect URL, sleep, and jitter bounds", () => {
-    expect(validateListenerPort(undefined)).toEqual({ ok: true, port: 8443 })
+    expect(validateListenerPort(undefined)).toEqual({ ok: true, port: 8080 })
     expect(validateListenerPort("8080")).toEqual({ ok: true, port: 8080 })
     expect(validateListenerPort(8099).ok).toBe(true)
     expect(validateListenerPort(8079).ok).toBe(false)
     expect(validateListenerPort(8100).ok).toBe(false)
-    expect(validateListenerPort(8443.5).ok).toBe(false)
+    // The blueprint firewall drops 8443 between the redirector and the listener.
+    expect(validateListenerPort(8443).ok).toBe(false)
+    expect(validateListenerPort(8080.5).ok).toBe(false)
 
     expect(validateRedirectUrl("https://example.com/landing").ok).toBe(true)
     expect(validateRedirectUrl("http://example.com").ok).toBe(true)
@@ -98,7 +100,7 @@ describe("red-infra schema helpers", () => {
   it("builds a BeaconHTTP listener config with the redirector callback and default User-Agents", () => {
     const built = buildBeaconHttpListenerConfig({
       domain: "https://CDN.Example",
-      listenerPort: 8443,
+      listenerPort: 8080,
       allowedPaths: "/api/v1/status,/updates/check.php",
       encryptKey: KEY,
       userAgents: "",
@@ -107,7 +109,7 @@ describe("red-infra schema helpers", () => {
     if (!built.ok) return
     expect(built.config).toMatchObject({
       host_bind: "0.0.0.0",
-      port_bind: 8443,
+      port_bind: 8080,
       callback_addresses: ["cdn.example:443"],
       encrypt_key: KEY,
       ssl: true,

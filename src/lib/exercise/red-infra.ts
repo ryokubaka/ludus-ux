@@ -31,6 +31,7 @@ import {
   validateRedirectUrl,
   type PayloadArtifactFile,
   type PayloadArtifactManifest,
+  RED_INFRA_DEFAULT_LISTENER_PORT,
 } from "@/lib/exercise/red-infra-schema"
 import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import { listExerciseVms } from "@/lib/exercise/store"
@@ -812,7 +813,7 @@ export async function applyRedirector(
   const wantsListener = mode === "https-terminate" && input.createListener !== false
 
   let allowedPaths: string[] = []
-  let listenerPort = 8443
+  let listenerPort = RED_INFRA_DEFAULT_LISTENER_PORT
   let listenerName = ""
   if (mode === "https-terminate") {
     const pathsRes = parseAllowedPathsInput(input.allowedPaths)

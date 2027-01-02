@@ -390,7 +390,8 @@ export function ExerciseSetupWizard({
   const warnings = [
     options.preflight.proxmoxServiceCredsReady
       ? null
-      : "Consoles and automatic grading need the Proxmox SSH password. Add it under Settings.",
+      : (options.preflight.proxmoxServiceError ||
+        "Consoles and automatic grading need a Proxmox password. Set LUX_EXERCISE_PROXMOX_PASSWORD in .env."),
     redOpsMode === "manual" || controlZoneState === "ready"
       ? null
       : controlZoneState === "deploying"

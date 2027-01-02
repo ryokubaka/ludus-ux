@@ -51,6 +51,7 @@ vi.mock("@/lib/ludus/ludus-wall-clock-bridge", () => ({
 
 vi.mock("@/lib/logs/goad-log-tail-cache", () => ({
   readGoadLogTail: vi.fn(),
+  readGoadHostLogTail: (...args: unknown[]) => (readGoadLogTail as (...a: unknown[]) => unknown)(...args),
 }))
 
 vi.mock("@/lib/goad/goad-ludus-reconcile", () => ({

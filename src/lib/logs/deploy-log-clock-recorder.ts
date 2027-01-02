@@ -12,6 +12,7 @@ import { getSettings } from "@/lib/settings/settings-store"
 import { isRootProxmoxSshConfigured } from "@/lib/ssh/root-ssh-auth"
 import { refreshLudusWallClockFromSsh } from "@/lib/ludus/ludus-wall-clock"
 import { getLudusWallClockMs } from "@/lib/ludus/ludus-wall-clock-bridge"
+import { createHostLogReader } from "@/lib/logs/host-log-reader"
 import { deployLogClockPrefix, extendDeployLogClock, omitBlankLogLines } from "@/lib/logs/log-line-timestamp"
 import { probeBackoffMs } from "@/lib/logs/probe-backoff"
 import { splitLogText } from "@/lib/logs/strip-ansi"
@@ -29,10 +30,6 @@ const IDLE_MAX_POLL_MS = 30_000
 /** How long to poll quickly after LUX starts something that writes a log. */
 const WAKE_MS = 60_000
 const MAX_LOG_CHARS = 3_000_000
-const MAX_READ_BYTES = 4_194_304
-/** Bytes re-read before the new ones, to notice a log that was rewritten. */
-const OVERLAP_BYTES = 512
-const MAX_BUFFERED_LOGS = 16
 const PRUNE_INTERVAL_MS = 5 * 60_000
 const MAX_SEEN_BYTES_ENTRIES = 256
 const LOG_WRITING_PATH = /^\/(range(\/|$)|testing\/|snapshots\/|vm\/)/
@@ -52,10 +49,9 @@ const g = globalThis as typeof globalThis & { __luxDeployLogClock?: LoopState }
 const loop = (g.__luxDeployLogClock ??= { started: false, awakeUntil: 0, idlePasses: 0, nextIdleProbeAt: 0 })
 
 const seenBytes = new Map<string, number>()
-const buffered = new Map<string, Buffer>()
+const reader = createHostLogReader()
 let passRunning = false
 let activeOpMissing = false
-let suffixOpMissing = false
 let consecutiveFailures = 0
 let nextProbeAt = 0
 let lastPruneAt = 0
@@ -85,8 +81,8 @@ export function wakeDeployLogClock(): void {
   loop.tick?.()
 }
 
-onInvalidation("deploy-start", "deploy-log-clock", wakeDeployLogClock)
-onInvalidation("ludus-write", "deploy-log-clock", (path) => {
+onInvalidation("deploy-start", wakeDeployLogClock)
+onInvalidation("ludus-write", (path) => {
   if (LOG_WRITING_PATH.test(path)) wakeDeployLogClock()
 })
 
@@ -99,12 +95,11 @@ export function deployLogClockIdleDelayMs(idlePasses: number): number {
 /** @internal test helper */
 export function resetDeployLogClockRecorderStateForTest(): void {
   seenBytes.clear()
-  buffered.clear()
+  reader.clear()
   if (loop.timer) clearInterval(loop.timer)
   Object.assign(loop, { started: false, timer: undefined, tick: undefined, awakeUntil: 0, idlePasses: 0, nextIdleProbeAt: 0 })
   passRunning = false
   activeOpMissing = false
-  suffixOpMissing = false
   lastPruneAt = 0
   consecutiveFailures = 0
   nextProbeAt = 0
@@ -157,61 +152,17 @@ async function listActiveLogs(): Promise<ActiveLog[]> {
 }
 
 type ReadResult = { text: string | null; failed: boolean }
-type Exec = (args: string[], raw?: boolean) => Promise<string>
-
-/** Decoded text only round-trips to the same bytes when the log is valid UTF-8. */
-function exactBytes(text: string): Buffer | null {
-  return text.includes("\uFFFD") ? null : Buffer.from(text, "utf8")
-}
-
-function remember(rangeId: string, content: Buffer | null): void {
-  if (content && content.length > 0 && content.length <= MAX_LOG_CHARS) {
-    setBounded(buffered, rangeId, content, MAX_BUFFERED_LOGS)
-  } else {
-    buffered.delete(rangeId)
-  }
-}
-
-/** The whole log from a tail read, or null when a full read is needed. */
-async function readAppended(exec: Exec, rangeId: string, bytes: number): Promise<string | null> {
-  const prev = buffered.get(rangeId)
-  if (!prev || suffixOpMissing || bytes <= prev.length || bytes > MAX_LOG_CHARS) return null
-  // Start on a line boundary so the overlap never splits a character.
-  let start = Math.max(0, prev.length - OVERLAP_BYTES)
-  if (start > 0) {
-    const newline = prev.lastIndexOf(10, start)
-    if (newline >= 0 && prev.length - newline <= 16 * OVERLAP_BYTES) start = newline + 1
-    while (start < prev.length && (prev[start] & 0xc0) === 0x80) start++
-  }
-  if (start >= prev.length) return null
-  let tail: string
-  try {
-    tail = await exec(["range-log", "suffix", rangeId, String(start + 1), String(MAX_READ_BYTES)], true)
-  } catch (err) {
-    if (err instanceof Error && /range-log/.test(err.message)) suffixOpMissing = true
-    return null
-  }
-  const chunk = exactBytes(tail)
-  const overlap = prev.subarray(start)
-  if (!chunk || chunk.length < overlap.length || !chunk.subarray(0, overlap.length).equals(overlap)) return null
-  const content = Buffer.concat([prev, chunk.subarray(overlap.length)])
-  remember(rangeId, content)
-  return content.toString("utf8")
-}
 
 async function readLog(rangeId: string, bytes: number): Promise<ReadResult> {
   const settings = getSettings()
   if (!settings.sshHost?.trim() || !isRootProxmoxSshConfigured(settings)) return { text: null, failed: false }
   const { user, password } = privilegedSshAccount(settings)
-  const exec: Exec = (args, raw) =>
-    sshExec(settings.sshHost, settings.sshPort ?? 22, user, password, args, { idempotent: true, raw })
   try {
-    let content = await readAppended(exec, rangeId, bytes)
-    if (content === null) {
-      content = await exec(["range-log", "read", rangeId], true)
-      remember(rangeId, exactBytes(content))
-    }
-    content = content.trim()
+    const content = (await reader.read(
+      (args) => sshExec(settings.sshHost, settings.sshPort ?? 22, user, password, args, { idempotent: true, raw: true }),
+      rangeId,
+      bytes,
+    )).trim()
     if (!content) return { text: null, failed: false }
     if (content.length > MAX_LOG_CHARS) return { text: null, failed: false }
     return { text: content, failed: false }
@@ -250,9 +201,7 @@ async function recordOne(rangeId: string, bytes: number, observedAtMs: number): 
 
 export async function recordActiveDeployLogs(): Promise<{ failed: boolean; active: number }> {
   const active = await listActiveLogs()
-  for (const id of buffered.keys()) {
-    if (!active.some((row) => row.id === id)) buffered.delete(id)
-  }
+  reader.retain(active.map((row) => row.id))
   if (active.length === 0) return { failed: false, active: 0 }
   await refreshLudusWallClockFromSsh()
   const observedAtMs = getLudusWallClockMs()

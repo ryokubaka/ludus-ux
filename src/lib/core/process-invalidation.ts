@@ -10,22 +10,22 @@ export type InvalidationTopic = "ludus-write" | "ssh-credentials" | "deploy-star
 type Listener = (detail: string) => void
 
 const g = globalThis as typeof globalThis & {
-  __luxInvalidationListeners?: Map<InvalidationTopic, Map<string, Listener>>
+  __luxInvalidationListeners?: Map<InvalidationTopic, Set<Listener>>
 }
 
-function listenersFor(topic: InvalidationTopic): Map<string, Listener> {
+function listenersFor(topic: InvalidationTopic): Set<Listener> {
   const all = (g.__luxInvalidationListeners ??= new Map())
   let listeners = all.get(topic)
   if (!listeners) {
-    listeners = new Map()
+    listeners = new Set()
     all.set(topic, listeners)
   }
   return listeners
 }
 
-/** Register under a stable name. A reloaded module replaces its earlier listener. */
-export function onInvalidation(topic: InvalidationTopic, name: string, listener: Listener): void {
-  listenersFor(topic).set(name, listener)
+/** Each loaded copy of a module registers, so module-local caches are all reached. */
+export function onInvalidation(topic: InvalidationTopic, listener: Listener): void {
+  listenersFor(topic).add(listener)
 }
 
 export function notifyInvalidation(topic: InvalidationTopic, detail = ""): void {

@@ -14,14 +14,11 @@ import {
   formatDeployLogStreamCursor,
   parseStreamOffsetParam,
 } from "@/lib/logs/deploy-log-stream-cursor"
-import { readGoadLogTail } from "@/lib/logs/goad-log-tail-cache"
+import { readGoadHostLogTail } from "@/lib/logs/goad-log-tail-cache"
 import { readLudusAnsibleLogMtimeMs } from "@/lib/goad/goad-ludus-reconcile"
-import {
-  deployLogLineHasLeadingWallTimestamp,
-  omitBlankLogLines,
-} from "@/lib/logs/log-line-timestamp"
+import { deployLogLineHasLeadingWallTimestamp } from "@/lib/logs/log-line-timestamp"
 import { safeClientError } from "@/lib/ui/safe-client-error"
-import { splitLogText } from "@/lib/logs/strip-ansi"
+import { readSharedDeployLog, readSharedRangeState } from "@/lib/logs/shared-deploy-log-poll"
 import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 
 
@@ -33,14 +30,11 @@ async function readGoadLog(
 ): Promise<{ lines: string[]; newCount: number }> {
   if (!settings.sshHost || !isRootProxmoxSshConfigured(settings)) return { lines: [], newCount: lastCount }
   const safeRange = rangeId.replace(/[^a-zA-Z0-9_-]/g, "")
-  const tail = await readGoadLogTail(safeRange, async () => {
-    const content = await sshExec(
-      settings.sshHost, settings.sshPort,
-      settings.proxmoxSshUser || "root", settings.proxmoxSshPassword || "",
-      ["range-log", "read", safeRange],
-    )
-    return omitBlankLogLines(splitLogText(content))
-  })
+  const tail = await readGoadHostLogTail(safeRange, (args) => sshExec(
+    settings.sshHost, settings.sshPort,
+    settings.proxmoxSshUser || "root", settings.proxmoxSshPassword || "",
+    args, { idempotent: true, raw: true },
+  ))
   if (!tail.ok) return { lines: [], newCount: lastCount }
   const effectiveLast = tail.lines.length < lastCount ? 0 : lastCount
   return { lines: tail.lines.slice(effectiveLast), newCount: tail.lines.length }
@@ -246,17 +240,14 @@ export async function GET(request: NextRequest) {
             : userId
               ? `?userID=${encodeURIComponent(userId)}`
               : ""
-          const logPath = `/range/logs${rangeQuery}`
 
           // The SSH clock sample must not hold the first log bytes. Stamp with
           // the last known Ludus time (or UTC) and refresh the clock in the background.
           void refreshLudusWallClockFromSsh()
           const pollResults = await Promise.allSettled([
-            ludusGet<{ cursor: number; result: string }>(logPath, { apiKey: effectiveApiKey }),
-            ludusGet<{ rangeState: string; rangeID?: string }>(
-              `/range${rangeQuery}`,
-              { apiKey: effectiveApiKey },
-            ),
+            readSharedDeployLog(rangeQuery, effectiveApiKey, pollIdx === 1),
+            // Confirming the end of a deploy needs independent reads.
+            readSharedRangeState(rangeQuery, effectiveApiKey, pollIdx === 1 || (wasDeploying && lastEmittedState !== "DEPLOYING" && lastEmittedState !== "WAITING")),
           ])
           if (stopController.signal.aborted) break
           const pollStamp = getCachedLudusWallHmsOrUtc()
@@ -267,12 +258,11 @@ export async function GET(request: NextRequest) {
           if (logRead.status === "fulfilled") {
             const result = logRead.value
             if (result.data) {
-              const logText = result.data.result || ""
-              if (logText.length !== lastLogBytes) {
+              const { lines: allLines, length: logLength } = result.data
+              if (logLength !== lastLogBytes) {
                 lastActivityAt = Date.now()
-                lastLogBytes = logText.length
+                lastLogBytes = logLength
               }
-              const allLines = omitBlankLogLines(splitLogText(logText))
               if (allLines.length < lastLudusCount) {
                 lastLudusCount = 0
               }

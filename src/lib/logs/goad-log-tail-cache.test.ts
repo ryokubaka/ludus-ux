@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { invalidateGoadLogTail, readGoadLogTail } from "@/lib/logs/goad-log-tail-cache"
+import { invalidateGoadLogTail, readGoadHostLogTail, readGoadLogTail } from "@/lib/logs/goad-log-tail-cache"
 
 describe("readGoadLogTail", () => {
   beforeEach(() => {
@@ -55,5 +55,31 @@ describe("readGoadLogTail", () => {
     await readGoadLogTail("range-1", reader)
     await readGoadLogTail("range-2", reader)
     expect(reader).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe("readGoadHostLogTail", () => {
+  it("fetches only appended output and notices a rewrite", async () => {
+    vi.useFakeTimers()
+    invalidateGoadLogTail()
+    let log = "\n" + "first line of output\n\n".repeat(200)
+    const ops: string[] = []
+    const exec = async ([, op, , from]: string[]) => {
+      ops.push(op)
+      return op === "suffix" ? Buffer.from(log).subarray(Number(from) - 1).toString() : log
+    }
+    const read = async () => {
+      vi.advanceTimersByTime(3000)
+      const tail = await readGoadHostLogTail("R1", exec)
+      return tail.ok ? tail.lines : null
+    }
+    expect(await read()).toHaveLength(200)
+    expect(await read()).toHaveLength(200)
+    log += "next\n"
+    expect((await read())?.at(-1)).toBe("next")
+    log = "rewritten\n"
+    expect(await read()).toEqual(["rewritten"])
+    expect(ops).toEqual(["read", "suffix", "suffix", "suffix", "read"])
+    vi.useRealTimers()
   })
 })

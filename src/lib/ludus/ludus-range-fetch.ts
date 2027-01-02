@@ -1,5 +1,6 @@
 import "server-only"
 
+import { onInvalidation } from "@/lib/core/process-invalidation"
 import type { RangeObject, VMObject } from "@/lib/core/types"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { registerLudusSwrInvalidator } from "@/lib/ludus/ludus-cache-revalidate"
@@ -22,12 +23,17 @@ const LAST_COMPLETE_FALLBACK_TTL_MS = 30_000
 const RETRY_DELAY_MS = 350
 const MAX_PARTIAL_RETRIES = 2
 const MAX_CACHE_ENTRIES = 128
+/** Consecutive retried reads that must agree before a short list counts as stable. */
+const STABLE_SHORT_READS = 2
+/** How long a stable short list skips retries before they run again. */
+const STABLE_SHORT_TTL_MS = 5 * 60_000
 
 let invalidationGeneration = 0
 let nextApiKeySlot = 1
 const apiKeySlotByValue = new Map<string, number>()
 const inFlightByKey = new Map<string, Promise<LudusRangeResult>>()
 const recentCompleteByKey = new Map<string, CachedRangeEntry>()
+const shortByKey = new Map<string, { signature: string; reads: number; at: number }>()
 
 registerLudusSwrInvalidator((resource) => {
   if (resource === "ranges") {
@@ -38,9 +44,12 @@ registerLudusSwrInvalidator((resource) => {
 export function clearLudusRangeFetchCache(): void {
   invalidationGeneration++
   recentCompleteByKey.clear()
+  shortByKey.clear()
   inFlightByKey.clear()
   apiKeySlotByValue.clear()
 }
+
+onInvalidation("ludus-write", clearLudusRangeFetchCache)
 
 /**
  * Assign an opaque in-process numeric slot ID to each API key so in-memory
@@ -115,6 +124,30 @@ function storeCompleteEntry(key: string, entry: CachedRangeEntry): void {
   }
 }
 
+function shortSignature(payload: unknown): string {
+  const range = payload as RangeObject
+  const vms = extractRangeVms(range).map((vm) => `${vm.proxmoxID ?? ""}:${vm.name ?? ""}`).sort()
+  return JSON.stringify([range.rangeID, range.rangeState, range.numberOfVMs, vms])
+}
+
+function isStableShort(key: string, payload: unknown, now: number): boolean {
+  const seen = shortByKey.get(key)
+  return !!seen && seen.reads >= STABLE_SHORT_READS && now - seen.at < STABLE_SHORT_TTL_MS &&
+    seen.signature === shortSignature(payload)
+}
+
+function noteShort(key: string, payload: unknown, now: number): void {
+  const signature = shortSignature(payload)
+  const seen = shortByKey.get(key)
+  const reads = seen && seen.signature === signature ? seen.reads + 1 : 1
+  shortByKey.delete(key)
+  shortByKey.set(key, { signature, reads, at: now })
+  if (shortByKey.size > MAX_CACHE_ENTRIES) {
+    const oldest = shortByKey.keys().next().value
+    if (oldest !== undefined) shortByKey.delete(oldest)
+  }
+}
+
 /**
  * Single-flight, deduplicated, retry-hardened `GET /range` fetcher.
  *
@@ -172,7 +205,11 @@ export async function fetchLudusRangeSafely(
     }
 
     let payload = normalizeRangePayload(first.data)
-    for (let attempt = 0; attempt < MAX_PARTIAL_RETRIES && shouldRetryPartialRangeVms(payload); attempt++) {
+    const firstPayload = payload
+    // `numberOfVMs` can stay above the real count. Stop retrying a list that keeps coming back the same.
+    const stableShort = shouldRetryPartialRangeVms(payload) && isStableShort(key, payload, nowFn())
+    let retriesAgreed = true
+    for (let attempt = 0; !stableShort && attempt < MAX_PARTIAL_RETRIES && shouldRetryPartialRangeVms(payload); attempt++) {
       if (delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, delayMs))
       }
@@ -184,11 +221,18 @@ export async function fetchLudusRangeSafely(
         timeout: opts.timeout ? Math.min(opts.timeout, 10_000) : 10_000,
       }).catch(() => null)
       if (retry && !retry.error && retry.data) {
+        if (shortSignature(normalizeRangePayload(retry.data)) !== shortSignature(firstPayload)) retriesAgreed = false
         payload = normalizeRangePayload(mergePartialRangePayloads(payload, retry.data))
+      } else {
+        retriesAgreed = false
       }
     }
 
     const independentlyComplete = isCompleteRangePayload(payload)
+    if (invalidationGeneration === startGeneration && !stableShort) {
+      if (retriesAgreed && shouldRetryPartialRangeVms(payload)) noteShort(key, payload, nowFn())
+      else shortByKey.delete(key)
+    }
     let usedHistoricalFallback = false
 
     // If Ludus still returned fewer VMs than `numberOfVMs` after retries, merge

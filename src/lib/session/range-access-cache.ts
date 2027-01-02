@@ -25,7 +25,7 @@ export function clearRangeAccessCache(): void {
   state.inflight.clear()
 }
 
-onInvalidation("ludus-write", "range-access", clearRangeAccessCache)
+onInvalidation("ludus-write", clearRangeAccessCache)
 
 function partition(apiKey: string): string {
   // codeql[js/insufficient-password-hash] cache partition, not a stored password

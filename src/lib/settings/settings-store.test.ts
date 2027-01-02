@@ -185,8 +185,8 @@ describe("settings cache", () => {
 
   it("announces SSH and Ludus endpoint changes", () => {
     const seen: string[] = []
-    onInvalidation("ssh-credentials", "test", () => seen.push("ssh"))
-    onInvalidation("ludus-write", "test", () => seen.push("ludus"))
+    onInvalidation("ssh-credentials", () => seen.push("ssh"))
+    onInvalidation("ludus-write", () => seen.push("ludus"))
     updateSettings({ goadPath: "/opt/a" })
     updateSettings({ proxmoxSshPassword: "rotated" })
     updateSettings({ ludusUrl: "https://other:8080" })

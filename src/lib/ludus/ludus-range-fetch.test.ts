@@ -1,3 +1,4 @@
+import { notifyInvalidation } from "@/lib/core/process-invalidation"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { clearLudusRangeFetchCache, fetchLudusRangeSafely } from "@/lib/ludus/ludus-range-fetch"
 import type { RangeObject } from "@/lib/core/types"
@@ -265,5 +266,37 @@ describe("fetchLudusRangeSafely", () => {
       nowFn: () => now,
     })
     expect((at35s.data as RangeObject).VMs).toHaveLength(1)
+  })
+
+  it("stops retrying a short list that stays the same", async () => {
+    let now = 1_000_000
+    let vms = [{ proxmoxID: 1, name: "a" }, { proxmoxID: 2, name: "b" }]
+    const requestFn = vi.fn(async () => ({
+      status: 200,
+      data: { rangeID: "R", rangeState: "SUCCESS", numberOfVMs: 4, VMs: vms },
+    }))
+    const read = () => {
+      now += 15_000
+      return fetchLudusRangeSafely("/range?rangeID=R", { apiKey: "k", requestFn: requestFn as never, retryDelayMs: 0, nowFn: () => now })
+    }
+    for (let i = 0; i < 12; i++) await read()
+    // Two retried reads, then one call each. Retrying every time would be 36.
+    expect(requestFn).toHaveBeenCalledTimes(16)
+
+    requestFn.mockClear()
+    vms = vms.slice(0, 1)
+    await read()
+    expect(requestFn).toHaveBeenCalledTimes(3)
+
+    await read()
+    requestFn.mockClear()
+    now += 5 * 60_000
+    await read()
+    expect(requestFn).toHaveBeenCalledTimes(3)
+
+    requestFn.mockClear()
+    notifyInvalidation("ludus-write", "/range/deploy")
+    await read()
+    expect(requestFn).toHaveBeenCalledTimes(3)
   })
 })

@@ -118,7 +118,7 @@ export function clearLiveAdminCache(): void {
   adminCache.clear()
 }
 
-onInvalidation("ludus-write", "live-admin", (path) => {
+onInvalidation("ludus-write", (path) => {
   if (path === "*" || path.startsWith("/user")) clearLiveAdminCache()
 })
 

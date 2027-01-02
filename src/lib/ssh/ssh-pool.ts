@@ -136,7 +136,7 @@ export function closeSshPool(): void {
   for (const conn of [...pool]) retire(conn)
 }
 
-onInvalidation("ssh-credentials", "ssh-pool", closeSshPool)
+onInvalidation("ssh-credentials", closeSshPool)
 
 /** ssh2 exposes no ping. This is the same global request its own keepalive sends. */
 function ping(client: SshInternals, onReply: () => void): boolean {

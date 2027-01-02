@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import {
   AlertTriangle,
@@ -32,6 +32,8 @@ import {
   generateNextRangeId,
   generateRangeIdBatch,
   isAttachableRange,
+  matchScenarioBlueprint,
+  type ExerciseScenarioSummary,
   type ExerciseSetupOptions,
 } from "@/lib/exercise/options-helpers"
 import type {
@@ -39,6 +41,8 @@ import type {
   ExerciseRecord,
   ExerciseRedOpsMode,
 } from "@/lib/exercise/types"
+import { ScenarioSamples } from "@/components/exercise/scenario-samples"
+import { clearWizardDraft, markWizardAway, readWizardDraft, summarizeAddedScenario, useBlueprintEstimate, useWizardDraft } from "@/components/exercise/wizard-draft"
 import { SELECT_CLASS } from "@/components/exercise/select-class"
 
 const WIZARD_STEPS = [
@@ -67,6 +71,22 @@ interface DraftMember {
   username: string
   cell: ExerciseCell
   slotIndex: number | null
+}
+
+interface WizardDraft {
+  step: number
+  name: string
+  scenarioChoice: string
+  description: string
+  startingScore: number
+  checkIntervalSeconds: number
+  redOpsMode: ExerciseRedOpsMode
+  controlRangeId: string
+  rangeMode: RangeMode
+  blueprintId: string
+  hotcloneSourceId: string
+  slots: DraftSlot[]
+  members: DraftMember[]
 }
 
 export interface ExerciseWizardCreatedResult {
@@ -99,30 +119,35 @@ export function ExerciseSetupWizard({
   onCancel,
   onRefreshOptions,
 }: ExerciseSetupWizardProps) {
+  const [saved] = useState(() => readWizardDraft<WizardDraft>())
+  const [added, setAdded] = useState<ExerciseScenarioSummary[]>([])
   const approvedScenarios = useMemo(
-    () => options.scenarios.filter((s) => s.status !== "archived"),
-    [options.scenarios],
+    () => [...added.filter((a) => !options.scenarios.some((s) => s.id === a.id)), ...options.scenarios.filter((s) => s.status !== "archived")],
+    [options.scenarios, added],
   )
 
-  const initialScenarioChoice = approvedScenarios[0]?.id ?? "__seed_default__"
+  const initialScenarioChoice =
+    saved.scenarioChoice && (saved.scenarioChoice.startsWith("__") || approvedScenarios.some((s) => s.id === saved.scenarioChoice))
+      ? saved.scenarioChoice
+      : (approvedScenarios[0]?.id ?? "__seed_default__")
   const initialScenarioMeta = approvedScenarios[0] ?? options.builtInDefaultScenario
 
-  const [step, setStep] = useState(0)
+  const [step, setStep] = useState(saved.step ?? 0)
   const [submitting, setSubmitting] = useState<"deploy" | "draft" | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
 
   // Step 1: Exercise Details & Scenario
-  const [name, setName] = useState(() => options.suggestedExerciseName)
+  const [name, setName] = useState(() => saved.name ?? options.suggestedExerciseName)
   const [scenarioChoice, setScenarioChoice] = useState<string>(initialScenarioChoice)
-  const [description, setDescription] = useState(() => initialScenarioMeta.description)
-  const [startingScore, setStartingScore] = useState<number>(() => initialScenarioMeta.startingScore)
+  const [description, setDescription] = useState(() => saved.description ?? initialScenarioMeta.description)
+  const [startingScore, setStartingScore] = useState<number>(() => saved.startingScore ?? initialScenarioMeta.startingScore)
   const [checkIntervalSeconds, setCheckIntervalSeconds] = useState<number>(
-    () => initialScenarioMeta.checkIntervalSeconds,
+    () => saved.checkIntervalSeconds ?? initialScenarioMeta.checkIntervalSeconds,
   )
-  const [redOpsMode, setRedOpsMode] = useState<ExerciseRedOpsMode>("caldera")
+  const [redOpsMode, setRedOpsMode] = useState<ExerciseRedOpsMode>(saved.redOpsMode ?? "caldera")
   const [controlRangeId, setControlRangeId] = useState<string>(
-    () => options.controlZone.recommendedRangeId || "",
+    () => saved.controlRangeId ?? (options.controlZone.recommendedRangeId || ""),
   )
   const [deployingControlZone, setDeployingControlZone] = useState(false)
   const [startedControlRangeId, setStartedControlRangeId] = useState<string | null>(null)
@@ -138,32 +163,42 @@ export function ExerciseSetupWizard({
   const hotcloneAvailable = options.hotclone.pluginReady && options.hotclone.sources.length > 0
   const hotcloneHasRecommended = hotcloneAvailable && options.hotclone.sources.some((s) => s.recommended)
   const [rangeMode, setRangeMode] = useState<RangeMode>(() => {
+    if (saved.rangeMode && (saved.rangeMode !== "hotclone" || hotcloneAvailable)) return saved.rangeMode
     if (hotcloneHasRecommended) return "hotclone"
     if (options.blueprints.length > 0 || availableExistingRanges.length === 0) return "new"
     return "existing"
   })
+  const scenarioBlueprint = approvedScenarios.find((s) => s.id === scenarioChoice)?.blueprint
+  const suggestedBlueprint = matchScenarioBlueprint(options.blueprints, scenarioBlueprint)
   const [blueprintId, setBlueprintId] = useState<string>(
-    () => options.recommendedBlueprintId || options.blueprints[0]?.id || options.builtInDefaultScenario.blueprint,
+    () => saved.blueprintId || suggestedBlueprint?.id || options.recommendedBlueprintId || options.blueprints[0]?.id || options.builtInDefaultScenario.blueprint,
   )
+  const pickedBlueprint = useRef(false)
   // An exercise blueprint installed from this wizard replaces whatever was preselected without it.
   useEffect(() => {
     const recommended = options.blueprints.find((b) => b.id === options.recommendedBlueprintId)
     if (!recommended) return
     setBlueprintId((current) => {
       const selected = options.blueprints.find((b) => b.id === current)
+      if (selected && (pickedBlueprint.current || selected.id === suggestedBlueprint?.id || selected.id === saved.blueprintId)) return current
+      if (suggestedBlueprint) return suggestedBlueprint.id
       return selected && (selected.recommended || !recommended.recommended) ? current : recommended.id
     })
-  }, [options.blueprints, options.recommendedBlueprintId])
+  }, [options.blueprints, options.recommendedBlueprintId, suggestedBlueprint, saved.blueprintId])
   const [hotcloneSourceId, setHotcloneSourceId] = useState<string>(
-    () => options.hotclone.recommendedSourceId || options.hotclone.sources[0]?.id || "",
+    () => saved.hotcloneSourceId || options.hotclone.recommendedSourceId || options.hotclone.sources[0]?.id || "",
   )
   const [slots, setSlots] = useState<DraftSlot[]>(() => {
+    if (saved.slots?.length && saved.rangeMode === rangeMode) return saved.slots
     const firstRangeId = generateNextRangeId(options.usedRangeIds, "EX", 1)
     return [{ name: "Blue Team 1", rangeId: firstRangeId }]
   })
 
   // Step 3: Cell Assignments
-  const [members, setMembers] = useState<DraftMember[]>([])
+  const [members, setMembers] = useState<DraftMember[]>(saved.members ?? [])
+  useWizardDraft({ step, name, scenarioChoice, description, startingScore, checkIntervalSeconds, redOpsMode, controlRangeId, rangeMode, blueprintId, hotcloneSourceId, slots, members } satisfies WizardDraft)
+  const objectiveScoring = approvedScenarios.find((s) => s.id === scenarioChoice)?.scoringModel === "objectives"
+  const userName = (id: string) => options.users.find((u) => u.username.toLowerCase() === id.toLowerCase())?.displayName ?? id
 
   const activeScenarioPreview = useMemo(() => {
     if (scenarioChoice === "__seed_default__") {
@@ -198,6 +233,19 @@ export function ExerciseSetupWizard({
     }
   }, [scenarioChoice, approvedScenarios, options.builtInDefaultScenario])
 
+  function followScenario(found: ExerciseScenarioSummary) {
+    setDescription(found.description)
+    setStartingScore(found.startingScore)
+    setCheckIntervalSeconds(found.checkIntervalSeconds)
+    const match = matchScenarioBlueprint(options.blueprints, found.blueprint)
+    if (match) {
+      pickedBlueprint.current = false
+      setBlueprintId(match.id)
+      const source = options.hotclone.sources.find((s) => s.blueprintId === match.id)
+      if (source) setHotcloneSourceId(source.id)
+    }
+  }
+
   function handleScenarioChange(nextChoice: string) {
     setScenarioChoice(nextChoice)
     if (nextChoice === "__seed_default__") {
@@ -210,11 +258,7 @@ export function ExerciseSetupWizard({
       setCheckIntervalSeconds(60)
     } else {
       const found = approvedScenarios.find((s) => s.id === nextChoice)
-      if (found) {
-        setDescription(found.description)
-        setStartingScore(found.startingScore)
-        setCheckIntervalSeconds(found.checkIntervalSeconds)
-      }
+      if (found) followScenario(found)
     }
   }
 
@@ -346,10 +390,7 @@ export function ExerciseSetupWizard({
     return true
   }
 
-  const selectedBlueprint = useMemo(
-    () => options.blueprints.find((b) => b.id === blueprintId) ?? null,
-    [options.blueprints, blueprintId],
-  )
+  const selectedBlueprint = useBlueprintEstimate(options.blueprints.find((b) => b.id === blueprintId) ?? null)
   const selectedHotcloneSource = useMemo(
     () => options.hotclone.sources.find((s) => s.id === hotcloneSourceId) ?? null,
     [options.hotclone.sources, hotcloneSourceId],
@@ -485,6 +526,7 @@ export function ExerciseSetupWizard({
         setSubmitError(data.error || "Could not create the exercise.")
         return
       }
+      clearWizardDraft()
       await onCreated(data)
     } finally {
       setSubmitting(null)
@@ -507,7 +549,7 @@ export function ExerciseSetupWizard({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <CardTitle className="text-base font-semibold">New exercise</CardTitle>
-            <p className="mt-0.5 text-xs text-muted-foreground">Nothing is deployed until the last step.</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">Team ranges are deployed from the last step.</p>
           </div>
           <div className="flex items-center gap-2">
             {onRefreshOptions && (
@@ -516,7 +558,15 @@ export function ExerciseSetupWizard({
               </Button>
             )}
             {onCancel && (
-              <Button type="button" size="sm" variant="outline" onClick={onCancel}>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  clearWizardDraft()
+                  onCancel()
+                }}
+              >
                 Cancel
               </Button>
             )}
@@ -628,9 +678,24 @@ export function ExerciseSetupWizard({
               </p>
             )}
 
+            <ScenarioSamples
+              allowImport
+              hide={scenarioChoice === "__seed_default__" ? "starter" : undefined}
+              onAdded={(scenario) => {
+                const summary = summarizeAddedScenario(scenario)
+                setAdded((cur) => [summary, ...cur])
+                setScenarioChoice(summary.id)
+                followScenario(summary)
+                void onRefreshOptions?.()
+              }}
+            />
+
             <div className="grid gap-4 md:grid-cols-3">
               <div className="space-y-2">
-                <Label htmlFor="wiz-starting-score">Starting score</Label>
+                <Label htmlFor="wiz-starting-score">{objectiveScoring ? "Scoring" : "Starting score"}</Label>
+                {objectiveScoring ? (
+                  <Input id="wiz-starting-score" disabled value="Objectives, as a percentage" />
+                ) : (
                 <select
                   id="wiz-starting-score"
                   className={SELECT_CLASS}
@@ -646,6 +711,7 @@ export function ExerciseSetupWizard({
                     <option value={startingScore}>{startingScore} points (from scenario)</option>
                   )}
                 </select>
+                )}
               </div>
 
               <div className="space-y-2">
@@ -715,7 +781,7 @@ export function ExerciseSetupWizard({
                               ? `${controlRangeId} is not ready`
                               : "No Control Zone selected"}
                       </p>
-                      <p className="mt-0.5 text-muted-foreground">One Control Zone can serve several exercises.</p>
+                      <p className="mt-0.5 text-muted-foreground">One Control Zone can serve several exercises. Deploying one starts right away.</p>
                     </div>
                     {options.controlZone.blueprintInstalled ? (
                       <Button
@@ -907,7 +973,10 @@ export function ExerciseSetupWizard({
                         id="wiz-blueprint"
                         className={SELECT_CLASS}
                         value={blueprintId}
-                        onChange={(e) => setBlueprintId(e.target.value)}
+                        onChange={(e) => {
+                          pickedBlueprint.current = true
+                          setBlueprintId(e.target.value)
+                        }}
                       >
                         {options.blueprints.map((bp) => (
                           <option key={bp.id} value={bp.id}>
@@ -915,6 +984,17 @@ export function ExerciseSetupWizard({
                           </option>
                         ))}
                       </select>
+                      {suggestedBlueprint && suggestedBlueprint.id !== blueprintId && (
+                        <p className={cn("text-xs", statusText("warning"))}>
+                          The scenario is written for {suggestedBlueprint.name}.{" "}
+                          <button type="button" className="underline" onClick={() => setBlueprintId(suggestedBlueprint.id)}>
+                            Use it
+                          </button>
+                        </p>
+                      )}
+                      {scenarioBlueprint && !suggestedBlueprint && options.blueprints.length > 0 && (
+                        <p className={cn("text-xs", statusText("warning"))}>The scenario is written for {scenarioBlueprint}, which is not installed.</p>
+                      )}
                       {matchingHotcloneForBlueprint && (
                         <p className="text-xs text-muted-foreground">
                           A Hot Clone of this blueprint is ready and much faster.{" "}
@@ -1037,7 +1117,12 @@ export function ExerciseSetupWizard({
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
               <p>Drag each user to a cell. You can also do this later.</p>
-              <Link href="/users" className="text-primary underline">
+              <Link
+                href="/users"
+                className="text-primary underline"
+                title="This form is kept while you are away."
+                onClick={markWizardAway}
+              >
                 Create a user
               </Link>
             </div>
@@ -1069,7 +1154,7 @@ export function ExerciseSetupWizard({
                     <dt className="text-muted-foreground">Red cell</dt>
                     <dd className="font-medium text-right">
                       {redOpsMode === "manual"
-                        ? "Manual"
+                        ? "Hands-on only"
                         : controlRangeId
                           ? `Caldera (${controlRangeId})`
                           : "Caldera, no Control Zone yet"}
@@ -1078,7 +1163,7 @@ export function ExerciseSetupWizard({
                   <div className="flex justify-between gap-2">
                     <dt className="text-muted-foreground">Scoring</dt>
                     <dd className="text-right">
-                      {startingScore} points, graded every {checkIntervalSeconds} seconds
+                      {objectiveScoring ? "Objectives" : `${startingScore} points`}, graded every {checkIntervalSeconds} seconds
                     </dd>
                   </div>
                   {rangeMode === "new" && (
@@ -1115,7 +1200,7 @@ export function ExerciseSetupWizard({
                   ].map((row) => (
                     <div key={row.label} className="flex justify-between gap-2">
                       <dt className="text-muted-foreground">{row.label}</dt>
-                      <dd className="text-right">{row.people.map((m) => m.username).join(", ") || "Nobody yet"}</dd>
+                      <dd className="text-right">{row.people.map((m) => userName(m.username)).join(", ") || "Nobody yet"}</dd>
                     </div>
                   ))}
                 </dl>

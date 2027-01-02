@@ -1,5 +1,6 @@
 "use client"
 
+import { useExerciseFlow } from "@/components/exercise/flow-context"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { RefreshCw } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -40,6 +41,7 @@ export function EmulationSummaryPanel({
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const seqRef = useRef(0)
+  const flow = useExerciseFlow()
   const slot = slots.find((s) => s.id === selectedSlotId)
   const deployed = !!slot && isSlotDeployed(slot, 0)
 
@@ -76,7 +78,7 @@ export function EmulationSummaryPanel({
         )}
       </CardHeader>
       <CardContent className="space-y-3 text-sm">
-        {slots.length > 1 && (
+        {slots.length > 1 && !flow && (
           <div className="flex items-center gap-2">
             <Label htmlFor="emulation-summary-team">Team</Label>
             <select

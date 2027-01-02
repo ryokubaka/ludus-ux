@@ -1,6 +1,8 @@
 "use client"
 
 import { useState } from "react"
+import { EffectFlowNotes } from "@/components/exercise/effect-flow-actions"
+import { useScoringText } from "@/components/exercise/flow-context"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { vmMatchesHost } from "@/lib/exercise/effect-targets"
@@ -8,7 +10,6 @@ import {
   effectExecutes,
   effectHasAutoCheck,
   effectIsDelivery,
-  effectScoringText,
   effectUsesCaldera,
   type ExerciseCatalogItem,
   type ExerciseEffect,
@@ -40,18 +41,23 @@ export function EffectDetails({
   effect,
   targetName,
   catalogItem,
+  showError,
 }: {
   effect: ExerciseEffect
   targetName: string | null
   catalogItem?: ExerciseCatalogItem
+  showError?: boolean
 }) {
+  const scoringText = useScoringText()
+  const notes = <EffectFlowNotes effect={effect} showError={showError} />
   const open = effect.status === "pending" || effect.status === "approved" || effect.status === "sending"
   const params = Object.entries(effect.params ?? {}).filter(([key]) => !HIDDEN_PARAMS.has(key))
   const note = effect.params?.objectiveNote
   const runner =
     effect.calderaHost && targetName && !vmMatchesHost({ name: targetName }, effect.calderaHost) ? effect.calderaHost : null
-  if (!open && !note && !effect.decisionNote) return null
+  if (!open && !note && !effect.decisionNote) return notes
   return (
+    <>
     <div className="mt-2 space-y-1.5 text-xs text-muted-foreground">
       {open && (
         <>
@@ -85,7 +91,8 @@ export function EffectDetails({
             </pre>
           )}
           <p>
-            {effectScoringText({
+            {scoringText({
+              catalogId: effect.catalogId,
               pointsPenalty: effect.pointsPenalty,
               pointsRecovery: effect.pointsRecovery,
               autoChecked: effectHasAutoCheck(effect),
@@ -102,6 +109,8 @@ export function EffectDetails({
         </p>
       )}
     </div>
+    {notes}
+    </>
   )
 }
 

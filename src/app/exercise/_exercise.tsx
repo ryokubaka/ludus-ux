@@ -16,46 +16,47 @@ import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
 import { useVisibleInterval } from "@/lib/ui/use-visible-interval"
 import { cn } from "@/lib/core/utils"
 import type { CellBoardTarget } from "@/components/exercise/cell-board"
-import { ExerciseEditDialog, type ExerciseEdit } from "@/components/exercise/exercise-edit-dialog"
+import type { ExerciseEdit } from "@/components/exercise/exercise-edit-dialog"
 import { ExerciseVmsPanel, type ExerciseVmView, type VmPowerAction } from "@/components/exercise/exercise-vms-panel"
 import { CELL_LABEL, controlZoneDetail, isSlotDeployed } from "@/components/exercise/exercise-status"
-import {
-  ScenarioViewerDialog,
-  viewedBuiltInCatalog,
-  viewedSavedScenario,
-  type ViewedScenario,
-} from "@/components/exercise/scenario-viewer-dialog"
-import {
-  TeamSetupPanel,
-  type CalderaConnectionInput,
-  type NewTeamInput,
-  type SlotAction,
-} from "@/components/exercise/team-setup-panel"
-import {
-  ExerciseSetupWizard,
-  type ExerciseWizardCreatedResult,
-} from "@/components/exercise/exercise-setup-wizard"
-import { ExerciseLaunchChecklist } from "@/components/exercise/exercise-launch-checklist"
+import { takeWizardAway } from "@/lib/exercise/wizard-draft-store"
+import { viewedSavedScenario, type ViewedScenario } from "@/lib/exercise/viewed-scenario"
+import type { CalderaConnectionInput, NewTeamInput, SlotAction } from "@/components/exercise/team-setup-panel"
+import type { ExerciseWizardCreatedResult } from "@/components/exercise/exercise-setup-wizard"
+import type { CalderaSlotState } from "@/components/exercise/caldera-connector-panel"
+import type { WorkstationActionPayload, SlotEmulationStatus } from "@/components/exercise/emulation-panel"
 import {
   CalderaConnectorPanel,
-  type CalderaSlotState,
-  isCalderaOperationRunning,
-} from "@/components/exercise/caldera-connector-panel"
-import { ManualRedOpsPanel } from "@/components/exercise/manual-red-ops-panel"
-import { RedInfraPanel } from "@/components/exercise/red-infra-panel"
-import {
-  isQueuedNotificationDue,
-  NotificationsQueuePanel,
-} from "@/components/exercise/notifications-queue-panel"
-import { ScenarioBuilderWizard } from "@/components/exercise/scenario-builder-wizard"
-import { GatewayBridgeCard } from "@/components/exercise/gateway-bridge-card"
-import {
   EmulationPanel,
-  type WorkstationActionPayload,
-  type SlotEmulationStatus,
-} from "@/components/exercise/emulation-panel"
-import { EmulationSummaryPanel } from "@/components/exercise/emulation-summary"
-import { LiveOpsPanel } from "@/components/exercise/live-ops-panel"
+  EmulationSummaryPanel,
+  ExerciseEditDialog,
+  ExerciseLaunchChecklist,
+  ExerciseSetupWizard,
+  FlowControls,
+  GatewayBridgeCard,
+  isCalderaOperationRunning,
+  LiveOpsPanel,
+  ManualRedOpsPanel,
+  NotificationsQueuePanel,
+  PreflightDialog,
+  RedInfraPanel,
+  ScenarioBuilderWizard,
+  ActiveScenarioViewer,
+  SubmissionsPanel,
+  TeamSetupPanel,
+  WaveBoard,
+} from "@/components/exercise/lazy-panels"
+import { postExercise, useViewLoader, viewPollMs } from "@/components/exercise/exercise-client"
+import { clockNow, ExerciseClock, useClockMs, WithClock, type ClockAnchor } from "@/components/exercise/exercise-clock"
+import { ExerciseFlowContext, type ExerciseFlow } from "@/components/exercise/flow-context"
+import { FlowBanner, PauseDialog } from "@/components/exercise/flow-controls"
+import { DesktopAlertsToggle, useDesktopAlerts, useTitleCount } from "@/components/exercise/notification-alerts"
+import { canAcknowledgeInject } from "@/lib/exercise/access"
+import type { ExerciseCapabilities } from "@/lib/exercise/capabilities"
+import { formatOffset, isQueuedNotificationDue } from "@/lib/exercise/clock-format"
+import type { EffectEvent } from "@/lib/exercise/flow-types"
+import type { ScenarioScoring } from "@/lib/exercise/scoring-model"
+import type { ExerciseSubmission, RubricScore } from "@/lib/exercise/submission-types"
 import type { ProposalTemplate } from "@/lib/exercise/proposal-history"
 import {
   EXERCISE_INJECT_TEMPLATES,
@@ -72,6 +73,7 @@ import type {
   ExerciseEffect,
   ExerciseEffectStatus,
   ExerciseGateway,
+  ExerciseGrade,
   ExerciseGatewayProposal,
   ExerciseGatewayWork,
   ExerciseInject,
@@ -130,20 +132,47 @@ type ExerciseView = {
   injects: ExerciseInject[]
   scoreboard: SlotScoreSummary[]
   roeViolations?: ExerciseRoeViolation[]
+  grades?: ExerciseGrade[]
+  dayMinutes?: number | null
+  scoring?: ScenarioScoring | null
+  capabilities?: ExerciseCapabilities | null
+  submissions?: ExerciseSubmission[]
+  rubricScores?: RubricScore[]
+  effectEvents?: EffectEvent[]
 }
 
-type TabId = "vms" | "live" | "effects" | "red-infra" | "injects" | "emulation" | "setup" | "scenarios" | "gateway"
+type TabId = "vms" | "live" | "effects" | "red-infra" | "injects" | "reports" | "emulation" | "setup" | "scenarios" | "gateway"
 
-/**
- * How often an open page re-reads the exercise, which is how one cell sees what another did.
- * The server checks Ludus at most every 10 seconds however often this asks.
- */
-const LIVE_VIEW_POLL_MS = 5_000
-const IDLE_VIEW_POLL_MS = 15_000
+function allowedTabs(view: ExerciseView): Record<TabId, boolean> {
+  return {
+    vms: true,
+    effects: view.canSeeEffects,
+    "red-infra": view.canSeeEffects && view.capabilities?.redInfra !== false,
+    injects: true,
+    reports: view.canSeeGrading || view.cell === "blue",
+    live: view.canSeeGrading,
+    emulation: (view.canSeeGrading || view.canSeeEffects) && view.capabilities?.emulation !== false,
+    setup: view.canControl,
+    scenarios: view.canManageScenarios,
+    gateway: view.canManageScenarios,
+  }
+}
+
+/** Where each cell starts its work. */
+function defaultTab(view: ExerciseView): TabId {
+  if (view.cell === "red") return "effects"
+  if (view.cell === "white") return "live"
+  if (view.cell === "control" && view.exercise.status !== "draft") return "live"
+  return "vms"
+}
+
+/** Tabs that show one team at a time. */
+const ONE_TEAM_TABS: readonly TabId[] = ["red-infra", "emulation"]
+
 const RUNNING_OPERATION_POLL_MS = 6_000
 const CALDERA_POLL_MS = 30_000
 
-const TAB_IDS: readonly TabId[] = ["vms", "live", "effects", "red-infra", "injects", "emulation", "setup", "scenarios", "gateway"]
+const TAB_IDS: readonly TabId[] = ["vms", "live", "effects", "red-infra", "injects", "reports", "emulation", "setup", "scenarios", "gateway"]
 
 // A trigger keeps the same size whether it is open or not, so choosing a tab never moves the row.
 const TAB_CLASS =
@@ -173,14 +202,6 @@ async function errorFrom(res: Response | null, fallback: string): Promise<string
   return data?.error || fallback
 }
 
-function formatClock(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000))
-  const h = Math.floor(totalSec / 3600)
-  const m = Math.floor((totalSec % 3600) / 60)
-  const s = totalSec % 60
-  return `T+${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
-}
-
 export function ExercisePageClient() {
   const { toast } = useToast()
   const [exercises, setExercises] = useState<ExerciseListItem[]>([])
@@ -193,22 +214,29 @@ export function ExercisePageClient() {
   const [showWizard, setShowWizard] = useState(false)
   const [setupOptions, setSetupOptions] = useState<ExerciseSetupOptions | null>(null)
   const [editing, setEditing] = useState(false)
-  const [viewedScenario, setViewedScenario] = useState<ViewedScenario | null>(null)
+  const [viewedScenario, setViewedScenario] = useState<ViewedScenario | "built-in" | null>(null)
   const [pendingMembers, setPendingMembers] = useState<ReadonlySet<string>>(new Set())
   const { pendingAction, confirm, cancelConfirm, commitConfirm } = useConfirm()
-  const [tab, setTab] = useState<TabId>("vms")
+  const [chosenTab, setTab] = useState<TabId | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   // Pausing and stopping attacks stay available while a slow action is running.
   const [clockBusy, setClockBusy] = useState<string | null>(null)
   const [stoppingAll, setStoppingAll] = useState(false)
-  const [clockDisplayMs, setClockDisplayMs] = useState(0)
-  const clockAnchorRef = useRef({ serverMs: 0, at: 0 })
+  const [clock, setClock] = useState<ClockAnchor>({ serverMs: 0, at: 0, running: false })
+  const clockRef = useRef(clock)
+  const [pausing, setPausing] = useState(false)
+  const [starting, setStarting] = useState(false)
+  const alerts = useDesktopAlerts()
+  const { notify } = alerts
   const [scenariosOpened, setScenariosOpened] = useState(false)
   const [proposalHistoryList, setProposalHistoryList] = useState<ProposalTemplate[]>([])
 
-  // The team picked in Red operations, Red infrastructure, and Emulation
-  const [slotId, setSlotId] = useState("")
+  // One team choice for every tab. Empty shows all teams where a tab can.
+  const [team, setTeam] = useState("")
+  const slotId = team || view?.slots[0]?.id || ""
+  const tabs = view ? allowedTabs(view) : null
+  const tab: TabId = view && tabs ? (chosenTab && tabs[chosenTab] ? chosenTab : defaultTab(view)) : "vms"
   const [caldera, setCaldera] = useState<CalderaSlotState | null>(null)
   const [calderaLoading, setCalderaLoading] = useState(false)
   const calderaCacheRef = useRef<Map<string, CalderaSlotState>>(new Map())
@@ -274,11 +302,12 @@ export function ExercisePageClient() {
     setListLoaded(true)
   }, [])
 
-  const loadOptions = useCallback(async () => {
-    const res = await fetch("/api/exercise/options").catch(() => null)
+  const loadOptions = useCallback(async (background?: unknown) => {
+    const res = await fetch(background === true ? "/api/exercise/options?background=1" : "/api/exercise/options").catch(() => null)
     if (res?.ok) setSetupOptions((await res.json()) as ExerciseSetupOptions)
   }, [])
 
+  const fetchView = useViewLoader<ExerciseView>()
   const loadView = useCallback(async (id: string, { background = false }: { background?: boolean } = {}) => {
     // A background check never cancels a load that is already on its way.
     if (background && viewAbortRef.current) return
@@ -291,24 +320,24 @@ export function ExercisePageClient() {
     const controller = new AbortController()
     viewAbortRef.current = controller
     try {
-      const res = await fetch(`/api/exercise/${encodeURIComponent(id)}`, { signal: controller.signal })
-      const data = (await res.json().catch(() => ({}))) as ExerciseView & { error?: string }
+      const loaded = await fetchView(id, controller.signal)
       if (seq !== viewRequestSeqRef.current) return
-      if (!res.ok) {
+      if (!loaded.ok) {
         // A failed background check keeps what is on screen, unless the exercise was deleted.
-        if (background && res.status !== 404) return
-        setLoadError(data.error || "Could not load that exercise.")
+        if (background && loaded.status !== 404) return
+        setLoadError(loaded.error || "Could not load that exercise.")
         setView(null)
         return
       }
+      const data = loaded.view
       setLoadError(null)
       // Unchanged parts keep their identity, so a background check does not reset the panels.
       setView((current) => replaceEqualDeep(current, data))
-      clockAnchorRef.current = { serverMs: data.exercise.elapsedMs, at: performance.now() }
-      setClockDisplayMs(data.exercise.elapsedMs)
-      const firstSlot = data.slots[0]?.id ?? ""
-      const keepSlot = (cur: string) => (cur && data.slots.some((s) => s.id === cur) ? cur : firstSlot)
-      setSlotId(keepSlot)
+      if (loaded.changed) {
+        clockRef.current = { serverMs: data.exercise.elapsedMs, at: performance.now(), running: data.exercise.clockRunning }
+        setClock(clockRef.current)
+      }
+      setTeam((cur) => (cur && data.slots.some((s) => s.id === cur) ? cur : ""))
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return
       if (seq !== viewRequestSeqRef.current || background) return
@@ -316,7 +345,10 @@ export function ExercisePageClient() {
     } finally {
       if (viewAbortRef.current === controller) viewAbortRef.current = null
     }
-  }, [])
+  }, [fetchView])
+
+  const refreshView = useCallback(() => loadView(selectedId), [loadView, selectedId])
+  const nowMs = useCallback(() => clockNow(clockRef.current), [])
 
   const loadScenariosAndGateways = useCallback(async () => {
     const [scRes, gwRes] = await Promise.all([
@@ -416,13 +448,16 @@ export function ExercisePageClient() {
       if (pendingMembers.size > 0) return
       return loadView(selectedId, { background: true })
     },
-    selectedId && !showWizard ? (liveExercise ? LIVE_VIEW_POLL_MS : IDLE_VIEW_POLL_MS) : null,
+    selectedId && !showWizard ? viewPollMs(view?.exercise.status) : null,
+    { runWhenHidden: liveExercise },
   )
 
   // Keep the exercise and tab in the address, so a reload or a shared link comes back here.
   useEffect(() => {
-    const wanted = new URLSearchParams(window.location.search).get("tab") as TabId | null
+    const params = new URLSearchParams(window.location.search)
+    const wanted = params.get("tab") as TabId | null
     if (wanted && TAB_IDS.includes(wanted)) setTab(wanted)
+    setTeam(params.get("team") ?? "")
   }, [])
 
   useEffect(() => {
@@ -430,27 +465,12 @@ export function ExercisePageClient() {
     const url = new URL(window.location.href)
     if (selectedId) url.searchParams.set("exerciseId", selectedId)
     else url.searchParams.delete("exerciseId")
-    if (tab === "vms") url.searchParams.delete("tab")
-    else url.searchParams.set("tab", tab)
+    if (chosenTab) url.searchParams.set("tab", chosenTab)
+    else url.searchParams.delete("tab")
+    if (team) url.searchParams.set("team", team)
+    else url.searchParams.delete("team")
     if (url.href !== window.location.href) window.history.replaceState(null, "", url)
-  }, [listLoaded, selectedId, tab])
-
-  // A link can name a tab this cell does not have.
-  useEffect(() => {
-    if (!view) return
-    const allowed: Record<TabId, boolean> = {
-      vms: true,
-      effects: view.canSeeEffects,
-      "red-infra": view.canSeeEffects,
-      injects: true,
-      live: view.canSeeGrading,
-      emulation: view.canSeeGrading || view.canSeeEffects,
-      setup: view.canControl,
-      scenarios: view.canManageScenarios,
-      gateway: view.canManageScenarios,
-    }
-    if (!allowed[tab]) setTab("vms")
-  }, [view, tab])
+  }, [listLoaded, selectedId, chosenTab, team])
 
   // A half-written scenario survives a visit to another tab.
   useEffect(() => {
@@ -464,8 +484,17 @@ export function ExercisePageClient() {
     : ""
   const wantsOptions = isAdmin || !!view?.canControl
   const waitingForView = selectedId !== "" && !view
+  const optionsLoadedRef = useRef(false)
   useEffect(() => {
-    if (wantsOptions && !waitingForView) void loadOptions()
+    if (!wantsOptions || waitingForView) return
+    if (!optionsLoadedRef.current) {
+      optionsLoadedRef.current = true
+      void loadOptions()
+      return
+    }
+    // Several teams often change together.
+    const timer = setTimeout(() => void loadOptions(true), 3_000)
+    return () => clearTimeout(timer)
   }, [wantsOptions, waitingForView, ludusStateKey, loadOptions])
 
   useEffect(() => {
@@ -474,8 +503,10 @@ export function ExercisePageClient() {
     }
   }, [isAdmin, view?.canManageScenarios, loadScenariosAndGateways])
 
+  const showWaves = !!view && view.slots.length > 1 && !team
   const calderaOnScreen =
     tab === "effects" &&
+    !showWaves &&
     !!selectedId &&
     !!slotId &&
     !!view?.canSeeEffects &&
@@ -487,7 +518,7 @@ export function ExercisePageClient() {
 
   // Earlier proposals, for red cell to start from. Re-read when a new attack appears.
   const wantsProposalHistory =
-    tab === "effects" && !!selectedId && !!view?.canChooseEffect && view.exercise.redOpsMode === "manual"
+    tab === "effects" && !!selectedId && !!view?.canChooseEffect
   const effectCount = view?.effects.length ?? 0
   useEffect(() => setProposalHistoryList([]), [selectedId])
   useEffect(() => {
@@ -514,16 +545,12 @@ export function ExercisePageClient() {
   useEffect(() => {
     if (listLoaded && isAdmin && exercises.length === 0) setShowWizard(true)
   }, [listLoaded, isAdmin, exercises.length])
-
-  // Counted from the server's time, so a slowed background tab does not drift.
+  // Coming back from creating a user mid-setup.
   useEffect(() => {
-    if (!view?.exercise.clockRunning) return
-    const interval = setInterval(() => {
-      const { serverMs, at } = clockAnchorRef.current
-      setClockDisplayMs(serverMs + (performance.now() - at))
-    }, 500)
-    return () => clearInterval(interval)
-  }, [view?.exercise.clockRunning])
+    if (isAdmin && takeWizardAway()) setShowWizard(true)
+  }, [isAdmin])
+
+  const clockDisplayMs = useClockMs(clock, 15_000)
 
   // Say what another cell did: a proposal to approve, or a decision on yours.
   useEffect(() => {
@@ -537,6 +564,7 @@ export function ExercisePageClient() {
       canSend: view.canSendApprovedEffect,
     })
     if (!notice) return
+    notify("effects", notice)
     toast({
       title: notice,
       action: (
@@ -545,7 +573,7 @@ export function ExercisePageClient() {
         </ToastAction>
       ),
     })
-  }, [view, tab, toast])
+  }, [view, tab, toast, notify])
 
   const pendingRoeCount = useMemo(
     () => (view?.roeViolations || []).filter((v) => v.status === "pending_review").length,
@@ -554,10 +582,14 @@ export function ExercisePageClient() {
 
   const seenDueQueuedIdsRef = useRef<Set<string>>(new Set())
 
-  const pendingNotifications = useMemo(
-    () => (view?.injects || []).filter((inj) => inj.status === "delivered" && !isInjectAcknowledged(inj, view?.slots.length ?? 0)),
-    [view?.injects, view?.slots.length],
-  )
+  // Only what this person is expected to answer.
+  const pendingNotifications = useMemo(() => {
+    if (!view) return []
+    const cell = view.cell === "admin" ? null : view.cell
+    return (view.injects || []).filter(
+      (inj) => inj.status === "delivered" && canAcknowledgeInject(cell === null, cell, inj) && !isInjectAcknowledged(inj, view.slots.length),
+    )
+  }, [view])
   const pendingNotificationCount = pendingNotifications.length
 
   const dueQueuedNotifications = useMemo(
@@ -573,11 +605,13 @@ export function ExercisePageClient() {
 
   // Pop a toast notification instead of a top-of-page banner when pending notifications arrive
   useEffect(() => {
-    if (!view || pendingNotifications.length === 0 || tab === "injects") return
+    if (!view || pendingNotifications.length === 0) return
     const unseen = pendingNotifications.filter((n) => !seenPendingNotifIdsRef.current.has(n.id))
     if (unseen.length === 0) return
     for (const n of unseen) seenPendingNotifIdsRef.current.add(n.id)
     const latest = unseen[0]!
+    notify(latest.id, latest.title, latest.body.slice(0, 200))
+    if (tab === "injects") return
     toast({
       title:
         unseen.length === 1
@@ -593,19 +627,22 @@ export function ExercisePageClient() {
         </ToastAction>
       ),
     })
-  }, [view, pendingNotifications, tab, toast])
+  }, [view, pendingNotifications, tab, toast, notify])
+  useTitleCount(pendingNotificationCount + dueQueuedNotificationCount)
 
   // Pop a toast for White Cell / Control / Admin when a queued notification reaches its target send time
   useEffect(() => {
-    if (!view?.canManageClockAndInjects || dueQueuedNotifications.length === 0 || tab === "injects") return
+    if (!view?.canManageClockAndInjects || dueQueuedNotifications.length === 0) return
     const unseen = dueQueuedNotifications.filter((n) => !seenDueQueuedIdsRef.current.has(n.id))
     if (unseen.length === 0) return
     for (const n of unseen) seenDueQueuedIdsRef.current.add(n.id)
     const latest = unseen[0]!
+    notify(latest.id, `Ready to send: ${latest.title}`)
+    if (tab === "injects") return
     toast({
       title:
         unseen.length === 1
-          ? `Ready to send (T+${latest.offsetMinutes ?? 0}m): ${latest.title}`
+          ? `Ready to send (${formatOffset(latest.offsetMinutes ?? 0, view.dayMinutes)}): ${latest.title}`
           : `${unseen.length} queued notifications are due to send`,
       action: (
         <ToastAction altText="Open Notifications" onClick={() => setTab("injects")}>
@@ -613,14 +650,14 @@ export function ExercisePageClient() {
         </ToastAction>
       ),
     })
-  }, [view?.canManageClockAndInjects, dueQueuedNotifications, tab, toast])
+  }, [view?.canManageClockAndInjects, view?.dayMinutes, dueQueuedNotifications, tab, toast, notify])
 
   const pendingEffectCount = useMemo(
     () => (view?.effects || []).filter((e) => e.status === "pending").length,
     [view?.effects],
   )
   const approvedEffectCount = useMemo(
-    () => (view?.effects || []).filter((e) => e.status === "approved").length,
+    () => (view?.effects || []).filter((e) => e.status === "approved" && e.scheduledAtMs == null).length,
     [view?.effects],
   )
 
@@ -638,7 +675,7 @@ export function ExercisePageClient() {
     await Promise.all([loadList(), loadOptions(), loadScenariosAndGateways()])
     setSelectedId(result.exercise.id)
     await loadView(result.exercise.id)
-    setTab("vms")
+    setTab(null)
 
     const results = result.slotResults || []
     const failed = results.filter((r) => !r.ok)
@@ -689,14 +726,14 @@ export function ExercisePageClient() {
     return null
   }
 
-  async function controlClock(clockAction: "start" | "pause" | "resume" | "end" | "reset_clock") {
+  async function controlClock(clockAction: "start" | "pause" | "resume" | "end" | "reset_clock", extra: Record<string, unknown> = {}) {
     if (!selectedId) return
     setClockBusy(`clock-${clockAction}`)
     try {
       const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clockAction }),
+        body: JSON.stringify({ clockAction, ...extra }),
       })
       const data = (await res.json().catch(() => ({}))) as {
         error?: string
@@ -875,13 +912,13 @@ export function ExercisePageClient() {
     return ok
   }
 
-  const loadEmulationStatus = useCallback(async (exerciseId: string, forSlot: string) => {
+  const loadEmulationStatus = useCallback(async (exerciseId: string, forSlot: string, fresh = false) => {
     if (!exerciseId || !forSlot) return
     const seq = ++emulationRequestSeqRef.current
     setEmulationLoading(true)
     try {
       const res = await fetch(
-        `/api/exercise/${encodeURIComponent(exerciseId)}/slots/${encodeURIComponent(forSlot)}/emulation`,
+        `/api/exercise/${encodeURIComponent(exerciseId)}/slots/${encodeURIComponent(forSlot)}/emulation${fresh ? "?fresh=1" : ""}`,
       )
       const data = (await res.json().catch(() => ({}))) as { status?: SlotEmulationStatus; error?: string }
       if (seq === emulationRequestSeqRef.current && res.ok && data.status) {
@@ -1151,8 +1188,9 @@ export function ExercisePageClient() {
         return
       }
       showSuccessToast(
-        { start: `Starting ${vm.name}`, shutdown: `Shutting down ${vm.name}`, reset: `Restarting ${vm.name}`, stop: `${vm.name} powered off` }[action],
+        { start: `Starting ${vm.name}`, shutdown: `Shutting down ${vm.name}`, reboot: `Restarting ${vm.name}`, reset: `Restarting ${vm.name}`, stop: `${vm.name} powered off` }[action],
       )
+      await loadView(selectedId)
     })
   }
 
@@ -1164,6 +1202,7 @@ export function ExercisePageClient() {
     mitreTechnique?: string | null
     targetProxmoxId: number | null
     params?: Record<string, string>
+    byHand?: boolean
   }): Promise<boolean> {
     if (!selectedId) return false
     let queued = false
@@ -1236,7 +1275,7 @@ export function ExercisePageClient() {
       }
       await Promise.all([
         loadView(selectedId),
-        slotId ? loadCaldera(selectedId, slotId, { fresh: true }) : Promise.resolve(),
+        calderaOnScreen ? loadCaldera(selectedId, slotId, { fresh: true }) : Promise.resolve(),
       ])
       if (action === "approve") {
         showSuccessToast("Attack approved", "Red cell can run it now.")
@@ -1428,21 +1467,9 @@ export function ExercisePageClient() {
     })
   }
 
-  async function seedDefaultScenario() {
-    await runAction("seed-scenario", async () => {
-      const res = await fetch("/api/exercise/scenarios", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "seed_default" }),
-      })
-      if (!res.ok) {
-        const d = (await res.json().catch(() => ({}))) as { error?: string }
-        showErrorToast(d.error || "Could not add the default scenario.")
-        return
-      }
-      await Promise.all([loadScenariosAndGateways(), loadOptions()])
-      showSuccessToast("Default scenario added")
-    })
+  async function sampleAdded(scenario: ExerciseScenarioRecord) {
+    await Promise.all([loadScenariosAndGateways(), loadOptions()])
+    showSuccessToast(`${scenario.name} added`, "It is ready to attach.")
   }
 
   async function reviewScenario(scenarioId: string, status: ExerciseScenarioStatus) {
@@ -1557,8 +1584,33 @@ export function ExercisePageClient() {
     const saved = scenarios.find((s) => s.id === view?.exercise.scenarioId)
     if (saved) setViewedScenario(viewedSavedScenario(saved))
     else if (view?.activeScenario) showErrorToast("Try again in a moment.", "The scenario is still loading")
-    else setViewedScenario(viewedBuiltInCatalog())
+    else setViewedScenario("built-in")
   }
+
+  const flow = useMemo<ExerciseFlow | null>(
+    () =>
+      view && {
+        exercise: view.exercise,
+        slots: view.slots,
+        catalog: view.catalog,
+        dayMinutes: view.dayMinutes ?? null,
+        scoring: view.scoring ?? null,
+        events: view.effectEvents ?? [],
+        canChoose: view.canChooseEffect,
+        canApprove: view.canApproveEffect,
+        canSend: view.canSendApprovedEffect,
+        team,
+        nowMs,
+        refresh: refreshView,
+      },
+    [view, team, nowMs, refreshView],
+  )
+  const openReports = view?.canSeeGrading ? (view.submissions ?? []).filter((s) => s.status === "open").length : 0
+  const pendingGateway = gatewayProposals.filter((p) => p.status === "pending").length
+  const gradingHref = (forTeam?: string) =>
+    `/exercise/grading?exerciseId=${encodeURIComponent(selectedId)}${forTeam ? `&team=${encodeURIComponent(forTeam)}` : ""}`
+  const oneTeamOnly = ONE_TEAM_TABS.includes(tab)
+  const teamMatters = tab !== "live" && tab !== "setup" && tab !== "scenarios" && tab !== "gateway"
 
   return (
     <div className="space-y-6">
@@ -1582,6 +1634,7 @@ export function ExercisePageClient() {
                   onChange={(e) => {
                     setShowWizard(false)
                     setSelectedId(e.target.value)
+                    setTeam("")
                   }}
                 >
                   {exercises.map((exercise) => (
@@ -1631,9 +1684,7 @@ export function ExercisePageClient() {
                 </Badge>
               </span>
               {view.exercise.status !== "draft" && (
-                <span className="font-mono text-sm" title="Exercise clock">
-                  {formatClock(clockDisplayMs)}
-                </span>
+                <ExerciseClock anchor={clock} dayMinutes={view.dayMinutes} />
               )}
               {view.canManageClock && (
                 <div className="flex items-center gap-1">
@@ -1643,14 +1694,7 @@ export function ExercisePageClient() {
                       size="sm"
                       variant="outline"
                       disabled={clockBusy !== null}
-                      onClick={() =>
-                        confirm(
-                          view.exercise.redOpsMode === "caldera"
-                            ? "Pause the exercise? Blue cell loses VM access, their open consoles close, and queued Caldera steps wait."
-                            : "Pause the exercise? Blue cell loses VM access and their open consoles close.",
-                          () => void controlClock("pause"),
-                        )
-                      }
+                      onClick={() => setPausing(true)}
                     >
                       Pause
                     </Button>
@@ -1661,7 +1705,7 @@ export function ExercisePageClient() {
                       size="sm"
                       variant={view.exercise.status === "ended" ? "outline" : "default"}
                       disabled={clockBusy !== null}
-                      onClick={() => void controlClock(view.exercise.status === "paused" ? "resume" : "start")}
+                      onClick={() => (view.exercise.status === "draft" ? setStarting(true) : void controlClock(view.exercise.status === "paused" ? "resume" : "start"))}
                     >
                       {{ draft: "Start", paused: "Resume", ended: "Start again" }[view.exercise.status]}
                     </Button>
@@ -1716,7 +1760,7 @@ export function ExercisePageClient() {
                   className={cn(pendingRoeCount > 0 && cn("border", statusSurface("warning")))}
                 >
                   <Link
-                    href={selectedId ? `/exercise/grading?exerciseId=${encodeURIComponent(selectedId)}` : "/exercise/grading"}
+                    href={gradingHref(team)}
                     className="flex items-center gap-1.5"
                   >
                     Grading
@@ -1761,6 +1805,8 @@ export function ExercisePageClient() {
       {/* ── ACTIVE EXERCISE WORKSPACE ───────────────────────────────────────── */}
       {!showWizard && view && (
         <MemberNamesContext.Provider value={view.displayNames ?? {}}>
+          <ExerciseFlowContext.Provider value={flow}>
+          <FlowBanner exercise={view.exercise} slots={view.slots} cell={view.cell} onEdit={view.canManageClock ? () => setPausing(true) : undefined} />
           {view.canControl && (
             <ExerciseLaunchChecklist
               exercise={view.exercise}
@@ -1776,7 +1822,7 @@ export function ExercisePageClient() {
               onProvisionSlots={(ids) => void slotLifecycle(ids, "provision")}
               onSyncAllSlots={() => void slotLifecycle(view.slots.map((s) => s.id), "sync_vms")}
               onSnapshotSlots={(ids) => void slotLifecycle(ids, "clean_snapshot")}
-              onStartExercise={() => void controlClock("start")}
+              onStartExercise={() => setStarting(true)}
               onDeployControlZone={() => void deployControlZone()}
               onAttachControlZone={attachControlZone}
             />
@@ -1788,7 +1834,8 @@ export function ExercisePageClient() {
             onValueChange={(next) => setTab(next as TabId)}
             className="min-h-[calc(100dvh-4rem)] space-y-6"
           >
-          <TabsList className="flex h-auto w-full flex-wrap justify-start gap-2 rounded-none border-b border-border bg-transparent p-0 pb-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
+          <TabsList className="flex h-auto flex-wrap justify-start gap-2 rounded-none bg-transparent p-0">
             <TabsTrigger value="vms" className={TAB_CLASS}>
               VMs
             </TabsTrigger>
@@ -1820,7 +1867,7 @@ export function ExercisePageClient() {
                 )}
               </TabsTrigger>
             )}
-            {view.canSeeEffects && (
+            {tabs?.["red-infra"] && (
               <TabsTrigger value="red-infra" className={TAB_CLASS}>
                 Red infrastructure
               </TabsTrigger>
@@ -1846,7 +1893,13 @@ export function ExercisePageClient() {
                 </Badge>
               )}
             </TabsTrigger>
-            {(view.canSeeGrading || view.canSeeEffects) && (
+            {tabs?.reports && (
+              <TabsTrigger value="reports" className={cn(TAB_CLASS, openReports > 0 && tab !== "reports" && statusSurface("warning"))}>
+                Reports
+                {openReports > 0 && <Badge className={cn(TAB_BADGE, statusBadge("warning"))}>{openReports} to review</Badge>}
+              </TabsTrigger>
+            )}
+            {tabs?.emulation && (
               <TabsTrigger value="emulation" className={TAB_CLASS}>
                 Emulation
               </TabsTrigger>
@@ -1861,12 +1914,39 @@ export function ExercisePageClient() {
                 Scenarios
               </TabsTrigger>
             )}
-            {view.canManageScenarios && (
+            {view.canManageScenarios && (tab === "gateway" || pendingGateway > 0) && (
               <TabsTrigger value="gateway" className={TAB_CLASS}>
                 Gateway
+                {pendingGateway > 0 && <Badge className={cn(TAB_BADGE, statusBadge("warning"))}>{pendingGateway}</Badge>}
               </TabsTrigger>
             )}
           </TabsList>
+          {view.slots.length > 1 && teamMatters && (
+            <div className="flex items-center gap-2">
+              <Label htmlFor="exercise-team" className="text-xs text-muted-foreground">
+                Team
+              </Label>
+              <select
+                id="exercise-team"
+                className="h-8 min-w-40 rounded-md border border-input bg-background px-2.5 text-xs"
+                value={oneTeamOnly ? slotId : team}
+                onChange={(e) => setTeam(e.target.value)}
+              >
+                {!oneTeamOnly && <option value="">All teams</option>}
+                {view.slots.map((s) => {
+                  const waiting = tab === "effects" ? view.effects.filter((fx) => fx.slotId === s.id && (fx.status === "pending" || (fx.status === "approved" && fx.scheduledAtMs == null))).length : 0
+                  return (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                      {waiting > 0 ? ` (${waiting} waiting)` : ""}
+                      {s.heldAt ? " (on hold)" : ""}
+                    </option>
+                  )
+                })}
+              </select>
+            </div>
+          )}
+          </div>
 
           <TabsContent value="vms" className="mt-0">
             <ExerciseVmsPanel
@@ -1888,28 +1968,43 @@ export function ExercisePageClient() {
 
           {view.canSeeGrading && (
             <TabsContent value="live" className="mt-0">
-              <LiveOpsPanel
-                slots={view.slots}
-                scoreboard={view.scoreboard}
-                effects={view.effects}
-                injects={view.injects}
-                elapsedClockMs={clockDisplayMs}
-                exerciseStatus={view.exercise.status}
-                canSend={view.canManageClockAndInjects}
-                busy={busy}
-                onSend={(injectId) => void updateNotification(injectId, "deliver")}
-              />
+              <WithClock anchor={clock}>
+                {(ms) => (
+                  <LiveOpsPanel
+                    slots={view.slots}
+                    scoreboard={view.scoreboard}
+                    effects={view.effects}
+                    injects={view.injects}
+                    elapsedClockMs={ms}
+                    exerciseStatus={view.exercise.status}
+                    canSend={view.canManageClockAndInjects}
+                    busy={busy}
+                    onSend={(injectId) => void updateNotification(injectId, "deliver")}
+                    onOpenTeam={(id, next) => {
+                      setTeam(id)
+                      setTab(next)
+                    }}
+                    gradingHref={gradingHref}
+                  >
+                    {view.canManageClock && (
+                      <FlowControls exercise={view.exercise} effects={view.effects} dayMinutes={view.dayMinutes ?? null} nowMs={nowMs} refresh={refreshView} />
+                    )}
+                  </LiveOpsPanel>
+                )}
+              </WithClock>
             </TabsContent>
           )}
 
           {view.canSeeEffects && (
             <TabsContent value="effects" className="mt-0">
-            {view.exercise.redOpsMode === "manual" ? (
+            {showWaves ? (
+              <WaveBoard effects={view.effects} grades={view.grades ?? []} onOpenTeam={setTeam} />
+            ) : view.exercise.redOpsMode === "manual" ? (
               <ManualRedOpsPanel
                 key={view.exercise.id}
                 slots={view.slots}
                 selectedSlotId={slotId}
-                onSelectSlotId={setSlotId}
+                onSelectSlotId={setTeam}
                 catalog={view.catalog}
                 effectTargets={view.effectTargets}
                 exerciseStatus={view.exercise.status}
@@ -1949,7 +2044,7 @@ export function ExercisePageClient() {
                 <CalderaConnectorPanel
                   slots={view.slots}
                   selectedSlotId={slotId}
-                  onSelectSlotId={setSlotId}
+                  onSelectSlotId={setTeam}
                   catalog={view.catalog}
                   effectTargets={view.effectTargets}
                   exerciseStatus={view.exercise.status}
@@ -1967,6 +2062,27 @@ export function ExercisePageClient() {
                   busy={busy}
                   onRefreshCaldera={(forSlot, fresh) => loadCaldera(selectedId, forSlot, { fresh })}
                   onProposeCatalogEffect={proposeCatalogEffect}
+                  handsOnForm={
+                    <ManualRedOpsPanel
+                      formOnly
+                      slots={view.slots}
+                      selectedSlotId={slotId}
+                      onSelectSlotId={setTeam}
+                      catalog={view.catalog}
+                      effectTargets={view.effectTargets}
+                      exerciseStatus={view.exercise.status}
+                      effects={view.effects}
+                      cell={view.cell}
+                      canChooseEffect={view.canChooseEffect}
+                      canApproveEffect={false}
+                      canSendApprovedEffect={false}
+                      canKillCaldera={false}
+                      busy={busy}
+                      history={proposalHistoryList.filter((p) => p.catalogId.startsWith("manual:"))}
+                      onProposeEffect={proposeCatalogEffect}
+                      onEffectAction={handleEffectAction}
+                    />
+                  }
                   onProposeCalderaAbility={proposeCalderaAbility}
                   onEffectAction={handleEffectAction}
                   onCalderaAction={handleCalderaAction}
@@ -1980,13 +2096,13 @@ export function ExercisePageClient() {
             </TabsContent>
           )}
 
-          {view.canSeeEffects && (
+          {tabs?.["red-infra"] && (
             <TabsContent value="red-infra" className="mt-0">
             <RedInfraPanel
               exerciseId={selectedId}
               slots={view.slots}
               selectedSlotId={slotId}
-              onSelectSlotId={setSlotId}
+              onSelectSlotId={setTeam}
               canAct={view.canChooseEffect}
               canDownload={view.cell === "admin"}
               onDeliveryProposed={() => void loadView(selectedId)}
@@ -1995,7 +2111,10 @@ export function ExercisePageClient() {
           )}
 
           <TabsContent value="injects" className="mt-0">
+            <WithClock anchor={clock}>
+            {(ms) => (
             <NotificationsQueuePanel
+              toolbar={<DesktopAlertsToggle alerts={alerts} />}
               injects={view.injects}
               slots={view.slots}
               templates={injectTemplates}
@@ -2003,36 +2122,57 @@ export function ExercisePageClient() {
               isAdmin={isAdmin}
               cell={view.cell}
               currentUsername={view.username}
-              elapsedClockMs={clockDisplayMs}
+              elapsedClockMs={ms}
               exerciseStatus={view.exercise.status}
               busy={busy}
               onCreateNotification={createNotification}
               onUpdateNotification={updateNotification}
             />
+            )}
+            </WithClock>
           </TabsContent>
 
-          {!view.canSeeGrading && view.canSeeEffects && (
+          {tabs?.reports && (
+            <TabsContent value="reports" className="mt-0">
+              <SubmissionsPanel
+                key={view.exercise.id}
+                exerciseId={view.exercise.id}
+                status={view.exercise.status}
+                reviewer={view.canSeeGrading}
+                slots={view.slots}
+                team={team}
+                submissions={view.submissions ?? []}
+                effects={view.effects}
+                hosts={view.vms.map((vm) => vm.hostname || vm.name)}
+                rubric={view.scoring?.rubric ?? []}
+                rubricScores={view.rubricScores ?? []}
+                refresh={refreshView}
+              />
+            </TabsContent>
+          )}
+
+          {tabs?.emulation && !view.canSeeGrading && (
             <TabsContent value="emulation" className="mt-0">
               <EmulationSummaryPanel
                 exerciseId={selectedId}
                 slots={view.slots}
                 selectedSlotId={slotId}
-                onSelectSlot={setSlotId}
+                onSelectSlot={setTeam}
               />
             </TabsContent>
           )}
 
-          {view.canSeeGrading && (
+          {tabs?.emulation && view.canSeeGrading && (
             <TabsContent value="emulation" className="mt-0">
             <EmulationPanel
               slots={view.slots.map((s) => ({ ...s, vmCount: view.vms.filter((vm) => vm.slotId === s.id).length }))}
               selectedSlotId={slotId}
-              onSelectSlot={setSlotId}
+              onSelectSlot={setTeam}
               status={emulationStatus}
               loading={emulationLoading}
               busyAction={busy}
               canManage={view.canManageClockAndInjects}
-              onRefresh={(sid) => (selectedId ? loadEmulationStatus(selectedId, sid) : Promise.resolve())}
+              onRefresh={(sid) => (selectedId ? loadEmulationStatus(selectedId, sid, true) : Promise.resolve())}
               onEnableTesting={handleEmulationEnableTesting}
               onRestartFakeInternet={handleRestartFakeInternet}
               onPublishCustomSite={handlePublishCustomSite}
@@ -2088,7 +2228,7 @@ export function ExercisePageClient() {
               isAdmin={isAdmin}
               busy={busy}
               onSaveScenario={saveScenarioVersion}
-              onSeedDefault={seedDefaultScenario}
+              onSampleAdded={sampleAdded}
               onReviewScenario={reviewScenario}
               onAttachScenario={attachScenario}
             />
@@ -2113,15 +2253,51 @@ export function ExercisePageClient() {
             </TabsContent>
           )}
           </Tabs>
+          {view.canManageClock && (
+            <>
+              <PauseDialog
+                exercise={view.exercise}
+                open={pausing}
+                onOpenChange={setPausing}
+                onSubmit={async (reason, resumeAt) => {
+                  if (view.exercise.status !== "paused") return controlClock("pause", { pauseReason: reason, pauseResumeAt: resumeAt })
+                  try {
+                    await postExercise(view.exercise.id, "flow", { action: "pause_details", reason, resumeAt })
+                  } catch (err) {
+                    showErrorToast(err instanceof Error ? err.message : String(err))
+                  }
+                  await refreshView()
+                }}
+              />
+              {starting && (
+                <PreflightDialog
+                  exerciseId={view.exercise.id}
+                  slots={view.slots}
+                  open
+                  onOpenChange={setStarting}
+                  onStart={(override) => controlClock("start", override ? { preflightOverride: override } : {})}
+                />
+              )}
+            </>
+          )}
+          {view.canManageScenarios && (
           <ExerciseEditDialog
             exercise={view.exercise}
+            onOpenGateway={() => {
+              setEditing(false)
+              setTab("gateway")
+            }}
             open={editing}
             canDelete={view.canManage}
             onOpenChange={setEditing}
             onSave={saveExercise}
             onDelete={deleteExercise}
           />
-          <ScenarioViewerDialog scenario={viewedScenario} onClose={() => setViewedScenario(null)} />
+          )}
+          {viewedScenario && (
+            <ActiveScenarioViewer scenario={viewedScenario === "built-in" ? null : viewedScenario} onClose={() => setViewedScenario(null)} />
+          )}
+          </ExerciseFlowContext.Provider>
         </MemberNamesContext.Provider>
       )}
     </div>

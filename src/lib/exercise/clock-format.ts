@@ -53,3 +53,13 @@ export function offsetToYaml(totalMinutes: number, dayMinutes?: number | null): 
   const { day, minutes } = splitClock(totalMinutes, dayMinutes)
   return day ? { day, at: `${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}` } : { offset_minutes: totalMinutes }
 }
+
+export function isQueuedNotificationDue(
+  inj: { status: string; offsetMinutes: number | null },
+  elapsedClockMs: number,
+  exerciseStatus: string,
+): boolean {
+  if (inj.status !== "scheduled" || inj.offsetMinutes == null) return false
+  if (exerciseStatus === "draft") return false
+  return elapsedClockMs / 60_000 >= inj.offsetMinutes
+}

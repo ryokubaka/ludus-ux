@@ -1,6 +1,10 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useState, type ReactNode } from "react"
+import Link from "next/link"
+import { useExerciseFlow, useOffsetText } from "@/components/exercise/flow-context"
+import { TeamHold } from "@/components/exercise/flow-controls"
+import { useMemberName } from "@/components/exercise/member-names"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -18,7 +22,7 @@ import type {
 } from "@/lib/exercise/types"
 
 export interface LiveOpsPanelProps {
-  slots: Array<Pick<ExerciseSlot, "id" | "name" | "status" | "deployQueuedAt">>
+  slots: Array<Pick<ExerciseSlot, "id" | "name" | "status" | "deployQueuedAt" | "heldAt" | "holdReason">>
   scoreboard: readonly SlotScoreSummary[]
   effects: readonly Pick<ExerciseEffect, "slotId" | "status">[]
   injects: readonly ExerciseInject[]
@@ -27,13 +31,19 @@ export interface LiveOpsPanelProps {
   canSend: boolean
   busy: string | null
   onSend: (injectId: string) => void
+  onOpenTeam?: (slotId: string, tab: "vms" | "effects" | "injects") => void
+  gradingHref?: (slotId: string) => string
+  children?: ReactNode
 }
 
 const minutesText = (minutes: number) =>
   minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`
 
-const clockText = (offsetMinutes: number) =>
-  `T+${String(Math.floor(offsetMinutes / 60)).padStart(2, "0")}:${String(offsetMinutes % 60).padStart(2, "0")}`
+const LINK = "text-left underline-offset-2 hover:underline"
+
+export function scoreText(score: Pick<SlotScoreSummary, "currentScore" | "startingScore" | "scoringModel">): string {
+  return score.scoringModel === "objectives" ? `${score.currentScore}%` : `${score.currentScore} / ${score.startingScore}`
+}
 
 /** The running exercise on one screen, for the people facilitating it. */
 export function LiveOpsPanel({
@@ -46,7 +56,14 @@ export function LiveOpsPanel({
   canSend,
   busy,
   onSend,
+  onOpenTeam,
+  gradingHref,
+  children,
 }: LiveOpsPanelProps) {
+  const flow = useExerciseFlow()
+  const clockText = useOffsetText()
+  const who = useMemberName()
+  const canHold = !!flow && canSend && (exerciseStatus === "running" || exerciseStatus === "paused")
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 5_000)
@@ -80,6 +97,7 @@ export function LiveOpsPanel({
                   <th className="py-2 pr-4 font-medium">Attacks</th>
                   <th className="py-2 pr-4 font-medium">Unread</th>
                   <th className="py-2 font-medium">Time to acknowledge</th>
+                  {canHold && <th className="py-2"><span className="sr-only">Hold</span></th>}
                 </tr>
               </thead>
               <tbody>
@@ -92,29 +110,52 @@ export function LiveOpsPanel({
                     score.effectsInEffect && `${score.effectsInEffect} in effect`,
                     score.effectsAwaiting && `${score.effectsAwaiting} not seen yet`,
                     score.effectsBlocked && `${score.effectsBlocked} blocked`,
+                    score.checkErrors && `${score.checkErrors} check ${score.checkErrors === 1 ? "error" : "errors"}`,
                   ].filter(Boolean)
                   return (
                     <tr key={score.slotId} className="border-b border-border align-top last:border-0">
                       <td className="py-2 pr-4">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-medium">{score.slotName}</span>
+                          {onOpenTeam ? (
+                            <button type="button" className={cn(LINK, "font-medium")} title="Show VMs" onClick={() => onOpenTeam(score.slotId, "vms")}>
+                              {score.slotName}
+                            </button>
+                          ) : (
+                            <span className="font-medium">{score.slotName}</span>
+                          )}
+                          {slot?.heldAt ? <Badge className={statusBadge("warning")} title={slot.holdReason ?? undefined}>On hold</Badge> : null}
                           {slot && slot.status !== "ready" && <SlotStatusBadge status={slot.status} queued={!!slot.deployQueuedAt} />}
                         </div>
                       </td>
                       <td className="py-2 pr-4 tabular-nums">
-                        {score.currentScore} / {score.startingScore}
+                        {gradingHref ? <Link className={LINK} href={gradingHref(score.slotId)}>{scoreText(score)}</Link> : scoreText(score)}
                       </td>
-                      <td className="py-2 pr-4">{attacks.length ? attacks.join(", ") : "None"}</td>
+                      <td className="py-2 pr-4">
+                        {attacks.length && onOpenTeam ? (
+                          <button type="button" className={LINK} onClick={() => onOpenTeam(score.slotId, "effects")}>{attacks.join(", ")}</button>
+                        ) : attacks.length ? attacks.join(", ") : "None"}
+                      </td>
                       <td className={cn("py-2 pr-4", late && statusText("warning"))}>
-                        {unreadForMs == null
-                          ? "None"
-                          : `${score.notificationsPending}, oldest ${formatDurationShort(unreadForMs)}`}
+                        {unreadForMs == null ? (
+                          "None"
+                        ) : onOpenTeam ? (
+                          <button type="button" className={LINK} onClick={() => onOpenTeam(score.slotId, "injects")}>
+                            {`${score.notificationsPending}, oldest ${formatDurationShort(unreadForMs)}`}
+                          </button>
+                        ) : (
+                          `${score.notificationsPending}, oldest ${formatDurationShort(unreadForMs)}`
+                        )}
                       </td>
                       <td className="py-2">
                         {score.meanTimeToAckMs == null
                           ? "—"
                           : `${formatDurationShort(score.meanTimeToAckMs)} average of ${score.notificationsAcknowledged}`}
                       </td>
+                      {canHold && (
+                        <td className="py-1 pl-2 text-right">
+                          {slot && <div className="flex justify-end text-left"><TeamHold exerciseId={flow.exercise.id} slot={slot} refresh={flow.refresh} /></div>}
+                        </td>
+                      )}
                     </tr>
                   )
                 })}
@@ -123,6 +164,8 @@ export function LiveOpsPanel({
           )}
         </CardContent>
       </Card>
+
+      {children}
 
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
@@ -146,7 +189,7 @@ export function LiveOpsPanel({
                   )}
                 >
                   <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
-                    <span className="w-14 shrink-0 font-mono text-xs text-muted-foreground">
+                    <span className={cn("shrink-0 font-mono text-xs text-muted-foreground", flow?.dayMinutes ? "w-28" : "w-14")}>
                       {inject.offsetMinutes == null ? "Ad hoc" : clockText(inject.offsetMinutes)}
                     </span>
                     <span className={cn("font-medium", state === "sent" && "text-muted-foreground")}>
@@ -164,7 +207,7 @@ export function LiveOpsPanel({
                         Sent {inject.deliveredAt != null && formatActionDateTime(inject.deliveredAt)}
                         {inject.acks
                           ? inject.acks.length > 0 ? ` · read by ${inject.acks.length} of ${slots.length} teams` : ""
-                          : inject.acknowledgedBy ? ` · acknowledged by ${inject.acknowledgedBy}` : ""}
+                          : inject.acknowledgedBy ? ` · acknowledged by ${who(inject.acknowledgedBy)}` : ""}
                       </span>
                     )}
                     {state === "overdue" && canSend && (

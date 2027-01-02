@@ -1,5 +1,6 @@
 "use client"
 
+import { useExerciseFlow } from "@/components/exercise/flow-context"
 import { RED_INFRA_DEFAULT_LISTENER_PORT } from "@/lib/exercise/red-infra-schema"
 import { useCallback, useEffect, useMemo, useState, useRef } from "react"
 import { Download, Loader2, RefreshCw, Rocket, ShieldAlert, Square, Trash2, Upload } from "lucide-react"
@@ -547,6 +548,7 @@ export function RedInfraPanel({
   onDeliveryProposed?: () => void
 }) {
   const { toast } = useToast()
+  const flow = useExerciseFlow()
   const [data, setData] = useState<Inspection | null>(null)
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -558,13 +560,13 @@ export function RedInfraPanel({
 
   const loadSeqRef = useRef(0)
   const load = useCallback(
-    async (slotId: string, silent = false) => {
+    async (slotId: string, silent = false, fresh = false) => {
       if (!slotId) return
       const seq = ++loadSeqRef.current
       setLoading(!silent)
       if (!silent) setLoadError(null)
       try {
-        const res = await fetch(`/api/exercise/${encodeURIComponent(exerciseId)}/slots/${encodeURIComponent(slotId)}/red-infra`, {
+        const res = await fetch(`/api/exercise/${encodeURIComponent(exerciseId)}/slots/${encodeURIComponent(slotId)}/red-infra${fresh ? "?fresh=1" : ""}`, {
           cache: "no-store",
         })
         const json = (await res.json().catch(() => ({}))) as Partial<Inspection> & { error?: string }
@@ -662,7 +664,7 @@ export function RedInfraPanel({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        {slots.length > 1 ? (
+        {slots.length > 1 && !flow ? (
           <div className="flex items-center gap-2">
             <Label htmlFor="ri-slot">Team</Label>
             <select
@@ -688,7 +690,7 @@ export function RedInfraPanel({
             size="sm"
             variant="outline"
             disabled={loading || busy !== null}
-            onClick={() => void load(selectedSlotId)}
+            onClick={() => void load(selectedSlotId, false, true)}
           >
             <RefreshCw className={cn(loading && "animate-spin")} /> Refresh
           </Button>

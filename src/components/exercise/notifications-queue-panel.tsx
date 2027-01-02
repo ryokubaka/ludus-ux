@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useState, type ReactNode } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -10,6 +10,9 @@ import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
 import { formatActionDateTime, formatDurationShort } from "@/lib/exercise/format-time"
 import { canAcknowledgeInject } from "@/lib/exercise/access"
+import { ClockInput } from "@/components/exercise/exercise-clock"
+import { useExerciseFlow, useOffsetText } from "@/components/exercise/flow-context"
+import { isQueuedNotificationDue } from "@/lib/exercise/clock-format"
 import { useMemberName } from "@/components/exercise/member-names"
 import { isInjectAcknowledged } from "@/lib/exercise/types"
 import type {
@@ -40,6 +43,7 @@ export interface NotificationsQueuePanelProps {
   elapsedClockMs: number
   exerciseStatus: ExerciseStatus
   busy: string | null
+  toolbar?: ReactNode
   onCreateNotification: (input: {
     slotId: string | null
     title: string
@@ -62,15 +66,7 @@ const AUDIENCE_TEXT: Record<ExerciseInjectAudience, string> = {
   all: "all cells",
 }
 
-export function isQueuedNotificationDue(
-  inj: Pick<ExerciseInject, "status" | "offsetMinutes">,
-  elapsedClockMs: number,
-  exerciseStatus: ExerciseStatus,
-): boolean {
-  if (inj.status !== "scheduled" || inj.offsetMinutes == null) return false
-  if (exerciseStatus === "draft") return false
-  return elapsedClockMs / 60_000 >= inj.offsetMinutes
-}
+export { isQueuedNotificationDue }
 
 export function NotificationsQueuePanel({
   injects,
@@ -85,17 +81,23 @@ export function NotificationsQueuePanel({
   busy,
   onCreateNotification,
   onUpdateNotification,
+  toolbar,
 }: NotificationsQueuePanelProps) {
   const who = useMemberName()
+  const flow = useExerciseFlow()
+  const offsetText = useOffsetText()
+  const team = flow?.team ?? ""
   const [presetId, setPresetId] = useState("")
   const [title, setTitle] = useState("")
   const [body, setBody] = useState("")
   const [audience, setAudience] = useState<ExerciseInjectAudience>("blue")
-  const [targetSlotId, setTargetSlotId] = useState("")
+  const [targetSlotId, setTargetSlotId] = useState(team)
+  useEffect(() => setTargetSlotId(team), [team])
   const [deliverNow, setDeliverNow] = useState(true)
-  const [targetOffsetMin, setTargetOffsetMin] = useState("")
+  const [targetOffsetMin, setTargetOffsetMin] = useState<number | null>(null)
 
-  const [filterSlotId, setFilterSlotId] = useState<string>("all")
+  const [ownFilter, setFilterSlotId] = useState<string>("all")
+  const filterSlotId = flow ? team || "all" : ownFilter
   const [filterStatus, setFilterStatus] = useState<"all" | "pending_ack" | "acknowledged" | "scheduled">("all")
   const [nowMs, setNowMs] = useState(() => Date.now())
 
@@ -120,15 +122,16 @@ export function NotificationsQueuePanel({
   const filteredInjects = useMemo(() => {
     return injects.filter((inj) => {
       if (filterSlotId === "__global__" && inj.slotId !== null) return false
-      if (filterSlotId !== "all" && filterSlotId !== "__global__" && inj.slotId !== filterSlotId) {
+      if (filterSlotId !== "all" && filterSlotId !== "__global__" && inj.slotId !== filterSlotId && !(team && inj.slotId === null)) {
         return false
       }
-      if (filterStatus === "pending_ack") return inj.status === "delivered" && !isInjectAcknowledged(inj, slots.length)
-      if (filterStatus === "acknowledged") return inj.status === "delivered" && isInjectAcknowledged(inj, slots.length)
+      const read = team && inj.acks ? inj.acks.some((a) => a.slotId === team) : isInjectAcknowledged(inj, slots.length)
+      if (filterStatus === "pending_ack") return inj.status === "delivered" && !read
+      if (filterStatus === "acknowledged") return inj.status === "delivered" && read
       if (filterStatus === "scheduled") return inj.status === "scheduled"
       return true
     })
-  }, [injects, filterSlotId, filterStatus, slots.length])
+  }, [injects, filterSlotId, filterStatus, slots.length, team])
 
   const scheduledCount = useMemo(
     () => injects.filter((i) => i.status === "scheduled").length,
@@ -145,10 +148,7 @@ export function NotificationsQueuePanel({
 
   async function handleSubmit() {
     if (!title.trim()) return
-    const parsedOffset =
-      !deliverNow && targetOffsetMin.trim() !== "" && Number.isFinite(Number(targetOffsetMin))
-        ? Math.max(0, Math.round(Number(targetOffsetMin)))
-        : null
+    const parsedOffset = deliverNow ? null : targetOffsetMin
     const ok = await onCreateNotification({
       slotId: targetSlotId || null,
       title: title.trim(),
@@ -161,7 +161,7 @@ export function NotificationsQueuePanel({
       setPresetId("")
       setTitle("")
       setBody("")
-      setTargetOffsetMin("")
+      setTargetOffsetMin(null)
     }
   }
 
@@ -243,6 +243,9 @@ export function NotificationsQueuePanel({
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
               />
+              <p className="text-xs text-muted-foreground">
+                Each team sees its own details for <code>10.X.</code>, <code>{"{{ team }}"}</code>, <code>{"{{ range_id }}"}</code>, and <code>{"{{ ip.ws01 }}"}</code>.
+              </p>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-4">
@@ -256,19 +259,17 @@ export function NotificationsQueuePanel({
                 </label>
                 {!deliverNow && (
                   <div className="flex items-center gap-2">
-                    <Label htmlFor="inj-offset" className="text-xs text-muted-foreground">
-                      Remind me at (minutes on the clock, optional)
-                    </Label>
-                    <Input
-                      id="inj-offset"
-                      type="number"
-                      min={0}
-                      max={10080}
-                      placeholder="90"
-                      className="h-8 w-28 text-xs"
-                      value={targetOffsetMin}
-                      onChange={(e) => setTargetOffsetMin(e.target.value)}
-                    />
+                    <label className="flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={targetOffsetMin !== null}
+                        onChange={(e) => setTargetOffsetMin(e.target.checked ? Math.floor(elapsedClockMs / 60_000) + 15 : null)}
+                      />
+                      Remind me at
+                    </label>
+                    {targetOffsetMin !== null && (
+                      <ClockInput id="inj-offset" label="Reminder time" minutes={targetOffsetMin} dayMinutes={flow?.dayMinutes} onChange={setTargetOffsetMin} />
+                    )}
                   </div>
                 )}
               </div>
@@ -286,7 +287,8 @@ export function NotificationsQueuePanel({
             <CardTitle className="text-base font-semibold">Notifications</CardTitle>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {slots.length > 1 && (
+            {toolbar}
+            {slots.length > 1 && !flow && (
               <select
                 aria-label="Filter notifications by team"
                 className="h-8 rounded-md border border-input bg-background px-2 text-xs"
@@ -443,7 +445,7 @@ export function NotificationsQueuePanel({
                       )}
                       {isQueued && inj.offsetMinutes != null && (
                         <span>
-                          Planned for T+{inj.offsetMinutes}m
+                          Planned for {offsetText(inj.offsetMinutes)}
                           {minutesPastTarget != null && minutesPastTarget >= 1
                             ? `, ${formatDurationShort(minutesPastTarget * 60_000)} ago`
                             : exerciseStatus !== "draft" && minutesUntilTarget != null && minutesUntilTarget > 0

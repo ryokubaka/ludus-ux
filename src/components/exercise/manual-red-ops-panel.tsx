@@ -4,6 +4,9 @@ import { useMemberName } from "@/components/exercise/member-names"
 import { useMemo, useRef, useState } from "react"
 import { CheckCircle2 } from "lucide-react"
 import { EffectDetails, RejectEffect, sendLabel, type EffectAction } from "@/components/exercise/effect-details"
+import { EffectFlowActions } from "@/components/exercise/effect-flow-actions"
+import { useExerciseFlow, useSendBlock } from "@/components/exercise/flow-context"
+import { ProposeForAll } from "@/components/exercise/wave-board"
 import { EffectStatusBadge, EffectWaiting } from "@/components/exercise/exercise-status"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -14,7 +17,7 @@ import { cn } from "@/lib/core/utils"
 import { formatActionDateTime } from "@/lib/exercise/format-time"
 import { allowedEffectTargets, type EffectTargetVm } from "@/lib/exercise/effect-targets"
 import { AUTO_TARGET_VM, resolveTargetVmSelection } from "@/lib/exercise/options-helpers"
-import { effectCanStop, effectExecutes, effectProposalBlock, effectSendBlock, type ExerciseStatus } from "@/lib/exercise/types"
+import { effectCanStop, effectExecutes, effectProposalBlock, type ExerciseStatus } from "@/lib/exercise/types"
 import type {
   ExerciseCatalogItem,
   ExerciseCell,
@@ -40,7 +43,14 @@ const MITRE_TACTICS = [
   "Impact",
 ] as const
 
+export function manualCatalogId(title: string): string {
+  const slug = title.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40)
+  return `manual:${slug || "objective"}`
+}
+
 export interface ManualRedOpsPanelProps {
+  /** Only the form for a free-form attack, for use beside the Caldera panel. */
+  formOnly?: boolean
   slots: Array<Pick<ExerciseSlot, "id" | "name" | "rangeId">>
   selectedSlotId: string
   onSelectSlotId: (slotId: string) => void
@@ -69,6 +79,7 @@ export interface ManualRedOpsPanelProps {
 }
 
 export function ManualRedOpsPanel({
+  formOnly = false,
   slots,
   selectedSlotId,
   onSelectSlotId,
@@ -86,8 +97,9 @@ export function ManualRedOpsPanel({
   onEffectAction,
 }: ManualRedOpsPanelProps) {
   const who = useMemberName()
+  const flow = useExerciseFlow()
   const [proposalMode, setProposalMode] = useState<"custom" | "catalog">(
-    catalog.length > 0 ? "catalog" : "custom",
+    catalog.length > 0 && !formOnly ? "catalog" : "custom",
   )
   const [catalogId, setCatalogId] = useState<string>(catalog[0]?.id ?? "")
   const [customTitle, setCustomTitle] = useState("")
@@ -106,7 +118,8 @@ export function ManualRedOpsPanel({
     () => catalog.find((c) => c.id === catalogId) ?? catalog[0] ?? null,
     [catalog, catalogId],
   )
-  const sendBlock = effectSendBlock({ status: exerciseStatus })
+  const blockFor = useSendBlock(exerciseStatus)
+  const sendBlock = blockFor(selectedSlotId)
   const proposalBlock = effectProposalBlock({ status: exerciseStatus })
   const formItem = proposalMode === "catalog" ? activeCatalogItem : null
   const formTargets = useMemo(() => (formItem ? allowedEffectTargets(formItem, slotTargets) : slotTargets), [formItem, slotTargets])
@@ -167,15 +180,9 @@ export function ManualRedOpsPanel({
       return
     }
     if (!customTitle.trim()) return
-    const slug = customTitle
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-|-$/g, "")
-      .slice(0, 40)
     const queued = await onProposeEffect({
       slotId: selectedSlotId || null,
-      catalogId: `manual:${slug || "objective"}`,
+      catalogId: manualCatalogId(customTitle),
       label: customTitle.trim(),
       mitreTactic: customTactic || null,
       mitreTechnique: customTechnique.trim() || null,
@@ -219,7 +226,7 @@ export function ManualRedOpsPanel({
       <CardContent>
         {sendBlock && (approvedCount > 0 || proposalBlock) && (
           <p className="mb-3 text-sm text-muted-foreground">
-            {proposalBlock ? "This exercise has ended." : `Approved attacks can be marked done once the exercise is running. ${sendBlock}`}
+            {proposalBlock ? "This exercise has ended." : sendBlock}
           </p>
         )}
         {slotEffects.length === 0 ? (
@@ -316,6 +323,7 @@ export function ManualRedOpsPanel({
                           {sendLabel(fx)}
                         </Button>
                       )}
+                      <EffectFlowActions effect={fx} />
                       {effectCanStop(fx) && canKillCaldera && (
                         <Button
                           type="button"
@@ -329,7 +337,7 @@ export function ManualRedOpsPanel({
                       )}
                     </div>
                   </div>
-                  <EffectDetails effect={fx} targetName={targetName} catalogItem={catalog.find((c) => c.id === fx.catalogId)} />
+                  <EffectDetails effect={fx} targetName={targetName} catalogItem={catalog.find((c) => c.id === fx.catalogId)} showError />
                 </li>
               )
             })}
@@ -339,9 +347,15 @@ export function ManualRedOpsPanel({
     </Card>
   )
 
+  const noteParams = objectiveNote.trim() ? { objectiveNote: objectiveNote.trim() } : undefined
+  const forAll =
+    proposalMode === "catalog" && activeCatalogItem
+      ? { catalogId: activeCatalogItem.id, targetProxmoxId: targetVmId !== AUTO_TARGET_VM && resolvedTargetId ? Number(resolvedTargetId) : null, params: noteParams, byHand: true }
+      : { catalogId: manualCatalogId(customTitle), label: customTitle.trim(), mitreTactic: customTactic || null, mitreTechnique: customTechnique.trim() || null, targetProxmoxId: resolvedTargetId ? Number(resolvedTargetId) : null, params: noteParams }
+
   return (
     <div className="space-y-6">
-      {slots.length > 1 && (
+      {slots.length > 1 && !flow && (
         <div className="flex items-center gap-2">
           <Label htmlFor="manual-team">Team</Label>
           <select
@@ -359,11 +373,11 @@ export function ManualRedOpsPanel({
         </div>
       )}
 
-      {canApproveEffect && queue}
+      {canApproveEffect && !formOnly && queue}
 
       {canChooseEffect && (
-        <Card ref={formRef}>
-          <CardHeader className="pb-3">
+        <Card ref={formRef} className={formOnly ? "border-0 shadow-none" : undefined}>
+          <CardHeader className={formOnly ? "hidden" : "pb-3"}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <CardTitle className="text-base font-semibold">Propose an attack</CardTitle>
@@ -397,7 +411,7 @@ export function ManualRedOpsPanel({
               </div>
             </div>
           </CardHeader>
-          <CardContent className="space-y-4">
+          <CardContent className={cn("space-y-4", formOnly && "p-0")}>
             {history.length > 0 && (
               <div className="space-y-2">
                 <Label htmlFor="manual-reuse">Start from an earlier proposal</Label>
@@ -522,7 +536,16 @@ export function ManualRedOpsPanel({
               />
             </div>
 
-            <div className="flex justify-end">
+            <div className="flex flex-wrap justify-end gap-2">
+              <ProposeForAll
+                input={forAll}
+                disabled={busy !== null || !!proposalBlock || (proposalMode === "custom" && !customTitle.trim())}
+                onDone={() => {
+                  setCustomTitle("")
+                  setCustomTechnique("")
+                  setObjectiveNote("")
+                }}
+              />
               <Button
                 type="button"
                 disabled={busy !== null || !!proposalBlock || (proposalMode === "custom" && !customTitle.trim())}
@@ -536,7 +559,7 @@ export function ManualRedOpsPanel({
         </Card>
       )}
 
-      {!canApproveEffect && queue}
+      {!canApproveEffect && !formOnly && queue}
     </div>
   )
 }

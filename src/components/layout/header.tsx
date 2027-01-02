@@ -20,6 +20,7 @@ import { useSidebar } from "@/lib/ui/sidebar-context"
 import { useShellSession } from "@/components/providers/shell-session-provider"
 import { HostResourcesPill } from "@/components/host-resources/host-resources-pill"
 import { fetchSharedSession } from "@/lib/session/session-fetch"
+import { useExerciseOnlyNav } from "@/lib/exercise/participant-nav-client"
 import { cn } from "@/lib/core/utils"
 import { resolvePageInfo } from "@/lib/ui/page-titles"
 import { useNavPending } from "@/lib/ui/nav-pending-context"
@@ -33,6 +34,7 @@ export function Header() {
   const pathname = usePathname()
   const { pendingHref } = useNavPending()
   const shell = useShellSession()
+  const exerciseOnly = useExerciseOnlyNav()
   const [session, setSession] = useState<SessionInfo | null>(() =>
     shell ? { username: shell.username, isAdmin: shell.isAdmin } : null,
   )
@@ -107,7 +109,7 @@ export function Header() {
       </div>
 
       <div className="flex items-center gap-3">
-        {session ? <HostResourcesPill /> : null}
+        {session && !exerciseOnly ? <HostResourcesPill /> : null}
         {session && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>

@@ -4,7 +4,9 @@ import { useState } from "react"
 import { ExternalLink, MoreVertical, Rocket } from "lucide-react"
 import { SlotStatusBadge, isSlotDeployed } from "@/components/exercise/exercise-status"
 import { SlotFailureDetails } from "@/components/exercise/slot-failure-details"
-import { ROLE_LABELS } from "@/components/exercise/scenario-viewer-dialog"
+import { useExerciseFlow } from "@/components/exercise/flow-context"
+import { TeamKitCard } from "@/components/exercise/team-kit-card"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { ConfirmBar } from "@/components/ui/confirm-bar"
@@ -20,13 +22,27 @@ import { useConfirm } from "@/hooks/use-confirm"
 import { cn } from "@/lib/core/utils"
 import { isBlueAccessClosed } from "@/lib/exercise/access"
 import type { ExerciseAccessPolicy, ExerciseCell, ExerciseSlot, ExerciseStatus, ExerciseVm, ExerciseVmCell } from "@/lib/exercise/types"
-import { statusSurface } from "@/lib/ui/status-colors"
+import { ROLE_LABELS, ZONE_LABELS, ZONE_ORDER } from "@/lib/exercise/vm-labels"
+import { powerActionRule, validPowerActions, VM_POWER_DETAIL, VM_POWER_LABEL, type VmPowerAction } from "@/lib/exercise/vm-power"
+import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
 
-export type ExerciseVmView = ExerciseVm & { viewOnly: boolean; canPower: boolean }
-export type VmPowerAction = "start" | "shutdown" | "reset" | "stop"
+export type ExerciseVmView = ExerciseVm & { viewOnly: boolean; canPower: boolean; poweredOn?: boolean | null }
+export type { VmPowerAction }
+
+/** Blue VMs by zone, then red and support VMs. */
+function groupVms(vms: ExerciseVmView[]) {
+  const blue = ZONE_ORDER.map((zone) => ({ key: zone, title: ZONE_LABELS[zone], vms: vms.filter((vm) => vm.cell === "blue" && vm.zone === zone) }))
+  const rest = GROUPS.map((g) => ({ key: g.cell, title: g.title, vms: vms.filter((vm) => vm.cell === g.cell) }))
+  return [...blue, ...rest].filter((g) => g.vms.length > 0)
+}
+
+function powerQuestion(vm: ExerciseVmView, action: VmPowerAction, isBlue: boolean): string {
+  const rule = isBlue ? powerActionRule(vm, action) : null
+  const question = `${VM_POWER_LABEL[action]} ${vm.name}? ${VM_POWER_DETAIL[action]}`
+  return rule ? `${question}\nExercise rule: ${rule.label}. White cell reviews this unless it was agreed beforehand.` : question
+}
 
 const GROUPS: ReadonlyArray<{ cell: ExerciseVmCell; title: string }> = [
-  { cell: "blue", title: "Blue VMs" },
   { cell: "red", title: "Red VMs (blue cell cannot see these)" },
   { cell: "control", title: "Support VMs" },
 ]
@@ -63,13 +79,23 @@ export function ExerciseVmsPanel({
   onDeploy,
   onOpenSetup,
 }: ExerciseVmsPanelProps) {
-  const [filter, setFilter] = useState("all")
+  const flow = useExerciseFlow()
+  const [ownFilter, setFilter] = useState("all")
+  const filter = flow ? flow.team || "all" : ownFilter
   const shown = slots.some((s) => s.id === filter) ? slots.filter((s) => s.id === filter) : slots
 
   if (cell === "blue" && exerciseStatus === "paused") {
     return (
       <div className={cn("rounded-md border p-4 text-sm", statusSurface("warning"), "text-foreground")}>
-        The exercise is paused. Your VMs come back when exercise control resumes it.
+        Your VMs are closed while the exercise is paused. They come back when exercise control resumes it.
+      </div>
+    )
+  }
+
+  if (cell === "blue" && slots[0]?.heldAt) {
+    return (
+      <div className={cn("rounded-md border p-4 text-sm", statusSurface("warning"), "text-foreground")}>
+        Your VMs come back when exercise control releases your team.
       </div>
     )
   }
@@ -101,7 +127,7 @@ export function ExerciseVmsPanel({
 
   return (
     <div className="space-y-4">
-      {slots.length > 1 && (
+      {slots.length > 1 && !flow && (
         <div className="flex items-center gap-2">
           <Label htmlFor="vm-team-filter" className="text-xs text-muted-foreground">
             Team
@@ -125,6 +151,8 @@ export function ExerciseVmsPanel({
         <TeamVms
           key={slot.id}
           slot={slot}
+          cell={cell}
+          showKit={!!flow && cell !== "red"}
           vms={vms.filter((vm) => vm.slotId === slot.id)}
           canManage={canManage}
           canReadDeployLog={canReadDeployLog}
@@ -156,6 +184,8 @@ function emptyText(slot: ExerciseSlot, canManage: boolean): string {
 
 function TeamVms({
   slot,
+  cell,
+  showKit,
   vms,
   canManage,
   canReadDeployLog,
@@ -166,6 +196,8 @@ function TeamVms({
   onDeploy,
 }: {
   slot: ExerciseSlot
+  cell: ExerciseCell | "admin"
+  showKit: boolean
   vms: ExerciseVmView[]
   canManage: boolean
   canReadDeployLog: boolean
@@ -176,7 +208,7 @@ function TeamVms({
   onDeploy: () => void
 }) {
   const { pendingAction, confirm, cancelConfirm, commitConfirm } = useConfirm()
-  const groups = GROUPS.map((g) => ({ ...g, vms: vms.filter((vm) => vm.cell === g.cell) })).filter((g) => g.vms.length > 0)
+  const groups = groupVms(vms)
   return (
     <Card>
       <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
@@ -187,6 +219,7 @@ function TeamVms({
           {(vms.length === 0 || slot.status === "resetting" || slot.status === "error") && (
             <SlotStatusBadge status={slot.status} queued={!!slot.deployQueuedAt} />
           )}
+          {slot.heldAt ? <Badge className={statusBadge("warning")}>On hold</Badge> : null}
         </div>
         {canManage && !isSlotDeployed(slot, vms.length) && slot.status !== "provisioning" && (
           <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={onDeploy}>
@@ -203,19 +236,31 @@ function TeamVms({
         {slot.status !== "error" && slot.lastError && canReadDeployLog && groups.length > 0 && (
           <p className={cn("rounded-md border px-3 py-2 text-sm", statusSurface("warning"), "text-foreground")}>{slot.lastError}</p>
         )}
+        {showKit && vms.some((vm) => vm.cell === "blue") && <TeamKitCard exerciseId={slot.exerciseId} slotId={slot.id} defaultOpen={cell === "blue"} />}
         {groups.map((group) => (
-          <div key={group.cell} className="space-y-2">
+          <div key={group.key} className="space-y-2">
             {groups.length > 1 && <h3 className="text-xs font-medium text-muted-foreground">{group.title}</h3>}
             <ul className="divide-y divide-border rounded-md border border-border">
               {group.vms.map((vm) => (
                 <li key={vm.proxmoxId} className="space-y-2 px-3 py-2 text-sm">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="font-medium">{vm.name}</div>
+                      <div className="flex items-center gap-2 font-medium">
+                        {vm.poweredOn != null && (
+                          <span
+                            role="img"
+                            aria-label={vm.poweredOn ? "On" : "Off"}
+                            title={vm.poweredOn ? "On" : "Off"}
+                            className={cn("h-2 w-2 shrink-0 rounded-full", vm.poweredOn ? "bg-status-success" : "bg-muted-foreground/50")}
+                          />
+                        )}
+                        {vm.name}
+                        {vm.poweredOn === false && <span className="text-xs font-normal text-muted-foreground">Off</span>}
+                      </div>
                       <p className="text-xs text-muted-foreground">
                         {[
                           vm.roleTag ? (ROLE_LABELS[vm.roleTag] ?? vm.roleTag) : null,
-                          vm.zone === "ot" ? "OT network" : null,
+                          vm.os === "windows" ? "Windows" : vm.os === "linux" ? "Linux" : null,
                           vm.ip,
                           canManage ? `VMID ${vm.proxmoxId}` : null,
                         ]
@@ -251,31 +296,20 @@ function TeamVms({
                             </Button>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end">
-                            {vm.canPower && (
-                              <>
-                                <DropdownMenuItem disabled={busy !== null} onSelect={() => onPower(vm, "start")}>
-                                  Start
-                                </DropdownMenuItem>
-                                <DropdownMenuItem disabled={busy !== null} onSelect={() => onPower(vm, "shutdown")}>
-                                  Shut down
-                                </DropdownMenuItem>
-                                <DropdownMenuItem disabled={busy !== null} onSelect={() => onPower(vm, "reset")}>
-                                  Restart
-                                </DropdownMenuItem>
+                            {vm.canPower &&
+                              validPowerActions(vm.poweredOn).map((action) => (
                                 <DropdownMenuItem
+                                  key={action}
                                   disabled={busy !== null}
                                   onSelect={() =>
-                                    confirm(
-                                      `Power off ${vm.name} now? Unsaved work in the VM is lost.`,
-                                      () => onPower(vm, "stop"),
-                                      String(vm.proxmoxId),
-                                    )
+                                    action === "start"
+                                      ? onPower(vm, action)
+                                      : confirm(powerQuestion(vm, action, cell === "blue"), () => onPower(vm, action), String(vm.proxmoxId))
                                   }
                                 >
-                                  Power off
+                                  {VM_POWER_LABEL[action]}
                                 </DropdownMenuItem>
-                              </>
-                            )}
+                              ))}
                             {vm.canPower && canManage && <DropdownMenuSeparator />}
                             {canManage && (
                               <DropdownMenuItem disabled={busy !== null} onSelect={() => onRemoveVm(vm)}>

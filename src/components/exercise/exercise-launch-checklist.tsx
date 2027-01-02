@@ -70,7 +70,9 @@ export function ExerciseLaunchChecklist({
   const toSnapshot = deployed.filter((s) => s.cleanSnapshotAt == null)
   const withoutBlue = slots.filter((s) => !members.some((m) => m.cell === "blue" && m.slotId === s.id))
   const count = (cell: ExerciseMember["cell"]) => members.filter((m) => m.cell === cell).length
-  const hasLead = count("white") + count("control") + count("red") > 0
+  const hasRed = count("red") > 0
+  const hasJudge = count("white") + count("control") > 0
+  const hasLead = hasRed && hasJudge
 
   const needsControlZone = exercise.redOpsMode !== "manual"
   const controlState = controlZone?.state ?? "unknown"
@@ -207,7 +209,8 @@ export function ExerciseLaunchChecklist({
                 .map((cell) => `${count(cell)} ${cell}`)
                 .join(", ")}.`,
               withoutBlue.length > 0 ? `No blue user yet: ${names(withoutBlue)}.` : "",
-              !hasLead ? "Add a red or white cell user." : "",
+              !hasRed ? "Add a red cell user." : "",
+              !hasJudge ? "Add a white or control user." : "",
             ]
               .filter(Boolean)
               .join(" "),
@@ -219,7 +222,7 @@ export function ExerciseLaunchChecklist({
     },
     start: {
       title: "Start the clock",
-      detail: "Turns on automatic grading.",
+      detail: "Checks that everything is ready, then turns on automatic grading.",
       action: canManageClock ? (
         <Button type="button" size="sm" variant={variant("start")} disabled={!idle || slots.length === 0} onClick={onStartExercise}>
           <Play /> Start exercise

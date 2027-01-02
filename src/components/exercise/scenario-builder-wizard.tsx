@@ -73,6 +73,8 @@ import {
   type ViewedScenario,
 } from "@/components/exercise/scenario-viewer-dialog"
 import { statusBadge, statusSurface, statusText } from "@/lib/ui/status-colors"
+import { EffectPlanFields, OptionalClock, ScenarioPlanFields } from "@/components/exercise/scenario-plan-fields"
+import { ScenarioSamples } from "@/components/exercise/scenario-samples"
 import { SELECT_CLASS } from "@/components/exercise/select-class"
 
 export interface ScenarioBuilderWizardProps {
@@ -85,7 +87,7 @@ export interface ScenarioBuilderWizardProps {
   isAdmin: boolean
   busy: string | null
   onSaveScenario: (yamlContent: string, opts?: { status?: "draft" | "in_review" | "approved" }) => Promise<void>
-  onSeedDefault: () => Promise<void>
+  onSampleAdded: (scenario: ExerciseScenarioRecord) => Promise<void>
   onReviewScenario: (scenarioId: string, status: ExerciseScenarioStatus) => Promise<void>
   onAttachScenario: (scenarioId: string | null) => Promise<void>
 }
@@ -115,6 +117,10 @@ const MITRE_TACTICS = [
   "inhibit-response-function",
   "impair-process-control",
 ]
+
+function effectPoints(effect: ScenarioEffectDraft, draft: ScenarioDraft): string {
+  return draft.scoring?.model === "objectives" ? `weight ${effect.weight ?? effect.pointsPenalty}` : `−${effect.pointsPenalty} / +${effect.pointsRecovery} pts`
+}
 
 function moveItem<T>(items: T[], from: number, to: number): T[] {
   if (to < 0 || to >= items.length) return items
@@ -229,7 +235,7 @@ export function ScenarioBuilderWizard({
   isAdmin,
   busy,
   onSaveScenario,
-  onSeedDefault,
+  onSampleAdded,
   onReviewScenario,
   onAttachScenario,
 }: ScenarioBuilderWizardProps) {
@@ -394,7 +400,7 @@ export function ScenarioBuilderWizard({
         isLiveRunning={isLiveRunning}
         canManage={canManageScenarios}
         busy={busy}
-        onSeedDefault={() => void run(onSeedDefault)}
+        onSampleAdded={onSampleAdded}
         onView={(sc) => setViewed(viewedSavedScenario(sc))}
         onLoad={(sc) =>
           guardUnsaved(() => {
@@ -694,14 +700,15 @@ function DetailsStep({
           onChange={(e) => onUpdate((d) => ({ ...d, description: e.target.value }))}
         />
       </Field>
-      <Field label="Starting score" htmlFor={`${id}-score`} hint="Points each blue team starts with, from 10 to 10000.">
+      <ScenarioPlanFields draft={draft} onUpdate={onUpdate} />
+      {draft.scoring?.model !== "objectives" && <Field label="Starting score" htmlFor={`${id}-score`} hint="Points each blue team starts with, from 10 to 10000.">
         <NumberInput
           id={`${id}-score`}
           {...SCENARIO_LIMITS.startingScore}
           value={draft.startingScore}
           onChange={(n) => n !== null && onUpdate((d) => ({ ...d, startingScore: n }))}
         />
-      </Field>
+      </Field>}
       <Field
         label="Automated check interval (seconds)"
         htmlFor={`${id}-interval`}
@@ -805,6 +812,7 @@ function EffectsStep({
               <li key={effect.id}>
                 <EffectCard
                   effect={effect}
+                  draft={draft}
                   index={idx}
                   count={draft.effects.length}
                   open={openIds.has(effect.id)}
@@ -826,6 +834,7 @@ function EffectsStep({
 
 function EffectCard({
   effect,
+  draft,
   index,
   count,
   open,
@@ -837,6 +846,7 @@ function EffectCard({
   onRemove,
 }: {
   effect: ScenarioEffectDraft
+  draft: ScenarioDraft
   index: number
   count: number
   open: boolean
@@ -869,7 +879,7 @@ function EffectCard({
               {index + 1}. {name}
             </span>
             <span className="block truncate text-xs text-muted-foreground">
-              {describeCheck(effect)} · −{effect.pointsPenalty} / +{effect.pointsRecovery} pts
+              {effect.offsetMinutes != null && `${offsetLabel(effect.offsetMinutes, draft.dayMinutes)} · `}{describeCheck(effect)} · {effectPoints(effect, draft)}
             </span>
           </span>
         </button>
@@ -1075,6 +1085,8 @@ function EffectCard({
           </div>
 
           <div className="grid gap-4 md:grid-cols-2">
+            <EffectPlanFields effect={effect} draft={draft} patch={patch} />
+            {draft.scoring?.model !== "objectives" && (<>
             <Field label="Penalty points" htmlFor={`${id}-penalty`} hint="Taken once from the blue team when the attack takes effect.">
               <NumberInput
                 id={`${id}-penalty`}
@@ -1091,6 +1103,7 @@ function EffectCard({
                 onChange={(n) => n !== null && patch({ pointsRecovery: n })}
               />
             </Field>
+            </>)}
             <Field label="Caldera adversary ID (optional)" htmlFor={`${id}-adversary`}>
               <Input
                 id={`${id}-adversary`}
@@ -1128,7 +1141,7 @@ function attachPreview(yamlContent: string): string {
   const base = "It replaces the current attacks and checks"
   try {
     const next = parseScenarioYaml(yamlContent)
-    return `${base}, sets the starting score to ${next.startingScore} and checks every ${next.checkIntervalSeconds} seconds, and swaps unsent scenario notifications for its ${plural(next.injects.length, "notification")}.`
+    return `${base}, ${next.scoring.model === "objectives" ? "scores objectives as a percentage" : `sets the starting score to ${next.startingScore}`} and checks every ${next.checkIntervalSeconds} seconds, and swaps unsent scenario notifications for its ${plural(next.injects.length, "notification")}.`
   } catch {
     return `${base}.`
   }
@@ -1193,7 +1206,7 @@ function NotificationsStep({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
                   <Badge variant="outline" className="shrink-0 font-mono">
-                    {offsetLabel(item.offsetMinutes)}
+                    {offsetLabel(item.offsetMinutes, draft.dayMinutes)}
                   </Badge>
                   <span className="truncate text-sm font-medium">{item.title.trim() || "Untitled notification"}</span>
                 </div>
@@ -1206,15 +1219,7 @@ function NotificationsStep({
                 />
               </div>
               <div className="grid gap-4 md:grid-cols-4">
-                <Field label="Minutes after start" htmlFor={`${id}-${idx}-offset`} hint="Leave empty to send it manually.">
-                  <NumberInput
-                    id={`${id}-${idx}-offset`}
-                    {...SCENARIO_LIMITS.offsetMinutes}
-                    nullable
-                    value={item.offsetMinutes}
-                    onChange={(n) => patch(item.id, { offsetMinutes: n })}
-                  />
-                </Field>
+                <OptionalClock label="Planned time" hint="Without one it is sent manually." empty="Set a time" value={item.offsetMinutes} dayMinutes={draft.dayMinutes} onChange={(n) => patch(item.id, { offsetMinutes: n })} />
                 <Field label="Audience" htmlFor={`${id}-${idx}-audience`}>
                   <select
                     id={`${id}-${idx}-audience`}
@@ -1313,7 +1318,7 @@ function ReviewStep({
         <div>
           <dt className="text-xs text-muted-foreground">Scoring</dt>
           <dd>
-            Starts at {draft.startingScore} points, checked every {draft.checkIntervalSeconds} seconds
+            {draft.scoring?.model === "objectives" ? "Objectives scored as a percentage" : `Starts at ${draft.startingScore} points`}, checked every {draft.checkIntervalSeconds} seconds
           </dd>
         </div>
       </dl>
@@ -1334,7 +1339,7 @@ function ReviewStep({
                     </Badge>
                   )}
                   <span className="text-xs text-muted-foreground">
-                    −{effect.pointsPenalty} / +{effect.pointsRecovery} pts
+                    {effectPoints(effect, draft)}
                   </span>
                 </div>
                 <p className="break-words text-xs text-muted-foreground">
@@ -1357,7 +1362,7 @@ function ReviewStep({
               <li key={item.id} className="space-y-1 p-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge variant="outline" className="font-mono">
-                    {offsetLabel(item.offsetMinutes)}
+                    {offsetLabel(item.offsetMinutes, draft.dayMinutes)}
                   </Badge>
                   <span className="font-medium">{item.title.trim() || "Untitled notification"}</span>
                   <span className="text-xs text-muted-foreground">To {AUDIENCE_LABEL[item.audience]}</span>
@@ -1396,7 +1401,7 @@ function ScenarioLibrary({
   isLiveRunning,
   canManage,
   busy,
-  onSeedDefault,
+  onSampleAdded,
   onView,
   onLoad,
   onReview,
@@ -1408,7 +1413,7 @@ function ScenarioLibrary({
   isLiveRunning: boolean
   canManage: boolean
   busy: string | null
-  onSeedDefault: () => void
+  onSampleAdded: (scenario: ExerciseScenarioRecord) => Promise<void>
   onView: (scenario: ExerciseScenarioRecord) => void
   onLoad: (scenario: ExerciseScenarioRecord) => void
   onReview: (scenario: ExerciseScenarioRecord, status: ExerciseScenarioStatus) => void
@@ -1424,7 +1429,6 @@ function ScenarioLibrary({
     }
     return [...bySlug.entries()].sort(([a], [b]) => a.localeCompare(b))
   }, [scenarios])
-  const templateSeeded = scenarios.some((s) => s.slug === "it-ot-cyber-defense-exercise" && s.status !== "archived")
 
   return (
     <Card>
@@ -1432,15 +1436,10 @@ function ScenarioLibrary({
         <div>
           <CardTitle className="text-base font-semibold">Saved scenarios</CardTitle>
         </div>
-        {canManage && !templateSeeded && (
-          <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={onSeedDefault}>
-            Add built-in IT + OT scenario
-          </Button>
-        )}
       </CardHeader>
       <CardContent className="space-y-5">
         {groups.length === 0 && (
-          <p className="text-sm text-muted-foreground">No saved scenarios yet. Add the built-in scenario or save one from the builder.</p>
+          <p className="text-sm text-muted-foreground">No saved scenarios yet. Add a sample or save one from the builder.</p>
         )}
         {groups.map(([slug, rows]) => (
           <section key={slug} className="space-y-2">
@@ -1520,6 +1519,7 @@ function ScenarioLibrary({
             </ul>
           </section>
         ))}
+        {canManage && <ScenarioSamples onAdded={onSampleAdded} />}
       </CardContent>
     </Card>
   )

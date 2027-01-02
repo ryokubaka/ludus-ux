@@ -10,11 +10,17 @@ import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
 import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
-import { formatActionDateTime } from "@/lib/exercise/format-time"
+import { formatActionDateTime, formatDurationShort as formatMs } from "@/lib/exercise/format-time"
+import { useViewLoader, viewPollMs } from "@/components/exercise/exercise-client"
+import { ReasonForm } from "@/components/exercise/effect-flow-actions"
+import { checkChanges, ScoreChart } from "@/components/exercise/score-chart"
+import { isPrevented } from "@/lib/exercise/objective-score"
+import { isAdhocEffect, type ScenarioScoring } from "@/lib/exercise/scoring-model"
 import { EXERCISE_ROE_RULES, getExerciseRoeRule } from "@/lib/exercise/roe"
 import { calderaLinkOutcome, effectHasAutoCheck } from "@/lib/exercise/types"
 import type {
   ExerciseCandidateAlert,
+  ExerciseCatalogItem,
   ExerciseCheckRun,
   ExerciseEffect,
   ExerciseGrade,
@@ -41,6 +47,8 @@ type ExerciseView = {
   candidateAlerts: ExerciseCandidateAlert[]
   roeViolations: ExerciseRoeViolation[]
   displayNames?: Record<string, string>
+  catalog: ExerciseCatalogItem[]
+  scoring?: ScenarioScoring | null
 }
 
 const CHECK_LABEL: Record<string, string> = {
@@ -55,7 +63,7 @@ function gradeBadge(effect: ExerciseEffect, grade: ExerciseGrade | undefined): {
     case "awaiting":
       return { label: "Not seen yet", tone: "info" }
     case "blocked":
-      return { label: grade.firstInEffectAt == null ? "Prevented" : "Blocked", tone: "success" }
+      return { label: isPrevented(effect, grade) ? "Prevented" : "Blocked", tone: "success" }
     case "unknown":
       return { label: "Unknown", tone: "neutral" }
     default:
@@ -63,17 +71,8 @@ function gradeBadge(effect: ExerciseEffect, grade: ExerciseGrade | undefined): {
   }
 }
 
-function formatMs(ms: number | null): string {
-  if (ms == null) return "—"
-  const sec = Math.round(ms / 1000)
-  const m = Math.floor(sec / 60)
-  const s = sec % 60
-  return m > 0 ? `${m}m ${s}s` : `${s}s`
-}
-
-/** Violations and grades arrive from other people and from the background checks. */
-const LIVE_VIEW_POLL_MS = 5_000
-const IDLE_VIEW_POLL_MS = 15_000
+const AUTOMATIC = new Set(["grading-scheduler", "grading-engine", "system"])
+const SEED_NOTES = new Set(["Recorded when the approved effect was sent.", "Approved effect recorded as sent"])
 
 export function ExerciseGradingPageClient() {
   const { toast } = useToast()
@@ -87,7 +86,10 @@ export function ExerciseGradingPageClient() {
   const [savingFinding, setSavingFinding] = useState(false)
   const [runningChecks, setRunningChecks] = useState(false)
   const [noteByEffect, setNoteByEffect] = useState<Record<string, string>>({})
-  const [effectFilter, setEffectFilter] = useState<"all" | "manual" | "awaiting" | "in_effect" | "blocked">("all")
+  const [effectFilter, setEffectFilter] = useState<"all" | "manual" | "awaiting" | "in_effect" | "blocked" | "errors">("all")
+  const [teamId, setTeamId] = useState("")
+  const [voiding, setVoiding] = useState<string | null>(null)
+  const [allChecks, setAllChecks] = useState(false)
   const [roeNoteById, setRoeNoteById] = useState<Record<string, string>>({})
   const [roePenaltyById, setRoePenaltyById] = useState<Record<string, string>>({})
   const [roeBusyId, setRoeBusyId] = useState<string | null>(null)
@@ -135,6 +137,7 @@ export function ExerciseGradingPageClient() {
     [toast],
   )
 
+  const fetchView = useViewLoader<ExerciseView>()
   const loadView = useCallback(async (id: string, { background = false }: { background?: boolean } = {}) => {
     // A background check never cancels a load that is already on its way.
     if (background && viewAbortRef.current) return
@@ -147,16 +150,17 @@ export function ExerciseGradingPageClient() {
     const controller = new AbortController()
     viewAbortRef.current = controller
     try {
-      const res = await fetch(`/api/exercise/${encodeURIComponent(id)}`, { signal: controller.signal })
-      const data = (await res.json().catch(() => ({}))) as ExerciseView & { error?: string }
+      const loaded = await fetchView(id, controller.signal)
       if (seq !== viewSeqRef.current) return
-      if (!res.ok || !data.canSeeGrading) {
+      if (!loaded.ok || !loaded.view.canSeeGrading) {
         // A failed background check keeps what is on screen, unless access is gone.
-        if (background && !res.ok && res.status !== 404) return
-        setError(data.error || "Grading is not available to this cell.")
+        if (background && !loaded.ok && loaded.status !== 404) return
+        setError((!loaded.ok && loaded.error) || "Grading is not available to this cell.")
         setView(null)
         return
       }
+      const data = loaded.view
+      setTeamId((cur) => (cur && data.slots.some((s) => s.id === cur) ? cur : ""))
       setError(null)
       setView((current) => replaceEqualDeep(current, data))
       const slots = data.slots ?? []
@@ -169,7 +173,14 @@ export function ExerciseGradingPageClient() {
     } finally {
       if (viewAbortRef.current === controller) viewAbortRef.current = null
     }
-  }, [])
+  }, [fetchView])
+
+  useEffect(() => setTeamId(new URLSearchParams(window.location.search).get("team") ?? ""), [])
+  useEffect(() => {
+    if (!teamId) return
+    setRoeSlotId(teamId)
+    setAlertSlotId(teamId)
+  }, [teamId])
 
   useEffect(() => {
     void loadList()
@@ -181,18 +192,16 @@ export function ExerciseGradingPageClient() {
     void loadView(selectedId)
   }, [loadView, selectedId])
 
-  const liveExercise = view?.exercise.status === "running" || view?.exercise.status === "paused"
-  useVisibleInterval(
-    () => loadView(selectedId, { background: true }),
-    selectedId ? (liveExercise ? LIVE_VIEW_POLL_MS : IDLE_VIEW_POLL_MS) : null,
-  )
+  useVisibleInterval(() => loadView(selectedId, { background: true }), selectedId ? viewPollMs(view?.exercise.status) : null)
 
   useEffect(() => {
     if (!selectedId) return
     const url = new URL(window.location.href)
     url.searchParams.set("exerciseId", selectedId)
+    if (teamId) url.searchParams.set("team", teamId)
+    else url.searchParams.delete("team")
     if (url.href !== window.location.href) window.history.replaceState(null, "", url)
-  }, [selectedId])
+  }, [selectedId, teamId])
 
   const blueHostsForAlertSlot = useMemo(() => {
     if (!view || !alertSlotId) return []
@@ -348,7 +357,7 @@ export function ExerciseGradingPageClient() {
     }
   }
 
-  async function setGrade(effectId: string, status: ExerciseGradeStatus | "auto", label?: string) {
+  async function setGrade(effectId: string, status: ExerciseGradeStatus | "auto" | "prevent" | "void", label?: string, reason?: string) {
     if (!selectedId || gradingIds.has(effectId)) return
     const setSaving = (saving: boolean) =>
       setGradingIds((current) => {
@@ -359,11 +368,13 @@ export function ExerciseGradingPageClient() {
       })
     setSaving(true)
     try {
-      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/grades`, {
+      const onEffect = status === "prevent" || status === "void"
+      const note = reason || noteByEffect[effectId] || null
+      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/${onEffect ? `effects/${encodeURIComponent(effectId)}` : "grades"}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(
-          status === "auto" ? { action: "clear_override", effectId } : { effectId, status, note: noteByEffect[effectId] || null },
+          onEffect ? { action: status, note } : status === "auto" ? { action: "clear_override", effectId } : { effectId, status, note },
         ),
       }).catch(() => null)
       const data = (await res?.json().catch(() => ({}))) as { error?: string } | undefined
@@ -372,7 +383,8 @@ export function ExerciseGradingPageClient() {
         return
       }
       setNoteByEffect((prev) => ({ ...prev, [effectId]: "" }))
-      const graded = { blocked: "blocked", unknown: "cannot tell", in_effect: "still working", awaiting: "not seen yet", auto: "graded automatically again" }[status]
+      const graded = { blocked: "blocked", unknown: "cannot tell", in_effect: "still working", awaiting: "not seen yet", auto: "graded automatically again", prevent: "prevented", void: "voided" }[status]
+      setVoiding(null)
       say(`${label ?? "Attack"}: ${graded}.`)
       await loadView(selectedId)
     } finally {
@@ -420,8 +432,8 @@ export function ExerciseGradingPageClient() {
     [view?.vms],
   )
   const sentEffects = useMemo(
-    () => (view?.effects || []).filter((effect) => effect.status === "sent"),
-    [view?.effects],
+    () => (view?.effects || []).filter((effect) => effect.status === "sent" && (!teamId || effect.slotId === teamId)),
+    [view?.effects, teamId],
   )
   const manualPendingCount = useMemo(
     () =>
@@ -441,11 +453,33 @@ export function ExerciseGradingPageClient() {
       if (effectFilter === "awaiting") return status === "awaiting"
       if (effectFilter === "in_effect") return status === "in_effect"
       if (effectFilter === "blocked") return status === "blocked"
+      if (effectFilter === "errors") return !!g?.lastError && !g.override
       return true
     })
   }, [sentEffects, effectFilter, gradeByEffect])
 
   const who = (id: string | null) => (id ? (view?.displayNames?.[id] ?? id) : "")
+  const mine = <T extends { slotId: string | null }>(rows: T[] | undefined) => (rows ?? []).filter((r) => !teamId || r.slotId === teamId)
+  const scores = mine(view?.scoreboard)
+  const violations = mine(view?.roeViolations)
+  const findings = mine(view?.candidateAlerts)
+  const teamRuns = mine(view?.checkRuns)
+  const runs = allChecks ? teamRuns : checkChanges(teamRuns)
+  const errorCount = scores.reduce((n, s) => n + (s.checkErrors ?? 0), 0)
+  const objectives = view?.scoring?.model === "objectives"
+  const pointsText = (fx: ExerciseEffect) => {
+    if (!objectives) return `-${fx.pointsPenalty} / +${fx.pointsRecovery} points`
+    const weight = isAdhocEffect(fx.catalogId) ? 0 : (view?.catalog.find((c) => c.id === fx.catalogId)?.weight ?? fx.pointsPenalty)
+    return weight > 0 ? `weight ${weight}` : "not scored"
+  }
+  const showOnly = (id: string, filter: typeof effectFilter) => {
+    setTeamId(id)
+    setEffectFilter(filter)
+    const card = document.getElementById("sent-effects-grading")
+    card?.focus({ preventScroll: true })
+    card?.scrollIntoView({ behavior: "smooth" })
+  }
+  const backQuery = `exerciseId=${encodeURIComponent(selectedId)}${teamId ? `&team=${encodeURIComponent(teamId)}` : ""}`
 
   return (
     <div className="space-y-6">
@@ -459,6 +493,7 @@ export function ExerciseGradingPageClient() {
         <p className="text-sm text-muted-foreground">No exercise is assigned to this account.</p>
       ) : (
         <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="flex flex-wrap items-end gap-3">
           <div className="space-y-2">
             <Label htmlFor="exercise-grade-exercise">Exercise</Label>
             <select
@@ -474,10 +509,27 @@ export function ExerciseGradingPageClient() {
               ))}
             </select>
           </div>
+          {view && view.slots.length > 1 && (
+            <div className="space-y-2">
+              <Label htmlFor="grade-team">Team</Label>
+              <select id="grade-team" className={cn(SELECT_CLASS, "min-w-44")} value={teamId} onChange={(e) => setTeamId(e.target.value)}>
+                <option value="">All teams</option>
+                {view.slots.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+          </div>
           {view && (
             <div className="flex flex-wrap items-center gap-2">
-              <Button type="button" size="sm" disabled={runningChecks} onClick={() => void runGuestChecks()}>
-                {runningChecks ? "Checking…" : "Check all teams now"}
+              <Button type="button" size="sm" disabled={runningChecks} onClick={() => void runGuestChecks(teamId || undefined)}>
+                {runningChecks ? "Checking…" : teamId ? "Check this team now" : "Check all teams now"}
+              </Button>
+              <Button asChild size="sm" variant="outline">
+                <Link href={`/exercise?${backQuery}&tab=reports`}>Reports and rubric</Link>
               </Button>
               <Button asChild size="sm" variant="outline">
                 <a href={`/api/exercise/${encodeURIComponent(selectedId)}/report?format=markdown`}>Report (Markdown)</a>
@@ -488,7 +540,7 @@ export function ExerciseGradingPageClient() {
                 </a>
               </Button>
               <Button asChild size="sm" variant="ghost">
-                <Link href={selectedId ? `/exercise?exerciseId=${encodeURIComponent(selectedId)}` : "/exercise"}>
+                <Link href={selectedId ? `/exercise?${backQuery}` : "/exercise"}>
                   Back to the exercise
                 </Link>
               </Button>
@@ -500,16 +552,26 @@ export function ExerciseGradingPageClient() {
       {view && (
         <>
           <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-            {view.scoreboard.map((team) => (
+            {scores.map((team) => (
               <Card key={team.slotId}>
                 <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
                   <div>
-                    <CardTitle className="text-base font-semibold">{team.slotName}</CardTitle>
+                    <CardTitle className="text-base font-semibold">
+                      {view.slots.length > 1 ? (
+                        <button type="button" className="text-left hover:underline" title={teamId ? "Show all teams" : "Show only this team"} onClick={() => setTeamId(teamId ? "" : team.slotId)}>
+                          {team.slotName}
+                        </button>
+                      ) : (
+                        team.slotName
+                      )}
+                    </CardTitle>
                     <p className="font-mono text-xs text-muted-foreground">{team.rangeId}</p>
                   </div>
                   <div className="text-right">
-                    <div className="text-2xl font-bold">{team.currentScore}</div>
-                    <div className="text-xs text-muted-foreground">of {team.startingScore} points</div>
+                    <div className="text-2xl font-bold">{team.currentScore}{team.scoringModel === "objectives" ? "%" : ""}</div>
+                    <div className="text-xs text-muted-foreground">
+                      {team.scoringModel === "objectives" ? `over ${team.objectivesScored ?? 0} objective${team.objectivesScored === 1 ? "" : "s"}` : `of ${team.startingScore} points`}
+                    </div>
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-2 text-xs text-muted-foreground">
@@ -524,12 +586,7 @@ export function ExerciseGradingPageClient() {
                     {team.effectsInEffectManual > 0 && (
                       <button
                         type="button"
-                        onClick={() => {
-                          setEffectFilter("manual")
-                          const sentEffectsCard = document.getElementById("sent-effects-grading")
-                          sentEffectsCard?.focus({ preventScroll: true })
-                          sentEffectsCard?.scrollIntoView({ behavior: "smooth" })
-                        }}
+                        onClick={() => showOnly(view.slots.length > 1 ? team.slotId : "", "manual")}
                         className="cursor-pointer rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         aria-controls="sent-effects-grading"
                       >
@@ -538,9 +595,18 @@ export function ExerciseGradingPageClient() {
                         </Badge>
                       </button>
                     )}
-                    {team.effectsBlocked > 0 && (
-                      <Badge className={statusBadge("success")}>{team.effectsBlocked} blocked</Badge>
+                    {!!team.checkErrors && (
+                      <button type="button" onClick={() => showOnly(view.slots.length > 1 ? team.slotId : "", "errors")} aria-controls="sent-effects-grading">
+                        <Badge className={cn(statusBadge("error"), "hover:opacity-90")}>
+                          {team.checkErrors} check{team.checkErrors === 1 ? "" : "s"} failing
+                        </Badge>
+                      </button>
                     )}
+                    {!!team.effectsPrevented && <Badge className={statusBadge("success")}>{team.effectsPrevented} prevented</Badge>}
+                    {team.effectsBlocked - (team.effectsPrevented ?? 0) > 0 && (
+                      <Badge className={statusBadge("success")}>{team.effectsBlocked - (team.effectsPrevented ?? 0)} blocked</Badge>
+                    )}
+                    {slotById.get(team.slotId)?.heldAt ? <Badge className={statusBadge("warning")}>On hold</Badge> : null}
                     {team.roePointsDeducted > 0 && (
                       <Badge className={statusBadge("error")}>-{team.roePointsDeducted} for rule violations</Badge>
                     )}
@@ -548,6 +614,7 @@ export function ExerciseGradingPageClient() {
                       <Badge className={statusBadge("warning")}>{team.roePendingReview} to review</Badge>
                     )}
                   </div>
+                  {team.meanTimeToDetectMs != null && <p>Average time to report an attack: {formatMs(team.meanTimeToDetectMs)}</p>}
                   {team.meanTimeToRemediateMs != null && (
                     <p title="Measured on the exercise clock. Attacks still working count with the time they have been open.">
                       Average time to fix an attack: {formatMs(team.meanTimeToRemediateMs)}
@@ -557,6 +624,12 @@ export function ExerciseGradingPageClient() {
                     <p>
                       Read {team.notificationsAcknowledged} of {team.notificationsDelivered} notifications
                       {team.meanTimeToAckMs != null ? `, after ${formatMs(team.meanTimeToAckMs)} on average` : ""}
+                    </p>
+                  )}
+                  {team.rubricScore != null && (
+                    <p>
+                      Rubric {team.rubricScore} of {team.rubricMax}
+                      {team.combinedScore != null ? ` · combined score ${team.combinedScore}%` : ""}
                     </p>
                   )}
                   <Button
@@ -573,14 +646,16 @@ export function ExerciseGradingPageClient() {
             ))}
           </div>
 
+          <ScoreChart teams={scores} all={view.scoreboard} />
+
           <Card>
             <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
               <div>
                 <CardTitle className="flex items-center gap-2 text-base font-semibold">
                   Rule violations
-                  {(view.roeViolations || []).filter((v) => v.status === "pending_review").length > 0 && (
+                  {violations.filter((v) => v.status === "pending_review").length > 0 && (
                     <Badge className={statusBadge("warning")}>
-                      {(view.roeViolations || []).filter((v) => v.status === "pending_review").length} to review
+                      {violations.filter((v) => v.status === "pending_review").length} to review
                     </Badge>
                   )}
                 </CardTitle>
@@ -678,11 +753,11 @@ export function ExerciseGradingPageClient() {
               </div>
               )}
 
-              {(view.roeViolations || []).length === 0 ? (
+              {violations.length === 0 ? (
                 <p className="text-sm text-muted-foreground">None.</p>
               ) : (
                 <ul className="space-y-3">
-                  {(view.roeViolations || []).map((v) => {
+                  {violations.map((v) => {
                     const slot = v.slotId ? slotById.get(v.slotId) : undefined
                     const rule = getExerciseRoeRule(v.ruleId)
                     const isPending = v.status === "pending_review"
@@ -826,6 +901,7 @@ export function ExerciseGradingPageClient() {
                     ["awaiting", "Not seen yet"],
                     ["in_effect", "Still working"],
                     ["blocked", "Blocked"],
+                    ...(errorCount > 0 || effectFilter === "errors" ? ([["errors", `Failing checks (${errorCount})`]] as const) : []),
                   ] as const
                 ).map(([id, label]) => (
                   <Button
@@ -869,7 +945,7 @@ export function ExerciseGradingPageClient() {
                                 targetName,
                                 slot?.name,
                                 effect.mitreTechnique,
-                                `-${effect.pointsPenalty} / +${effect.pointsRecovery} points`,
+                                pointsText(effect),
                                 effect.sentAt ? `run ${formatActionDateTime(effect.sentAt)}` : null,
                               ]
                                 .filter(Boolean)
@@ -887,10 +963,15 @@ export function ExerciseGradingPageClient() {
                               {outcome ? `${outcome.label}. ` : ""}No points count until a check sees this on the target.
                             </p>
                           )}
-                          {grade && grade.status !== "awaiting" && (
+                          {effect.detectedAt != null && effect.sentAt != null && (
+                            <p className="mt-1 text-xs text-muted-foreground">Reported by blue {formatActionDateTime(effect.detectedAt)}</p>
+                          )}
+                          {grade && grade.status !== "awaiting" && !(grade.note && SEED_NOTES.has(grade.note) && grade.lastCheckSource !== "auto") && (
                             <p className="mt-1 text-xs text-muted-foreground">
-                              Graded {formatActionDateTime(grade.recordedAt)} by {who(grade.recordedBy)}
-                              {grade.note ? `: ${grade.note}` : ""}
+                              {AUTOMATIC.has(grade.recordedBy) || (grade.lastCheckSource === "auto" && !grade.override)
+                                ? `Checked automatically ${formatActionDateTime(grade.recordedAt)}`
+                                : `Graded ${formatActionDateTime(grade.recordedAt)} by ${who(grade.recordedBy)}`}
+                              {grade.note && !SEED_NOTES.has(grade.note) ? `: ${grade.note}` : ""}
                             </p>
                           )}
                           <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -919,6 +1000,18 @@ export function ExerciseGradingPageClient() {
                             >
                               Blocked
                             </Button>
+                            {!isPrevented(effect, grade) && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                title="Blue stopped this before it took hold"
+                                disabled={gradingIds.has(effect.id)}
+                                onClick={() => void setGrade(effect.id, "prevent", effect.label)}
+                              >
+                                Prevented
+                              </Button>
+                            )}
                             <Button
                               type="button"
                               size="sm"
@@ -939,7 +1032,27 @@ export function ExerciseGradingPageClient() {
                                 Return to automatic
                               </Button>
                             )}
+                            {voiding !== effect.id && (
+                              <Button type="button" size="sm" variant="ghost" className="ml-auto" onClick={() => setVoiding(effect.id)}>
+                                Void
+                              </Button>
+                            )}
                           </div>
+                          {voiding === effect.id && (
+                            <div className="mt-2 space-y-1">
+                              <p className="text-xs text-muted-foreground">A voided attack stops counting and stays in the report.</p>
+                              <ReasonForm
+                                label="Reason for voiding"
+                                placeholder="Why it should not count"
+                                confirm="Void attack"
+                                required
+                                destructive
+                                busy={gradingIds.has(effect.id)}
+                                onSubmit={(reason) => void setGrade(effect.id, "void", effect.label, reason)}
+                                onCancel={() => setVoiding(null)}
+                              />
+                            </div>
+                          )}
                         </li>
                       )
                     })}
@@ -949,18 +1062,24 @@ export function ExerciseGradingPageClient() {
           </Card>
 
           <Card>
-            <CardHeader>
-              <CardTitle className="text-base font-semibold">Recent checks</CardTitle>
+            <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
+              <CardTitle className="text-base font-semibold">{allChecks ? "Recent checks" : "Changes found by checks"}</CardTitle>
+              {teamRuns.length > 0 && (
+                <Button type="button" size="sm" variant="ghost" aria-pressed={allChecks} onClick={() => setAllChecks(!allChecks)}>
+                  {allChecks ? "Only changes" : "Every check"}
+                </Button>
+              )}
             </CardHeader>
             <CardContent>
-              {view.checkRuns.length === 0 ? (
+              {runs.length === 0 ? (
                 <p className="text-sm text-muted-foreground">None yet.</p>
               ) : (
                 <ul className="space-y-1.5 text-xs">
-                  {view.checkRuns.slice(0, 25).map((run) => (
+                  {runs.slice(0, 25).map((run) => (
                     <li key={run.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-border px-2.5 py-1.5">
                       <span>
                         {formatActionDateTime(run.checkedAt)} ·{" "}
+                        {!teamId && view.slots.length > 1 ? `${slotById.get(run.slotId)?.name ?? ""} · ` : ""}
                         {effectNames.get(run.effectId) ?? "Attack"}:{" "}
                         <strong>{CHECK_LABEL[run.status] ?? run.status}</strong>
                       </span>
@@ -1060,11 +1179,11 @@ export function ExerciseGradingPageClient() {
               </div>
               </>
               )}
-              {view.candidateAlerts.length === 0 ? (
+              {findings.length === 0 ? (
                 <p className="text-sm text-muted-foreground">None recorded.</p>
               ) : (
                 <ul className="space-y-1.5 text-sm">
-                  {view.candidateAlerts.map((a) => (
+                  {findings.map((a) => (
                     <li key={a.id} className="flex flex-wrap items-center gap-2 rounded border border-border px-2.5 py-1.5">
                       <span>{a.title}</span>
                       <span className="text-xs text-muted-foreground">

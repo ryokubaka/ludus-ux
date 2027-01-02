@@ -138,8 +138,15 @@ export function CellBoard({ users, members, teams, lockedTeamId = null, pending,
 
   const needle = query.trim().toLowerCase()
 
+  const assignedAdmins = columns.filter((c) => c.target !== null).flatMap((c) => c.people.filter((p) => p.user.isAdmin).map((p) => p.user.displayName ?? p.user.username))
+
   return (
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      {assignedAdmins.length > 0 && (
+        <p role="status" className="rounded-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 text-sm sm:col-span-2 xl:col-span-4">
+          {assignedAdmins.join(", ")} {assignedAdmins.length === 1 ? "is a LUX admin" : "are LUX admins"}. Admins always see everything, so a cell assignment has no effect on them.
+        </p>
+      )}
       {columns.map((column) => {
         const isSource = dragging !== null && columnOf(dragging) === column.key
         const canDrop = dragging !== null && !isSource && allowed(column)

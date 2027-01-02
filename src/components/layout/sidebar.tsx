@@ -3,6 +3,7 @@
 import { usePathname } from "next/navigation"
 import { useEffect, useRef, useState, useMemo } from "react"
 import { useQuery } from "@tanstack/react-query"
+import { setExerciseOnlyNav, showFullNav, useExerciseOnlyNav } from "@/lib/exercise/participant-nav-client"
 import { cn } from "@/lib/core/utils"
 import { fetchSharedSession } from "@/lib/session/session-fetch"
 import {
@@ -145,6 +146,9 @@ function resolveActiveNavHref(pathname: string, items: NavItem[]): string | null
   return best
 }
 
+/** What an exercise member with no range of their own needs. */
+const EXERCISE_ONLY_NAV = new Set(["/exercise", "/exercise/grading", "/console"])
+
 const ADMIN_CACHE_KEY = "ludus-sidebar-is-admin"
 const GOAD_CACHE_KEY = "ludus-sidebar-goad-enabled"
 /** Window focus re-reads the nav flags at most this often. */
@@ -162,8 +166,10 @@ function navItemVisible(
     sourcesSupported: boolean
     exerciseVisible: boolean
     exerciseGrading: boolean
+    exerciseOnly: boolean
   },
 ): boolean {
+  if (ctx.exerciseOnly && !EXERCISE_ONLY_NAV.has(item.href)) return false
   if (item.adminOnly && !ctx.isAdmin) return false
   if (item.goadOnly && !ctx.goadEnabled) return false
   if (item.ludushoundOnly && !ctx.ludushoundEnabled) return false
@@ -205,6 +211,7 @@ export function Sidebar() {
   const [exerciseEnabled, setExerciseEnabled] = useState(false)
   const [exerciseVisible, setExerciseVisible] = useState(false)
   const [exerciseGrading, setExerciseGrading] = useState(false)
+  const exerciseOnly = useExerciseOnlyNav()
   const [logoKey, setLogoKey] = useState(0)
   const { ranges, selectedRangeId, selectRange, loading: rangesLoading, rangeSelectionLocked } = useRange()
   const [rangeDropdownOpen, setRangeDropdownOpen] = useState(false)
@@ -280,8 +287,8 @@ export function Sidebar() {
   const ludusVersion = versionData ? (versionData.result || versionData.version || "") : ""
   const sourcesSupported = ludusVersion !== "" && ludusSupportsSources(ludusVersion)
   const navCtx = useMemo(
-    () => ({ isAdmin, goadEnabled, ludushoundEnabled, exerciseEnabled, sourcesSupported, exerciseVisible, exerciseGrading }),
-    [isAdmin, goadEnabled, ludushoundEnabled, exerciseEnabled, sourcesSupported, exerciseVisible, exerciseGrading],
+    () => ({ isAdmin, goadEnabled, ludushoundEnabled, exerciseEnabled, sourcesSupported, exerciseVisible, exerciseGrading, exerciseOnly }),
+    [isAdmin, goadEnabled, ludushoundEnabled, exerciseEnabled, sourcesSupported, exerciseVisible, exerciseGrading, exerciseOnly],
   )
 
   useEffect(() => {
@@ -319,6 +326,7 @@ export function Sidebar() {
           }
           setExerciseVisible(!!data.visible)
           setExerciseGrading(!!data.canSeeGrading)
+          setExerciseOnlyNav(!!data.exerciseOnly)
         })
         .catch(() => {})
     }
@@ -416,7 +424,7 @@ export function Sidebar() {
           <Tooltip>
             <TooltipTrigger asChild>
               <AppNavLink
-                href="/"
+                href={exerciseOnly ? "/exercise" : "/"}
                 className={cn(
                   "flex items-center gap-3 hover:opacity-80 transition-opacity flex-shrink-0",
                   collapsed ? "px-3 py-5 justify-center" : "px-6 py-5",
@@ -455,7 +463,7 @@ export function Sidebar() {
         <Separator className="bg-sidebar-border" />
 
         {/* Range selector */}
-        {!rangesLoading && ranges.length > 0 && (
+        {!rangesLoading && ranges.length > 0 && !exerciseOnly && (
           <div className={cn("py-2", collapsed ? "px-2" : "px-3")}>
             {!collapsed && (
               <p className="px-3 mb-1 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
@@ -666,6 +674,11 @@ export function Sidebar() {
               </div>
             )
           })}
+          {exerciseOnly && !collapsed && (
+            <button type="button" onClick={showFullNav} className="px-3 text-xs text-muted-foreground hover:text-foreground hover:underline">
+              Show all range tools
+            </button>
+          )}
         </nav>
 
         {/* Footer / Collapse toggle */}

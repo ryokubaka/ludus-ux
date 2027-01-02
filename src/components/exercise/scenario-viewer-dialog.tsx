@@ -8,6 +8,8 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { downloadTextFile } from "@/lib/core/utils"
 import { EXERCISE_EFFECT_CATALOG } from "@/lib/exercise/catalog"
+import { formatOffset } from "@/lib/exercise/clock-format"
+import { ROLE_LABELS } from "@/lib/exercise/vm-labels"
 import {
   catalogItemToEffectDraft,
   createEmptyScenarioDraft,
@@ -18,24 +20,10 @@ import {
   type ScenarioDraft,
   type ScenarioEffectDraft,
 } from "@/lib/exercise/scenario-builder"
-import type { ExerciseInjectAudience, ExerciseScenarioRecord } from "@/lib/exercise/types"
+import type { ExerciseInjectAudience } from "@/lib/exercise/types"
+import type { ViewedScenario } from "@/lib/exercise/viewed-scenario"
 
-export interface ViewedScenario {
-  name: string
-  /** For example "Version 3, approved". */
-  subtitle: string
-  yamlContent: string
-  fileName: string
-}
-
-export function viewedSavedScenario(scenario: ExerciseScenarioRecord): ViewedScenario {
-  return {
-    name: scenario.name,
-    subtitle: `Version ${scenario.version}${scenario.status === "archived" ? ", archived" : ""}`,
-    yamlContent: scenario.yamlContent,
-    fileName: `${scenario.slug}-v${scenario.version}.yml`,
-  }
-}
+export { viewedSavedScenario, type ViewedScenario } from "@/lib/exercise/viewed-scenario"
 
 /** The effects an exercise uses when no scenario is attached. */
 export function viewedBuiltInCatalog(): ViewedScenario {
@@ -52,17 +40,7 @@ export function viewedBuiltInCatalog(): ViewedScenario {
   }
 }
 
-export const ROLE_LABELS: Record<string, string> = {
-  dc: "Domain controller",
-  workstation: "Workstation",
-  analyst: "Analyst",
-  velociraptor: "Velociraptor",
-  hmi: "HMI",
-  plc: "PLC",
-  sim: "Process simulator",
-  target: "Target host",
-  unassigned: "Needs a cell",
-}
+export { ROLE_LABELS }
 
 export const AUDIENCE_LABEL: Record<ExerciseInjectAudience, string> = {
   blue: "Blue",
@@ -71,8 +49,8 @@ export const AUDIENCE_LABEL: Record<ExerciseInjectAudience, string> = {
   all: "All cells",
 }
 
-export function offsetLabel(minutes: number | null): string {
-  return minutes === null ? "Sent manually" : `T+${minutes}m`
+export function offsetLabel(minutes: number | null, dayMinutes?: number | null): string {
+  return minutes === null ? "Sent manually" : formatOffset(minutes, dayMinutes)
 }
 
 export function plural(count: number, noun: string): string {
@@ -156,7 +134,9 @@ function ScenarioViewer({ scenario }: { scenario: ViewedScenario }) {
 
 function ScenarioContent({ draft }: { draft: ScenarioDraft }) {
   const facts: Array<[string, string]> = [
-    ["Starting score", `${draft.startingScore} points`],
+    draft.scoring?.model === "objectives"
+      ? ["Scoring", "Objectives, as a percentage"]
+      : ["Starting score", `${draft.startingScore} points`],
     ["Automatic checks", `Every ${draft.checkIntervalSeconds} seconds`],
     ["Blueprint", draft.blueprint],
   ]
@@ -179,7 +159,7 @@ function ScenarioContent({ draft }: { draft: ScenarioDraft }) {
         ) : (
           <ul className="divide-y divide-border rounded-md border border-border">
             {draft.effects.map((effect) => (
-              <EffectRow key={effect.id} effect={effect} />
+              <EffectRow key={effect.id} effect={effect} draft={draft} />
             ))}
           </ul>
         )}
@@ -196,7 +176,7 @@ function ScenarioContent({ draft }: { draft: ScenarioDraft }) {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium">{item.title}</span>
                   <span className="text-xs text-muted-foreground">
-                    {offsetLabel(item.offsetMinutes)}, {AUDIENCE_LABEL[item.audience]}
+                    {offsetLabel(item.offsetMinutes, draft.dayMinutes)}, {AUDIENCE_LABEL[item.audience]}
                   </span>
                 </div>
                 {item.body && <p className="whitespace-pre-line text-muted-foreground">{item.body}</p>}
@@ -209,7 +189,7 @@ function ScenarioContent({ draft }: { draft: ScenarioDraft }) {
   )
 }
 
-function EffectRow({ effect }: { effect: ScenarioEffectDraft }) {
+function EffectRow({ effect, draft }: { effect: ScenarioEffectDraft; draft: ScenarioDraft }) {
   const targets = effect.targetRoles.map((role) => ROLE_LABELS[role] ?? role).join(", ")
   return (
     <li className="space-y-1 p-3 text-sm">
@@ -223,12 +203,16 @@ function EffectRow({ effect }: { effect: ScenarioEffectDraft }) {
           )}
         </span>
         <span className="text-xs text-muted-foreground">
-          −{effect.pointsPenalty} while it works, +{effect.pointsRecovery} once blocked
+          {effect.offsetMinutes != null && `${formatOffset(effect.offsetMinutes, draft.dayMinutes)} · `}
+          {draft.scoring?.model === "objectives"
+            ? `Weight ${effect.weight ?? effect.pointsPenalty}`
+            : `−${effect.pointsPenalty} while it works, +${effect.pointsRecovery} once blocked`}
         </span>
       </div>
       {effect.summary && <p className="text-muted-foreground">{effect.summary}</p>}
       <p className="text-xs text-muted-foreground">
         {targets ? `Targets: ${targets}. ` : ""}Check: {describeCheck(effect)}
+        {effect.delivery === "manual" ? ". Carried out by hand." : ""}
       </p>
       {isCustomScriptCheck(effect.checkKind) && effect.checkCommand && (
         <pre className="overflow-x-auto rounded-md border border-border bg-muted/20 p-2 font-mono text-xs">
@@ -237,4 +221,10 @@ function EffectRow({ effect }: { effect: ScenarioEffectDraft }) {
       )}
     </li>
   )
+}
+
+/** `null` shows the built-in catalog. */
+export function ActiveScenarioViewer({ scenario, onClose }: { scenario: ViewedScenario | null; onClose: () => void }) {
+  const shown = useMemo(() => scenario ?? viewedBuiltInCatalog(), [scenario])
+  return <ScenarioViewerDialog scenario={shown} onClose={onClose} />
 }

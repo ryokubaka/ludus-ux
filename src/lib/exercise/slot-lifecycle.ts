@@ -21,6 +21,7 @@ import { resolveExerciseLudusApiKey, resolveExerciseProxmoxCredentials } from "@
 import { calderaKillAllOperations, invalidateCalderaSlotSnapshotCache, resolveCalderaTargetForSlot } from "@/lib/exercise/caldera-client"
 import { readCalderaKeyFromGuest } from "@/lib/exercise/caldera-key"
 import { assertExerciseHotcloneAllowed } from "@/lib/exercise/hotclone-support"
+import { noteRangeEmulation } from "@/lib/exercise/capabilities"
 import { parseRangeVmConfig, type RangeVmConfig } from "@/lib/exercise/vm-config"
 import { startRangeDeploy } from "@/lib/range/range-deploy"
 import {
@@ -193,6 +194,7 @@ export async function loadSlotConfig(apiKey: string, rangeId: string, fresh = fa
   const read = await readRangeConfig(apiKey, rangeId)
   if (read.error && (read.status === 0 || read.status >= 500)) return hit ? hit.config : undefined
   const config = read.yaml ? parseRangeVmConfig(read.yaml, rangeId) : null
+  if (config) noteRangeEmulation(rangeId, read.yaml)
   if (configCache.size > 500) configCache.clear()
   configCache.set(rangeId, { at: Date.now(), ttl: config ? CONFIG_TTL_MS : CONFIG_RETRY_MS, config })
   return config

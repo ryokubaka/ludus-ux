@@ -1,7 +1,7 @@
 "use client"
 
 import { useMemberName } from "@/components/exercise/member-names"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import {
   CheckCircle2,
   ChevronDown,
@@ -22,20 +22,22 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
 import { ConfirmBar } from "@/components/ui/confirm-bar"
+import { EffectFlowActions } from "@/components/exercise/effect-flow-actions"
+import { useExerciseFlow, useScoringText, useSendBlock } from "@/components/exercise/flow-context"
+import { ProposeForAll } from "@/components/exercise/wave-board"
+import { catalogItemUsesCaldera } from "@/lib/exercise/flow-types"
 import { EffectDetails, RejectEffect, readableKey, sendLabel, type EffectAction } from "@/components/exercise/effect-details"
 import { EffectStatusBadge, EffectWaiting } from "@/components/exercise/exercise-status"
 import { useConfirm } from "@/hooks/use-confirm"
 import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
 import { formatActionDateTime } from "@/lib/exercise/format-time"
-import { allowedEffectTargets, editableEffectParams, type EffectTargetVm } from "@/lib/exercise/effect-targets"
+import { allowedEffectTargets, findVmForHost, editableEffectParams, type EffectTargetVm } from "@/lib/exercise/effect-targets"
 import { pickDefaultTargetVmId } from "@/lib/exercise/options-helpers"
 import {
   effectCanStop,
   effectExecutes,
   effectProposalBlock,
-  effectScoringText,
-  effectSendBlock,
   type ExerciseStatus,
 } from "@/lib/exercise/types"
 import type {
@@ -154,7 +156,10 @@ export interface CalderaConnectorPanelProps {
     catalogId: string
     targetProxmoxId: number | null
     params?: Record<string, string>
+    byHand?: boolean
   }) => Promise<boolean>
+  /** Form for an attack red carries out by hand. */
+  handsOnForm?: ReactNode
   onProposeCalderaAbility: (input: {
     slotId: string | null
     abilityId: string
@@ -203,6 +208,7 @@ export function CalderaConnectorPanel({
   busy,
   onRefreshCaldera,
   onProposeCatalogEffect,
+  handsOnForm,
   onProposeCalderaAbility,
   onEffectAction,
   onCalderaAction,
@@ -212,12 +218,16 @@ export function CalderaConnectorPanel({
   onJumpToSetup,
 }: CalderaConnectorPanelProps) {
   const who = useMemberName()
-  const [pickedEffectMode, setEffectMode] = useState<"catalog" | "caldera_ability">("catalog")
-  const effectMode = serverAvailable ? pickedEffectMode : "catalog"
+  const flow = useExerciseFlow()
+  const scoringText = useScoringText()
+  const [pickedEffectMode, setEffectMode] = useState<"catalog" | "caldera_ability" | "hands_on">("catalog")
+  const effectMode = serverAvailable || pickedEffectMode === "hands_on" ? pickedEffectMode : "catalog"
+  const [byHand, setByHand] = useState(false)
   const { pendingAction, confirm, cancelConfirm, commitConfirm } = useConfirm()
   const [catalogId, setCatalogId] = useState(() => catalog[0]?.id ?? "")
   const [pickedTarget, setPickedTarget] = useState("")
-  const sendBlock = effectSendBlock({ status: exerciseStatus })
+  const blockFor = useSendBlock(exerciseStatus)
+  const sendBlock = blockFor(selectedSlotId)
   const proposalBlock = effectProposalBlock({ status: exerciseStatus })
   const [paramValue, setParamValue] = useState("")
 
@@ -232,7 +242,8 @@ export function CalderaConnectorPanel({
   const [selectedOperationId, setSelectedOperationId] = useState<string>("")
 
   // Queue filters (multi-team friendly!)
-  const [queueSlotFilter, setQueueSlotFilter] = useState<string>("all")
+  const [ownQueueFilter, setQueueSlotFilter] = useState<string>("all")
+  const queueSlotFilter = flow ? flow.team || "all" : ownQueueFilter
   const [queueStatusFilter, setQueueStatusFilter] = useState<
     "all" | "pending" | "approved" | "sent" | "closed"
   >("all")
@@ -296,7 +307,8 @@ export function CalderaConnectorPanel({
     [selectedCatalogItem, teamTargets],
   )
   const catalogById = useMemo(() => new Map(catalog.map((c) => [c.id, c])), [catalog])
-  const automated = !!(selectedCatalogItem?.calderaAbilityId || selectedCatalogItem?.calderaAdversaryId)
+  const canAutomate = !!selectedCatalogItem && catalogItemUsesCaldera(selectedCatalogItem, "caldera")
+  const automated = canAutomate && !byHand
 
   const firstParamKey = selectedCatalogItem?.defaultParams
     ? Object.keys(selectedCatalogItem.defaultParams).find((key) => editableEffectParams(selectedCatalogItem, automated).includes(key))
@@ -318,6 +330,7 @@ export function CalderaConnectorPanel({
   }, [catalogId, firstParamKey, selectedCatalogItem])
 
   const visibleAgents = useMemo(() => caldera?.agents || [], [caldera])
+  const agentTarget = findVmForHost(teamTargets, visibleAgents.find((a) => a.paw === selectedAgentPaw)?.host)
   const agentByPaw = useMemo(() => new Map(visibleAgents.map((a) => [a.paw, a])), [visibleAgents])
   const targetVmByProxmoxId = useMemo(
     () => new Map(effectTargets.map((t) => [t.proxmoxId, t])),
@@ -451,7 +464,7 @@ export function CalderaConnectorPanel({
       if (queueStatusFilter === "approved") return fx.status === "approved" || fx.status === "sending"
       if (queueStatusFilter === "sent") return fx.status === "sent"
       if (queueStatusFilter === "closed") {
-        return fx.status === "rejected" || fx.status === "killed" || fx.status === "failed"
+        return ["rejected", "killed", "failed", "withdrawn", "voided"].includes(fx.status)
       }
       return true
     })
@@ -491,7 +504,7 @@ export function CalderaConnectorPanel({
           <CardTitle className="text-base font-semibold">Attacks</CardTitle>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {slots.length > 1 && (
+          {slots.length > 1 && !flow && (
             <select
               aria-label="Filter attacks by blue team"
               className="h-8 rounded-md border border-input bg-background px-2 text-xs"
@@ -536,7 +549,7 @@ export function CalderaConnectorPanel({
       <CardContent>
         {sendBlock && (countsBySlot.totalApproved > 0 || proposalBlock) && (
           <p className="mb-3 text-sm text-muted-foreground">
-            {proposalBlock ? "This exercise has ended." : `Approved attacks can run once the exercise is running. ${sendBlock}`}
+            {proposalBlock ? "This exercise has ended." : sendBlock}
           </p>
         )}
         {filteredQueueEffects.length === 0 ? (
@@ -605,8 +618,8 @@ export function CalderaConnectorPanel({
                         <Button
                           type="button"
                           size="sm"
-                          disabled={busy !== null || !!sendBlock}
-                          title={sendBlock ?? undefined}
+                          disabled={busy !== null || !!blockFor(effect.slotId)}
+                          title={blockFor(effect.slotId) ?? undefined}
                           onClick={() => void onEffectAction(effect.id, "send")}
                         >
                           {effectExecutes(effect) ? <Play /> : <CheckCircle2 />} {sendLabel(effect)}
@@ -627,6 +640,8 @@ export function CalderaConnectorPanel({
                           {outState ? "Hide output" : "View output"}
                         </Button>
                       )}
+
+                      <EffectFlowActions effect={effect} />
 
                       {/* Kill switch */}
                       {canKillCaldera && effectCanStop(effect) && (
@@ -670,7 +685,7 @@ export function CalderaConnectorPanel({
                     )}
                   </div>
 
-                  {effect.errorMessage && (
+                  {effect.errorMessage && !(flow && (effect.status === "voided" || effect.status === "withdrawn")) && (
                     <p className="mt-1 text-xs text-destructive">{effect.errorMessage}</p>
                   )}
 
@@ -716,7 +731,7 @@ export function CalderaConnectorPanel({
 
   return (
     <div className="space-y-6">
-      {slots.length > 1 && (
+      {slots.length > 1 && !flow && (
         <div className="flex items-center gap-2">
           <Label htmlFor="active-red-slot">Team</Label>
           <select
@@ -756,8 +771,8 @@ export function CalderaConnectorPanel({
                 White cell approves it, then red cell runs it.
               </p>
             </div>
-            {serverAvailable && (
-              <div className="flex gap-1.5">
+            {(serverAvailable || handsOnForm) && (
+              <div className="flex flex-wrap gap-1.5">
                 <Button
                   type="button"
                   size="sm"
@@ -767,7 +782,7 @@ export function CalderaConnectorPanel({
                 >
                   From the scenario
                 </Button>
-                <Button
+                {serverAvailable && <Button
                   type="button"
                   size="sm"
                   variant={effectMode === "caldera_ability" ? "secondary" : "ghost"}
@@ -776,12 +791,24 @@ export function CalderaConnectorPanel({
                   onClick={() => setEffectMode("caldera_ability")}
                 >
                   Any Caldera ability
-                </Button>
+                </Button>}
+                {handsOnForm && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={effectMode === "hands_on" ? "secondary" : "ghost"}
+                    aria-pressed={effectMode === "hands_on"}
+                    title="Something you carry out yourself. White cell grades it by hand."
+                    onClick={() => setEffectMode("hands_on")}
+                  >
+                    Something else
+                  </Button>
+                )}
               </div>
             )}
           </CardHeader>
           <CardContent className="space-y-4">
-            {effectMode === "catalog" ? (
+            {effectMode === "hands_on" ? handsOnForm : effectMode === "catalog" ? (
               <>
                 <div className="grid gap-4 md:grid-cols-3">
                   <div className="space-y-2">
@@ -793,6 +820,7 @@ export function CalderaConnectorPanel({
                       onChange={(e) => {
                         setCatalogId(e.target.value)
                         setPickedTarget("")
+                        setByHand(false)
                       }}
                     >
                       {catalog.map((item) => (
@@ -836,6 +864,12 @@ export function CalderaConnectorPanel({
                     </div>
                   )}
                 </div>
+                {canAutomate && (
+                  <label className="flex w-fit items-center gap-2 text-sm">
+                    <input type="checkbox" className="h-4 w-4 accent-primary" checked={byHand} onChange={(e) => setByHand(e.target.checked)} />
+                    I will carry this out by hand
+                  </label>
+                )}
                 {selectedCatalogItem && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
                     <span>
@@ -843,7 +877,8 @@ export function CalderaConnectorPanel({
                       <strong className="font-medium text-foreground">
                         {automated ? "LUX runs this through Caldera." : "Recorded only. Red carries it out by hand."}
                       </strong>{" "}
-                      {effectScoringText({
+                      {scoringText({
+                        catalogId: selectedCatalogItem.id,
                         pointsPenalty: selectedCatalogItem.pointsPenalty,
                         pointsRecovery: selectedCatalogItem.pointsRecovery,
                         autoChecked: !!selectedCatalogItem.check,
@@ -858,6 +893,16 @@ export function CalderaConnectorPanel({
                         </>
                       )}
                     </span>
+                    <div className="flex flex-wrap gap-2">
+                    <ProposeForAll
+                      disabled={busy !== null || !!proposalBlock}
+                      input={{
+                        catalogId,
+                        targetProxmoxId: pickedTarget && targetVm ? Number(targetVm) : null,
+                        params: firstParamKey && paramValue.trim() ? { [firstParamKey]: paramValue.trim() } : undefined,
+                        byHand: canAutomate && byHand,
+                      }}
+                    />
                     <Button
                       type="button"
                       disabled={busy !== null || !!proposalBlock || !selectedSlotId || filteredEffectTargets.length === 0}
@@ -868,11 +913,13 @@ export function CalderaConnectorPanel({
                           catalogId,
                           targetProxmoxId: targetVm ? Number(targetVm) : null,
                           params: firstParamKey && paramValue.trim() ? { [firstParamKey]: paramValue.trim() } : undefined,
+                          byHand: canAutomate && byHand,
                         })
                       }
                     >
                       Ask for approval
                     </Button>
+                    </div>
                   </div>
                 )}
               </>
@@ -955,6 +1002,13 @@ export function CalderaConnectorPanel({
                       "Pick an ability."
                     )}
                   </span>
+                  <div className="flex flex-wrap gap-2">
+                  {agentTarget && (
+                    <ProposeForAll
+                      disabled={busy !== null || !!proposalBlock || !selectedAbilityId}
+                      input={{ catalogId: `caldera:${selectedAbilityId}`, calderaAbilityId: selectedAbilityId, targetProxmoxId: agentTarget.proxmoxId }}
+                    />
+                  )}
                   <Button
                     type="button"
                     disabled={busy !== null || !!proposalBlock || !selectedAbilityId || !selectedAgentPaw}
@@ -969,6 +1023,7 @@ export function CalderaConnectorPanel({
                   >
                     Ask for approval
                   </Button>
+                  </div>
                 </div>
               </>
             )}

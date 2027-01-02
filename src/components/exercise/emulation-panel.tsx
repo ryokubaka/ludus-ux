@@ -1,5 +1,6 @@
 "use client"
 
+import { useExerciseFlow } from "@/components/exercise/flow-context"
 import { useState } from "react"
 import { Copy, Eye, EyeOff, Globe, Play, RefreshCw, RotateCcw, ShieldCheck, Square, Users } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -481,6 +482,7 @@ export function EmulationPanel({
   ) => Promise<boolean>
   onWorkstationAction: (slotId: string, payload: WorkstationActionPayload) => Promise<boolean>
 }) {
+  const flow = useExerciseFlow()
   const slot = slots.find((s) => s.id === selectedSlotId)
   // A late response for a previously selected team must not drive this team's controls.
   const status = rawStatus?.slotId === selectedSlotId ? rawStatus : null
@@ -494,7 +496,7 @@ export function EmulationPanel({
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="flex flex-wrap items-end gap-2">
-          <div className="space-y-2">
+          <div className={flow ? "hidden" : "space-y-2"}>
             <Label htmlFor="emu-slot">Team</Label>
             <select
               id="emu-slot"

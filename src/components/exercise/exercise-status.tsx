@@ -29,10 +29,10 @@ const SLOT_STATUS: Record<ExerciseSlotStatus, { label: string; tone: Tone }> = {
 export function EffectWaiting({
   effect,
 }: {
-  effect: Pick<ExerciseEffect, "status" | "chosenAt" | "decidedAt">
+  effect: Pick<ExerciseEffect, "status" | "chosenAt" | "decidedAt" | "scheduledAtMs">
 }) {
   const since =
-    effect.status === "pending" ? effect.chosenAt : effect.status === "approved" ? effect.decidedAt : null
+    effect.status === "pending" ? effect.chosenAt : effect.status === "approved" && effect.scheduledAtMs == null ? effect.decidedAt : null
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
     if (since == null) return

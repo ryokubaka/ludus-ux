@@ -146,7 +146,7 @@ describe("VM list", () => {
     const html = list({
       vms: [vm(), vm({ proxmoxId: 202, name: "EX1-kali", cell: "red" }), vm({ proxmoxId: 203, name: "EX1-inet", cell: "control" })],
     })
-    for (const text of ["Blue VMs", "Red VMs", "Support VMs", "EX1-dc01", "EX1-kali", "EX1-inet"]) expect(html).toContain(text)
+    for (const text of ["IT network", "Red VMs", "Support VMs", "EX1-dc01", "EX1-kali", "EX1-inet"]) expect(html).toContain(text)
   })
 
   it("says what is wrong when a team has no VMs", () => {

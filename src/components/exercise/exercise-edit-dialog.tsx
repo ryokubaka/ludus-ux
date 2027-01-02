@@ -12,6 +12,7 @@ import { useConfirm } from "@/hooks/use-confirm"
 import { cn } from "@/lib/core/utils"
 import { SCENARIO_LIMITS } from "@/lib/exercise/scenario-builder"
 import { isExerciseAccessPolicy, type ExerciseAccessPolicy, type ExerciseRecord, type ExerciseRedOpsMode } from "@/lib/exercise/types"
+import { useExerciseFlow } from "@/components/exercise/flow-context"
 import { SELECT_CLASS } from "@/components/exercise/select-class"
 
 export interface ExerciseEdit {
@@ -26,12 +27,12 @@ export interface ExerciseEdit {
 export const RED_OPS_MODES: ReadonlyArray<{ id: ExerciseRedOpsMode; title: string; detail: string }> = [
   {
     id: "caldera",
-    title: "Caldera",
-    detail: "Attacks with a Caldera ability run through a server in a separate Control Zone. Other attacks are recorded only.",
+    title: "Caldera and hands-on",
+    detail: "Attacks with a Caldera ability run through a server in a separate Control Zone. Red can also carry out any attack by hand.",
   },
   {
     id: "manual",
-    title: "Manual",
+    title: "Hands-on only",
     detail: "Red cell runs its own tools, such as Adaptix. LUX records what white cell approved and when it ran.",
   },
 ]
@@ -44,12 +45,13 @@ interface ExerciseEditDialogProps {
   /** Resolve to an error message, or null when saved. */
   onSave: (edit: ExerciseEdit) => Promise<string | null>
   onDelete: () => Promise<string | null>
+  onOpenGateway?: () => void
 }
 
 export function ExerciseEditDialog({ open, onOpenChange, ...props }: ExerciseEditDialogProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>{open && <ExerciseEditForm {...props} onClose={() => onOpenChange(false)} />}</DialogContent>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto">{open && <ExerciseEditForm {...props} onClose={() => onOpenChange(false)} />}</DialogContent>
     </Dialog>
   )
 }
@@ -64,6 +66,7 @@ function ExerciseEditForm({
   canDelete,
   onSave,
   onDelete,
+  onOpenGateway,
   onClose,
 }: Omit<ExerciseEditDialogProps, "open" | "onOpenChange"> & { onClose: () => void }) {
   const [name, setName] = useState(exercise.name)
@@ -75,6 +78,9 @@ function ExerciseEditForm({
   const [busy, setBusy] = useState<"save" | "delete" | null>(null)
   const [error, setError] = useState<string | null>(null)
   const { pendingAction, confirm, cancelConfirm, commitConfirm } = useConfirm()
+  const flow = useExerciseFlow()
+  const objectives = flow?.scoring?.model === "objectives"
+  const deployed = !!flow?.slots.some((s) => s.status !== "not_deployed")
 
   const { startingScore: scoreLimits, checkIntervalSeconds: intervalLimits } = SCENARIO_LIMITS
   const scoreOk = inRange(score, scoreLimits)
@@ -123,7 +129,8 @@ function ExerciseEditForm({
       <div className="grid gap-4 sm:grid-cols-2">
         <div className="space-y-2">
           <Label htmlFor="edit-ex-score">Starting score</Label>
-          <Input id="edit-ex-score" inputMode="numeric" value={score} onChange={(e) => setScore(e.target.value)} />
+          <Input id="edit-ex-score" inputMode="numeric" disabled={objectives} value={objectives ? "100%" : score} onChange={(e) => setScore(e.target.value)} />
+          {objectives && <p className="text-xs text-muted-foreground">This scenario scores objectives as a percentage.</p>}
           {!scoreOk && (
             <p className="text-sm text-destructive">
               Enter {scoreLimits.min} to {scoreLimits.max} points.
@@ -163,6 +170,9 @@ function ExerciseEditForm({
             </label>
           ))}
         </div>
+        {deployed && exercise.redOpsMode === "manual" && mode === "caldera" && (
+          <p className="text-xs text-status-warning">Ranges deployed in hands-on mode have no Caldera agents. Redeploy them to use Caldera.</p>
+        )}
       </fieldset>
       <div className="space-y-2">
         <Label htmlFor="edit-ex-access">Blue team VM access</Label>
@@ -176,6 +186,17 @@ function ExerciseEditForm({
           <option value="running_only">Only while the exercise is running</option>
         </select>
       </div>
+      {onOpenGateway && (
+        <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2">
+          <div>
+            <div className="text-sm font-medium">Gateway</div>
+            <p className="text-xs text-muted-foreground">Let an outside tool propose scenarios and notifications.</p>
+          </div>
+          <Button type="button" size="sm" variant="outline" onClick={onOpenGateway}>
+            Open gateway
+          </Button>
+        </div>
+      )}
       {error && (
         <p role="alert" className="text-sm text-destructive">
           {error}

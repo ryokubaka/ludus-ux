@@ -36,7 +36,7 @@ import type { BulkOutcome } from "@/lib/exercise/flow-types"
 import { withManifestTargets } from "@/lib/exercise/platform/manifest-cache"
 import {
   decideExerciseEffect,
-  getCatalogForExercise,
+  getProposableCatalog,
   getExerciseEffect,
   getExerciseMember,
   getExercisePlan,
@@ -89,7 +89,7 @@ export async function proposeEffectWave(input: WaveProposal): Promise<{ waveId: 
   const slots = input.slotIds ? all.filter((s) => input.slotIds!.includes(s.id)) : all
   if (slots.length === 0) throw new Error("Choose at least one team.")
 
-  const item = exerciseCatalogItem(input.catalogId, getCatalogForExercise(input.exerciseId))
+  const item = exerciseCatalogItem(input.catalogId, getProposableCatalog(input.exerciseId))
   const manual = input.catalogId.startsWith("manual:")
   const direct = input.catalogId.startsWith("caldera:")
   if (!item && !manual && !direct) throw new Error("Unknown effect.")

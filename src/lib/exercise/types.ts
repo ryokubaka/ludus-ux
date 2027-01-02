@@ -183,6 +183,8 @@ export type ExerciseSlot = {
   lastError: string | null
   /** Set while the deploy waits for the shared Control Zone. */
   deployQueuedAt?: number | null
+  /** Cost of analyst seats beyond the stock blueprint. Staff view only. */
+  extraSeats?: { vms: number; ramGb: number; cpus: number }
   /** Set while this one team is held. */
   heldAt?: number | null
   holdReason?: string | null

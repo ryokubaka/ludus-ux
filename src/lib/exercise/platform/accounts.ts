@@ -335,13 +335,13 @@ export async function loginExerciseAccount(username: string, password: string): 
 
   const token = randomBytes(32).toString("base64url")
   const expiresAt = Math.min(now + participantSessionMs(), current.expires_at)
+  sweepExpiredParticipantSessions(now)
+  const evicted = db
+    .prepare("SELECT token_hash FROM exercise_account_sessions WHERE account_id = ? ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?")
+    .all(row.id, MAX_SESSIONS - 1) as Array<{ token_hash: string }>
+  for (const e of evicted) dropSession(current.exercise_id, e.token_hash, "This account signed in elsewhere")
   db.transaction(() => {
     db.prepare("UPDATE exercise_accounts SET failed_logins = 0, locked_until = NULL, last_login_at = ? WHERE id = ?").run(now, row.id)
-    db.prepare("DELETE FROM exercise_account_sessions WHERE expires_at <= ?").run(now)
-    db.prepare(
-      `DELETE FROM exercise_account_sessions WHERE account_id = ? AND token_hash NOT IN
-       (SELECT token_hash FROM exercise_account_sessions WHERE account_id = ? ORDER BY created_at DESC LIMIT ?)`,
-    ).run(row.id, row.id, MAX_SESSIONS - 1)
     db.prepare("INSERT INTO exercise_account_sessions (token_hash, account_id, created_at, expires_at) VALUES (?, ?, ?, ?)").run(
       tokenHash(token),
       row.id,
@@ -355,7 +355,16 @@ export async function loginExerciseAccount(username: string, password: string): 
 
 export function readParticipantSession(token: string | null | undefined): ParticipantSession | null {
   if (!token || token.length > 100) return null
-  const hash = tokenHash(token)
+  return sessionByHash(tokenHash(token))
+}
+
+function dropSession(exerciseId: string, hash: string, reason: string): void {
+  getDb().prepare("DELETE FROM exercise_account_sessions WHERE token_hash = ?").run(hash)
+  const id = hash.slice(0, 16)
+  revokeExerciseVncSessions(exerciseId, (s) => s.participantSession === id, reason)
+}
+
+function sessionByHash(hash: string): ParticipantSession | null {
   const row = getDb()
     .prepare(
       `SELECT a.*, s.created_at AS s_created, s.expires_at AS s_expires
@@ -384,28 +393,20 @@ export function readParticipantSession(token: string | null | undefined): Partic
 export function logoutParticipant(token: string | null | undefined): void {
   if (!token) return
   const session = readParticipantSession(token)
-  getDb().prepare("DELETE FROM exercise_account_sessions WHERE token_hash = ?").run(tokenHash(token))
-  if (session) revokeExerciseVncSessions(session.exerciseId, (s) => s.exerciseUser === session.username, "You signed out")
+  if (session) dropSession(session.exerciseId, tokenHash(token), "You signed out")
+  else getDb().prepare("DELETE FROM exercise_account_sessions WHERE token_hash = ?").run(tokenHash(token))
 }
 
-/** Close consoles whose session ran out. */
-export function sweepExpiredParticipantSessions(now = Date.now()): number {
-  const db = getDb()
-  const rows = db
+/** Drop sessions that ran out or lost their membership, and close their consoles. `all` ends every one. */
+export function sweepExpiredParticipantSessions(now = Date.now(), all = false): number {
+  const rows = getDb()
     .prepare(
-      `SELECT DISTINCT a.id, a.exercise_id, a.username FROM exercise_account_sessions s
-       JOIN exercise_accounts a ON a.id = s.account_id WHERE s.expires_at <= ? OR a.expires_at <= ?`,
+      `SELECT s.token_hash, a.exercise_id FROM exercise_account_sessions s JOIN exercise_accounts a ON a.id = s.account_id
+       LEFT JOIN exercise_members m ON m.exercise_id = a.exercise_id AND m.username = a.username
+       WHERE ? = 1 OR s.expires_at <= ? OR a.expires_at <= ? OR a.disabled_at IS NOT NULL
+         OR m.cell IS NULL OR m.cell NOT IN ('blue', 'red', 'white')`,
     )
-    .all(now, now) as Array<Pick<AccountRow, "id" | "exercise_id" | "username">>
-  if (rows.length === 0) return 0
-  db.prepare(
-    `DELETE FROM exercise_account_sessions WHERE expires_at <= ?
-     OR account_id IN (SELECT id FROM exercise_accounts WHERE expires_at <= ?)`,
-  ).run(now, now)
-  for (const row of rows) {
-    if (!db.prepare("SELECT 1 FROM exercise_account_sessions WHERE account_id = ?").get(row.id)) {
-      revokeExerciseVncSessions(row.exercise_id, (s) => s.exerciseUser === row.username, "Your exercise session ended")
-    }
-  }
+    .all(all ? 1 : 0, now, now) as Array<{ token_hash: string; exercise_id: string }>
+  for (const row of rows) dropSession(row.exercise_id, row.token_hash, "Your exercise session ended")
   return rows.length
 }

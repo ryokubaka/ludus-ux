@@ -145,3 +145,26 @@ export interface CredentialView {
   slotName: string | null
   expiresAt: number
 }
+
+export interface SeatCost {
+  vms: number
+  ramGb: number
+  cpus: number
+}
+
+/** Capacity for several copies of one range plus each team's extra seats. Uneven teams are summed. */
+export function capacityWithSeats(
+  base: { ramGb: number; cpus?: number; vmCount?: number },
+  extras: ReadonlyArray<SeatCost | undefined>,
+): { requiredRamGb: number; requiredCpus?: number; vmCount?: number; multiplier: number } {
+  const n = extras.length
+  const add = (key: keyof SeatCost) => extras.map((e) => e?.[key] ?? 0)
+  const even = (["vms", "ramGb", "cpus"] as const).every((k) => new Set(add(k)).size <= 1)
+  const total = (value: number, key: keyof SeatCost) => (even ? value + (add(key)[0] ?? 0) : value * n + add(key).reduce((a, b) => a + b, 0))
+  return {
+    requiredRamGb: total(base.ramGb, "ramGb"),
+    requiredCpus: base.cpus != null ? total(base.cpus, "cpus") : undefined,
+    vmCount: base.vmCount != null ? total(base.vmCount, "vms") : undefined,
+    multiplier: even ? n : 1,
+  }
+}

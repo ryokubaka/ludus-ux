@@ -153,7 +153,7 @@ export function PostCloneBanner({ exerciseId, slots, onChanged }: { exerciseId: 
   )
 }
 
-export function RangePlanCard({ exerciseId, slots, hasControlZone }: { exerciseId: string; slots: ExerciseSlot[]; hasControlZone: boolean }) {
+export function RangePlanCard({ exerciseId, slots, hasControlZone, onChanged }: { exerciseId: string; slots: ExerciseSlot[]; hasControlZone: boolean; onChanged?: () => void }) {
   const key = slotsKey(slots)
   const { url, data, load } = usePlan(exerciseId, key)
   const [ingress, setIngress] = useState<IngressView | null>(null)
@@ -172,6 +172,7 @@ export function RangePlanCard({ exerciseId, slots, hasControlZone }: { exerciseI
     try {
       await api(url, "POST", body)
       announceJobs()
+      onChanged?.()
       await load()
     } catch (err) {
       setError(errorText(err))
@@ -241,7 +242,7 @@ export function RangePlanCard({ exerciseId, slots, hasControlZone }: { exerciseI
                 )}
                 <details>
                   <summary className="cursor-pointer text-xs text-muted-foreground">
-                    {manifest.vms.length} VMs and {manifest.markers.length} marker abilities
+                    {manifest.vms.length} VMs and {manifest.markers.length} marker abilities, offered in Red operations when Caldera is used
                   </summary>
                   <ul className="mt-2 grid gap-1 text-xs sm:grid-cols-2">
                     {manifest.vms.map((v) => (

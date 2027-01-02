@@ -1,11 +1,12 @@
 import { assertExerciseOpen } from "@/lib/exercise/platform/closure-state"
+import { withMarkerEffects } from "@/lib/exercise/platform/manifest-extras"
 import { withManifestTargets } from "@/lib/exercise/platform/manifest-cache"
 import { isParticipantCell, isParticipantName } from "@/lib/exercise/platform/access-policy"
 import "server-only"
 
 import { randomUUID } from "crypto"
 import { getDb } from "@/lib/core/db"
-import { exerciseCatalogItem } from "@/lib/exercise/catalog"
+import { EXERCISE_EFFECT_CATALOG, exerciseCatalogItem } from "@/lib/exercise/catalog"
 import { canSendEffect } from "@/lib/exercise/access"
 import { buildGuestAgentCheckCommand } from "@/lib/exercise/checks"
 import { editableEffectParams, effectTargetProblem, resolveCheckForTarget } from "@/lib/exercise/effect-targets"
@@ -1162,6 +1163,9 @@ export function removeExerciseMember(exerciseId: string, username: string): void
     .prepare("UPDATE exercise_effects SET scheduled_at_ms = NULL, scheduled_by = NULL, error_message = 'The person who scheduled this left the exercise.' WHERE exercise_id = ? AND scheduled_by = ?")
     .run(exerciseId, normalizeExerciseUsername(username))
   getDb()
+    .prepare("DELETE FROM exercise_account_sessions WHERE account_id IN (SELECT id FROM exercise_accounts WHERE exercise_id = ? AND username = ?)")
+    .run(exerciseId, normalizeExerciseUsername(username))
+  getDb()
     .prepare("DELETE FROM exercise_members WHERE exercise_id = ? AND username = ?")
     .run(exerciseId, normalizeExerciseUsername(username))
 }
@@ -1364,6 +1368,12 @@ export function getCatalogForExercise(exerciseId: string): readonly ExerciseCata
   return getExerciseScenarioDoc(exerciseId)?.effects ?? []
 }
 
+/** Effects that can be proposed: the scenario's or the built-in ones, plus blueprint markers. */
+export function getProposableCatalog(exerciseId: string): readonly ExerciseCatalogItem[] {
+  const own = getCatalogForExercise(exerciseId)
+  return withMarkerEffects(exerciseId, own.length > 0 ? own : EXERCISE_EFFECT_CATALOG)
+}
+
 const parsedScenarios = new Map<string, ParsedScenarioDocument>()
 
 /** The attached scenario, parsed once per content. */
@@ -1484,7 +1494,7 @@ export function chooseExerciseEffect(input: {
 }): ExerciseEffect {
   const exercise = getExerciseRecord(input.exerciseId)
   if (!exercise) throw new Error("Exercise not found.")
-  const scenarioCatalog = getCatalogForExercise(input.exerciseId)
+  const scenarioCatalog = getProposableCatalog(input.exerciseId)
   const item = exerciseCatalogItem(input.catalogId, scenarioCatalog)
   const isCalderaCustom = input.catalogId.startsWith("caldera:")
   const isManualCustom = input.catalogId.startsWith("manual:")

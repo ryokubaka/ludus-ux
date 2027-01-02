@@ -156,7 +156,7 @@ describe("exercise accounts", () => {
     const session = readParticipantSession(token(cookie))!
     expect(session.expiresAt - session.createdAt).toBe(12 * 3_600_000)
     const close = vi.fn()
-    registerActiveVncConsole({ username: cred.username, exerciseId: exId, exerciseUser: cred.username, close })
+    registerActiveVncConsole({ username: cred.username, exerciseId: exId, exerciseUser: cred.username, participantSession: session.sessionId, close })
     getDb().prepare("UPDATE exercise_accounts SET expires_at = ?").run(Date.now() - 1)
     expect(readParticipantSession(token(cookie))).toBeNull()
     expect(sweepExpiredParticipantSessions()).toBe(1)

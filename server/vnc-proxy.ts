@@ -156,6 +156,7 @@ export function handleVncProxy(clientWs: WebSocket, token: string): void {
     exerciseId: session.exerciseId,
     exerciseCell: session.exerciseCell,
     exerciseUser: session.exerciseUser,
+    participantSession: session.participantSession,
     close: (code, reason) => {
       revoked = true
       console.log(`[VNC proxy] revoking active console — user=${session.username} vmid=${vmid ?? "?"} reason=${reason}`)

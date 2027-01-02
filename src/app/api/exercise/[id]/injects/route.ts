@@ -28,9 +28,14 @@ export async function GET(
   if (!actor.isAdmin && !member) {
     return NextResponse.json({ error: "Not assigned to this exercise." }, { status: 403 })
   }
-  const visible = listExerciseInjects(id).filter((inj) =>
-    canSeeInject(actor.isAdmin, member?.cell ?? null, member?.slotId ?? null, inj),
-  )
+  const staff = canManageClockAndInjects(actor.isAdmin, member?.cell ?? null)
+  const visible = listExerciseInjects(id)
+    .filter((inj) => canSeeInject(actor.isAdmin, member?.cell ?? null, member?.slotId ?? null, inj))
+    .map((inj) => {
+      if (!inj.acks) return inj
+      if (!staff) return injectForTeam(inj, member?.slotId ?? null)
+      return { ...inj, acks: inj.acks.filter((a) => memberCanActOnSlot(actor.isAdmin, member, a.slotId)) }
+    })
   return NextResponse.json({ injects: visible })
 }
 
@@ -137,7 +142,11 @@ export async function PATCH(
 
   try {
     const updated = updateExerciseInjectStatus(id, injectId, action, actor.username, target, teamSlotId)
-    const inject = isBlue ? injectForTeam(updated, teamSlotId) : updated
+    const inject = isBlue
+      ? injectForTeam(updated, teamSlotId)
+      : updated.acks
+        ? { ...updated, acks: updated.acks.filter((a) => memberCanActOnSlot(actor.isAdmin, member, a.slotId)) }
+        : updated
     logLuxRouteAction(request, gate.session, { detail: `exercise=${id} inject=${injectId} action=${action}` })
     return NextResponse.json({ inject })
   } catch (err) {

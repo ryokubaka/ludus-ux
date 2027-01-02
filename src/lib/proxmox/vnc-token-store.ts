@@ -34,6 +34,8 @@ export interface VncSession {
   exerciseCell?: string
   /** Exercise member the console was opened for. Differs from `username` under impersonation. */
   exerciseUser?: string
+  /** The exercise-only session that opened it. */
+  participantSession?: string
 }
 
 export interface ActiveVncConsoleHandle {
@@ -43,6 +45,8 @@ export interface ActiveVncConsoleHandle {
   exerciseCell?: string
   /** Exercise member the console was opened for. Differs from `username` under impersonation. */
   exerciseUser?: string
+  /** The exercise-only session that opened it. */
+  participantSession?: string
   close: (code: number, reason: string) => void
 }
 
@@ -106,7 +110,7 @@ export function revokeExerciseCellVncSessions(
 /** Revoke the consoles of one exercise that match. Without a filter, every member console closes. */
 export function revokeExerciseVncSessions(
   exerciseId: string,
-  match: (session: Pick<VncSession, "exerciseCell" | "exerciseUser" | "vmid">) => boolean,
+  match: (session: Pick<VncSession, "exerciseCell" | "exerciseUser" | "vmid" | "participantSession">) => boolean,
   reason: string,
 ): { revokedTokens: number; closedConnections: number } {
   let revokedTokens = 0

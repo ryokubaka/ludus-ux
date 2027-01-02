@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { canChooseEffect, canSeeEffects, memberCanActOnSlot } from "@/lib/exercise/access"
+import { canChooseEffect, canSeeEffects, canSeeGrading, memberCanActOnSlot } from "@/lib/exercise/access"
 import { proposeExerciseEffect } from "@/lib/exercise/effect-actions"
 import {
   getExerciseMember,
@@ -27,7 +27,10 @@ export async function GET(
     return NextResponse.json({ error: "Effects are not available to this cell." }, { status: 403 })
   }
   const slotId = request.nextUrl.searchParams.get("slotId") || undefined
-  const effects = listExerciseEffects(id, slotId).filter((fx) => memberCanActOnSlot(actor.isAdmin, member, fx.slotId))
+  const grading = canSeeGrading(actor.isAdmin, member?.cell ?? null)
+  const effects = listExerciseEffects(id, slotId)
+    .filter((fx) => memberCanActOnSlot(actor.isAdmin, member, fx.slotId))
+    .map((fx) => (grading ? fx : { ...fx, detectedAt: null }))
   return NextResponse.json({ effects })
 }
 

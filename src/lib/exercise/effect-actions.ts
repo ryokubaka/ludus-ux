@@ -35,7 +35,7 @@ import {
   chooseExerciseEffect,
   claimExerciseEffectForSend,
   clearCalderaHolds,
-  getCatalogForExercise,
+  getProposableCatalog,
   getExerciseEffect,
   getExerciseRecord,
   getExerciseSlot,
@@ -166,7 +166,7 @@ export async function proposeExerciseEffect(input: EffectProposal): Promise<Exer
     return chooseExerciseEffect({ ...base, label: input.label, mitreTactic: input.mitreTactic, mitreTechnique: input.mitreTechnique })
   }
 
-  const item = exerciseCatalogItem(input.catalogId, getCatalogForExercise(input.exerciseId))
+  const item = exerciseCatalogItem(input.catalogId, getProposableCatalog(input.exerciseId))
   if (!item) throw new Error("Unknown effect.")
   const automated = !input.byHand && catalogItemUsesCaldera(item, exercise.redOpsMode)
   if (!automated) return chooseExerciseEffect({ ...base, byHand: true })

@@ -7,6 +7,7 @@ import { storeVncSession } from "@/lib/proxmox/vnc-token-store"
 import { logAndSafeError } from "@/lib/ui/safe-client-error"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { isNumericId } from "@/lib/core/validate-id"
+import { participantSessionId } from "@/lib/exercise/platform/access-policy"
 import { denyExerciseConsoleIfNeeded } from "@/lib/exercise/guard"
 import { exerciseProxmoxAuth, exerciseProxmoxNode } from "@/lib/exercise/proxmox-scope"
 import { resolveExerciseProxmoxCredentials, type ExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
@@ -71,6 +72,7 @@ export async function GET(request: NextRequest) {
       exerciseId: exerciseConsole.vm?.exerciseId,
       exerciseCell: exerciseConsole.cell ?? undefined,
       exerciseUser: exerciseConsole.username,
+      participantSession: participantSessionId(session),
     })
 
     logLuxRouteAction(request, session, {

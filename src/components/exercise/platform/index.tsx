@@ -38,7 +38,7 @@ export function PlatformSetup({ exercise, slots, members, isAdmin, onChanged }: 
   return (
     <div className="mt-6 space-y-6">
       <AccountsPanel key={exercise.id} exerciseId={exercise.id} teams={slots} membersKey={members.map((m) => `${m.username}:${m.cell}:${m.slotId}`).join("|")} onChanged={onChanged} />
-      {isAdmin && <RangePlanCard key={`rp-${exercise.id}`} exerciseId={exercise.id} slots={slots} hasControlZone={!!exercise.controlRangeId && exercise.redOpsMode !== "manual"} />}
+      {isAdmin && <RangePlanCard key={`rp-${exercise.id}`} exerciseId={exercise.id} slots={slots} hasControlZone={!!exercise.controlRangeId && exercise.redOpsMode !== "manual"} onChanged={onChanged} />}
       {isAdmin && <ProxmoxScopeNotice />}
     </div>
   )

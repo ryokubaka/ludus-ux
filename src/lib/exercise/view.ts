@@ -1,3 +1,4 @@
+import { extraSeatCost } from "@/lib/exercise/platform/manifest-extras"
 import { withManifestTargets } from "@/lib/exercise/platform/manifest-cache"
 import "server-only"
 
@@ -18,7 +19,6 @@ import {
   teamAccessStatus,
 } from "@/lib/exercise/access"
 import { exerciseCapabilities } from "@/lib/exercise/capabilities"
-import { EXERCISE_EFFECT_CATALOG } from "@/lib/exercise/catalog"
 import { listEffectEvents } from "@/lib/exercise/flow-store"
 import { getExerciseScenario } from "@/lib/exercise/gateway-store"
 import { exerciseDisplayNames } from "@/lib/exercise/identity"
@@ -27,7 +27,7 @@ import { computeExerciseScoreboard, ensureExerciseCheckScheduler } from "@/lib/e
 import { listRubricScores, listSubmissions } from "@/lib/exercise/submissions"
 import { injectTextForTeam } from "@/lib/exercise/team-text"
 import {
-  getCatalogForExercise,
+  getProposableCatalog,
   getExercisePlan,
   getExerciseMember,
   getExerciseRecord,
@@ -70,6 +70,12 @@ function blueSafeExercise(exercise: ExerciseRecord, slotId: string | null): Exer
   }
 }
 
+/** The legacy range ID is the first team's, which a member of another team should not learn. */
+function memberExercise(exercise: ExerciseRecord, member: { cell: ExerciseCell; slotId: string | null }): ExerciseRecord {
+  if (member.cell === "blue") return blueSafeExercise(exercise, member.slotId)
+  return member.slotId ? { ...exercise, rangeId: getExerciseSlot(member.slotId)?.rangeId ?? "" } : exercise
+}
+
 export function exercisesForActor(actor: ExerciseActor): ExerciseRecord[] {
   ensureExerciseCheckScheduler()
   if (actor.isAdmin) return listExerciseRecords()
@@ -78,7 +84,7 @@ export function exercisesForActor(actor: ExerciseActor): ExerciseRecord[] {
     .filter((exercise) => members.has(exercise.id))
     .map((exercise) => {
       const member = members.get(exercise.id)!
-      return member.cell === "blue" ? blueSafeExercise(exercise, member.slotId) : exercise
+      return memberExercise(exercise, member)
     })
 }
 
@@ -222,9 +228,8 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
   const showChoose = canChooseEffect(actor.isAdmin, cell)
   const showApprove = canApproveEffect(actor.isAdmin, cell)
 
-  const scenarioCatalog = getCatalogForExercise(exercise.id)
   const scenario = exercise.scenarioId ? getExerciseScenario(exercise.scenarioId) : null
-  const activeCatalog = scenarioCatalog.length > 0 ? scenarioCatalog : EXERCISE_EFFECT_CATALOG
+  const activeCatalog = showChoose || showApprove ? getProposableCatalog(exercise.id) : []
 
   const inScope = (row: { slotId: string | null }) => memberCanActOnSlot(actor.isAdmin, member, row.slotId)
   const visibleInjects = listExerciseInjects(exercise.id)
@@ -287,7 +292,7 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
 
   return {
     exercise: {
-      ...(isBlue ? blueSafeExercise(exercise, member?.slotId ?? null) : exercise),
+      ...(member ? memberExercise(exercise, member) : exercise),
       elapsedMs: computeExerciseElapsedMs(exercise),
     },
     activeScenario: scenario ? {
@@ -314,7 +319,12 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
     canManageScenarios: showControl && canActExerciseWide(actor.isAdmin, member),
     controlZone:
       seesSlotInfrastructure || cell === "red" ? getControlZoneStatus(exercise.id) : null,
-    slots: seesSlotInfrastructure ? visibleSlots : visibleSlots.map(summarizeSlot),
+    slots: seesSlotInfrastructure
+      ? visibleSlots.map((slot) => {
+          const extraSeats = extraSeatCost(slot)
+          return extraSeats ? { ...slot, extraSeats } : slot
+        })
+      : visibleSlots.map(summarizeSlot),
     displayNames,
     members: showControl
       ? allMembers.filter(inScope).map((m) => (displayNames[m.username] ? { ...m, displayName: displayNames[m.username] } : m))

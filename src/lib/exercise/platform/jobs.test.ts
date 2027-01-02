@@ -9,6 +9,8 @@ import { computeExerciseScoreboard } from "@/lib/exercise/grading-engine"
 import { finishCloseWithoutFailedTeams, getExerciseClosure, setDebriefReleased, startCloseExercise, type CloseOptions } from "@/lib/exercise/platform/closure"
 import { getIngressView, startIngressChange } from "@/lib/exercise/platform/ingress"
 import { cancelExerciseJob, enqueueExerciseJob, getExerciseJob, listExerciseJobs, registerExerciseJob, resumeExerciseJobs, waitForExerciseJobs } from "@/lib/exercise/platform/jobs"
+import { extraSeatCost, withMarkerEffects } from "@/lib/exercise/platform/manifest-extras"
+import { capacityWithSeats } from "@/lib/exercise/platform/types"
 import { loadManifest, setManifestFetcherForTests } from "@/lib/exercise/platform/manifest-source"
 import { partialDeployTiming } from "@/lib/exercise/platform/partial-deploy"
 import { beginPostClone } from "@/lib/exercise/platform/post-clone"
@@ -24,6 +26,7 @@ import {
   createExerciseRecord,
   createExerciseSlot,
   getExerciseRecord,
+  getProposableCatalog,
   getExerciseSlot,
   getExerciseSlotByRangeId,
   listExerciseInjects,
@@ -371,5 +374,33 @@ describe("closing", () => {
     expect(listExerciseMembers(next).map((m) => m.username)).toEqual(["rita"])
     expect(listExerciseInjects(next)[0]!.slotId).toBe(moved.id)
     expect(getExerciseClosure(exId)!.teams[0]!.effects).toHaveLength(1)
+  })
+})
+
+describe("marker effects and seat capacity", () => {
+  it("offers manifest markers as catalog effects", async () => {
+    await loadManifest("src/training-range")
+    await loadManifest(lite)
+    updateExerciseSlot(a, { blueprintId: "src/training-range" })
+    const items = getProposableCatalog(exId).filter((i) => i.id.startsWith("manifest-"))
+    const high = items.find((i) => i.id === "manifest-marker-setpoint-high")!
+    expect(high).toMatchObject({ targetHost: "sim", calderaHost: "hmi", check: { modbusHost: "sim" } })
+    expect(items.find((i) => i.id === "manifest-marker-file-a-linux")!.targetRoles).toEqual(expect.arrayContaining(["hmi", "target"]))
+    expect(withMarkerEffects(exId, [{ ...high, id: "own" }]).filter((i) => i.calderaAbilityId === high.calderaAbilityId)).toHaveLength(1)
+    await ready()
+    const fx = chooseExerciseEffect({ exerciseId: exId, slotId: b, catalogId: "manifest-marker-file-a-linux", chosenBy: "r", targetProxmoxId: 600 })
+    expect(fx.calderaAbilityId).toBe("d4c3f9a7-a195-4cc3-a2c6-6e135fc64b45")
+    updateExerciseSettings(exId, { redOpsMode: "manual" })
+    expect(getProposableCatalog(exId).some((i) => i.id.startsWith("manifest-"))).toBe(false)
+  })
+
+  it("counts extra seats in capacity", async () => {
+    await loadManifest(lite)
+    setSlotAnalystSeats(a, 3)
+    const extra = extraSeatCost(slot(a))
+    expect(extra).toEqual({ vms: 2, ramGb: 4, cpus: 4 })
+    const base = { ramGb: 10, cpus: 4, vmCount: 3 }
+    expect(capacityWithSeats(base, [extra, extra])).toEqual({ requiredRamGb: 14, requiredCpus: 8, vmCount: 5, multiplier: 2 })
+    expect(capacityWithSeats(base, [extra, undefined])).toEqual({ requiredRamGb: 24, requiredCpus: 12, vmCount: 8, multiplier: 1 })
   })
 })

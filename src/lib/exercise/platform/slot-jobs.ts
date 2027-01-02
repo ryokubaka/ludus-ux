@@ -24,6 +24,7 @@ import {
   snapshotExerciseSlotClean,
   syncSlotVmsFromLudus,
 } from "@/lib/exercise/slot-lifecycle"
+import { getSettings } from "@/lib/settings/settings-store"
 import { getExerciseSlot, listExerciseSlots, updateExerciseSlot } from "@/lib/exercise/store"
 
 interface Payload {
@@ -137,10 +138,10 @@ export function startExercisePlatform(): void {
   }
   g.__luxExercisePlatformTimer = setInterval(() => {
     try {
-      sweepExpiredParticipantSessions()
+      sweepExpiredParticipantSessions(Date.now(), !getSettings().exerciseEnabled)
     } catch (err) {
       console.warn("[exercise] session sweep failed:", err instanceof Error ? err.message : err)
     }
-  }, 30_000)
+  }, 10_000)
   g.__luxExercisePlatformTimer.unref?.()
 }

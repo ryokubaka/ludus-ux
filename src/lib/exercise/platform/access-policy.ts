@@ -19,6 +19,10 @@ export function isParticipantSession(session: { sessionId?: string }): boolean {
   return typeof session.sessionId === "string" && session.sessionId.startsWith(PARTICIPANT_SESSION_PREFIX)
 }
 
+export function participantSessionId(session: { sessionId?: string }): string | undefined {
+  return isParticipantSession(session) ? session.sessionId!.slice(PARTICIPANT_SESSION_PREFIX.length) : undefined
+}
+
 export function isParticipantName(username: string): boolean {
   return username.trim().toLowerCase().startsWith(PARTICIPANT_NAME_PREFIX)
 }
@@ -32,8 +36,21 @@ export function isParticipantCell(value: unknown): value is ParticipantCell {
 }
 
 const EXERCISE_PATH = /^\/api\/exercise\/(ex_[A-Za-z0-9-]+)(?:\/([A-Za-z0-9_.\-/]*))?$/
-/** Per-exercise routes that manage accounts and background jobs. */
-const STAFF_ONLY = new Set(["accounts", "jobs", "members"])
+const SEG = "[A-Za-z0-9_.-]+"
+/** Per-exercise routes reviewed for participants, with their methods. Anything else is refused. */
+const PARTICIPANT_ROUTES: Array<[RegExp, string[]]> = (
+  [
+    ["", ["GET", "PATCH"]],
+    ["alerts|effects|injects|roe", ["GET", "POST"]],
+    ["injects|roe", ["PATCH"]],
+    ["grades", ["GET", "POST"]],
+    ["effects/bulk|flow|preflight|submissions", ["POST"]],
+    [`effects/${SEG}|vms/\\d+/power`, ["POST"]],
+    ["close|proposal-history|report|team-kit", ["GET"]],
+    [`slots/${SEG}/(caldera|emulation|red-infra)`, ["GET", "POST"]],
+    [`slots/${SEG}/deploy-log`, ["GET"]],
+  ] as Array<[string, string[]]>
+).map(([re, methods]) => [new RegExp(`^(?:${re})$`), methods])
 
 /** The exercise a path names, or null. */
 export function exerciseIdFromApiPath(pathname: string): string | null {
@@ -47,17 +64,16 @@ export function participantMayCallApi(pathname: string, method = "GET"): boolean
   if (pathname === "/api/exercise/console" || pathname === "/api/exercise/inbox" || pathname === "/api/console/vnc-info") return read
   const match = EXERCISE_PATH.exec(pathname)
   if (!match) return false
-  const area = (match[2] ?? "").split("/")[0] ?? ""
-  if (STAFF_ONLY.has(area)) return false
-  if (area === "close" && !read) return false
-  return true
+  const rest = match[2] ?? ""
+  const verb = method === "HEAD" ? "GET" : method
+  return PARTICIPANT_ROUTES.some(([re, methods]) => re.test(rest) && methods.includes(verb))
 }
 
 export function participantMayOpenPage(pathname: string): boolean {
   if (pathname.includes("..")) return false
   return (
     pathname === "/exercise" ||
-    pathname.startsWith("/exercise/") ||
+    pathname === "/exercise/grading" ||
     pathname === "/novnc-console.html" ||
     pathname === "/exercise-inbox.js" ||
     pathname.startsWith("/novnc/")

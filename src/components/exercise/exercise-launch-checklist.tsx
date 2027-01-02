@@ -2,6 +2,7 @@
 
 import type { ReactNode } from "react"
 import { CheckCircle2, Circle, Play, RefreshCw, Camera, Rocket, Server, Users } from "lucide-react"
+import { capacityWithSeats } from "@/lib/exercise/platform/types"
 import { HostCapacityBanner } from "@/components/host-resources/host-capacity-banner"
 import { controlZoneDetail, isSlotDeployed } from "@/components/exercise/exercise-status"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -243,10 +244,10 @@ export function ExerciseLaunchChecklist({
       <CardContent className="space-y-3">
         {toDeploy.length > 0 && ramGb != null && ramGb > 0 ? (
           <HostCapacityBanner
-            requiredRamGb={ramGb}
-            requiredCpus={hotclone ? undefined : blueprint?.cpus}
-            vmCount={hotclone ? hotclone.vmCount : blueprint?.vmCount}
-            multiplier={toDeploy.length}
+            {...capacityWithSeats(
+              { ramGb, cpus: hotclone ? undefined : blueprint?.cpus, vmCount: hotclone ? hotclone.vmCount : blueprint?.vmCount },
+              toDeploy.map((s) => s.extraSeats),
+            )}
             label={`${toDeploy.length} range${toDeploy.length === 1 ? "" : "s"} still to deploy`}
           />
         ) : null}

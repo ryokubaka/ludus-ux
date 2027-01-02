@@ -79,6 +79,13 @@ components:
       description: |
         AES-256-GCM encrypted HTTP-only session cookie set by the login endpoint.
         Over plain HTTP (local `npm run dev`) the name is `ludus_session`.
+    exerciseCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-lux_exercise
+      description: |
+        HTTP-only cookie set by `/api/auth/exercise/login` for an exercise-only account. Accepted only on
+        the operations that list it, and only for the account's own exercise. Over plain HTTP the name is `lux_exercise`.
 
   parameters:
     impersonateAs:
@@ -2531,6 +2538,7 @@ paths:
       operationId: listExerciseRecords
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     post:
       tags: [Range]
       summary: Create an exercise (admin). `background` deploys in a background job and `slots[].analystSeats` sets seats per team
@@ -2548,10 +2556,12 @@ paths:
         `not_deployed`. `cleanSnapshotAt` is null until the snapshot is taken, and again after a
         redeploy. VMs deleted on Ludus are left out of `vms`; `effects[].targetName` keeps the name
         of an attack's target VM. With `?poll=1` the answer has an `ETag` and `catalogVersion`; a matching
-        `If-None-Match` gets 304, and `?catalog=<version>` leaves the catalog out.
+        `If-None-Match` gets 304, and `?catalog=<version>` leaves the catalog out. In Caldera exercises the catalog
+        includes marker effects from the blueprints' manifests. Staff see `slots[].extraSeats`, the cost of added analyst seats.
       operationId: getExerciseRecord
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     patch:
       tags: [Range]
       summary: Update the name, description, scoring, red cell mode, and blue access policy (`accessPolicy`), the shared Control Zone Caldera connection, or the exercise clock (`pause` takes optional `pauseReason` and `pauseResumeAt`)
@@ -2562,6 +2572,7 @@ paths:
       operationId: updateExerciseRecord
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     delete:
       tags: [Range]
       summary: Delete an exercise (admin)
@@ -2588,7 +2599,7 @@ paths:
       description: >-
         `sync_vms` on a range that is not on Ludus succeeds with `missing: true`, removes the slot's
         VMs, and sets its status to `not_deployed`. `provision` answers `queued: true` while the
-        shared Control Zone is not ready. `reset` needs a recorded clean snapshot.
+        shared Control Zone is not ready or other team deploys fill the limit. `reset` needs a recorded clean snapshot.
       operationId: runExerciseSlotAction
       security:
         - sessionCookie: []
@@ -2605,12 +2616,14 @@ paths:
       operationId: getSlotCalderaState
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     post:
       tags: [Range]
       summary: Start manual Caldera operation, sync or import paused links, fetch link output, or kill operations
       operationId: runSlotCalderaAction
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/slots/{slotId}/deploy-log:
     get:
       tags: [Range]
@@ -2621,6 +2634,7 @@ paths:
       operationId: getSlotDeployLog
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/slots/{slotId}/emulation:
     get:
       tags: [Range]
@@ -2631,6 +2645,7 @@ paths:
       operationId: getSlotEmulationState
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     post:
       tags: [Range]
       summary: Enable Ludus testing mode, restart Hollownet, publish custom Fake Internet site overlays, or start/stop/reconfigure GHOSTS workstation emulation (white, control, admin)
@@ -2640,6 +2655,7 @@ paths:
       operationId: runSlotEmulationAction
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/slots/{slotId}/red-infra:
     get:
       tags: [Range]
@@ -2647,12 +2663,14 @@ paths:
       operationId: getSlotRedInfra
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     post:
       tags: [Range]
       summary: Deploy or remove a Hollownet redirector, start or stop an Adaptix BeaconHTTP listener, generate a Reflectra payload, publish a payload artifact, or propose delivering one to an in-range target (red or admin, scoped to the member's slot)
       operationId: runSlotRedInfraAction
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/members:
     post:
       tags: [Range]
@@ -2686,6 +2704,7 @@ paths:
       operationId: powerExerciseVm
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/effects:
     get:
       tags: [Range]
@@ -2693,12 +2712,14 @@ paths:
       operationId: listExerciseEffects
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     post:
       tags: [Range]
       summary: Propose a pending red effect (red or admin). Label, target, and command come from the scenario or Caldera. `byHand` records a Caldera effect as carried out by hand
       operationId: chooseExerciseEffect
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/effects/bulk:
     post:
       tags: [Range]
@@ -2706,6 +2727,7 @@ paths:
       operationId: bulkExerciseEffects
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/effects/{effectId}:
     post:
       tags: [Range]
@@ -2713,6 +2735,15 @@ paths:
       operationId: decideExerciseEffect
       security:
         - sessionCookie: []
+        - exerciseCookie: []
+  /api/exercise/{id}/proposal-history:
+    get:
+      tags: [Range]
+      summary: Earlier attack proposals the caller can reuse (red, admin)
+      operationId: listExerciseProposalHistory
+      security:
+        - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/flow:
     post:
       tags: [Range]
@@ -2720,6 +2751,7 @@ paths:
       operationId: controlExerciseFlow
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/preflight:
     post:
       tags: [Range]
@@ -2727,6 +2759,7 @@ paths:
       operationId: runExercisePreflight
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/submissions:
     post:
       tags: [Range]
@@ -2734,6 +2767,7 @@ paths:
       operationId: manageExerciseSubmissions
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/team-kit:
     get:
       tags: [Range]
@@ -2741,6 +2775,7 @@ paths:
       operationId: getExerciseTeamKit
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/grades:
     get:
       tags: [Range]
@@ -2748,12 +2783,14 @@ paths:
       operationId: listExerciseGrades
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     post:
       tags: [Range]
       summary: Record a manual grade, clear an override (`clear_override`), or run out-of-band QEMU guest-agent checks
       operationId: recordOrRunExerciseGrades
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/injects:
     get:
       tags: [Range]
@@ -2761,18 +2798,21 @@ paths:
       operationId: listExerciseInjects
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     post:
       tags: [Range]
       summary: Queue or immediately deliver a team notification (white, control, admin)
       operationId: createExerciseInject
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     patch:
       tags: [Range]
       summary: Manually deliver (on time or early), cancel, acknowledge, or rescind acknowledgement of a team notification (per team with `slotId` for exercise-wide notifications)
       operationId: updateExerciseInject
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/roe:
     get:
       tags: [Range]
@@ -2780,6 +2820,7 @@ paths:
       operationId: listExerciseRoeViolations
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     post:
       tags: [Range]
       summary: Raise an observed Blue off-limit action / ROE violation for white cell review (white, control, red, admin)
@@ -2789,19 +2830,22 @@ paths:
       operationId: raiseExerciseRoeViolation
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     patch:
       tags: [Range]
       summary: Confirm (apply grading penalty and optionally queue playbook branch notification) or dismiss an ROE violation (white, control, admin)
       operationId: reviewExerciseRoeViolation
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/report:
     get:
       tags: [Range]
-      summary: Export After-Action Report (json, markdown, html) for white, control, and admin
+      summary: Export After-Action Report (json, markdown, html) for white, control, and admin. A closed exercise returns its archived report
       operationId: exportExerciseReport
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/{id}/alerts:
     get:
       tags: [Range]
@@ -2809,16 +2853,20 @@ paths:
       operationId: listExerciseCandidateAlerts
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     post:
       tags: [Range]
       summary: Record a blue candidate alert (never feeds red ground truth)
       operationId: createExerciseCandidateAlert
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/auth/exercise/login:
     post:
       tags: [Range]
       summary: Sign in with an exercise-only account (rate limited per account)
+      description: >-
+        Takes `username` and `password` and sets the exercise session cookie. Five wrong passwords lock that account for 15 minutes (429).
       operationId: exerciseAccountLogin
   /api/auth/exercise/logout:
     post:
@@ -2840,12 +2888,16 @@ paths:
     post:
       tags: [Range]
       summary: Create exercise-only accounts and return their passwords once
+      description: >-
+        Takes `accounts` (`displayName`, `cell` of blue, red, or white, `slotId`) and optional `expiresAt` in epoch milliseconds, at most 30 days ahead.
       operationId: createExerciseAccounts
       security:
         - sessionCookie: []
     patch:
       tags: [Range]
       summary: Reset, disable, enable, or change the expiry of exercise-only accounts
+      description: >-
+        `action` is `reset_password`, `disable`, `enable`, or `expiry` (with `accountIds` and `expiresAt`).
       operationId: updateExerciseAccount
       security:
         - sessionCookie: []
@@ -2865,6 +2917,8 @@ paths:
     post:
       tags: [Range]
       summary: Start a background team action, or cancel or retry a job (admin)
+      description: >-
+        `action` is `provision`, `clean_snapshot`, `reset`, `sync_vms`, or `enable_testing` with `slotIds`, or `cancel` or `retry` with `jobId`. Answers 202.
       operationId: startExerciseJob
       security:
         - sessionCookie: []
@@ -2875,15 +2929,20 @@ paths:
       operationId: getExerciseClosure
       security:
         - sessionCookie: []
+        - exerciseCookie: []
     post:
       tags: [Range]
       summary: Start closing out the exercise (admin)
+      description: >-
+        `disposition` is `power_off`, `destroy` (needs `confirmName`), `next_cohort`, or `keep`. Optional `releaseDebrief`, `debriefNote`, `disableAccounts`, `ignoreSweepErrors`, `nextName`, and `keepStaff`. Runs as a background job. A closed exercise refuses changes with 409.
       operationId: closeExercise
       security:
         - sessionCookie: []
     patch:
       tags: [Range]
       summary: Release or withdraw the debrief (control, admin)
+      description: >-
+        Takes `released` and optional `debriefNote`.
       operationId: releaseExerciseDebrief
       security:
         - sessionCookie: []
@@ -2897,6 +2956,8 @@ paths:
     post:
       tags: [Range]
       summary: Set analyst seats, retry post-clone setup, or change Control Zone access (admin)
+      description: >-
+        `action` is `seats` (`slotId`, `seats`), `retry_post_clone` (`slotId`), or `ingress` (`restrict`).
       operationId: updateExerciseRangePlan
       security:
         - sessionCookie: []
@@ -2904,6 +2965,8 @@ paths:
     get:
       tags: [Range]
       summary: Exercise manifest of a blueprint, or whether a Hot Clone source can be used (admin)
+      description: >-
+        Pass `blueprintId` or `sourceId`.
       operationId: getExerciseManifest
       security:
         - sessionCookie: []
@@ -2921,6 +2984,7 @@ paths:
       operationId: listExerciseConsoleVms
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/control-zone:
     post:
       tags: [Range]
@@ -3008,6 +3072,7 @@ paths:
       operationId: getExerciseInbox
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/me:
     get:
       tags: [Range]
@@ -3015,6 +3080,7 @@ paths:
       operationId: getExerciseMe
       security:
         - sessionCookie: []
+        - exerciseCookie: []
   /api/exercise/prerequisites:
     get:
       tags: [Range]
@@ -3073,7 +3139,7 @@ paths:
   /api/exercise/options:
     get:
       tags: [Range]
-      summary: Autopopulated setup options for LUX admins and unscoped exercise control (blueprints, ranges, host resources, and Hot Clone sources are admin-only; control gets assignable users, scenarios, inject presets, and pre-flight status). `?estimate=<blueprint>` sizes one blueprint
+      summary: Autopopulated setup options for LUX admins and unscoped exercise control (blueprints, ranges, host resources, and Hot Clone sources are admin-only; control gets assignable users, scenarios, inject presets, and pre-flight status). `?estimate=<blueprint>` sizes one blueprint and `?background=1` may use cached data
       operationId: getExerciseSetupOptions
       security:
         - sessionCookie: []
@@ -6154,6 +6220,7 @@ paths:
       operationId: getVncInfo
       security:
         - sessionCookie: []
+        - exerciseCookie: []
       parameters:
         - name: vmId
           in: query

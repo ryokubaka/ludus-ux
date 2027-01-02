@@ -113,6 +113,8 @@ import {
   rangeErrorKeepsSnapshot,
 } from "@/lib/ui/range-refresh-state"
 import { fetchPersistedRangeStatus } from "@/lib/ui/range-pb-status"
+import { BASE_POLL_MS, isBusyRangeState, rangeSignature } from "@/lib/ui/idle-poll-backoff"
+import { useIdlePollBackoff } from "@/hooks/use-idle-poll-backoff"
 import { mergePersistedRangeState } from "@/lib/ui/range-state-merge"
 
 const MAX_FAST_SHORT_VM_POLLS = 4
@@ -245,6 +247,15 @@ function DashboardPage({ initialHostResources = false }: DashboardProps) {
   // inventory comes from Ludus `/range`. A failed poll is NOT relabeled as fresh:
   // React Query keeps the last verified data and `dataUpdatedAt` stays at the
   // last success, so the UI can show "Refreshing" or "Unavailable" truthfully.
+  const pollKey = `${scopeTag}|${selectedRangeId ?? ""}`
+  const pollBusy = isStreaming || deploying || aborting
+  const rangePoll = useIdlePollBackoff(pollKey, () => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.rangeStatus(scopeTag, selectedRangeId) })
+  })
+  const persistedPoll = useIdlePollBackoff(pollKey, () => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.rangePersisted(scopeTag, selectedRangeId) })
+  })
+
   const {
     data: rangeData,
     isLoading,
@@ -296,6 +307,8 @@ function DashboardPage({ initialHostResources = false }: DashboardProps) {
         typeof data.numberOfVMs === "number" && Number.isFinite(data.numberOfVMs) ? data.numberOfVMs : 0
       const shortVmList = expectedVms > 0 && newVMs.length < expectedVms
 
+      rangePoll.record(pollKey, rangeSignature({ ...data, VMs: resolved.vms }))
+
       return {
         ...data,
         VMs: resolved.vms,
@@ -311,13 +324,19 @@ function DashboardPage({ initialHostResources = false }: DashboardProps) {
     // A list that stays short for MAX_FAST_SHORT_VM_POLLS polls is authoritative.
     refetchInterval: (q) => {
       const snap = q.state.data
-      if (!snap) return 15_000
+      if (!snap) return BASE_POLL_MS
       const hasUnconfirmed = (snap.__unconfirmedVmKeys?.length ?? 0) > 0
       const shortPolls = snap.__shortVmPolls ?? 0
       if (hasUnconfirmed || (shortPolls > 0 && shortPolls < MAX_FAST_SHORT_VM_POLLS)) {
         return 2_500
       }
-      return 15_000
+      const persisted = queryClient.getQueryData<{ range: RangeObject | null } | null>(
+        queryKeys.rangePersisted(scopeTag, selectedRangeId),
+      )
+      if (pollBusy || q.state.status === "error" || isBusyRangeState(snap.rangeState) || isBusyRangeState(persisted?.range?.rangeState)) {
+        return BASE_POLL_MS
+      }
+      return rangePoll.intervalMs(pollKey)
     },
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
@@ -362,11 +381,19 @@ function DashboardPage({ initialHostResources = false }: DashboardProps) {
     queryFn: async () => {
       const rid = selectedRangeId?.trim()
       if (!rid) return null
-      return fetchPersistedRangeStatus(rid)
+      const status = await fetchPersistedRangeStatus(rid)
+      persistedPoll.record(pollKey, rangeSignature(status.range))
+      return status
     },
     enabled: !rangeCtxLoading && !hasNoRanges && !!selectedRangeId?.trim(),
     staleTime: STALE.short,
-    refetchInterval: 15_000,
+    refetchInterval: (q) => {
+      const persisted = q.state.data?.range
+      if (!persisted || pollBusy || isBusyRangeState(persisted.rangeState) || isBusyRangeState(rangeData?.rangeState)) {
+        return BASE_POLL_MS
+      }
+      return persistedPoll.intervalMs(pollKey)
+    },
     refetchIntervalInBackground: false,
   })
 

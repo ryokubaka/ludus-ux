@@ -9,6 +9,8 @@
 
 Optional: `PROXMOX_SSH_KEY_PASSPHRASE` for encrypted SSH keys.
 
+LUX keeps a few host SSH connections open and reuses them for commands from the same account and credential. An idle connection closes after a minute, and none is reused after 10 minutes. Changing the SSH settings, changing a password through LUX, or forgetting a host key closes them at once. **Test host SSH & admin API** and the lux-host install always sign in on a new connection. If a connection drops while a command may be running, LUX reports the error and does not run the command again unless it only reads.
+
 ## Console authentication
 
 noVNC and `.vv` downloads use the logged-in LUX user's PAM identity instead of `PROXMOX_SSH_USER`.

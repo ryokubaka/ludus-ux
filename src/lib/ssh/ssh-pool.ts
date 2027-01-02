@@ -193,6 +193,8 @@ function open(cfg: ConnectConfig, identity: string, pooled: boolean): PooledConn
   conn.ready = new Promise<void>((resolve, reject) => {
     client.on("ready", () => {
       conn.connected = true
+      // Each command is several small packets; Nagle would add a delayed ACK to every one.
+      client.setNoDelay(true)
       conn.openedAt = conn.lastSeenAt = Date.now()
       startKeepalive(conn)
       resolve()

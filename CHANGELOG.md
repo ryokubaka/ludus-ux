@@ -26,6 +26,10 @@ A capability that is new in a release is one **[Add]** bullet. Work that only ma
 - [Fix] **Corrupted Ludus playbooks** — A deploy no longer applies several edits to one Ludus playbook at once, which could corrupt `configure-dc.yml` and fail the deploy.
 - [Fix] **Testing Mode status for non-default ranges** — When PocketBase is down, the Testing Mode page queries `GET /range?rangeID=<id>` for ranges the default `GET /range` omits, so secondary ranges show the right state.
 - [Improve] **Settings layout** — GOAD and LudusHound paths move next to their toggles under a new **Deploy & Integrations** tab; the Ludus path moves under General → Ludus Server.
+- [Perf] **Host SSH reuse** — Host commands share a few persistent SSH connections. Dead connections are replaced, and a command that may have run is not repeated.
+- [Perf] **Deploy log polling** — The server checks for new deploy logs less often when idle, wakes on deploy, and reads only new output. Log streams from the same user share reads and check range state less often.
+- [Perf] **Dashboard polling** — An idle dashboard slows from every 15 seconds to once a minute. Range access and admin page checks are reused briefly and cleared on changes, and a VM list that stays short is no longer retried on every poll.
+- [Perf] **Per-request overhead** — Settings are cached until the database changes, and expired sessions and old log markers are pruned on an interval.
 
 ## [1.8.0] - 2026-12-27
 

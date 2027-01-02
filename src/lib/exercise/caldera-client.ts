@@ -4,6 +4,7 @@ import http from "http"
 import https from "https"
 import { Client as SSHClient, type ConnectConfig } from "ssh2"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
+import { recoverControlCalderaKey } from "@/lib/exercise/caldera-key"
 import { execRelay, PY_EMIT } from "@/lib/exercise/caldera-relay"
 import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import { findVmForHost, vmMatchesHost } from "@/lib/exercise/effect-targets"
@@ -581,21 +582,44 @@ export async function calderaRequest<T = unknown>(
     return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) }
   }
 
+  const res = await sendCalderaRequest<T>(slot, target, baseUrl, target.apiKey, method, path, body)
+  if (res.status !== 401) return res
+  // Caldera refuses a bad key before acting, so sending again is safe.
+  const fresh = await recoverKey(slot, target)
+  return fresh ? sendCalderaRequest<T>(slot, target, baseUrl, fresh, method, path, body) : res
+}
+
+async function recoverKey(slot: ExerciseSlot, target: ResolvedCalderaTarget): Promise<string | null> {
+  if (target.source !== "control_range") return null
+  const fresh = await recoverControlCalderaKey(slot.exerciseId, target.apiKey).catch(() => null)
+  if (fresh) invalidateCalderaSlotSnapshotCache(slot.exerciseId)
+  return fresh
+}
+
+function sendCalderaRequest<T>(
+  slot: ExerciseSlot,
+  target: ResolvedCalderaTarget,
+  baseUrl: URL,
+  apiKey: string,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<CalderaResponse<T>> {
   switch (target.transport) {
     case "ssh_tunnel":
-      return calderaRequestViaSshTunnel<T>(baseUrl, target.apiKey, method, path, body)
+      return calderaRequestViaSshTunnel<T>(baseUrl, apiKey, method, path, body)
     case "guest_agent":
       return calderaRequestViaGuestAgent<T>(
         target.vmProxmoxId,
         baseUrl,
-        target.apiKey,
+        apiKey,
         method,
         path,
         body,
         target.source === "control_range" ? calderaSlotAgentGroup(slot) : null,
       )
     default:
-      return calderaRequestDirect<T>(baseUrl, target.apiKey, method, path, body)
+      return calderaRequestDirect<T>(baseUrl, apiKey, method, path, body)
   }
 }
 
@@ -651,7 +675,7 @@ async function calderaFetchSlotSnapshotViaGuestAgent(
   baseUrl: URL,
   apiKey: string,
   withCatalog: boolean,
-): Promise<CalderaSlotSnapshot> {
+): Promise<CalderaSlotSnapshot & { keyRejected?: boolean }> {
   if (!vmProxmoxId) {
     return {
       reachable: false,
@@ -687,7 +711,7 @@ async function calderaFetchSlotSnapshotViaGuestAgent(
     ...PY_SLIM_OPS,
     "s_ag, agents, e_ag = fetch('/api/v2/agents')",
     "if s_ag < 200 or s_ag >= 300:",
-    "  emit({'reachable': False, 'error': e_ag or f'HTTP {s_ag}', 'agents': [], 'adversaries': [], 'abilities': [], 'operations': []})",
+    "  emit({'reachable': False, 'status': s_ag, 'error': e_ag or f'HTTP {s_ag}', 'agents': [], 'adversaries': [], 'abilities': [], 'operations': []})",
     "  sys.exit(0)",
     "s_adv, advs, e_adv = fetch('/api/v2/adversaries') if cfg.get('catalog') else (200, [], None)",
     "s_ab, abs_raw, e_ab = fetch('/api/v2/abilities') if cfg.get('catalog') else (200, [], None)",
@@ -719,8 +743,9 @@ async function calderaFetchSlotSnapshotViaGuestAgent(
     }
   }
   try {
-    const parsed = JSON.parse(execRes.stdout.trim()) as Partial<CalderaSlotSnapshot>
+    const parsed = JSON.parse(execRes.stdout.trim()) as Partial<CalderaSlotSnapshot> & { status?: number }
     return {
+      ...(parsed.status === 401 ? { keyRejected: true } : {}),
       reachable: Boolean(parsed.reachable),
       error: typeof parsed.error === "string" && parsed.error ? parsed.error : null,
       agents: Array.isArray(parsed.agents) ? parsed.agents : [],
@@ -810,7 +835,13 @@ async function readCalderaSnapshot(
 ): Promise<CalderaSlotSnapshot> {
   let snapshot: CalderaSlotSnapshot
   if (target.transport === "guest_agent") {
-    snapshot = await calderaFetchSlotSnapshotViaGuestAgent(target.vmProxmoxId, baseUrl, target.apiKey, !catalog)
+    let read = await calderaFetchSlotSnapshotViaGuestAgent(target.vmProxmoxId, baseUrl, target.apiKey, !catalog)
+    if (read.keyRejected) {
+      const fresh = await recoverKey(slot, target)
+      if (fresh) read = await calderaFetchSlotSnapshotViaGuestAgent(target.vmProxmoxId, baseUrl, fresh, !catalog)
+      delete read.keyRejected
+    }
+    snapshot = read
     if (catalog && snapshot.reachable) {
       snapshot = { ...snapshot, adversaries: catalog.adversaries, abilities: catalog.abilities }
     }

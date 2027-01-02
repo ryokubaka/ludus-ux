@@ -19,6 +19,7 @@ import { getJob } from "@/lib/hotclone/store"
 import { isTerminalJobStatus } from "@/lib/hotclone/job-stream-parse"
 import { resolveExerciseLudusApiKey, resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import { calderaKillAllOperations, invalidateCalderaSlotSnapshotCache, resolveCalderaTargetForSlot } from "@/lib/exercise/caldera-client"
+import { readCalderaKeyFromGuest } from "@/lib/exercise/caldera-key"
 import { assertExerciseHotcloneAllowed } from "@/lib/exercise/hotclone-support"
 import { parseRangeVmConfig, type RangeVmConfig } from "@/lib/exercise/vm-config"
 import { startRangeDeploy } from "@/lib/range/range-deploy"
@@ -42,7 +43,7 @@ import {
   resolveControlCalderaUrl,
 } from "@/lib/exercise/slot-blueprint-patch"
 import type { ExerciseRedOpsMode, ExerciseSlot, ExerciseVm, ExerciseVmCell, ExerciseVmOs, ExerciseVmZone } from "@/lib/exercise/types"
-import { proxmoxGuestExec, proxmoxVmPowerAction } from "@/lib/proxmox/proxmox-guest-agent"
+import { proxmoxVmPowerAction } from "@/lib/proxmox/proxmox-guest-agent"
 import { runTestingStartEfiEnrollPreflight } from "@/lib/proxmox/proxmox-testing-stop-preflight"
 import { ensureHubModeForPowerOn } from "@/lib/sdn/range-vnet-control"
 
@@ -705,29 +706,8 @@ export async function discoverControlRangeCaldera(
     return { found: false, calderaUrl: null, calderaVmProxmoxId: null, calderaApiKey: null, vmName: null }
   }
 
-  let calderaApiKey: string | null = null
-  try {
-    const creds = resolveExerciseProxmoxCredentials()
-    const py = [
-      "import re, pathlib",
-      "for p in ['/opt/caldera/conf/local.yml', '/opt/caldera/conf/default.yml']:",
-      "  fp = pathlib.Path(p)",
-      "  if fp.exists():",
-      "    txt = fp.read_text('utf-8', 'ignore')",
-      "    m = re.search(r'^\\s*api_key_red\\s*:\\s*[\"\\']?([^\\s\"\\'#]+)', txt, re.M)",
-      "    if m:",
-      "      print(m.group(1))",
-      "      break",
-    ].join("\n")
-    const execRes = await proxmoxGuestExec(creds, calderaVm.proxmoxId, ["/usr/bin/python3", "-c", py], {
-      timeoutMs: 12_000,
-    })
-    if (execRes.ok && execRes.stdout.trim()) {
-      calderaApiKey = execRes.stdout.trim().split(/\s+/)[0] || null
-    }
-  } catch {
-    // Non-fatal: admin can still enter the API key manually
-  }
+  // A missing key is not fatal: an admin can still enter it.
+  const calderaApiKey = await readCalderaKeyFromGuest(calderaVm.proxmoxId)
 
   return {
     found: true,

@@ -23,7 +23,6 @@ import {
   syncSlotVmsFromLudus,
 } from "@/lib/exercise/slot-lifecycle"
 import {
-  getExerciseControlCalderaApiKey,
   getExerciseRecord,
   getExerciseSlot,
   getExerciseVmByProxmoxId,
@@ -193,27 +192,21 @@ async function refreshControlZone(exerciseId: string, apiKey: string): Promise<v
   if (zone === "ready" && (!current?.controlCalderaUrl || (!current.controlCalderaHasApiKey && current.controlCalderaVmProxmoxId != null))) {
     void discoverCaldera(exerciseId, rangeId, apiKey)
   } else if (zone === "ready" && current?.controlCalderaHasApiKey && current.controlCalderaVmProxmoxId != null) {
-    void refreshRejectedKey(exerciseId, rangeId, apiKey)
+    void refreshRejectedKey(exerciseId)
   }
 }
 
-/** A redeployed Control Zone can come back with a new key. Read it again when Caldera rejects the saved one. */
-async function refreshRejectedKey(exerciseId: string, rangeId: string, apiKey: string): Promise<void> {
+/**
+ * A redeployed Control Zone can come back with a new key. Requests recover on their own when
+ * Caldera rejects the key. This probe covers the time nobody is asking.
+ */
+async function refreshRejectedKey(exerciseId: string): Promise<void> {
   const state = presenceState()
   if (Date.now() - (state.keyCheckedAt.get(exerciseId) ?? 0) < KEY_CHECK_MS) return
   state.keyCheckedAt.set(exerciseId, Date.now())
   try {
     const slot = listExerciseSlots(exerciseId).find((s) => resolveCalderaTargetForSlot(s)?.source === "control_range")
-    if (!slot) return
-    const probe = await calderaRequest(slot, "GET", "/api/v2/agents")
-    if (probe.status !== 401 && probe.status !== 403) return
-    const found = await discoverControlRangeCaldera(rangeId, apiKey)
-    const exercise = getExerciseRecord(exerciseId)
-    if (!found.calderaApiKey || !exercise || !sameId(exercise.controlRangeId, rangeId)) return
-    if (found.calderaApiKey === getExerciseControlCalderaApiKey(exerciseId)) return
-    updateExerciseSettings(exerciseId, { controlCalderaApiKey: found.calderaApiKey })
-    invalidateCalderaSlotSnapshotCache(exerciseId)
-    console.log(`[exercise] ${exerciseId}: read a new Caldera key from ${rangeId}`)
+    if (slot) await calderaRequest(slot, "GET", "/api/v2/agents")
   } catch {
     // Tried again later.
   }

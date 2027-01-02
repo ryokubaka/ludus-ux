@@ -5,7 +5,7 @@
  * transports announce a write without importing their caches.
  */
 
-export type InvalidationTopic = "ludus-write" | "ssh-credentials"
+export type InvalidationTopic = "ludus-write" | "ssh-credentials" | "deploy-start"
 
 type Listener = (detail: string) => void
 

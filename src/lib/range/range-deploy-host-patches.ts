@@ -9,6 +9,7 @@ import {
   applyLudusWinAsyncTimeout,
 } from "@/lib/ludus/ludus-ansible-speedups"
 import { getSettings } from "@/lib/settings/settings-store"
+import { notifyInvalidation } from "@/lib/core/process-invalidation"
 import { mapWithConcurrency } from "@/lib/core/concurrency"
 import { TtlCache } from "@/lib/core/server-cache"
 
@@ -350,6 +351,7 @@ export async function ensureRangeDeployHostPatches(
   body: unknown,
   opts?: { configText?: string | null },
 ): Promise<HostPlaybookPatch> {
+  notifyInvalidation("deploy-start")
   return enqueueHostPatchRun(() => runRangeDeployHostPatches(body, opts))
 }
 

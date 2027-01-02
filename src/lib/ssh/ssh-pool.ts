@@ -7,6 +7,7 @@
  */
 
 import type { Socket } from "net"
+import { StringDecoder } from "string_decoder"
 import { Client as SSHClient, type ClientChannel, type ConnectConfig } from "ssh2"
 import { onInvalidation } from "@/lib/core/process-invalidation"
 import { attachSshHostVerifier, explainSshHostKeyError } from "@/lib/ssh/ssh-host-key"
@@ -320,12 +321,15 @@ function run(conn: PooledConnection, command: string, stdin: string | undefined)
         conn.lastSeenAt = Date.now()
         let stdout = ""
         let stderr = ""
+        // Keeps a multibyte character split across chunks intact.
+        const outDecoder = new StringDecoder("utf8")
+        const errDecoder = new StringDecoder("utf8")
         stream.on("data", (d: Buffer) => {
-          stdout += d.toString()
+          stdout += outDecoder.write(d)
           conn.lastSeenAt = Date.now()
         })
         stream.stderr.on("data", (d: Buffer) => {
-          stderr += d.toString()
+          stderr += errDecoder.write(d)
           conn.lastSeenAt = Date.now()
         })
         stream.on("error", (streamErr: Error) => finish(() => reject(new CommandFailure(streamErr, false))))
@@ -335,6 +339,8 @@ function run(conn: PooledConnection, command: string, stdin: string | undefined)
             finish(() => reject(new CommandFailure(conn.error ?? new Error("SSH connection closed"), false)))
             return
           }
+          stdout += outDecoder.end()
+          stderr += errDecoder.end()
           finish(() => resolve({ stdout, stderr, code }))
         })
         if (stdin != null) stream.end(stdin)

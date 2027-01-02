@@ -1,192 +1,185 @@
-# Operation IRON WATER — 5-Day Cyber Training Exercise Playbook
+# Operation IRON WATER Exercise Playbook
 
-**Operation IRON WATER** is a five-day, full-spectrum Red vs. Blue cyber defense exercise built for **Ludus UX (LUX)** and the `ludus-source-meow/training-range` blueprint. One or more isolated Blue Teams defend a simulated municipal water utility (**Meridian Municipal Water Authority**, domain `meow.local`) spanning Enterprise IT, a dedicated SOC stack, and an ICS/OT treatment plant network against a realistic, progressive adversary (**HYDROSPIDER**) orchestrated through LUX's White Cell–gated MITRE Caldera workflow and human Red Team operators.
+Operation IRON WATER is a defensive exercise for LUX and the `ludus-source-meow` training blueprints. Each blue team defends its own copy of Meridian Municipal Water Authority (`meow.local`) while exercise staff play the intrusion group HYDROSPIDER.
 
-### Realism Layer: Enterprise Clutter, Fake Internet & Live Users
+## Choose a scenario
 
-- **Enterprise Active Directory:** `meow.local` (or `ironwater.local`, if your blueprint is configured with that name) is seeded BadBlood-style with 350+ enterprise users, 60+ nested security groups, and random corporate GPOs. `DC01` also runs an Active Directory Certificate Services **Enterprise CA** with deliberately misconfigured certificate templates (`ESC1`, `ESC4`, `ESC8`). Blue has to hunt through real AD clutter with BloodHound, Certipy, or PowerShell; three obvious accounts will not jump out.
-- **Fake Internet (Hollownet):** an `*-inet` VM on **VLAN 50** serves 360+ predefined websites over HTTPS (certificates from a lab CA) and answers catch-all DNS.
-- **Constant user emulation (CMU SEI GHOSTS):** domain users on `WS01` and `WS02` browse those sites and open and edit Word (`.docx`) and PowerPoint (`.pptx`) documents all day.
-- **Automatic Testing Mode:** LUX places deployed Blue ranges into Ludus Testing Mode (`block_internet: true`), so no external Internet traffic leaks out while Hollownet simulates web and DNS traffic inside the range.
+| Scenario | Length | Blueprint | Objectives | Use it for |
+|---|---|---|---|---|
+| [Five days](iron-water-5day-scenario.yml) | 5 × 7 h | `training-range` | 29, six of them manual | A full course |
+| [One day](iron-water-1day-scenario.yml) | 7 h | `training-range` | 9, one manual | A workshop |
+| [Lite](lite-marker-scenario.yml) | 2 h | `training-range-lite` | 6, all automated | Rehearsals and small hosts |
 
----
+All three ship with LUX under **Sample scenarios**. They use day-relative timing and score objectives as a percentage.
 
-## Playbook Package & OPSEC Distribution
+## Documents
 
-This playbook is intentionally split by audience so Exercise Control can distribute the Blue Team packet without leaking the MSEL, Red Cell playbooks, or future-day Purple Time material.
+| Document | Audience |
+|---|---|
+| [blue-team-inbrief.md](blue-team-inbrief.md) | Blue teams. The only document to hand out |
+| [cell-operations.md](cell-operations.md) | Exercise control, white, red, and admins |
+| [msel-and-grading.md](msel-and-grading.md) | Staff only. Every event and the scoring rules |
+| [purple-time-guides.md](purple-time-guides.md) | Staff. Debriefs, one day at a time |
+| `artifacts/` | Inert files for manual events |
 
-| Document | Audience | Classification / Spoiler Policy | What It Covers |
-|---|---|---|---|
-| [README.md](README.md) *(this file)* | Exercise Control, Admins, White, Red | Control / Facilitator | Exercise overview, 5-day arc, range topology, scaling & capacity, pre-exercise timeline, safety & teardown |
-| [blue-team-inbrief.md](blue-team-inbrief.md) | **Blue Teams** *(safe to distribute)* | **BLUE-SAFE — ZERO SPOILERS** | Scenario brief, Commander's Intent, ROE, asset & tool map, LUX Blue portal guide, reporting templates, shift checklists |
-| [cell-operations.md](cell-operations.md) | Exercise Control, White, Red, Admins | Control / Cell Staff | Minute-by-minute daily battle rhythm, per-cell LUX SOPs, 2-stage approval discipline, contingencies & troubleshooting |
-| [msel-and-grading.md](msel-and-grading.md) | White Cell & Red Cell ONLY | **SPOILERS — DO NOT SHARE WITH BLUE** | Complete 5-day MSEL (25+ injects & exploits), exact MITRE ATT&CK / ICS mappings, expected Blue telemetry, intended responses, automated QEMU grading & rubric |
-| [purple-time-guides.md](purple-time-guides.md) | Red Cell & White Cell (presented daily) | **DAY-GATED** *(release 1 day at a time)* | End-of-day 45-minute Purple Time walkthroughs for Days 1–5 with exact queries, IOCs, tuning tips, and strict next-day spoiler firewalls |
-| [iron-water-5day-scenario.yml](iron-water-5day-scenario.yml) | Exercise Control / LUX Import | Control / LUX Scenario | Ready-to-import LUX Scenario YAML with all automated QEMU checks, scoring weights, and exercise-clock scheduled notifications |
+## Story
 
-> [!CAUTION]
-> **OPSEC Rule:** Never give Blue Team access to `msel-and-grading.md`, `purple-time-guides.md`, `iron-water-5day-scenario.yml`, or `cell-operations.md` before the Day 5 Hotwash. Blue Teams receive **only** `blue-team-inbrief.md` prior to STARTEX.
+| Day | Theme | What happens |
+|---|---|---|
+| 1 | Quiet Storm | A foothold on `WS01` wakes up and spreads to `WS02` |
+| 2 | Digging In | Persistence on both workstations and a gap in monitoring |
+| 3 | Crown Jewels | The intruder reaches `DC01` and `velo` and eyes the plant |
+| 4 | Crossing the Air-Gap | Foothold on `hmi` and a raised tank setpoint |
+| 5 | Full-Court Press | IT and the plant are hit together, then the debrief |
 
----
+Automated events use only benign marker abilities. Events that need something else, such as creating an account, are done by hand.
 
-## Five-Day Narrative Arc
+## The range
 
-**Adversary Persona:** *HYDROSPIDER* — a patient, financially/geopolitically motivated intrusion group targeting regional critical infrastructure. Rather than smashing the network on Day 1, HYDROSPIDER follows a realistic operational tempo so Blue Teams build baseline mastery before facing escalating multi-domain pressure:
+### `training-range`
+
+14 VMs, 67 GB RAM, and 34 vCPUs per team, plus the router. Each extra analyst seat adds 4 GB and 2 vCPUs.
+
+| VM | Address | OS | Purpose | Cell | Agent | RAM |
+|---|---|---|---|---|---|---|
+| `dc01` | 10.X.10.10 | Windows Server 2019 | Domain controller and certificate authority | blue | yes | 4 GB |
+| `ws01` | 10.X.10.11 | Windows 11 | Workstation with a simulated user | blue | yes | 4 GB |
+| `ws02` | 10.X.10.12 | Windows 11 | Workstation with a simulated user | blue | yes | 4 GB |
+| `analyst01` | 10.X.10.13 | Windows 11 | Analyst desktop | blue |  | 4 GB |
+| `velo` | 10.X.10.20 | Debian 13 | Velociraptor, BloodHound, `ad-collect`, `cert-audit` | blue |  | 6 GB |
+| `openvas` | 10.X.10.21 | Debian 13 | OpenVAS scanner | blue |  | 8 GB |
+| `so` | 10.X.20.20 | Security Onion 3.5 | Security Onion 3.5 | blue |  | 20 GB |
+| `hmi` | 10.X.40.10 | Debian 13 | FUXA operator panel | blue | yes | 2 GB |
+| `plc` | 10.X.40.20 | Debian 13 | OpenPLC read-only supervisor | blue |  | 2 GB |
+| `sim` | 10.X.40.30 | Debian 13 | Tank simulator | blue |  | 2 GB |
+| `inet` | 10.X.50.10 | Debian 13 | Simulated internet (Hollownet) | control |  | 2 GB |
+| `cdn01` | 10.X.50.20 | Debian 13 | Red redirector | red |  | 1 GB |
+| `kali01` | 10.X.99.1 | Kali | Red workstation with Adaptix | red |  | 4 GB |
+| `kali02` | 10.X.99.2 | Kali | Red workstation | red |  | 4 GB |
 
 ```mermaid
-flowchart LR
-    D1["Day 1: Baseline & Recon<br/>08:00–17:00 (T+0–480m)<br/>Foothold on WS01/WS02,<br/>AD & host discovery,<br/>initial payload staging"]
-    D2["Day 2: Persistence & Evasion<br/>08:00–17:00 (T+480–960m)<br/>Scheduled tasks, rogue accounts,<br/>Sysmon impairment attempt,<br/>first containment battles"]
-    D3["Day 3: Escalation & Lateral<br/>08:00–17:00 (T+960–1440m)<br/>Credential harvesting, DC01<br/>foothold, IT Linux probing,<br/>management escalation"]
-    D4["Day 4: IT-to-OT Pivot<br/>08:00–17:00 (T+1440–1920m)<br/>Pivot into VLAN 40 HMI,<br/>OT cron persistence,<br/>Modbus setpoint tampering"]
-    D5["Day 5: Surge & Hotwash<br/>08:00–17:00 (T+1920–2400m)<br/>Coordinated IT+OT wave,<br/>executive comms pressure,<br/>ENDEX, AAR & full debrief"]
-    D1 --> D2 --> D3 --> D4 --> D5
+graph LR
+    subgraph CTRL["Shared Control Zone"]
+        CAL["Caldera :8888"]
+    end
+    subgraph TEAM["One range per team"]
+        RED["VLAN 99 red<br/>kali01, kali02"]
+        IT["VLAN 10 IT<br/>dc01, ws01, ws02, analyst01, velo, openvas"]
+        SOC["VLAN 20 SOC<br/>so"]
+        OT["VLAN 40 plant<br/>hmi, plc, sim"]
+        NET["VLAN 50 simulated internet<br/>inet, cdn01"]
+    end
+    RED --> IT
+    RED --> OT
+    IT --> OT
+    IT --> SOC
+    IT --> NET
+    IT -. agent .-> CAL
+    OT -. agent .-> CAL
 ```
 
-| Day | Theme | Exercise Clock Range | Primary Zones Hit | Key Training Objectives |
-|---|---|---|---|---|
-| **Day 1** | *Quiet Storm* — Onboarding, Baseline & Initial Foothold | `T+0m` – `T+480m` | VLAN 10 (IT), VLAN 20 (SOC) | Tool orientation, asset & account baselining, first alert triage, identifying anomalous discovery & staging on `WS01`/`WS02` |
-| **Day 2** | *Digging In* — Persistence & Defense Evasion | `T+480m` – `T+960m` | VLAN 10 (IT) | Hunting scheduled tasks & rogue local users, spotting Sysmon tampering, executing live eradication without breaking services |
-| **Day 3** | *Crown Jewels* — Credential Access & Domain Pivot | `T+960m` – `T+1440m` | VLAN 10 (IT: `DC01`, `velo`) | Detecting credential theft & lateral movement, protecting Active Directory (`meow.local`), investigating Linux infrastructure hosts |
-| **Day 4** | *Crossing the Air-Gap* — IT-to-OT Pivot & Process Impact | `T+1440m` – `T+1920m` | VLAN 10 → VLAN 40 (OT) | Recognizing IT→OT pivot on `hmi`, monitoring FUXA/OpenPLC/Modbus registers, safe OT incident response without causing process outage |
-| **Day 5** | *Full-Court Press* — Multi-Vector Surge, ENDEX & AAR | `T+1920m` – `T+2400m` | VLAN 10 + VLAN 40 | Operating under sustained tempo, coordinating IT + OT remediation simultaneously, executive SITREPs, full kill-chain Purple retrospective |
+- Traffic between VLANs is dropped unless a rule allows it.
+- Security Onion's sensor sees VLAN 10 only, including sessions from IT to the plant. Traffic inside VLAN 40 is visible only on the plant hosts.
+- `DC01` holds 350 generated users and a certificate authority with exposed templates (ESC1, ESC4, ESC8). The content is seeded, so every team gets the same directory.
+- Simulated users work on `WS01` (`jsmith`) and `WS02` (`mgarcia`).
+- Agents on `dc01`, `ws01`, `ws02`, and `hmi` join the group `<range id>-blue` in lowercase.
 
-> **Exercise Clock Convention:** LUX pauses the exercise clock overnight (`17:00` → `08:00`). All `offset_minutes` values in `iron-water-5day-scenario.yml` and `msel-and-grading.md` count **active exercise minutes** (480 minutes per 8-hour day, excluding overnight pause).
+### The plant
 
----
+The simulator models one water tank. The open inlet adds 1% a second. The controller runs the drain pump, which removes 2% a second, whenever the level is above the setpoint. The inlet never moves by itself. There is no pressure or dosing.
 
-## Range Architecture & Deployment Options
+| Register on `sim:502` | Meaning | Start |
+|---|---|---|
+| 0 | Level % | 40 |
+| 1 | Drain pump | 0 |
+| 2 | Setpoint % | 50 |
+| 3 | Inlet valve | 1 (open) |
 
-### Standard Multi-Team Architecture (Recommended)
+Every write is logged with its source in `/var/log/ludus-process-sim/modbus-writes.log` on `sim`. Restarting the simulator resets all registers. The PLC only reads: it mirrors registers 0-3 and adds a high alarm (4, at 80), a low alarm (5, at 20), a setpoint-outside-40-60 alarm (6), and a heartbeat (7).
 
-Deploy **one isolated Ludus range slot per Blue Team** (`EX1`, `EX2`, …, `EXn`) using `ryokubaka-ludus-source-meow/training-range` (or `training-range-lite` for slim rehearsals), paired with a single shared out-of-scope `training-control-zone` attached under **Exercise → Teams & users → Caldera server** so Blue Teams never discover a Caldera VM inside their own range.
+### `training-range-lite`
 
-```mermaid
-graph TB
-    subgraph CTRL["LUX Control Plane"]
-        LUX["LUX Web UI (HTTPS)<br/>Role-Based Cell Portal<br/>2-Stage Approval + QEMU Grading"]
-    end
-    subgraph SLOT["Per-Blue-Team Slot Range (EXn · 10.X.0.0/16)"]
-        subgraph V99["VLAN 99 — Red Cell Only"]
-            K1["kali01 + Adaptix C2<br/>10.X.99.1"]
-            K2["kali02<br/>10.X.99.2"]
-            CAL["caldera 5.2.0<br/>10.X.99.10:8888"]
-        end
-        subgraph V10["VLAN 10 — Blue IT (meow.local)"]
-            DC["DC01 (Win2019)<br/>10.X.10.10"]
-            WS1["WS01 (Win11)<br/>10.X.10.11"]
-            WS2["WS02 (Win11)<br/>10.X.10.12"]
-            AN["ANALYST01 (Win11)<br/>10.X.10.13"]
-            VELO["velo (Velociraptor)<br/>10.X.10.20:8889"]
-            OVAS["openvas (Greenbone)<br/>10.X.10.21:443"]
-        end
-        subgraph V20["VLAN 20 — Blue SOC"]
-            SO["so35 (Security Onion 3.5)<br/>10.X.20.20:443"]
-        end
-        subgraph V50["VLAN 50 — Fake Internet"]
-            INET["*-inet (Hollownet)<br/>DNS + HTTPS"]
-        end
-        subgraph V40["VLAN 40 — Blue OT / ICS"]
-            HMI["hmi (FUXA)<br/>10.X.40.10:1881"]
-            PLC["plc (OpenPLC v4)<br/>10.X.40.20:8443"]
-            SIM["sim (Modbus Tank/Pump)<br/>10.X.40.30:502"]
-        end
-    end
-    LUX -->|"Proxmox QEMU Guest Agent<br/>(Out-of-Band Grading + Caldera)"| SLOT
-    CAL -.->|"Sandcat TCP 8888"| DC
-    CAL -.->|"Sandcat TCP 8888"| WS1
-    CAL -.->|"Sandcat TCP 8888"| WS2
-    CAL -.->|"Sandcat TCP 8888"| HMI
-    AN -->|"SOC Console"| SO
-    WS1 -->|"Emulated user web traffic"| INET
-    WS2 -->|"Emulated user web traffic"| INET
-    HMI <-->|"Modbus TCP 502"| PLC
-    HMI <-->|"Modbus TCP 502"| SIM
+3 VMs, 8 GB RAM, and 6 vCPUs per team. Each extra seat adds 2 GB and 2 vCPUs. There is no red VM.
+
+| VM | Address | OS | Purpose | Cell | Agent | RAM |
+|---|---|---|---|---|---|---|
+| `target01` | 10.X.10.10 | Debian 13 | Linux target | blue | yes | 2 GB |
+| `analyst01` | 10.X.10.11 | Debian 13 | Analyst host | blue |  | 2 GB |
+| `ws01` | 10.X.10.12 | Windows Server 2019 | Windows target | blue | yes | 4 GB |
+
+### Control Zone
+
+`training-control-zone` is one shared VM (3 GB, 2 vCPUs) running Caldera. Its credentials are generated per install and kept in `/etc/caldera/credentials.json`. LUX reads the key itself. Team ranges reach only the agent endpoints.
+
+### Staff accounts
+
+Blue accounts are in the brief and under **Tools and accounts**. Staff also have `kali` / `kali` on the red VMs and the Adaptix password `pass` on `kali01`.
+
+## Preparation
+
+### Two weeks before
+
+- [ ] Turn on **Cyber Exercises** in **Settings → Deploy & Integrations**, or set `ENABLE_EXERCISE=true`. Configure the exercise service credentials from [environment.md](../environment.md).
+- [ ] If **Exercise** lists missing prerequisites, click **Set up prerequisites**.
+- [ ] Check capacity: 67 GB per team plus extra seats, with headroom for the host.
+- [ ] Prepare a private copy of the scenario (below).
+
+### The week before
+
+- [ ] Click **New exercise**. Pick a sample with **Use**, or load your copy with **Import a scenario file**. Keep **Caldera and hands-on** and choose or deploy a Control Zone.
+- [ ] On **Blue teams**, choose **Build from a blueprint** and set **Analyst seats per team**, ideally one per defender. Seats cannot be added cheaply later.
+- [ ] Assign staff on **Users**, then **Create and deploy**. LUX deploys two teams at a time by default.
+- [ ] Under **Teams & users → Exercise accounts**, click **Add accounts** for participants. Passwords are shown once. Participants sign in at `/login/exercise`.
+- [ ] Under **Edit**, set **Blue team VM access** to **Only while the exercise is running**.
+- [ ] Work through **Before you start** until every step is done.
+
+**Hot Clone** is optional. Build the source from the stock blueprint 0.7.0 or later and add extra seats to the source by hand. LUX finishes each clone itself. Moving Security Onion to a new address is experimental, so check its sensor and agents on every clone.
+
+### Dry run
+
+Run each kind of event once on one range, or in a separate rehearsal exercise, and confirm the evidence listed in the MSEL:
+
+- [ ] Security Onion shows Sysmon and Security events from all four Windows hosts, including 4688 with command lines and 4698.
+- [ ] Velociraptor lists the four Windows clients. `ad-collect` and `cert-audit` work on `velo`.
+- [ ] FUXA's **Plant** and **PLC** screens show live values, and a setpoint change appears in the write log.
+- [ ] **Emulation** shows the simulated internet and both users running.
+- [ ] A blue, a red, and a white sign-in each see only their own tabs.
+
+Afterwards **Reset** the team to its clean snapshot.
+
+### The day before
+
+- [ ] Click **Start exercise** to open **Ready to start?**, fix what it reports, and **Cancel**.
+- [ ] Send participants the brief and their sign-in details.
+- [ ] Agree with staff who performs each manual event.
+
+## Keeping a private answer key
+
+This repository is public, and participants may have read it. The brief avoids spoilers, but the scenarios and the MSEL give everything away.
+
+LUX varies names on its own. Each entry under `variants` lists choices, and `[[key]]` marks where the chosen one goes in effects and notifications. Every exercise gets its own stable choice, shared by all its teams, and a next cohort gets a new one.
+
+```yaml
+variants:
+  d1_stage_ws01: [sysupdate, pkgcache, wupdstore]
 ```
 
-### Capacity Planning & Multi-Team Scaling
+Choosing among four public names only slows a reader down. For a real run:
 
-Always check LUX's header **Host Resources pill** (free RAM, CPU %, disk %) and deploy pre-flight capacity banner before provisioning slots.
+1. Copy the scenario to a private repository or a staff-only share.
+2. Replace every choice under `variants` with your own. Use 1 to 40 letters, digits, `_`, or `-`, and at most 20 characters for Windows accounts.
+3. Change some `target_host` values and times. Swap `ws01` and `ws02` freely, and update the labels and any notification that names the host. Keep automated events on hosts with an agent.
+4. Rename the scenario and load it with **Import a scenario file** or **Import .yml**.
+5. Keep your edited MSEL beside it. Only admins and exercise control can open saved scenarios in LUX.
 
-| Blueprint Profile | VMs / Slot | RAM / Slot | vCPUs / Slot | Recommended Use Case |
-|---|---|---|---|---|
-| `training-range` + `training-control-zone` | 13 + router (+ 1 shared) | ~64 GB (+ 3 GB shared) | 30 (+ 2 shared) | Full 5-day Operation IRON WATER per team (IT + AD/BadBlood/ADCS + GHOSTS + Hollownet Fake Internet + SO + OT + Red Kali/Adaptix) |
-| `training-range-lite` + `training-control-zone` | 3 + router (+ 1 shared) | ~8 GB (+ 3 GB shared) | 6 (+ 2 shared) | Dry runs, Red/White facilitator rehearsals, small lab servers (adapts Days 1–3 Windows `ws01` + Linux `target01` modules) |
+Marker folders and extensions are fixed by the abilities, so a determined reader can still search those folders. Tell participants that the exercise is for learning, and weigh the rubric toward how they found things.
 
-> [!NOTE]
-> The `training-range` figures above do not include the Hollownet VM. Use LUX's pre-deploy capacity banner for the exact total.
+## Safety
 
-> [!TIP]
-> **Hot Clone Acceleration:** When running 2 or more Blue Teams on `training-range`, create **one** Hot Clone source range from `training-range` 3–5 days before STARTEX (verifying Security Onion, Velociraptor, FUXA, OpenPLC, and Caldera are fully healthy and settled), then deploy each Blue Team slot (`EX1`, `EX2`, …) via **Hot Clone** in LUX. This reduces multi-slot provisioning from hours to minutes and guarantees identical starting baselines across teams.
+- Say **NO DUFF** or **REAL WORLD** for anything outside the exercise. Staff pause play.
+- All activity stays inside the team ranges.
+- **Freeze red** on the **Live** tab stops new events. **Stop all attacks** at the top of the page ends running Caldera operations.
 
-### Baseline Lab Credentials (Control / Admin Reference)
+## After the exercise
 
-Blue Teams receive **only** the Blue-scoped accounts listed in [blue-team-inbrief.md](blue-team-inbrief.md). Exercise Control and Red Cell retain the full matrix below:
-
-| System / Scope | Username | Password / Key | Access Cell |
-|---|---|---|---|
-| Active Directory (`meow.local`) Domain Admin | `MEOW\domainadmin` | `password` *(rotate pre-STARTEX if desired)* | Blue, White (view-only) |
-| Active Directory Standard User | `MEOW\domainuser` | `password` | Blue |
-| Windows Local Admin (`DC01`/`WS01`/`WS02`/`ANALYST01`) | `localuser` | `password` | Blue |
-| Security Onion 3.5 Web Console (`https://10.X.20.20`) | `onion@ludus.local` | `MeowMeow123` | Blue |
-| Security Onion SSH | `onion` | `onion` | Blue / Admin |
-| Velociraptor GUI (`https://10.X.10.20:8889`) | `admin` | `MeowMeow123` | Blue |
-| OpenVAS / Greenbone (`https://10.X.10.21`) | `admin` | `MeowMeow123` | Blue |
-| Linux Hosts (`velo`, `openvas`, `hmi`, `plc`, `sim`) | `debian` | `debian` | Blue / Admin |
-| Kali Attack Boxes (`kali01`, `kali02`) | `kali` | `kali` | **Red ONLY** |
-| Adaptix C2 (`https://10.X.99.1:4321/endpoint`) | *(any)* | `pass` | **Red ONLY** |
-| MITRE Caldera 5.2.0 Red UI (`http://10.X.99.10:8888`) | `red` | `MeowRedPassword123!` | **Red / Control ONLY** |
-| MITRE Caldera REST API Red Key | `KEY` header | `LUX-CALDERA-RED-KEY-CHANGE-ME` *(rotate in production!)* | **LUX Server ONLY** |
-
----
-
-## Pre-Exercise Preparation Checklist (T-14 Days to T-0)
-
-Things that are easiest to forget — complete these before STARTEX so Day 1 runs without technical friction:
-
-### T-14 to T-7 Days (Infrastructure & Accounts)
-- [ ] Enable the Cyber Training Exercise module in LUX (**Settings → Deploy & Integrations → Enable Cyber Training Exercise**, or `ENABLE_EXERCISE=true`).
-- [ ] In **Exercise** setup, run **Set up prerequisites** if LUX lists anything missing. It adds the `ludus-source-meow` source, installs the global Ansible roles (`ryokubaka.ludus_caldera_server`, `ryokubaka.ludus_caldera_agent` `>=1.1.1`, `ryokubaka.ludus_securityonion`, `ryokubaka.ludus_sysmon`, `ryokubaka.ludus_velociraptor_*`, `ryokubaka.ludus_fuxa_hmi`, `ryokubaka.ludus_openplc`, `ryokubaka.ludus_process_sim`, `ryokubaka.ludus_openvas`).
-- [ ] Verify Packer templates are built on Proxmox: `securityonion-3.5-x64-template`, `win2019-server-x64-template`, `win11-25h2-x64-enterprise-template`, `kali-x64-desktop-template`, `debian-13-x64-server-template`, `debian-12-x64-server-template` (Caldera).
-- [ ] Check Proxmox host capacity via LUX's header resource pill (confirm `~66 GB × N slots` + ≥15% RAM headroom).
-- [ ] Create LUX/PAM user accounts for every participant (`blue1a`, `blue1b`, …, `red1`, `white1`, `ctrl1`) — do **not** grant Ludus admin privileges to Blue, Red, or White exercise accounts.
-- [ ] Rotate default Caldera red API key (`LUX-CALDERA-RED-KEY-CHANGE-ME`) if participants have external network access or prior familiarity with `ludus-source-meow`.
-
-### T-5 to T-2 Days (Range Provisioning & Dry Run)
-- [ ] Import [iron-water-5day-scenario.yml](iron-water-5day-scenario.yml) via **Exercise → Scenarios → Import .yml**, review its attacks and notifications, and save it.
-- [ ] Create the exercise in LUX with **New exercise**: pick the scenario, add one blue team per slot, and drag each user to a team or cell.
-- [ ] Deploy each team range (Blueprint or Hot Clone). LUX adds its VMs when the deploy ends; **Sync VMs** in the team's menu reads them again. Confirm VM classification (`cell`, `zone`, `os`, `roleTag`) matches expectations (`DC01`, `WS01`, `WS02`, `ANALYST01`, `velo`, `openvas`, `so`, `hmi`, `plc`, `sim` = Blue; `kali01`, `kali02`, `caldera` = Red).
-- [ ] Complete post-deploy manual setup on every slot:
-  - Open FUXA (`http://10.X.40.10:1881`) and confirm the **Plant** screen shows live values from the process simulator (`10.X.40.30:502`): tank level (reg 0), pump (reg 1), setpoint `50` (reg 2), and inlet valve (reg 3). The range deploy sets this up. Blue restores the setpoint by typing it there. OpenPLC (`10.X.40.20:8443`) answers Modbus only after someone uploads a program.
-  - Verify Security Onion 3.5 (`https://10.X.20.20`) is receiving Elastic Agent + Sysmon telemetry from `DC01`, `WS01`, `WS02`, `ANALYST01`.
-  - Verify Velociraptor (`https://10.X.10.20:8889`) shows all 4 Windows hosts online and green.
-  - Verify Caldera (**Red operations** tab in LUX) shows **4 live trusted Sandcat agents** per slot: `DC01`, `WS01`, `WS02` (`blue-it`), and `hmi` (`blue-ot`).
-  - Run a **test QEMU grading sweep** (`Grading → Check now`) and confirm `0` errors across Windows (`cmd.exe` ~1s), Linux (`/bin/sh` ~1s), and OT Modbus (`python3` FC03 on `sim:502`).
-  - Test a Blue user login (confirm Red/White tabs & Red VMs are invisible), a White user login (confirm consoles are **view-only** and Approve button NEVER sends), and a Red user login (confirm Blue consoles are hidden and unapproved effects return `409`).
-  - On the **Emulation** tab, confirm Hollownet is `Active` with its Root CA ready, and GHOSTS is `Running` on `WS01` and `WS02` with a domain user logged in.
-  - Verify the ADCS CA on `DC01` publishes its templates and that Certification Services auditing records Event IDs `4886`/`4887` for a test request.
-- [ ] Take a **Clean Baseline Snapshot** (`exercise_clean_snapshot`) on every slot via LUX!
-
-### T-1 Day (Final Readiness)
-- [ ] Confirm no team under **Teams & users** shows **Testing mode off**. LUX turns testing mode on for deployed Blue ranges; if a team shows it off, click **Turn on testing mode** after every role has finished.
-- [ ] Confirm out-of-band communications channels (voice/chat rooms: `#ex-announcements`, `#blue-team-N`, `#white-cell`, `#red-cell`, `#excon-private`).
-- [ ] Distribute [blue-team-inbrief.md](blue-team-inbrief.md) and individual LUX login credentials to Blue Teams.
-- [ ] Hold a 30-minute Red + White + Control sync to confirm Day 1 MSEL timing, safety phrase (**"REAL WORLD / NO DUFF"**), and emergency kill-switch ownership.
-
----
-
-## Safety, Rules of Engagement & Emergency Procedures
-
-- **Real-World Break Word:** Prefix any non-exercise safety, hardware, or personal issue with **`NO DUFF`** / **`REAL WORLD`**. All simulation pauses immediately for affected personnel.
-- **Exercise Scope Boundary:** All offensive and defensive actions stay strictly inside each slot's Proxmox VLANs (`10.X.10.0/24`, `10.X.20.0/24`, `10.X.40.0/24`, `10.X.50.0/24`, `10.X.99.0/24`). Targeting the LUX server, Proxmox hypervisor, WireGuard host, or another Blue Team's slot is strictly forbidden and grounds for immediate suspension.
-- **Emergency Red Stop (Kill Switch):** White Cell, Exercise Control, or any LUX Admin can halt every team's Caldera operations with **Stop all attacks** at the top of the exercise page, one team's with **Red operations → Stop all**, or a single attack with **Stop**. Red Team must immediately freeze hands-on-keyboard activity on `kali01`/`kali02` when White Cell calls **`FREEZE RED`** in `#red-cell`.
-- **No Unapproved Effects:** Every Caldera ability, manual-op step, and hands-on-keyboard exploit must be proposed in LUX and explicitly approved by White Cell/Control/Admin before Red Cell clicks **Run**.
-
----
-
-## Post-Exercise Wrap-Up, AAR & Teardown (Day 5 + T+1)
-
-1. **Freeze Grading (`15:00` Day 5):** Click **Check now** one final time, pause the exercise clock, and click **End** in LUX.
-2. **Export Evidence & Reports:** From **Exercise → Grading**, export both the **HTML After-Action Report** (for leadership) and **Markdown AAR** (for archival/metrics) containing final scores, MTTR, notification MTTA, full effect timeline, and White Cell qualitative notes.
-3. **Preserve Artifacts (Optional):** Before resetting or deleting slots, export any standout Blue Team hunt queries, Velociraptor notebooks, or Security Onion case notes for training reuse.
-4. **Teardown / Reset:** Either roll back slots to `exercise_clean_snapshot` for the next cohort or destroy temporary ranges via LUX Administration once the AAR is archived.
+Export the report from **Grading**, hold the debrief, then use **Close out**. See [cell-operations.md](cell-operations.md#closing).

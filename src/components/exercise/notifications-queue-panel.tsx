@@ -146,6 +146,19 @@ export function NotificationsQueuePanel({
     setBody(preset.body)
   }
 
+  /** Copy a saved notification into the form, to send it to a single team. */
+  function copyForOneTeam(inj: ExerciseInject) {
+    setPresetId("")
+    setTitle(inj.title)
+    setAudience(inj.audience)
+    setBody(inj.body)
+    setTargetSlotId(team || slots[0]?.id || "")
+    setDeliverNow(true)
+    const select = document.getElementById("inj-slot")
+    select?.scrollIntoView({ block: "center" })
+    select?.focus({ preventScroll: true })
+  }
+
   async function handleSubmit() {
     if (!title.trim()) return
     const parsedOffset = deliverNow ? null : targetOffsetMin
@@ -395,6 +408,11 @@ export function NotificationsQueuePanel({
                             >
                               Send now
                             </Button>
+                            {inj.slotId === null && slots.length > 1 && (
+                              <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => copyForOneTeam(inj)}>
+                                For one team
+                              </Button>
+                            )}
                             <Button
                               type="button"
                               size="sm"

@@ -14,6 +14,7 @@ import { canonicalExerciseUsername } from "@/lib/exercise/identity"
 import { getExerciseRoeRule } from "@/lib/exercise/roe"
 import { parseScenarioYaml, type ParsedScenarioDocument } from "@/lib/exercise/scenario"
 import { DEFAULT_SCORING, isAdhocEffect, roePenalty } from "@/lib/exercise/scoring-model"
+import { applyScenarioVariants } from "@/lib/exercise/scenario-variants"
 import {
   decryptSettingsValueAtRest,
   encryptSettingsValueAtRest,
@@ -564,14 +565,14 @@ export function createExerciseRecord(input: {
 
   let startingScore = input.startingScore ?? 100
   let checkIntervalSeconds = input.checkIntervalSeconds ?? 60
-  let scenarioInjects: ReturnType<typeof parseScenarioYaml>["injects"] = []
+  let scenarioDoc: ParsedScenarioDocument | null = null
   let scenarioBlueprint = "ryokubaka-ludus-source-meow/training-range"
 
   if (input.scenarioId) {
     const parsed = parseScenarioYaml(usableScenarioYaml(input.scenarioId))
     if (input.startingScore == null) startingScore = parsed.startingScore
     if (input.checkIntervalSeconds == null) checkIntervalSeconds = parsed.checkIntervalSeconds
-    scenarioInjects = parsed.injects
+    scenarioDoc = parsed
     scenarioBlueprint = parsed.blueprint
   }
 
@@ -644,7 +645,7 @@ export function createExerciseRecord(input: {
       )
     }
 
-    insertScenarioInjects(exercise.id, scenarioInjects, exercise.createdBy, now)
+    insertScenarioInjects(exercise.id, scenarioDoc ? applyScenarioVariants(scenarioDoc, exercise.id).injects : [], exercise.createdBy, now)
   })()
 
   return exercise
@@ -834,7 +835,7 @@ export function updateExerciseSettings(
     if (scenarioChanged) {
       // Notifications already delivered stay as history.
       db.prepare("DELETE FROM exercise_injects WHERE exercise_id = ? AND from_scenario = 1 AND status != 'delivered'").run(id)
-      if (nextScenario) insertScenarioInjects(id, nextScenario.injects, current.createdBy, Date.now())
+      if (nextScenario) insertScenarioInjects(id, applyScenarioVariants(nextScenario, id).injects, current.createdBy, Date.now())
     }
     db
       .prepare(
@@ -1375,9 +1376,22 @@ export function getProposableCatalog(exerciseId: string): readonly ExerciseCatal
 }
 
 const parsedScenarios = new Map<string, ParsedScenarioDocument>()
+const variedScenarios = new Map<string, { base: ParsedScenarioDocument; doc: ParsedScenarioDocument }>()
+
+/** The attached scenario with this exercise's choice of variant names. */
+export function getExerciseScenarioDoc(exerciseId: string): ParsedScenarioDocument | null {
+  const base = getSharedScenarioDoc(exerciseId)
+  if (!base?.variants) return base
+  const hit = variedScenarios.get(exerciseId)
+  if (hit?.base === base) return hit.doc
+  const doc = applyScenarioVariants(base, exerciseId)
+  if (variedScenarios.size > 100) variedScenarios.clear()
+  variedScenarios.set(exerciseId, { base, doc })
+  return doc
+}
 
 /** The attached scenario, parsed once per content. */
-export function getExerciseScenarioDoc(exerciseId: string): ParsedScenarioDocument | null {
+function getSharedScenarioDoc(exerciseId: string): ParsedScenarioDocument | null {
   const row = getDb()
     .prepare(
       `SELECT s.yaml_content FROM exercises e JOIN exercise_scenarios s ON s.id = e.scenario_id

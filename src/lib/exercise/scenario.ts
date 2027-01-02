@@ -1,5 +1,6 @@
 import yaml from "js-yaml"
 import { parseClockOffset, parseDayMinutes } from "@/lib/exercise/clock-format"
+import { parseScenarioVariants, unknownVariants, type ScenarioVariants } from "@/lib/exercise/scenario-variants"
 import { parseScenarioScoring, type ScenarioScoring } from "@/lib/exercise/scoring-model"
 import {
   isExerciseCheckKind,
@@ -28,6 +29,8 @@ export interface ParsedScenarioDocument {
   scoring: ScenarioScoring
   /** Active minutes in one exercise day. */
   dayMinutes: number | null
+  /** Choices for `[[key]]` names. Effects and notifications keep the tokens until an exercise picks. */
+  variants?: ScenarioVariants
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -224,6 +227,12 @@ export function parseScenarioYaml(yamlText: string): ParsedScenarioDocument {
     })
   }
 
+  const variants = parseScenarioVariants(root.variants)
+  if (variants) {
+    const unknown = unknownVariants({ variants, effects, injects })
+    if (unknown.length > 0) throw new Error(`[[${unknown[0]}]] is not listed under variants.`)
+  }
+
   return {
     name,
     description,
@@ -234,6 +243,7 @@ export function parseScenarioYaml(yamlText: string): ParsedScenarioDocument {
     injects,
     scoring: scoringModel,
     dayMinutes,
+    ...(variants ? { variants } : {}),
   }
 }
 

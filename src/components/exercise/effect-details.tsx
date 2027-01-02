@@ -65,6 +65,9 @@ export function EffectDetails({
             <span className="font-medium text-foreground">{executionText(effect)}</span>{" "}
             Target: {targetName ?? "the whole team"}.{runner ? ` Runs from ${runner}.` : ""}
           </p>
+          {!effectExecutes(effect) && catalogItem?.summary && catalogItem.summary !== catalogItem.label && (
+            <p className="whitespace-pre-wrap text-foreground">{catalogItem.summary}</p>
+          )}
           {params.length > 0 && (
             <dl className="flex flex-wrap gap-x-4 gap-y-1">
               {params.map(([key, value]) => {

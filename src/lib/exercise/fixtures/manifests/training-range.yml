@@ -263,6 +263,78 @@ hotclone:
     requires_internet: true
     before_testing_mode: true
 markers:
+- key: named-notes
+  ability_id: 82373896-6a75-56a3-ba66-622cfc30697a
+  name: 'Exercise marker: leave named discovery notes'
+  technique: T1082
+  name_fact: exercise.marker
+  default_name: hostinfo
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\Users\Public\Documents\hostinfo.txt
+  - os: linux
+    kind: linux_file_exists
+    file_path: /tmp/hostinfo.txt
+- key: named-stage
+  ability_id: fe3e0736-ea25-5e6a-8d1f-45317ff40248
+  name: 'Exercise marker: stage named file'
+  technique: T1105
+  name_fact: exercise.marker
+  default_name: sysupdate
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\ProgramData\sysupdate.dat
+  - os: linux
+    kind: linux_file_exists
+    file_path: /var/tmp/sysupdate.dat
+- key: named-config
+  ability_id: 7730a7e4-a866-52a3-8263-bf00a6c9f6a5
+  name: 'Exercise marker: leave named collection list'
+  technique: T1074.001
+  name_fact: exercise.marker
+  default_name: archive
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\Windows\Temp\archive.ini
+  - os: linux
+    kind: linux_file_exists
+    file_path: /opt/archive.conf
+- key: named-plan
+  ability_id: a5b4a447-3cff-5690-a500-8bab1c378d5e
+  name: 'Exercise marker: leave named plan for the plant network'
+  technique: T1046
+  name_fact: exercise.marker
+  default_name: netplan
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\Users\Public\netplan.log
+  - os: linux
+    kind: linux_file_exists
+    file_path: /srv/netplan.log
+- key: named-task
+  ability_id: bae64e89-b345-5d21-8ff9-0cd5d0c579f0
+  name: 'Exercise marker: create named no-op scheduled task'
+  technique: T1053.005
+  name_fact: exercise.marker
+  default_name: ExerciseSync
+  checks:
+  - os: windows
+    kind: windows_scheduled_task_exists
+    task_name: ExerciseSync
+- key: named-cron
+  ability_id: 02518381-2e43-5b0a-9d1f-2a0b16e948b9
+  name: 'Exercise marker: create named no-op cron job'
+  technique: T1053.003
+  name_fact: exercise.marker
+  default_name: exercise_sync
+  checks:
+  - os: linux
+    kind: linux_file_exists
+    file_path: /etc/cron.d/exercise_sync
 - key: marker-file-a
   ability_id: d4c3f9a7-a195-4cc3-a2c6-6e135fc64b45
   name: 'Exercise marker: create file A'

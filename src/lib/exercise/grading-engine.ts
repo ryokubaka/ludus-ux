@@ -15,6 +15,7 @@ import { computeObjectiveScore, isPrevented } from "@/lib/exercise/objective-sco
 import type { ScenarioScoring } from "@/lib/exercise/scoring-model"
 import type { RubricScore } from "@/lib/exercise/submission-types"
 import { listRubricScores } from "@/lib/exercise/submissions"
+import { supersededEffectIds } from "@/lib/exercise/superseded-checks"
 import { runDueScheduledEffects } from "@/lib/exercise/effect-flow"
 import { maintainExerciseEffects } from "@/lib/exercise/effect-actions"
 import { exerciseProxmoxAuth } from "@/lib/exercise/proxmox-scope"
@@ -383,8 +384,9 @@ export async function runExerciseCheckSweep(
   const actorName = options?.triggeredBy || "grading-engine"
   const now = Date.now()
   const held = new Set(listExerciseSlots(exerciseId).filter((s) => s.heldAt).map((s) => s.id))
+  const superseded = supersededEffectIds(allSentEffects, gradeByEffect)
   const effects = allSentEffects.filter((fx) => {
-    if (!automatic(fx)) return false
+    if (!automatic(fx) || superseded.has(fx.id)) return false
     if (!options?.force && held.has(fx.slotId!)) return false
     const grade = gradeByEffect.get(fx.id)
     if (options?.force || source !== "auto" || grade?.status !== "blocked" || grade.blockedAt == null || grade.lastCheckedAt == null) return true

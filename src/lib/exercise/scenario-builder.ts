@@ -3,6 +3,7 @@ import { buildGuestAgentCheckCommand } from "@/lib/exercise/checks"
 import { offsetToYaml } from "@/lib/exercise/clock-format"
 import { scoringToYaml, type ScenarioScoring } from "@/lib/exercise/scoring-model"
 import { parseScenarioYaml } from "@/lib/exercise/scenario"
+import { fillCheckVariants, pickVariants, type ScenarioVariants } from "@/lib/exercise/scenario-variants"
 import type {
   ExerciseCatalogItem,
   ExerciseCheckKind,
@@ -96,6 +97,8 @@ export interface ScenarioDraft {
   notifications: ScenarioNotificationDraft[]
   scoring?: ScenarioScoring
   dayMinutes?: number | null
+  /** Per-run names, edited in YAML and kept here. */
+  variants?: ScenarioVariants
 }
 
 export interface ScenarioCheckKindInfo {
@@ -350,6 +353,7 @@ export function scenarioDraftToYaml(draft: ScenarioDraft): string {
       },
       ...(draft.dayMinutes ? { clock: { day_minutes: draft.dayMinutes } } : {}),
       ...(scoringToYaml(draft.scoring).rubric ? { rubric: scoringToYaml(draft.scoring).rubric } : {}),
+      ...(draft.variants ? { variants: draft.variants } : {}),
     }),
     dump({ effects: draft.effects.map((e) => effectToYamlObject(e, draft.dayMinutes)) }),
     dump({ injects: draft.notifications.map((n) => notificationToYamlObject(n, draft.dayMinutes)) }),
@@ -372,6 +376,7 @@ export function yamlToScenarioDraft(
         checkIntervalSeconds: parsed.checkIntervalSeconds,
         scoring: parsed.scoring,
         dayMinutes: parsed.dayMinutes,
+        ...(parsed.variants ? { variants: parsed.variants } : {}),
         // The parser already rejects bad or repeated effect ids. Keep them as written.
         effects: parsed.effects.map((item) => itemToEffectDraft(item, item.id)),
         notifications: parsed.injects.map((item) => {
@@ -396,8 +401,9 @@ export interface ScenarioDraftIssue {
   blocksSave: boolean
 }
 
-function effectCheckIssue(effect: ScenarioEffectDraft): string | null {
-  const spec = effectDraftToCheckSpec(effect)
+function effectCheckIssue(effect: ScenarioEffectDraft, variants?: ScenarioVariants): string | null {
+  const drafted = effectDraftToCheckSpec(effect)
+  const spec = drafted && variants ? fillCheckVariants(drafted, pickVariants(variants)) : drafted
   if (!spec) return null
   const info = scenarioCheckKindInfo(spec.kind)
   if (info?.paramKey && !effect.checkParamValue.trim()) return `Enter the ${info.paramLabel.toLowerCase()} the check looks for.`
@@ -419,7 +425,7 @@ export function scenarioDraftIssues(draft: ScenarioDraft): ScenarioDraftIssue[] 
     if (!effect.label.trim()) {
       issues.push({ step: 1, itemId: effect.id, message: "Enter an effect label.", blocksSave: true })
     }
-    const checkIssue = effectCheckIssue(effect)
+    const checkIssue = effectCheckIssue(effect, draft.variants)
     if (checkIssue) issues.push({ step: 1, itemId: effect.id, message: checkIssue, blocksSave: false })
   }
   for (const item of draft.notifications) {

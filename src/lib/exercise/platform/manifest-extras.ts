@@ -36,6 +36,7 @@ export function markerEffects(m: ExerciseManifest): ExerciseCatalogItem[] {
           pointsPenalty: 10,
           pointsRecovery: 5,
           calderaAbilityId: marker.abilityId,
+          ...(marker.nameFact && marker.defaultName ? { calderaFacts: { [marker.nameFact]: marker.defaultName } } : {}),
           ...(sim && marker.runFrom && marker.runFrom !== sim.name ? { calderaHost: marker.runFrom } : {}),
           check,
           delivery: "caldera",

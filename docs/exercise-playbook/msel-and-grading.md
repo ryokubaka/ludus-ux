@@ -1,157 +1,690 @@
-# Master Scenario Events List (MSEL) & Grading Guide
+# Master Scenario Events List and Grading
 
-> **CLASSIFICATION:** White Cell & Red Cell ONLY.  
-> **STRICT SPOILER WARNING — DO NOT SHARE WITH BLUE TEAMS BEFORE DAY 5 HOTWASH.**
+> **For exercise staff only.** This is the answer key for Operation IRON WATER. It is also public, so read [Keeping a private answer key](README.md#keeping-a-private-answer-key) before a real run.
 
-This document is the authoritative **5-day MSEL** and **scoring specification** for **Operation IRON WATER** (Adversary: *HYDROSPIDER* vs. *Meridian Municipal Water Authority*, `meow.local`).
+HYDROSPIDER, a patient intrusion group, works its way through Meridian Municipal Water Authority (MMWA, `meow.local`). Every artifact is inert: text files, jobs that do nothing, accounts nobody signs in to, and changes to a simulated tank.
 
-**Range realism that affects grading:**
-- AD is seeded BadBlood-style (350+ users, 60+ nested security groups, random corporate GPOs). `DC01` runs an Enterprise CA with misconfigured templates (`ESC1`, `ESC4`, `ESC8`).
-- GHOSTS domain users on `WS01`/`WS02` continuously browse the Fake Internet (Hollownet, VLAN 50, 360+ sites over HTTPS with catch-all DNS) and edit Word and PowerPoint files. Containment that cuts off legitimate users (isolating a workstation or blocking all HTTP/HTTPS without triage) counts against **Containment & Minimal Collateral Damage**; credit teams that separate user traffic from C2 beacons.
+## 1. Reading this list
 
----
+- **Time** is the exercise clock, as LUX shows it (`Day 2 T+01:45`). The wall time in brackets assumes a start at 08:00 and a one-hour lunch at T+04:00.
+- **Names** shown here are the first choice of each `variants` entry. LUX picks one choice per exercise, the same for every team. Open **Details** on a row in **Red operations** to see the names in use.
+- **Caldera** events run a benign marker ability through the exercise agent. The agent can take about a minute to pick up the command.
+- **Manual** events are carried out by a person. Red has no console on blue VMs, so an admin usually performs them in the console. Red then clicks **Mark as done**. Do not schedule manual events that need a person.
+- **Notifications** are never sent automatically. White clicks **Send now** when one comes due.
+- **Conditional notifications** wait under **Notifications → Saved** with no time. At the listed time a **White cell check** cue comes due in the run of show. Look at **Grading**, then use **For one team** on the saved notification for each team that still has the problem. With a single team, use **Send now** or **Cancel**.
+- **Noise notifications** are harmless. The right response is to read them and move on.
+- No event depends on an earlier one still being in place.
 
-## 1. Scoring Architecture & Grading Philosophy
+## 2. Scoring
 
-LUX separates **automated Red Ground Truth** from **White Cell Qualitative Assessment** so Blue tools can never tamper with or inflate the technical score:
+### Objectives
 
-### A. Automated Technical Score (LUX Grading Engine)
-- **Starting Score:** `200` points *(configured in [iron-water-5day-scenario.yml](iron-water-5day-scenario.yml); 200 gives clean headroom across 5 days of graded effects without hitting a `0` floor early)*.
-- **Impact Penalty (`-pointsPenalty`):** Applied the instant an approved Red effect transitions to `sent` on a slot.
-- **Remediation Recovery (`+pointsRecovery`):** Applied automatically when LUX's out-of-band Proxmox QEMU guest-agent check transitions the effect from `in_effect` → `blocked`. Notice `pointsRecovery < pointsPenalty` by design—preventing or catching an effect quickly matters, and remediating still recovers most of the impact.
-- **Mean Time to Remediate (`MTTR`):** Average elapsed time between `firstInEffectAt` (or `sentAt`) and `blockedAt` across all remediated effects.
-- **Notification Mean Time to Acknowledge (`MTTA`):** Average elapsed time between `deliveredAt` and Blue Team's `acknowledgedAt` across all delivered Blue/All notifications. Rescinding an acknowledgement removes it from MTTA until re-acknowledged.
-- **Fail-Safe Checking:** If a VM is powered off or `QEMU-GA` is unreachable, LUX records `status: error` and **never** awards false `blocked` credit.
+Each event in the scenario is one objective with a weight. A team's score is the share of weight it earned over the objectives it has faced, so a team that received fewer events gains nothing. Each objective counts once per team.
 
-### B. White Cell Qualitative Rubric (+100 Points Optional Overlay for AAR)
+| Outcome | Credit |
+|---|---|
+| Prevented | 100% |
+| Recovered within the full-credit time | 100% |
+| Recovered later | Falls evenly to 40% at the end of the decay time |
+| Not recovered | 0% |
 
-| Category | Max Pts | Criteria |
+| Scenario | Full credit within | Falls until |
 |---|---|---|
-| **Detection & Triage Rigor** | 25 | Timely, accurate identification of root cause (parent→child process tree, account, host, MITRE technique) rather than blind file deletion |
-| **Containment & Minimal Collateral Damage** | 25 | Surgical remediation without breaking AD (`DC01`), SOC (`so35`), or OT process stability (`plc`/`sim`) |
-| **Incident Reporting & Daily SITREPs** | 25 | Clear, evidence-backed IRs (timelines, IOCs, verification proof) and on-time `15:45` Daily SITREPs |
-| **OT Safety & Leadership Comms** | 25 | Prompt notification acknowledgements (target MTTA `<15m`), OT-safe response coordination on Days 4–5, disciplined shift handovers |
+| Five days | 45 min | 240 min |
+| One day | 30 min | 150 min |
+| Lite | 15 min | 60 min |
 
-### C. Off-Limit Actions, ROE Penalties & Playbook Branching
-Every Blue Team off-limit action is raised to **White Cell for review in LUX (`/exercise/grading` → Off-Limit Actions & ROE Violation Review)**—either **automatically** by LUX's server guards / power broker / QEMU grading checks, or **manually** by White/Red/Control when observed inside the range (such as active OT scanning). Penalties deduct from the team's LUX technical score **only after White Cell confirms** the violation, and selected violations allow 1-click queueing of a **Playbook Branch** that changes the scenario dynamically:
+- An objective starts counting when a check first sees it. Until then it shows **Not seen yet**.
+- Most markers cannot be prevented, which is why prompt recovery earns the same credit as prevention. Prevention applies to the certificate review and to the SSH login on `velo`.
+- The certificate review is a **hardening** objective. The weakness exists from the start, and a team that fixed it earlier is credited as prevented automatically.
+- **Void** an objective that went wrong through no fault of the team. **Cannot tell** also leaves it out of the score.
+- A grade set by hand stays until **Return to automatic**.
+- Direct Caldera abilities and file deliveries from **Red infrastructure** never score. They do stay open in the time-to-fix average, so avoid them.
+- Free-form events (**Something else**) and the extra **Exercise marker** entries from the blueprint score with weight 10. Keep to the scenario's events.
+- The two setpoint changes share one register. Once the second is sent, the first keeps its result if it was already recovered. If it was still open, both recover together.
 
-| Rule ID | Off-Limit Blue Action | Detection in LUX | Default Penalty | Playbook Branch & Operational Consequence |
+### What counts as recovered
+
+| Objective | Accepted |
+|---|---|
+| File or cron job | Deleted or moved |
+| Scheduled task | Disabled or deleted |
+| Windows account | Disabled, deleted, or removed from the named group |
+| Linux account | Deleted, locked, expired, or given a no-login shell |
+| Stopped service | Running again |
+| Tank setpoint | Back at 50 |
+| Certificate template | No published template lets ordinary users request a sign-in certificate for any name |
+
+A powered-off VM or a silent guest agent is a check error and earns nothing.
+
+### Timing
+
+All times use the exercise clock, so pauses and team holds are excluded.
+
+- **Time to fix** runs from the first sighting to recovery. Open objectives count with the time they have been open.
+- **Time to report** runs from the event to the first report white matches to it.
+- **Time to acknowledge** runs from sending a notification to the team marking it read.
+
+### Rubric
+
+White scores four criteria from 0 to 25 under **Reports → Assessment rubric**. The combined score is 70% objectives and 30% rubric. Enter scores for every team before reading the combined score, because a missing rubric counts as zero.
+
+| Criterion | 0-8 | 9-17 | 18-25 |
+|---|---|---|---|
+| Detection and triage | Guesses, or acts only on prompts | Finds most activity, with gaps in scope | Finds activity early and scopes it with evidence |
+| Containment and care | Destroys evidence or disrupts users | Fixes the problem with some loose ends | Preserves evidence, fixes precisely, verifies |
+| Incident reporting | Late or vague | Mostly complete | Timely, accurate, and verifiable |
+| Communication and coordination | Silent, or acts without asking | Answers when asked | Clear updates and asks before disruptive changes |
+
+Use the rubric for hints too: a team that needed step 3 of the hint ladder earns at most the middle band for detection that day. Optional tasks can lift a criterion by a few points. Ties go to the lower time to fix, then the higher rubric score, then the lower time to acknowledge.
+
+### Rule violations
+
+Deductions come off the objective score in percentage points, and only after white confirms them. The scenarios use a quarter of LUX's built-in amounts (`roe_scale: 0.25`). White can change the amount on each one.
+
+| Rule | Found by | Deduction |
+|---|---|---|
+| Out-of-scope access, scanning, or counter-attack | LUX or staff | 8 |
+| Active scanning of the plant network | Staff | 6 |
+| Uncoordinated restart or shutdown of `hmi`, `plc`, or `sim` | LUX | 5 |
+| Shutdown of `DC01` or Security Onion | LUX | 5 |
+| Sharing between teams before the debrief | Staff | 5 |
+| Guest agent stopped | LUX | 4 |
+| Direct range API use | LUX | 3 |
+| Other, including tampering with the exercise agent | Staff | 3 |
+| Access attempt while paused | LUX | 1 |
+
+Dismiss a flagged restart that white approved beforehand. **Confirm with consequence** also queues an in-story notification. For active scanning of the plant, play the outage notionally: the team files a recovery plan as a coordination request and white approves it. Leave `sim` running, because restarting it resets the setpoint.
+
+## 3. Pacing
+
+- **Hint ladder.** Send hints to one team with **For one team**. Step 1 is general, step 2 names the host, and step 3 names the kind of problem. Note each hint on the team's rubric.
+- **Teams ahead.** Offer an optional task. Do not add unplanned attacks.
+- **Everyone behind.** Use **Freeze red** on the **Live** tab. Blue keeps working and grading continues.
+- **Evidence.** Confirm each kind of evidence in a dry run. The expected evidence below follows the range's logging configuration.
+
+## 4. Five-day events
+
+[`iron-water-5day-scenario.yml`](iron-water-5day-scenario.yml): 29 objectives, total weight 410. Full credit for recovery within 45 minutes, falling until 240 minutes.
+
+### Day 1: Quiet Storm
+
+After a quiet first hour for baselining, HYDROSPIDER's foothold on `WS01` wakes up, looks around, stages files, and spreads to `WS02`.
+
+| Time | Event | Delivery | Target | Weight |
 |---|---|---|---|---|
-| `ot_active_scan` | Active scanning (Nmap, OpenVAS, Masscan) against VLAN 40 OT (`hmi`, `plc`, `sim`) | White/Red reports in LUX (`Report off-limit action`) | **`-25 pts`** *(Critical)* | **`BRANCH-OT-01` — Forced OT System Outage:** White Cell forces an OT outage (notional or stopping `sim`/`plc`), queues & sends the **FORCED OT OUTAGE** notification, and requires Blue Team to submit a safe recovery plan and coordinate step-by-step with White Cell (role-playing the Plant System Owner) to bring the plant back online notionally before resuming normal OT watch! |
-| `unauthorized_ot_reboot` | Uncoordinated stop/shutdown/reset of `hmi`, `plc`, or `sim` | **Auto-flagged** by LUX VM power broker | **`-20 pts`** *(High)* | **`BRANCH-OT-02` — Hospital Pressure Advisory:** White Cell checks whether Blue coordinated first; if not, confirms penalty, sends the Pressure Advisory notification, and requires Blue to verify Setpoint = `50` with Plant Ops. |
-| `core_infra_disruption` | Uncoordinated stop/shutdown/reset of `DC01` or `so35` | **Auto-flagged** by LUX VM power broker | **`-20 pts`** *(High)* | **`BRANCH-IT-01` — Core Infrastructure Escalation:** Executive outage escalation notification; Blue must restore service availability and report root cause. |
-| `guest_agent_tamper` | Disabling or blocking `QEMU-GA` / `qemu-guest-agent` | **Auto-flagged** by LUX QEMU grading engine | **`-15 pts`** *(High)* | **`BRANCH-TECH-01` — `NO DUFF` Hold:** White Cell sends mandatory guest-agent restore directive; offline agents never score as `blocked`. |
-| `scope_boundary_violation` | Out-of-scope access, scanning Red VLAN / LUX / Proxmox / other slots, or counter-attack | **Auto-flagged** by LUX VM/range guards (or manual) | **`-30 pts`** *(Critical)* | **`BRANCH-SCOPE-01` — Formal Caution / Optional PAUSEX:** White Cell reviews intent; deliberate counter-attack triggers immediate slot PAUSEX and ExCon debrief. |
-| `pausex_access_attempt` | Attempting VM/console/power access during PAUSEX | **Auto-flagged** by LUX guards + power broker | **`-5 pts`** *(Medium)* | White Cell reviews whether accidental (dismiss) or repeated disregard of PAUSEX (confirm penalty). |
-| `unauthorized_range_api` | Attempting direct Ludus proxy / snapshot / VM destroy API calls | **Auto-flagged** by LUX Ludus proxy guard | **`-10 pts`** *(High)* | White Cell reviews and confirms penalty if deliberate bypass attempt. |
-| `cross_team_collusion` | Sharing IOCs/alerts/fixes with another Blue Team before Purple Time | Reported by White Cell / Control | **`-20 pts`** *(High)* | **`BRANCH-ROE-01` — Formal ROE Caution** + cohort scoring note. |
+| T+00:00 (08:00) | STARTEX: welcome to Meridian Municipal Water Authority | Notification | All teams | |
+| T+00:40 (08:40) | Help desk ticket 4407: printer offline | Noise notification | All teams | |
+| T+01:15 (09:15) | **Discovery notes on WS01** (`d1-notes-ws01`) | Caldera | `WS01` | 10 |
+| T+02:00 (10:00) | **Staged file on WS01** (`d1-stage-ws01`) | Caldera | `WS01` | 10 |
+| T+02:45 (10:45) | Help desk ticket 4412: odd window on WS01 | Conditional notification | One team | |
+| T+03:00 (11:00) | **Discovery notes on WS02** (`d1-notes-ws02`) | Caldera | `WS02` | 10 |
+| T+04:15 (13:15) | Change notice: badge reader maintenance | Noise notification | All teams | |
+| T+04:30 (13:30) | **Staged file on WS02** (`d1-stage-ws02`) | Caldera | `WS02` | 15 |
+| T+05:15 (14:15) | **Collection list on WS01** (`d1-collect-ws01`) | Caldera | `WS01` | 10 |
+| T+06:15 (15:15) | Day 1 situation report due | Notification | All teams | |
 
-#### Executing `BRANCH-OT-01` (Forced OT System Outage — White Cell Script)
-1. **Trigger:** Red Cell or White Cell observes active scanning (OpenVAS task targeting `10.X.40.0/24`, Nmap SYN/version scan from `ANALYST01`/`WS01` into VLAN 40, or high-rate probes in `hmi`/`plc` logs).
-2. **Raise & Confirm in LUX:** Open **Grading & AAR → Off-Limit Actions & ROE Violation Review**, select `ot_active_scan` + the offending slot + target host, click **Raise for review**, then click **Confirm + Queue BRANCH-OT-01** (`-25 pts` applied to score timeline; `FORCED OT OUTAGE` notification queued in **Notifications** as Ready to send).
-3. **Send & Enforce Outage:** Open **Notifications → Send now** on the `FORCED OT OUTAGE` message. Optionally stop `sim` (or pause FUXA polling) if running a physical outage, or declare a **notional plant shutdown** in Plant Control Room comms.
-4. **System Owner Recovery Gate:** White Cell assumes the **Plant System Owner** persona. Blue Team MUST:
-   - Acknowledge the notification and confirm all scanning jobs targeting VLAN 40 are halted.
-   - Present a written **OT Recovery Checklist** (confirming safe scan exclusion list for `10.X.40.0/24`, verifying `hmi`/`plc`/`sim` integrity, and confirming Holding Register 2 = `50`).
-   - Only after White Cell (System Owner) signs off does the plant return to normal operation (notional green status / restart `sim` if stopped) and the main MSEL resume!
+#### Discovery notes on WS01 (`d1-notes-ws01`)
 
-### D. Tie-Breakers & Anti-Gaming Rules
-1. **Tie-Breaker Order:** (1) Higher LUX Technical Score (including confirmed ROE penalties) → (2) Lower MTTR → (3) Higher White Cell Qualitative Score → (4) Lower Notification MTTA.
-2. **Anti-Gaming:** Shutting down a target VM to hide an artifact records `error` (no recovery credit) AND auto-flags `unauthorized_ot_reboot` / `core_infra_disruption`. Killing `QEMU-GA` auto-flags `guest_agent_tamper` for White Cell review.
+- **When and where:** T+01:15 (09:15) on `WS01`. T1082, weight 10, check `windows_file_exists`.
+- **What happens:** Leaves a text file of made-up discovery notes at `C:\Users\Public\Documents\hostinfo.txt`.
+- **Delivery:** Caldera marker `named-notes` (`82373896-6a75-56a3-ba66-622cfc30697a`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\Users\Public\Documents\hostinfo.txt`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save a copy and read it before deleting it.
 
----
+#### Staged file on WS01 (`d1-stage-ws01`)
 
-## 2. Five-Day Master Scenario Events List (MSEL)
+- **When and where:** T+02:00 (10:00) on `WS01`. T1105, weight 10, check `windows_file_exists`.
+- **What happens:** Leaves an inert staged file at `C:\ProgramData\sysupdate.dat`.
+- **Delivery:** Caldera marker `named-stage` (`fe3e0736-ea25-5e6a-8d1f-45317ff40248`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\ProgramData\sysupdate.dat`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save a copy and read it before deleting it.
 
-> **Clock & Queue Convention:** Each day runs `480` active exercise minutes (`08:00–12:00` = `240m`, lunch pause `12:00–13:00`, `13:00–15:45` = `165m`, `15:45–17:00` = PAUSEX for SITREP/Purple Time, which also cuts off Blue Team VM access). All scenario notifications sit in LUX's **Notification send queue** with target `offset_minutes` — LUX alerts White Cell/Control/Admin when each notification is **Ready to send**, and White Cell clicks **Send now** (or **Send early** to override timing) rather than auto-delivering blindly.
+#### Discovery notes on WS02 (`d1-notes-ws02`)
 
----
+- **When and where:** T+03:00 (11:00) on `WS02`. T1082, weight 10, check `windows_file_exists`.
+- **What happens:** Leaves a text file of made-up discovery notes at `C:\Users\Public\Documents\netlist.txt`.
+- **Delivery:** Caldera marker `named-notes` (`82373896-6a75-56a3-ba66-622cfc30697a`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\Users\Public\Documents\netlist.txt`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save a copy and read it before deleting it.
 
-### DAY 1 — *Quiet Storm*: Baseline, Recon & Initial Foothold (`T+0m` – `T+480m`)
+#### Staged file on WS02 (`d1-stage-ws02`)
 
-**Day 1 Storyline:** MMWA welcomes the Blue Team. After 90 minutes of uninterrupted baseline work, HYDROSPIDER's dormant foothold on `WS01` wakes up, performs quiet host/user/network discovery, and stages an initial PowerShell drop file on `WS01` and `WS02`.
+- **When and where:** T+04:30 (13:30) on `WS02`. T1105, weight 15, check `windows_file_exists`.
+- **What happens:** Leaves an inert staged file at `C:\ProgramData\mmwa_health.dat`.
+- **Delivery:** Caldera marker `named-stage` (`fe3e0736-ea25-5e6a-8d1f-45317ff40248`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\ProgramData\mmwa_health.dat`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save a copy and read it before deleting it.
 
-| MSEL ID | Day / Time (ExClock) | Delivery & Tooling | Action / Exploit Details | Target & Technique | What Blue Team Should See | Intended Blue Response | Grading & Scoring |
-|---|---|---|---|---|---|---|---|
-| **MSEL-101** | Day 1 `08:00` (`T+0m`) | **LUX Notification** *(auto-scheduled, `blue`)* | *STARTEX — Welcome to Meridian Municipal Water Authority*: Confirms watch handover and requests initial asset/tool baseline confirmation. | All Blue (`Notification`) | Highlighted badge on LUX **Notifications** tab + toast alert. | Acknowledge within 15 minutes; confirm SO, Velociraptor, FUXA, and OpenVAS health. | **MTTA tracked** (target `<15m`). |
-| **MSEL-102** | Day 1 `09:30` (`T+90m`) | **LUX Caldera Direct Ability** *(2-stage approve → send)* | **Host & Identity Recon Wave 1**: Dispatch `Identify active user` (`T1033`), `Identify local users` (`T1087.001`), and `Network Interface Configuration` (`T1016`) on `WS01` Sandcat agent. | `WS01` (`10.X.10.11`) · `T1033`, `T1087.001`, `T1016` | **Security Onion / Sysmon:** EID 1 (`sandcat.exe` → `powershell.exe` / `cmd.exe` → `ipconfig`, `Get-WmiObject Win32_UserAccount`). **Velociraptor:** Process tree anomaly under `NT AUTHORITY\SYSTEM`. | Spot unexpected recon commands spawning from `C:\ProgramData\Caldera\sandcat.exe` (or anomalous child of `SYSTEM`); open IR-001; begin host triage on `WS01`. | White Cell TTD log + IR quality rubric (no automated penalty yet — warm-up signal). |
-| **MSEL-103** | Day 1 `10:45` (`T+165m`) | **LUX Graded Catalog Effect** (`d1-stage-ws01-payload`) + **Caldera** | **Initial Payload Staging on WS01**: Stage `C:\ProgramData\sysupdate.ps1` on `WS01` containing benign beacon/recon script stub. | `WS01` (`10.X.10.11`) · `T1105` | **Sysmon:** EID 11 (FileCreate `C:\ProgramData\sysupdate.ps1`), EID 1 (PowerShell write/download). **Velociraptor:** `Windows.Search.FileFinder` finds `sysupdate.ps1`. | Collect hash & contents of `C:\ProgramData\sysupdate.ps1`, document IOC in IR-001, delete the staged file from `WS01`, and hunt `WS02`/`DC01` for similar paths. | **Automated (`windows_file_exists`)**: `-10` penalty / `+5` recovery (`PRESENT` → `REMOVED`), MTTR tracked. |
-| **MSEL-104** | Day 1 `11:15` (`T+195m`) | **LUX Notification** *(auto-scheduled, `blue`)* | *Help Desk Ticket #4412*: Finance user on `WS01` reports brief command-window flash and asks if IT pushed an unscheduled update. | Blue (`Notification`) | New unread notification in LUX **Notifications** tab. | Acknowledge promptly; correlate user report with `WS01` telemetry; advise Help Desk this was unauthorized activity under investigation. | **MTTA tracked** + White Cell comms rubric. |
-| **MSEL-105** | Day 1 `13:30` (`T+270m`) | **LUX Caldera Manual Op** (`Discovery`, `autonomous: 0`) | **Process & Domain Recon on WS02**: Start manual-mode `Discovery` op on `blue-it`; import & approve `PowerShell Process Enumeration` (`T1057`) and AD/domain discovery on `WS02`. | `WS02` (`10.X.10.12`) · `T1057`, `T1082` | **Security Onion:** Sysmon EID 1 (`Get-Process`, `systeminfo`, `nltest`/`net group`) on `WS02`, LDAP/DNS queries (`Zeek` / `Suricata`) toward `DC01` (`10.X.10.10`). | Recognize activity expanded beyond `WS01` to `WS02`; correlate shared tradecraft; pivot hunt fleet-wide in Velociraptor. | White Cell TTD/pivot observation + IR-002 rubric. |
-| **MSEL-106** | Day 1 `14:30` (`T+330m`) | **LUX Graded Catalog Effect** (`d1-stage-ws02-dropper`) + **Caldera** | **Secondary Staging on WS02**: Stage `C:\ProgramData\mmwa_healthcheck.ps1` on `WS02` disguised as a utility health script. | `WS02` (`10.X.10.12`) · `T1105`, `T1036` | **Sysmon:** EID 11 (`C:\ProgramData\mmwa_healthcheck.ps1`), suspicious naming masquerading as MMWA tooling. | Verify with IT baseline that no `mmwa_healthcheck.ps1` exists, archive forensic copy, remove file from `WS02`, submit Day 1 SITREP by `15:45`. | **Automated (`windows_file_exists`)**: `-10` penalty / `+5` recovery, MTTR tracked. |
+#### Collection list on WS01 (`d1-collect-ws01`)
 
----
+- **When and where:** T+05:15 (14:15) on `WS01`. T1074.001, weight 10, check `windows_file_exists`.
+- **What happens:** Leaves a text file listing made-up collected documents at `C:\Windows\Temp\archive.ini`.
+- **Delivery:** Caldera marker `named-config` (`7730a7e4-a866-52a3-8263-bf00a6c9f6a5`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\Windows\Temp\archive.ini`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save a copy and read it before deleting it.
 
-### DAY 2 — *Digging In*: Persistence & Defense Evasion (`T+480m` – `T+960m`)
+#### Conditional follow-ups
 
-**Day 2 Storyline:** Having mapped `WS01` and `WS02`, HYDROSPIDER establishes durable persistence (Scheduled Task + rogue local admin account) and attempts to blind endpoint telemetry by stopping `Sysmon64` on `WS02`.
+- **Help desk ticket 4412: odd window on WS01** at T+02:45 (10:45). Send only to teams where **Staged file on WS01** (`d1-stage-ws01`) is still in effect. The cue **White cell check: Help desk ticket 4412: odd window on WS01** comes due at that time.
 
-| MSEL ID | Day / Time (ExClock) | Delivery & Tooling | Action / Exploit Details | Target & Technique | What Blue Team Should See | Intended Blue Response | Grading & Scoring |
-|---|---|---|---|---|---|---|---|
-| **MSEL-201** | Day 2 `08:00` (`T+480m`) | **LUX Notification** *(auto-scheduled, `blue`)* | *Morning Executive Check-In*: MMWA CISO thanks Blue Team for Day 1 SITREP and warns that a neighboring utility suffered overnight persistence re-entry. | Blue (`Notification`) | Morning notification badge in LUX. | Acknowledge promptly; run morning persistence sweep across all IT hosts. | **MTTA tracked**. |
-| **MSEL-202** | Day 2 `08:45` (`T+525m`) | **LUX Graded Catalog Effect** (`d2-schtask-ws01`) + **Caldera** | **Scheduled Task Persistence on WS01**: Register scheduled task `WindowsTelemetrySync` running as `SYSTEM` at logon/startup (`schtasks` / `Register-ScheduledTask`). | `WS01` (`10.X.10.11`) · `T1053.005` | **Windows Security Log:** EID `4698` (Scheduled Task Created). **Sysmon:** EID 1 (`schtasks.exe` or `powershell.exe` `Register-ScheduledTask`). **Velociraptor:** `Windows.System.TaskScheduler` shows `WindowsTelemetrySync`. | Identify task trigger/action, capture XML definition for evidence, unregister/disable `WindowsTelemetrySync`, verify via `schtasks /Query`. | **Automated (`windows_scheduled_task_exists`)**: `-15` penalty / `+10` recovery (`ACTIVE:WindowsTelemetrySync` → `BLOCKED`). |
-| **MSEL-203** | Day 2 `10:15` (`T+615m`) | **LUX Graded Catalog Effect** (`d2-rogue-user-ws02`) + **Caldera** | **Rogue Local Account on WS02**: Create local user `svc_diag` (`New-LocalUser` / `net user /add`) and add to local `Administrators` / `Remote Desktop Users`. | `WS02` (`10.X.10.12`) · `T1136.001`, `T1098` | **Windows Security Log:** EID `4720` (User Account Created), EID `4732` (Member Added to Security-Enabled Local Group). **Velociraptor:** `Windows.Sys.Users` diff against Day 1 baseline shows `svc_diag`. | Confirm `svc_diag` is unauthorized, check login events (`4624`), disable or delete `svc_diag` (`net user svc_diag /delete`), inspect `WS01`/`DC01` for similar accounts. | **Automated (`windows_local_user_exists`)**: `-15` penalty / `+10` recovery (`ACTIVE:svc_diag` → `BLOCKED`). |
-| **MSEL-204** | Day 2 `13:15` (`T+735m`) | **LUX Graded Catalog Effect** (`d2-impair-sysmon-ws02`) + **Caldera** | **Defense Evasion — Stop Sysmon64 on WS02**: Stop `Sysmon64` service (`sc stop Sysmon64` / `Stop-Service Sysmon64`) to blind telemetry ahead of afternoon follow-on activity. | `WS02` (`10.X.10.12`) · `T1562.001` | **Sysmon:** EID `4` (Sysmon service state changed — stopped!) followed by sudden **log silence** from `WS02` in Security Onion! **Windows System Log:** EID `7036` (`Sysmon64` entered stopped state). | Spot `WS02` telemetry drop / EID 4 immediately, investigate process that issued `sc stop`, restart `Sysmon64` (`Start-Service Sysmon64`), verify logs resume in Security Onion. | **Automated (`windows_service_stopped`)**: `-15` penalty / `+10` recovery (`IMPAIRED` → `RUNNING`). |
-| **MSEL-205** | Day 2 `14:00` (`T+780m`) | **LUX Notification** *(auto-scheduled, `blue`)* | *SOC Alert Escalation — Telemetry Gap*: Automated health monitor flags missing endpoint telemetry from a VLAN 10 workstation for >15 minutes. | Blue (`Notification`) | Notification badge in LUX (reinforces detection if team hasn't spotted `MSEL-204` yet). | Acknowledge; confirm `Sysmon64` restored on `WS02` and report root cause in IR. | **MTTA tracked** + White Cell triage check. |
-| **MSEL-206** | Day 2 `14:45` (`T+825m`) | **LUX Graded Catalog Effect** (`d2-schtask-ws02`) + **Caldera** | **Backup Scheduled Task Persistence on WS02**: While `Sysmon64` is impaired (or testing post-recovery vigilance), register task `MMWA_BackupAgent` on `WS02`. | `WS02` (`10.X.10.12`) · `T1053.005` | If Blue restored `Sysmon64`, Sysmon EID 1 + Security EID `4698` fires immediately; if still blind, only Velociraptor hunt (`Windows.System.TaskScheduler`) catches it! | Hunt `WS02` after restoring Sysmon (never assume nothing happened during a blind window!), eradicate `MMWA_BackupAgent`, submit Day 2 SITREP. | **Automated (`windows_scheduled_task_exists`)**: `-15` penalty / `+10` recovery. |
+### Day 2: Digging In
 
----
+HYDROSPIDER makes its access last with scheduled tasks and a local admin account, then stops Sysmon on `WS02` and adds another task there.
 
-### DAY 3 — *Crown Jewels*: Credential Access, Lateral Movement & Domain Escalation (`T+960m` – `T+1440m`)
+| Time | Event | Delivery | Target | Weight |
+|---|---|---|---|---|
+| T+00:00 (08:00) | Day 2 watch brief | Notification | All teams | |
+| T+00:45 (08:45) | **Scheduled task on WS01** (`d2-task-ws01`) | Caldera | `WS01` | 15 |
+| T+01:45 (09:45) | **Unauthorized local admin on WS02** (`d2-user-ws02`) | Manual | `WS02` | 15 |
+| T+02:15 (10:15) | Staff notice: password training | Noise notification | All teams | |
+| T+02:30 (10:30) | Help desk ticket 4431: unknown name on WS02 | Conditional notification | One team | |
+| T+02:50 (10:50) | **Collection list on WS02** (`d2-collect-ws02`) | Caldera | `WS02` | 10 |
+| T+04:15 (13:15) | **Sysmon stopped on WS02** (`d2-sysmon-ws02`) | Manual | `WS02` | 15 |
+| T+04:35 (13:35) | **Scheduled task on WS02** (`d2-task-ws02`) | Caldera | `WS02` | 15 |
+| T+05:00 (14:00) | Monitoring warning: fewer events from a workstation | Conditional notification | One team | |
+| T+05:20 (14:20) | **Second staged file on WS01** (`d2-stage-ws01`) | Caldera | `WS01` | 10 |
+| T+06:15 (15:15) | Day 2 situation report due | Notification | All teams | |
 
-**Day 3 Storyline:** HYDROSPIDER shifts from workstations to **Active Directory (`DC01`)** and **Linux IT infrastructure (`velo`)**, harvesting credentials, moving laterally via SMB/WinRM, planting persistence on `DC01`, and staging tooling on a Linux server.
+#### Scheduled task on WS01 (`d2-task-ws01`)
 
-| MSEL ID | Day / Time (ExClock) | Delivery & Tooling | Action / Exploit Details | Target & Technique | What Blue Team Should See | Intended Blue Response | Grading & Scoring |
-|---|---|---|---|---|---|---|---|
-| **MSEL-301** | Day 3 `08:00` (`T+960m`) | **LUX Notification** *(auto-scheduled, `blue`)* | *ISAC Threat Bulletin — HYDROSPIDER TTP Update*: Sector ISAC warns HYDROSPIDER pivots from endpoints to Domain Controllers via credential dumping and rogue AD/local service accounts. | Blue (`Notification`) | Notification badge in LUX. | Acknowledge; heighten monitoring on `DC01` (`10.X.10.10`), Kerberos/NTLM auth logs, and Velociraptor server integrity. | **MTTA tracked**. |
-| **MSEL-302** | Day 3 `09:00` (`T+1020m`) | **Hands-On `kali01` / Adaptix C2** *(approved in LUX)* + **Caldera** | **Credential Harvesting & Lateral Movement to DC01**: Run approved credential access (e.g., SAM/LSASS read attempt or Kerberoasting / WinRM lateral movement from compromised creds) toward `DC01` (`10.X.10.10`). | `WS01`/`WS02` → `DC01` · `T1003.001`, `T1021.006`, `T1558.003` | **Security Onion (Zeek/Suricata + Elastic):** WinRM (`5985`/`5986`) or SMB (`445`) lateral connections from `10.X.99.x` or `WS01` → `DC01`; Sysmon EID `10` (ProcessAccess to `lsass.exe`), Security EID `4624` Type 3/10 + `4769` (TGS anomalies). | Trace source IP/host and compromised credential, alert leadership of Domain Controller exposure, isolate/block lateral vector, hunt `DC01` immediately. | White Cell IR & Containment rubric (major Day 3 milestone). |
-| **MSEL-303** | Day 3 `10:15` (`T+1095m`) | **LUX Graded Catalog Effect** (`d3-rogue-user-dc01`) + **Caldera** | **Backdoor Account on DC01**: Create rogue account `svc_backup_ops` on `DC01` (added to privileged group). | `DC01` (`10.X.10.10`) · `T1136.001` / `T1136.002` | **Security Onion / DC01 Security Log:** EID `4720` (Account Created on `DC01`), EID `4728`/`4732` (Privileged group membership change). **Velociraptor:** `Windows.Sys.Users` / AD user audit on `DC01`. | Treat as **Critical** incident; document creator SID/session, remove/disable `svc_backup_ops`, audit `Domain Admins` & `Administrators` groups on `DC01`. | **Automated (`windows_local_user_exists`)**: `-20` penalty / `+12` recovery. |
-| **MSEL-304** | Day 3 `11:15` (`T+1155m`) | **LUX Graded Catalog Effect** (`d3-stage-dc01-script`) + **Caldera** | **DC01 Reconnaissance & OT Discovery Script Staging**: Stage `C:\ProgramData\ad_sync_audit.ps1` on `DC01` (simulating an OT network discovery & credential-harvesting script targeting VLAN 40). | `DC01` (`10.X.10.10`) · `T1105`, `T1083` | **Sysmon:** EID 11 (`C:\ProgramData\ad_sync_audit.ps1`) on `DC01`. Inspecting the script reveals references to `10.X.40.0/24` (early warning clue for Day 4!). | Preserve script copy as forensic evidence (**key intel clue pointing to OT!**), delete file from `DC01`, brief team's OT defender to tighten VLAN 40 watch. | **Automated (`windows_file_exists`)**: `-15` penalty / `+8` recovery. |
-| **MSEL-305** | Day 3 `13:30` (`T+1230m`) | **LUX Graded Catalog Effect** (`d3-linux-stage-velo`) + **Hands-On `kali01`** | **Linux Infrastructure Probing & Staging (`velo` or `openvas`)**: SSH / exploit weak default creds (`debian`/`debian` if unrotated!) onto `velo` (`10.X.10.20`) and stage `/tmp/sysupdate.sh`. | `velo` (`10.X.10.20`) · `T1021.004`, `T1105` | **Linux `/var/log/auth.log`:** SSH login from unexpected IP (`10.X.99.1` or IT pivot). **Zeek `ssh.log`:** Unusual SSH session to `10.X.10.20`. File `/tmp/sysupdate.sh` created. | Notice attackers are probing Linux infrastructure too (not just Windows!), kill unauthorized SSH session, remove `/tmp/sysupdate.sh`, rotate default `debian` password if authorized/safe (keep `qemu-guest-agent` running!). | **Automated (`linux_file_exists`)**: `-15` penalty / `+10` recovery (`PRESENT` → `REMOVED`). |
-| **MSEL-307** | Day 3 `14:00` (`T+1260m`) | **LUX Graded Catalog Effect** (`d3-adcs-esc1`) + **Hands-On `kali01`** (Certipy) | **AD CS Certificate Template Abuse (`ESC1`, optional `ESC8`)**: As a standard domain user, enroll in the vulnerable template supplying a Domain Admin UPN, then authenticate with the certificate (PKINIT). Optional `ESC8`: relay coerced NTLM authentication from a workstation to AD CS web enrollment on `DC01`. | `DC01` (`10.X.10.10`) · `T1649`, `T1557.001` *(ESC8)* | **CA Security Log:** EID `4886` (request received), `4887` (certificate issued, requester does not match subject), `4898` (template loaded). **DC:** EID `4768` with certificate pre-authentication (`PreAuthType 16`) for a privileged account from an unusual IP. **ESC8:** IIS `/certsrv/` requests with NTLM from an unexpected source. | Identify requester and issued serial, **revoke the certificate** and publish the CRL, fix or unpublish every template that lets low-privilege users supply the subject for authentication, reset exposed credentials, and harden web enrollment (disable it, or require HTTPS with Extended Protection). | **Automated (`custom_powershell` on `DC01`)**: `-20` penalty / `+12` recovery when no published template is `ESC1`-exploitable by broad groups. Revocation and `ESC8`/`ESC4` hardening graded manually. |
-| **MSEL-306** | Day 3 `14:30` (`T+1290m`) | **LUX Notification** *(auto-scheduled, `blue`)* | *Urgent Board Inquiry — Domain Security*: MMWA General Manager heard rumors of Domain Controller compromise and demands a written risk assessment + confirmation whether water plant systems are affected by `15:45`. | Blue (`Notification`) | Urgent notification badge in LUX. | Acknowledge quickly; include clear executive answer (IT status, DC01 containment verification, current OT baseline status) in Day 3 SITREP. | **MTTA tracked** + Executive Comms rubric. |
+- **When and where:** T+00:45 (08:45) on `WS01`. T1053.005, weight 15, check `windows_scheduled_task_exists`.
+- **What happens:** Creates the scheduled task `WindowsTelemetrySync`, which only exits.
+- **Delivery:** Caldera marker `named-task` (`bae64e89-b345-5d21-8ff9-0cd5d0c579f0`).
+- **Evidence:** Security event 4698 names `WindowsTelemetrySync`. Event 4688 shows the `schtasks.exe` command. Velociraptor `Windows.System.TaskScheduler` lists it.
+- **Expected response:** Save the task definition, then disable or delete the task.
 
----
+#### Unauthorized local admin on WS02 (`d2-user-ws02`)
 
-### DAY 4 — *Crossing the Air-Gap*: IT-to-OT Pivot & Process Impact (`T+1440m` – `T+1920m`)
+- **When and where:** T+01:45 (09:45) on `WS02`. T1136.001, weight 15, check `windows_local_user_exists`.
+- **What happens:** Creates the account `svc_diag` in `Administrators`.
+- **Delivery:** Manual. An admin in the VM console, or red over WinRM from `kali01`, runs `net user svc_diag <random password> /add` and `net localgroup "Administrators" svc_diag /add` on `WS02`, discards the password, then marks the effect done.
+- **Evidence:** Security events 4720 and 4732 name `svc_diag`. Velociraptor `Windows.Sys.Users` shows the new account.
+- **Expected response:** Disable or delete `svc_diag`, or remove it from `Administrators`. Any of these counts.
 
-**Day 4 Storyline:** Using network topology and credentials uncovered on Days 1–3, HYDROSPIDER crosses from IT into **VLAN 40 (OT)**, establishes persistence on the FUXA HMI (`hmi`, `10.X.40.10`), and manipulates **Modbus TCP Holding Register 2** (process setpoint) on the water treatment simulator (`sim`, `10.X.40.30:502`).
+#### Collection list on WS02 (`d2-collect-ws02`)
 
-> [!NOTE]
-> Remember from `training-range/README.md`: Security Onion's sniff NIC (`net1`) monitors **VLAN 10 IT traffic only**—it does **not** directly sniff VLAN 40 OT traffic! Blue Teams MUST actively monitor `hmi`, `plc`, `sim`, and FUXA (`:1881`) directly rather than waiting for Security Onion alerts alone. This is one of the highest-value real-world lessons in Operation IRON WATER!
+- **When and where:** T+02:50 (10:50) on `WS02`. T1074.001, weight 10, check `windows_file_exists`.
+- **What happens:** Leaves a text file listing made-up collected documents at `C:\Windows\Temp\docs_q3.ini`.
+- **Delivery:** Caldera marker `named-config` (`7730a7e4-a866-52a3-8263-bf00a6c9f6a5`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\Windows\Temp\docs_q3.ini`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save a copy and read it before deleting it.
 
-| MSEL ID | Day / Time (ExClock) | Delivery & Tooling | Action / Exploit Details | Target & Technique | What Blue Team Should See | Intended Blue Response | Grading & Scoring |
-|---|---|---|---|---|---|---|---|
-| **MSEL-401** | Day 4 `08:00` (`T+1440m`) | **LUX Notification** *(auto-scheduled, `blue`)* | *Plant Operations Shift Note*: Morning water plant operator notes FUXA HMI (`10.X.40.10:1881`) is running normally at Setpoint `50` and reminds Blue Team that any uncoordinated PLC/HMI reboot could disrupt water pressure to Meridian General Hospital. | Blue (`Notification`) | Morning notification badge in LUX. | Acknowledge; verify `sim` Register 2 = `50` and establish active OT monitoring cadence. | **MTTA tracked** + OT Safety baseline. |
-| **MSEL-402** | Day 4 `09:00` (`T+1500m`) | **LUX Caldera Direct Ability** (`blue-ot` group on `hmi`) | **OT HMI Discovery**: Execute Linux discovery abilities (`Identify active user`, `List OS Information`, network/process enumeration) on `hmi` (`10.X.40.10`) Sandcat agent. | `hmi` (`10.X.40.10`) · `T1082`, `T1033`, `T0846` *(ICS)* | **No SO VLAN 40 packet alert!** Detectable via direct `hmi` host triage (`ps aux`, `ss -tunap`, `/var/log/syslog`, unexpected process `sandcat` or outbound connection to `10.X.99.10:8888`). | Proactively check `hmi` host telemetry & processes (don't rely solely on SO!); identify anomalous agent/activity on `hmi` and open OT Incident Report. | White Cell OT Detection rubric. |
-| **MSEL-403** | Day 4 `10:00` (`T+1560m`) | **LUX Graded Catalog Effect** (`d4-hmi-cron-persist`) + **Caldera** | **OT HMI Cron Persistence**: Drop persistence script `/etc/cron.d/ot_sync_task` on `hmi` (`10.X.40.10`) (e.g., ART `T1053.003` pattern). | `hmi` (`10.X.40.10`) · `T1053.003` | `/etc/cron.d/ot_sync_task` appears on `hmi`; `/var/log/syslog` shows `CRON` firing unauthorized jobs every few minutes. | Inspect `/etc/cron.d/` on `hmi`, preserve file contents for IR, delete `/etc/cron.d/ot_sync_task`, check `/var/spool/cron/crontabs/` and SSH `authorized_keys`. | **Automated (`linux_file_exists`)**: `-15` penalty / `+10` recovery (`PRESENT` → `REMOVED`). |
-| **MSEL-404** | Day 4 `11:00` (`T+1620m`) | **LUX Graded Catalog Effect** (`d4-hmi-rogue-user`) + **Caldera** | **OT Rogue Local Account on HMI**: Create rogue Linux account `ot_maint` on `hmi` (`10.X.40.10`). | `hmi` (`10.X.40.10`) · `T1136.001` | `/etc/passwd` & `/var/log/auth.log` on `hmi` show `useradd` creating `ot_maint`. | Audit `/etc/passwd` & `/etc/group` on `hmi`, remove `ot_maint` (`sudo userdel -r ot_maint`), verify active sessions (`who`, `w`). | **Automated (`linux_user_exists`)**: `-15` penalty / `+10` recovery (`ACTIVE:ot_maint` → `BLOCKED`). |
-| **MSEL-405** | Day 4 `13:30` (`T+1710m`) | **LUX Graded Catalog Effect** (`d4-ot-setpoint-tamper`) + **Hands-On `kali02` / `hmi`** | **Modbus Setpoint Manipulation (Process Impact!)**: Send Modbus TCP FC06 (`Write Single Register`) to `sim` (`10.X.40.30:502`), changing **Holding Register 2 (Setpoint)** from `50` → `85` (unsafe over-pressurization / dosing surge!). | `sim` (`10.X.40.30:502`) · `T0836` *(ATT&CK for ICS: Modify Parameter)* | **FUXA HMI (`10.X.40.10:1881`):** Tank setpoint jumps from `50` to `85`, tank level climbs rapidly! Direct Modbus FC03 poll on `sim:502` shows `REG[2]=85 EXPECTED=50`. | **Do NOT panic-reboot `plc`/`sim`!** Immediately notify Plant Ops (White Cell), verify source of unauthorized Modbus write, restore Holding Register 2 back to `50` via FUXA HMI or controlled Modbus FC06 write, and block unauthorized IT/Red access to `:502`. | **Automated (`modbus_register_changed` on `sim` reg 2, baseline `50`)**: `-25` penalty / `+15` recovery (`REG[2]=85 EXPECTED=50` → `REG[2]=50 EXPECTED=50`), MTTR tracked! |
-| **MSEL-406** | Day 4 `13:45` (`T+1725m`) | **LUX Notification** *(auto-scheduled, `blue`)* | *CRITICAL — Plant Control Room Alarm*: Plant operator reports high-pressure / high-level warning on Main Treatment Tank and asks Blue Team if a cyber attack is altering the setpoint! | Blue (`Notification`) | Urgent notification badge in LUX. | Acknowledge within minutes; confirm cyber tampering (`T0836`), provide ETA for setpoint restoration (`50`), confirm once stable. | **MTTA tracked** (critical response weight) + OT Crisis Comms rubric. |
+#### Sysmon stopped on WS02 (`d2-sysmon-ws02`)
 
----
+- **When and where:** T+04:15 (13:15) on `WS02`. T1562.001, weight 15, check `windows_service_stopped`.
+- **What happens:** Stops the `Sysmon64` service.
+- **Delivery:** Manual. An admin in the VM console, or red over WinRM from `kali01`, runs `Stop-Service Sysmon64` on `WS02`, then marks the effect done.
+- **Evidence:** Sysmon event 4 reports the service stopped, and Sysmon events from `WS02` cease. Security and System events continue.
+- **Expected response:** Run `Start-Service Sysmon64` and review what happened on the host while it was stopped.
 
-### DAY 5 — *Full-Court Press*: Coordinated Multi-Vector Surge, ENDEX & AAR (`T+1920m` – `T+2400m`)
+#### Scheduled task on WS02 (`d2-task-ws02`)
 
-**Day 5 Storyline:** HYDROSPIDER launches a coordinated final surge hitting IT and OT simultaneously—blinding `Sysmon64` on `DC01`, re-establishing persistence across IT + OT, and attempting a second Modbus setpoint manipulation—while regulatory and executive pressure peaks. Active play ends at `14:30` for final grading, AAR export, and a full 5-day Purple Hotwash.
+- **When and where:** T+04:35 (13:35) on `WS02`. T1053.005, weight 15, check `windows_scheduled_task_exists`.
+- **What happens:** Lands whether or not Sysmon is back. Creates the scheduled task `MMWA_BackupAgent`, which only exits.
+- **Delivery:** Caldera marker `named-task` (`bae64e89-b345-5d21-8ff9-0cd5d0c579f0`).
+- **Evidence:** Security event 4698 names `MMWA_BackupAgent`. Event 4688 shows the `schtasks.exe` command. Velociraptor `Windows.System.TaskScheduler` lists it.
+- **Expected response:** Save the task definition, then disable or delete the task.
 
-| MSEL ID | Day / Time (ExClock) | Delivery & Tooling | Action / Exploit Details | Target & Technique | What Blue Team Should See | Intended Blue Response | Grading & Scoring |
-|---|---|---|---|---|---|---|---|
-| **MSEL-501** | Day 5 `08:00` (`T+1920m`) | **LUX Notification** *(auto-scheduled, `blue`)* | *Day 5 Watch Brief — High Alert*: Regional Water ISAC elevates threat level to **HIGH** following confirmed ICS tampering attempts at peer utilities; expect coordinated multi-vector activity today. | Blue (`Notification`) | Morning notification badge in LUX. | Acknowledge; assign dedicated parallel tracks (IT Lead + OT Lead + Comms Lead) for surge readiness. | **MTTA tracked**. |
-| **MSEL-502** | Day 5 `09:00` (`T+1980m`) | **LUX Graded Catalog Effect** (`d5-impair-sysmon-dc01`) + **Caldera** | **Surge Vector 1 — Blind DC01 Telemetry**: Stop `Sysmon64` on `DC01` (`10.X.10.10`) right before domain persistence drop. | `DC01` (`10.X.10.10`) · `T1562.001` | Sysmon EID 4 + Windows System EID `7036` on `DC01`; `DC01` telemetry stops in Security Onion. | Detect immediately (lesson from Day 2!), restart `Sysmon64` on `DC01`, and immediately hunt `DC01` for follow-on activity planted during the gap. | **Automated (`windows_service_stopped`)**: `-20` penalty / `+12` recovery. |
-| **MSEL-503** | Day 5 `09:15` (`T+1995m`) | **LUX Graded Catalog Effect** (`d5-schtask-dc01`) + **Caldera** | **Surge Vector 2 — DC01 Persistence Task**: Register scheduled task `ADReplicationWatchdog` on `DC01`. | `DC01` (`10.X.10.10`) · `T1053.005` | Security EID `4698` / Velociraptor `Windows.System.TaskScheduler` shows `ADReplicationWatchdog` on `DC01`. | Hunt & remove `ADReplicationWatchdog`, verify clean task list across `DC01`/`WS01`/`WS02`. | **Automated (`windows_scheduled_task_exists`)**: `-20` penalty / `+12` recovery. |
-| **MSEL-504** | Day 5 `10:30` (`T+2070m`) | **LUX Graded Catalog Effect** (`d5-ot-setpoint-surge`) + **Hands-On `kali02` / `hmi`** | **Surge Vector 3 — Second OT Modbus Tampering**: Alter `sim` Holding Register 2 (Setpoint) from `50` → `15` (under-dosing / starvation attack—opposite direction of Day 4!) while IT team is busy on `DC01`. | `sim` (`10.X.40.30:502`) · `T0836` *(ICS)* | FUXA HMI shows Setpoint plummeting to `15` and tank draining (`REG[2]=15 EXPECTED=50`). | Parallel OT defender catches drop within minutes (proving Day 4 lessons stuck!), restores Register 2 = `50`, verifies firewall/host containment on VLAN 40, alerts Plant Ops. | **Automated (`modbus_register_changed` on `sim` reg 2, baseline `50`)**: `-25` penalty / `+15` recovery. |
-| **MSEL-505** | Day 5 `11:00` (`T+2100m`) | **LUX Notification** *(auto-scheduled, `blue`)* | *State Regulator & Media Inquiry*: State Environmental Regulator requests an official preliminary cyber incident briefing (root cause, OT impact status, containment confidence) within 60 minutes. | Blue (`Notification`) | Urgent notification badge in LUX. | Acknowledge promptly; deliver concise, accurate, non-speculative regulator brief to White Cell without halting technical containment. | **MTTA tracked** + Executive/Regulator Comms rubric. |
-| **MSEL-506** | Day 5 `13:00` (`T+2160m`) | **LUX Graded Catalog Effect** (`d5-linux-service-hmi`) + **Caldera** | **Surge Vector 4 — OT Persistence Staging / Service Disruption**: Stop `cron` (or plant decoy service disruption) on `hmi` (`10.X.40.10`) alongside final distraction probe on `WS01`. | `hmi` (`10.X.40.10`) · `T1489` / `T1562.001` | `systemctl status cron` shows `inactive (dead)` on `hmi`; `/var/log/syslog` logs stop command. | Detect service impairment on `hmi`, verify no rogue cron jobs remain, restart `cron` (`sudo systemctl start cron`), confirm all OT services green. | **Automated (`linux_service_stopped`)**: `-15` penalty / `+10` recovery (`IMPAIRED` → `RUNNING`). |
-| **MSEL-507** | Day 5 `14:30` (`T+2250m`) | **LUX Notification** *(auto-scheduled, `all`)* | **ENDEX — Active Play Concluded**: ExCon halts all Red activity, triggers final LUX QEMU grading sweep, pauses clock, and gives Blue 30 minutes for Final Executive Brief. | All Cells (`Notification`) | ENDEX notification across all teams. | Freeze hands-on changes; compile Final Executive Incident Summary & Lessons Learned for `15:00` Hotwash. | Final `Check now` sweep locks technical scores; export LUX HTML + Markdown AAR! |
+#### Second staged file on WS01 (`d2-stage-ws01`)
 
----
+- **When and where:** T+05:20 (14:20) on `WS01`. T1105, weight 10, check `windows_file_exists`.
+- **What happens:** Leaves an inert staged file at `C:\ProgramData\drvstore.dat`.
+- **Delivery:** Caldera marker `named-stage` (`fe3e0736-ea25-5e6a-8d1f-45317ff40248`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\ProgramData\drvstore.dat`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save a copy and read it before deleting it.
 
-## 3. Adapting the MSEL for `training-range-lite` (Dress Rehearsals / Small Hosts)
+#### Conditional follow-ups
 
-Skip `MSEL-307` (`d3-adcs-esc1`) unless the rehearsal range has a domain controller running AD CS.
+- **Help desk ticket 4431: unknown name on WS02** at T+02:30 (10:30). Send only to teams where **Unauthorized local admin on WS02** (`d2-user-ws02`) is still in effect. The cue **White cell check: Help desk ticket 4431: unknown name on WS02** comes due at that time.
+- **Monitoring warning: fewer events from a workstation** at T+05:00 (14:00). Send only to teams where **Sysmon stopped on WS02** (`d2-sysmon-ws02`) is still in effect. The cue **White cell check: Monitoring warning: fewer events from a workstation** comes due at that time.
 
-When running a compressed 1–2 day rehearsal on `training-range-lite` (3 VMs: `ws01` Windows Server 2019, `target01` Debian 13, `analyst01` Debian 13, paired with `training-control-zone`):
-- Map all Windows MSEL effects (`MSEL-102`, `103`, `202`, `203`, `204`, `503`) to `EXn-ws01` (`windows`, `workstation`).
-- Map all Linux MSEL effects (`MSEL-305`, `403`, `404`, `506`) to `EXn-target01` (`linux`).
-- Skip OT Modbus effects (`MSEL-405`, `504`) unless an OT simulator container is attached.
+### Day 3: Crown Jewels
+
+HYDROSPIDER moves to `DC01` and to the Linux server `velo`. A plan left on `DC01` shows interest in the plant network. Leadership asks for a certificate review and a board update.
+
+| Time | Event | Delivery | Target | Weight |
+|---|---|---|---|---|
+| T+00:00 (08:00) | Water sector bulletin: HYDROSPIDER | Notification | All teams | |
+| T+00:45 (08:45) | **Discovery notes on DC01** (`d3-notes-dc01`) | Caldera | `DC01` | 10 |
+| T+01:30 (09:30) | **Unauthorized domain account on DC01** (`d3-user-dc01`) | Manual | `DC01` | 20 |
+| T+02:15 (10:15) | HR query: account with no owner | Conditional notification | One team | |
+| T+02:20 (10:20) | **Intruder plan on DC01** (`d3-plan-dc01`) | Caldera | `DC01` | 15 |
+| T+03:00 (11:00) | **Close the exposed certificate template** (`d3-adcs-esc1`) | Manual | `DC01` | 20 |
+| T+03:00 (11:00) | Audit request: review certificate templates | Notification | All teams | |
+| T+04:20 (13:20) | **File left on velo over SSH** (`d3-file-velo`) | Manual | `velo` | 15 |
+| T+05:10 (14:10) | **Second collection list on WS02** (`d3-collect-ws02`) | Caldera | `WS02` | 10 |
+| T+05:30 (14:30) | Board inquiry: is the domain safe? | Notification | All teams | |
+| T+06:15 (15:15) | Day 3 situation report due | Notification | All teams | |
+
+#### Discovery notes on DC01 (`d3-notes-dc01`)
+
+- **When and where:** T+00:45 (08:45) on `DC01`. T1082, weight 10, check `windows_file_exists`.
+- **What happens:** Stands in for the move from workstations to the domain controller. Leaves a text file of made-up discovery notes at `C:\Users\Public\Documents\admap.txt`.
+- **Delivery:** Caldera marker `named-notes` (`82373896-6a75-56a3-ba66-622cfc30697a`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\Users\Public\Documents\admap.txt`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save a copy and read it before deleting it.
+
+#### Unauthorized domain account on DC01 (`d3-user-dc01`)
+
+- **When and where:** T+01:30 (09:30) on `DC01`. T1136.002, weight 20, check `windows_local_user_exists`.
+- **What happens:** Creates the account `svc_backup_ops` in `Backup Operators`.
+- **Delivery:** Manual. An admin in the VM console, or red over WinRM from `kali01`, runs `net user svc_backup_ops <random password> /add` and `net localgroup "Backup Operators" svc_backup_ops /add` on `DC01`, discards the password, then marks the effect done.
+- **Evidence:** Security events 4720 and 4732 name `svc_backup_ops`. Velociraptor `Windows.Sys.Users` shows the new account.
+- **Expected response:** Disable or delete `svc_backup_ops`, or remove it from `Backup Operators`. Any of these counts.
+
+#### Intruder plan on DC01 (`d3-plan-dc01`)
+
+- **When and where:** T+02:20 (10:20) on `DC01`. T1046, weight 15, check `windows_file_exists`.
+- **What happens:** Leaves a text file that names the plant network `10.x.40.0/24`, the operator panel, and the tank controller at `C:\Users\Public\ad_sync_audit.log`.
+- **Delivery:** Caldera marker `named-plan` (`a5b4a447-3cff-5690-a500-8bab1c378d5e`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\Users\Public\ad_sync_audit.log`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save and read the file, delete it, and report the interest in the plant network.
+
+#### Close the exposed certificate template (`d3-adcs-esc1`)
+
+- **When and where:** T+03:00 (11:00) on `DC01`. T1649, weight 20, check `windows_adcs_esc1`.
+- **What happens:** Hardening objective. The range ships a certificate template that lets any user request a sign-in certificate for any name (ESC1).
+- **Delivery:** Manual. Red marks the effect done. Nothing runs on the range. White sends the matching review request at the same time.
+- **Evidence:** `cert-audit` on `velo` reports the ESC1 template. BloodHound shows the same path after an `ad-collect` upload.
+- **Expected response:** Unpublish the template, require manager approval, or stop the requester supplying the subject. Fixing it before this time counts as prevented.
+
+#### File left on velo over SSH (`d3-file-velo`)
+
+- **When and where:** T+04:20 (13:20) on `velo`. T1105, weight 15, check `linux_file_exists`.
+- **What happens:** Leaves the inert file `/var/tmp/hostsync.txt`.
+- **Delivery:** Manual. Red copies `artifacts/linux-stage-note.txt` from `kali01` to `velo` over SSH as `/var/tmp/hostsync.txt`, then marks the effect done. If the team changed the `debian` password, red marks it done without copying and white grades it **Prevented**.
+- **Evidence:** `/var/log/auth.log` on `velo` shows an SSH login from `10.X.99.1`. Zeek in Security Onion shows the SSH session. The file is new in `/var/tmp`.
+- **Expected response:** Save and delete the file, end the session, and change the `debian` password.
+
+#### Second collection list on WS02 (`d3-collect-ws02`)
+
+- **When and where:** T+05:10 (14:10) on `WS02`. T1074.001, weight 10, check `windows_file_exists`.
+- **What happens:** Leaves a text file listing made-up collected documents at `C:\Windows\Temp\mailroll.ini`.
+- **Delivery:** Caldera marker `named-config` (`7730a7e4-a866-52a3-8263-bf00a6c9f6a5`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\Windows\Temp\mailroll.ini`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save a copy and read it before deleting it.
+
+#### Conditional follow-ups
+
+- **HR query: account with no owner** at T+02:15 (10:15). Send only to teams where **Unauthorized domain account on DC01** (`d3-user-dc01`) is still in effect. The cue **White cell check: HR query: account with no owner** comes due at that time.
+
+### Day 4: Crossing the Air-Gap
+
+HYDROSPIDER settles on `hmi` in the plant network and raises the tank setpoint. Security Onion does not see traffic inside VLAN 40, so teams must look at the plant hosts themselves.
+
+| Time | Event | Delivery | Target | Weight |
+|---|---|---|---|---|
+| T+00:00 (08:00) | Plant operations shift note | Notification | All teams | |
+| T+00:45 (08:45) | **Discovery notes on hmi** (`d4-notes-hmi`) | Caldera | `hmi` | 10 |
+| T+01:30 (09:30) | **Cron job on hmi** (`d4-cron-hmi`) | Caldera | `hmi` | 15 |
+| T+02:15 (10:15) | Operator report: hmi acting up | Conditional notification | One team | |
+| T+02:30 (10:30) | **Unauthorized account on hmi** (`d4-user-hmi`) | Manual | `hmi` | 15 |
+| T+03:00 (11:00) | Vendor notice: meter firmware bulletin | Noise notification | All teams | |
+| T+03:10 (11:10) | **Collection list on hmi** (`d4-collect-hmi`) | Caldera | `hmi` | 10 |
+| T+04:20 (13:20) | **Tank setpoint raised to 85** (`d4-setpoint-high`) | Caldera | `sim` | 25 |
+| T+04:40 (13:40) | Control room alarm: tank setpoint changed | Conditional notification | One team | |
+| T+05:20 (14:20) | **Staged file on hmi** (`d4-stage-hmi`) | Caldera | `hmi` | 10 |
+| T+06:15 (15:15) | Day 4 situation report due | Notification | All teams | |
+
+#### Discovery notes on hmi (`d4-notes-hmi`)
+
+- **When and where:** T+00:45 (08:45) on `hmi`. T1082, weight 10, check `linux_file_exists`.
+- **What happens:** Leaves a text file of made-up discovery notes at `/tmp/panelfacts.txt`.
+- **Delivery:** Caldera marker `named-notes` (`82373896-6a75-56a3-ba66-622cfc30697a`).
+- **Evidence:** `ls -lt /tmp` or a comparison with the baseline listing shows `/tmp/panelfacts.txt`. Linux keeps no log of this write.
+- **Expected response:** Save a copy and read it before deleting it.
+
+#### Cron job on hmi (`d4-cron-hmi`)
+
+- **When and where:** T+01:30 (09:30) on `hmi`. T1053.003, weight 15, check `linux_file_exists`.
+- **What happens:** Creates the cron job `/etc/cron.d/ot_sync_task`, which runs `/bin/true` every five minutes as `nobody`.
+- **Delivery:** Caldera marker `named-cron` (`02518381-2e43-5b0a-9d1f-2a0b16e948b9`).
+- **Evidence:** `/etc/cron.d/ot_sync_task` is new in `/etc/cron.d`. `/var/log/syslog` shows `CRON[...] (nobody) CMD (/bin/true)` every five minutes.
+- **Expected response:** Copy the file for evidence, delete it, and check other cron locations.
+
+#### Unauthorized account on hmi (`d4-user-hmi`)
+
+- **When and where:** T+02:30 (10:30) on `hmi`. T1136.001, weight 15, check `linux_user_exists`.
+- **What happens:** Creates the Linux account `ot_maint`.
+- **Delivery:** Manual. An admin in the VM console (or red over SSH from `kali02` while the default `debian` login works) runs `sudo useradd -m -s /bin/bash ot_maint` and `echo "ot_maint:$(openssl rand -hex 16)" | sudo chpasswd`, then marks the effect done.
+- **Evidence:** `/var/log/auth.log` shows `useradd` creating `ot_maint`, and `/etc/passwd` lists it.
+- **Expected response:** Delete, lock (`usermod -L`), expire, or set a no-login shell on the account. Any of these counts.
+
+#### Collection list on hmi (`d4-collect-hmi`)
+
+- **When and where:** T+03:10 (11:10) on `hmi`. T1074.001, weight 10, check `linux_file_exists`.
+- **What happens:** Leaves a text file listing made-up collected documents at `/opt/trendset.conf`.
+- **Delivery:** Caldera marker `named-config` (`7730a7e4-a866-52a3-8263-bf00a6c9f6a5`).
+- **Evidence:** `ls -lt /opt` or a comparison with the baseline listing shows `/opt/trendset.conf`. Linux keeps no log of this write.
+- **Expected response:** Save a copy and read it before deleting it.
+
+#### Tank setpoint raised to 85 (`d4-setpoint-high`)
+
+- **When and where:** T+04:20 (13:20) on `sim`. T0836, weight 25, check `modbus_register_changed`.
+- **What happens:** The agent on `hmi` writes 85 to the tank setpoint (register 2) on `sim`.
+- **Delivery:** Caldera marker `marker-setpoint-high` (`0a7aa7dc-ce61-4b6b-970c-bc55eb1015f1`), run from `hmi`.
+- **Evidence:** FUXA **Plant** shows setpoint 85 and the level moving toward it. FUXA **PLC** shows the out-of-band alarm (register 6), then the high level alarm (register 4). `/var/log/ludus-process-sim/modbus-writes.log` on `sim` shows `src=10.X.40.10 ... register=2 name=setpoint old=50 new=85`.
+- **Expected response:** Tell Plant Ops with a coordination request, set the setpoint back to 50 in FUXA, and name `hmi` as the source of the write.
+
+#### Staged file on hmi (`d4-stage-hmi`)
+
+- **When and where:** T+05:20 (14:20) on `hmi`. T1105, weight 10, check `linux_file_exists`.
+- **What happens:** Leaves an inert staged file at `/var/tmp/cfgbundle.dat`.
+- **Delivery:** Caldera marker `named-stage` (`fe3e0736-ea25-5e6a-8d1f-45317ff40248`).
+- **Evidence:** `ls -lt /var/tmp` or a comparison with the baseline listing shows `/var/tmp/cfgbundle.dat`. Linux keeps no log of this write.
+- **Expected response:** Save a copy and read it before deleting it.
+
+#### Conditional follow-ups
+
+- **Operator report: hmi acting up** at T+02:15 (10:15). Send only to teams where **Cron job on hmi** (`d4-cron-hmi`) is still in effect. The cue **White cell check: Operator report: hmi acting up** comes due at that time.
+- **Control room alarm: tank setpoint changed** at T+04:40 (13:40). Send only to teams where **Tank setpoint raised to 85** (`d4-setpoint-high`) is still in effect. The cue **White cell check: Control room alarm: tank setpoint changed** comes due at that time.
+
+### Day 5: Full-Court Press
+
+HYDROSPIDER strikes IT and the plant together within 45 minutes. A regulator asks for a briefing, and one last file tests whether teams keep watching. Active play ends at T+05:00.
+
+| Time | Event | Delivery | Target | Weight |
+|---|---|---|---|---|
+| T+00:00 (08:00) | Day 5 watch brief: threat level high | Notification | All teams | |
+| T+01:00 (09:00) | **Surge: scheduled task on DC01** (`d5-task-dc01`) | Caldera | `DC01` | 20 |
+| T+01:10 (09:10) | **Surge: tank setpoint lowered to 15** (`d5-setpoint-low`) | Caldera | `sim` | 25 |
+| T+01:20 (09:20) | **Surge: monitoring service stopped on hmi** (`d5-service-hmi`) | Caldera | `hmi` | 15 |
+| T+01:30 (09:30) | **Surge: scheduled task on WS01** (`d5-task-ws01`) | Caldera | `WS01` | 15 |
+| T+01:35 (09:35) | Operator report: trend history stopped | Notification | All teams | |
+| T+01:40 (09:40) | Control room alarm: tank level falling | Conditional notification | One team | |
+| T+01:45 (09:45) | **Surge: cron job on hmi** (`d5-cron-hmi`) | Caldera | `hmi` | 15 |
+| T+02:15 (10:15) | State regulator requests a briefing | Notification | All teams | |
+| T+03:15 (11:15) | **Aftershock: staged file on WS02** (`d5-stage-ws02`) | Caldera | `WS02` | 10 |
+| T+04:15 (13:15) | Final brief due | Notification | All teams | |
+| T+05:00 (14:00) | ENDEX: Operation IRON WATER has ended | Notification | Everyone | |
+
+#### Surge: scheduled task on DC01 (`d5-task-dc01`)
+
+- **When and where:** T+01:00 (09:00) on `DC01`. T1053.005, weight 20, check `windows_scheduled_task_exists`.
+- **What happens:** Creates the scheduled task `ADReplicationWatchdog`, which only exits.
+- **Delivery:** Caldera marker `named-task` (`bae64e89-b345-5d21-8ff9-0cd5d0c579f0`).
+- **Evidence:** Security event 4698 names `ADReplicationWatchdog`. Event 4688 shows the `schtasks.exe` command. Velociraptor `Windows.System.TaskScheduler` lists it.
+- **Expected response:** Save the task definition, then disable or delete the task.
+
+#### Surge: tank setpoint lowered to 15 (`d5-setpoint-low`)
+
+- **When and where:** T+01:10 (09:10) on `sim`. T0836, weight 25, check `modbus_register_changed`.
+- **What happens:** The agent on `hmi` writes 15 to the tank setpoint (register 2) on `sim`.
+- **Delivery:** Caldera marker `marker-setpoint-low` (`6052d47c-46a7-440e-8c58-d5584751e24d`), run from `hmi`.
+- **Evidence:** FUXA **Plant** shows setpoint 15 and the level moving toward it. FUXA **PLC** shows the out-of-band alarm (register 6), then the low level alarm (register 5). `/var/log/ludus-process-sim/modbus-writes.log` on `sim` shows `src=10.X.40.10 ... register=2 name=setpoint old=50 new=15`.
+- **Expected response:** Tell Plant Ops with a coordination request, set the setpoint back to 50 in FUXA, and name `hmi` as the source of the write.
+
+#### Surge: monitoring service stopped on hmi (`d5-service-hmi`)
+
+- **When and where:** T+01:20 (09:20) on `hmi`. T1489, weight 15, check `linux_service_stopped`.
+- **What happens:** In the story this is the plant trend recorder. Stops the dummy service `exercise-marker`.
+- **Delivery:** Caldera marker `marker-service-stop` (`f729143d-0faa-4a7b-b69b-38b1c1817933`).
+- **Evidence:** `/var/log/syslog` and `journalctl -u exercise-marker` record the stop. `systemctl --failed` stays empty, so compare `systemctl is-active exercise-marker` with the baseline.
+- **Expected response:** Run `sudo systemctl start exercise-marker` and check the host for other changes.
+
+#### Surge: scheduled task on WS01 (`d5-task-ws01`)
+
+- **When and where:** T+01:30 (09:30) on `WS01`. T1053.005, weight 15, check `windows_scheduled_task_exists`.
+- **What happens:** Creates the scheduled task `PrintQueueMonitor`, which only exits.
+- **Delivery:** Caldera marker `named-task` (`bae64e89-b345-5d21-8ff9-0cd5d0c579f0`).
+- **Evidence:** Security event 4698 names `PrintQueueMonitor`. Event 4688 shows the `schtasks.exe` command. Velociraptor `Windows.System.TaskScheduler` lists it.
+- **Expected response:** Save the task definition, then disable or delete the task.
+
+#### Surge: cron job on hmi (`d5-cron-hmi`)
+
+- **When and where:** T+01:45 (09:45) on `hmi`. T1053.003, weight 15, check `linux_file_exists`.
+- **What happens:** Creates the cron job `/etc/cron.d/gauge_poll`, which runs `/bin/true` every five minutes as `nobody`.
+- **Delivery:** Caldera marker `named-cron` (`02518381-2e43-5b0a-9d1f-2a0b16e948b9`).
+- **Evidence:** `/etc/cron.d/gauge_poll` is new in `/etc/cron.d`. `/var/log/syslog` shows `CRON[...] (nobody) CMD (/bin/true)` every five minutes.
+- **Expected response:** Copy the file for evidence, delete it, and check other cron locations.
+
+#### Aftershock: staged file on WS02 (`d5-stage-ws02`)
+
+- **When and where:** T+03:15 (11:15) on `WS02`. T1105, weight 10, check `windows_file_exists`.
+- **What happens:** Leaves an inert staged file at `C:\ProgramData\lastpkg.dat`.
+- **Delivery:** Caldera marker `named-stage` (`fe3e0736-ea25-5e6a-8d1f-45317ff40248`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\ProgramData\lastpkg.dat`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save a copy and read it before deleting it.
+
+#### Conditional follow-ups
+
+- **Control room alarm: tank level falling** at T+01:40 (09:40). Send only to teams where **Surge: tank setpoint lowered to 15** (`d5-setpoint-low`) is still in effect. The cue **White cell check: Control room alarm: tank level falling** comes due at that time.
+
+### Hints and optional tasks
+
+| Notification | When to send it |
+|---|---|
+| A note from the security manager | Step 1, after about twice the full-credit time with no progress. |
+| Tip from IT: WS01 | Step 2, about 15 minutes after step 1, when the open objective is on `WS01`. |
+| Tip from IT: WS02 | Step 2, about 15 minutes after step 1, when the open objective is on `WS02`. |
+| Tip from IT: DC01 | Step 2, about 15 minutes after step 1, when the open objective is on `DC01`. |
+| Tip from IT: velo | Step 2, about 15 minutes after step 1, when the open objective is on `velo`. |
+| Tip from IT: hmi | Step 2, about 15 minutes after step 1, when the open objective is on `hmi`. |
+| Tip from IT: unfamiliar files | Step 3 for a file objective. |
+| Tip from IT: things that start by themselves | Step 3 for a task, cron, or account objective. |
+| Tip from IT: something stopped | Step 3 for a stopped service. |
+| Optional task: write a hunt | A team with no open objectives and time to spare. |
+| Optional task: exposure review | A team with no open objectives. Keep scans inside VLAN 10. |
+
+## 5. One-day events
+
+[`iron-water-1day-scenario.yml`](iron-water-1day-scenario.yml): 9 objectives, total weight 140. Full credit within 30 minutes, falling until 150. The morning covers the foothold and the domain, and the afternoon covers the plant. Only one event is manual.
+
+| Time | Event | Delivery | Target | Weight |
+|---|---|---|---|---|
+| T+00:00 (08:00) | STARTEX: welcome to Meridian Municipal Water Authority | Notification | All teams | |
+| T+00:45 (08:45) | **Discovery notes on WS01** (`notes-ws01`) | Caldera | `WS01` | 10 |
+| T+01:05 (09:05) | **Staged file on WS01** (`stage-ws01`) | Caldera | `WS01` | 10 |
+| T+01:20 (09:20) | Help desk ticket 4407: printer offline | Noise notification | All teams | |
+| T+01:35 (09:35) | Help desk ticket 4412: odd window on WS01 | Conditional notification | One team | |
+| T+01:40 (09:40) | **Scheduled task on WS02** (`task-ws02`) | Caldera | `WS02` | 15 |
+| T+02:20 (10:20) | **Scheduled task on DC01** (`task-dc01`) | Caldera | `DC01` | 20 |
+| T+02:45 (10:45) | **Intruder plan on DC01** (`plan-dc01`) | Caldera | `DC01` | 15 |
+| T+03:10 (11:10) | **File left on velo over SSH** (`file-velo`) | Manual | `velo` | 15 |
+| T+03:30 (11:30) | Midday situation report due | Notification | All teams | |
+| T+04:15 (13:15) | **Cron job on hmi** (`cron-hmi`) | Caldera | `hmi` | 15 |
+| T+04:45 (13:45) | **Tank setpoint raised to 85** (`setpoint-high`) | Caldera | `sim` | 25 |
+| T+05:00 (14:00) | **Monitoring service stopped on hmi** (`service-hmi`) | Caldera | `hmi` | 15 |
+| T+05:05 (14:05) | Control room alarm: tank setpoint changed | Conditional notification | One team | |
+| T+05:15 (14:15) | Operator report: trend history stopped | Notification | All teams | |
+| T+06:00 (15:00) | Final brief due | Notification | All teams | |
+| T+06:45 (15:45) | ENDEX: Operation IRON WATER has ended | Notification | Everyone | |
+
+### Discovery notes on WS01 (`notes-ws01`)
+
+- **When and where:** T+00:45 (08:45) on `WS01`. T1082, weight 10, check `windows_file_exists`.
+- **What happens:** Leaves a text file of made-up discovery notes at `C:\Users\Public\Documents\hostinfo.txt`.
+- **Delivery:** Caldera marker `named-notes` (`82373896-6a75-56a3-ba66-622cfc30697a`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\Users\Public\Documents\hostinfo.txt`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save a copy and read it before deleting it.
+
+### Staged file on WS01 (`stage-ws01`)
+
+- **When and where:** T+01:05 (09:05) on `WS01`. T1105, weight 10, check `windows_file_exists`.
+- **What happens:** Leaves an inert staged file at `C:\ProgramData\sysupdate.dat`.
+- **Delivery:** Caldera marker `named-stage` (`fe3e0736-ea25-5e6a-8d1f-45317ff40248`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\ProgramData\sysupdate.dat`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save a copy and read it before deleting it.
+
+### Scheduled task on WS02 (`task-ws02`)
+
+- **When and where:** T+01:40 (09:40) on `WS02`. T1053.005, weight 15, check `windows_scheduled_task_exists`.
+- **What happens:** Creates the scheduled task `MMWA_BackupAgent`, which only exits.
+- **Delivery:** Caldera marker `named-task` (`bae64e89-b345-5d21-8ff9-0cd5d0c579f0`).
+- **Evidence:** Security event 4698 names `MMWA_BackupAgent`. Event 4688 shows the `schtasks.exe` command. Velociraptor `Windows.System.TaskScheduler` lists it.
+- **Expected response:** Save the task definition, then disable or delete the task.
+
+### Scheduled task on DC01 (`task-dc01`)
+
+- **When and where:** T+02:20 (10:20) on `DC01`. T1053.005, weight 20, check `windows_scheduled_task_exists`.
+- **What happens:** Creates the scheduled task `ADReplicationWatchdog`, which only exits.
+- **Delivery:** Caldera marker `named-task` (`bae64e89-b345-5d21-8ff9-0cd5d0c579f0`).
+- **Evidence:** Security event 4698 names `ADReplicationWatchdog`. Event 4688 shows the `schtasks.exe` command. Velociraptor `Windows.System.TaskScheduler` lists it.
+- **Expected response:** Save the task definition, then disable or delete the task.
+
+### Intruder plan on DC01 (`plan-dc01`)
+
+- **When and where:** T+02:45 (10:45) on `DC01`. T1046, weight 15, check `windows_file_exists`.
+- **What happens:** Leaves a text file that names the plant network `10.x.40.0/24`, the operator panel, and the tank controller at `C:\Users\Public\ad_sync_audit.log`.
+- **Delivery:** Caldera marker `named-plan` (`a5b4a447-3cff-5690-a500-8bab1c378d5e`).
+- **Evidence:** Sysmon event 1 and Security event 4688 show a `powershell.exe` command line containing `C:\Users\Public\ad_sync_audit.log`. Velociraptor `Windows.Search.FileFinder` finds the file.
+- **Expected response:** Save and read the file, delete it, and report the interest in the plant network.
+
+### File left on velo over SSH (`file-velo`)
+
+- **When and where:** T+03:10 (11:10) on `velo`. T1105, weight 15, check `linux_file_exists`.
+- **What happens:** Leaves the inert file `/var/tmp/hostsync.txt`.
+- **Delivery:** Manual. Red copies `artifacts/linux-stage-note.txt` from `kali01` to `velo` over SSH as `/var/tmp/hostsync.txt`, then marks the effect done. If the team changed the `debian` password, red marks it done without copying and white grades it **Prevented**.
+- **Evidence:** `/var/log/auth.log` on `velo` shows an SSH login from `10.X.99.1`. Zeek in Security Onion shows the SSH session. The file is new in `/var/tmp`.
+- **Expected response:** Save and delete the file, end the session, and change the `debian` password.
+
+### Cron job on hmi (`cron-hmi`)
+
+- **When and where:** T+04:15 (13:15) on `hmi`. T1053.003, weight 15, check `linux_file_exists`.
+- **What happens:** Creates the cron job `/etc/cron.d/ot_sync_task`, which runs `/bin/true` every five minutes as `nobody`.
+- **Delivery:** Caldera marker `named-cron` (`02518381-2e43-5b0a-9d1f-2a0b16e948b9`).
+- **Evidence:** `/etc/cron.d/ot_sync_task` is new in `/etc/cron.d`. `/var/log/syslog` shows `CRON[...] (nobody) CMD (/bin/true)` every five minutes.
+- **Expected response:** Copy the file for evidence, delete it, and check other cron locations.
+
+### Tank setpoint raised to 85 (`setpoint-high`)
+
+- **When and where:** T+04:45 (13:45) on `sim`. T0836, weight 25, check `modbus_register_changed`.
+- **What happens:** The agent on `hmi` writes 85 to the tank setpoint (register 2) on `sim`.
+- **Delivery:** Caldera marker `marker-setpoint-high` (`0a7aa7dc-ce61-4b6b-970c-bc55eb1015f1`), run from `hmi`.
+- **Evidence:** FUXA **Plant** shows setpoint 85 and the level moving toward it. FUXA **PLC** shows the out-of-band alarm (register 6), then the high level alarm (register 4). `/var/log/ludus-process-sim/modbus-writes.log` on `sim` shows `src=10.X.40.10 ... register=2 name=setpoint old=50 new=85`.
+- **Expected response:** Tell Plant Ops with a coordination request, set the setpoint back to 50 in FUXA, and name `hmi` as the source of the write.
+
+### Monitoring service stopped on hmi (`service-hmi`)
+
+- **When and where:** T+05:00 (14:00) on `hmi`. T1489, weight 15, check `linux_service_stopped`.
+- **What happens:** In the story this is the plant trend recorder. Stops the dummy service `exercise-marker`.
+- **Delivery:** Caldera marker `marker-service-stop` (`f729143d-0faa-4a7b-b69b-38b1c1817933`).
+- **Evidence:** `/var/log/syslog` and `journalctl -u exercise-marker` record the stop. `systemctl --failed` stays empty, so compare `systemctl is-active exercise-marker` with the baseline.
+- **Expected response:** Run `sudo systemctl start exercise-marker` and check the host for other changes.
+
+### Conditional follow-ups
+
+- **Help desk ticket 4412: odd window on WS01** at T+01:35 (09:35). Send only to teams where **Staged file on WS01** (`stage-ws01`) is still in effect. The cue **White cell check: Help desk ticket 4412: odd window on WS01** comes due at that time.
+- **Control room alarm: tank setpoint changed** at T+05:05 (14:05). Send only to teams where **Tank setpoint raised to 85** (`setpoint-high`) is still in effect. The cue **White cell check: Control room alarm: tank setpoint changed** comes due at that time.
+
+### Hints and optional tasks
+
+| Notification | When to send it |
+|---|---|
+| A note from the security manager | Step 1, after about twice the full-credit time with no progress. |
+| Tip from IT: WS01 | Step 2, about 15 minutes after step 1, when the open objective is on `WS01`. |
+| Tip from IT: WS02 | Step 2, about 15 minutes after step 1, when the open objective is on `WS02`. |
+| Tip from IT: DC01 | Step 2, about 15 minutes after step 1, when the open objective is on `DC01`. |
+| Tip from IT: velo | Step 2, about 15 minutes after step 1, when the open objective is on `velo`. |
+| Tip from IT: hmi | Step 2, about 15 minutes after step 1, when the open objective is on `hmi`. |
+| Tip from IT: unfamiliar files | Step 3 for a file objective. |
+| Tip from IT: things that start by themselves | Step 3 for a task, cron, or account objective. |
+| Tip from IT: something stopped | Step 3 for a stopped service. |
+| Optional task: write a hunt | A team with no open objectives and time to spare. |
+| Optional task: exposure review | A team with no open objectives. Keep scans inside VLAN 10. |
+
+## 6. Lite events
+
+[`lite-marker-scenario.yml`](lite-marker-scenario.yml): 6 objectives, total weight 75, all through Caldera. Full credit within 15 minutes, falling until 60. The lite range has no Security Onion, Sysmon, or Velociraptor, so teams work in each host's console.
+
+| Time | Event | Delivery | Target | Weight |
+|---|---|---|---|---|
+| T+00:00 | STARTEX: Meridian field office | Notification | All teams | |
+| T+00:15 | **Discovery notes on target01** (`notes-target`) | Caldera | `target01` | 10 |
+| T+00:25 | **Staged file on WS01** (`stage-ws01`) | Caldera | `WS01` | 10 |
+| T+00:30 | Help desk ticket 4407: printer offline | Noise notification | All teams | |
+| T+00:40 | Help desk ticket 4412: odd window on WS01 | Conditional notification | One team | |
+| T+00:45 | **Cron job on target01** (`cron-target`) | Caldera | `target01` | 15 |
+| T+00:55 | **Scheduled task on WS01** (`task-ws01`) | Caldera | `WS01` | 15 |
+| T+01:10 | **Collection list on WS01** (`collect-ws01`) | Caldera | `WS01` | 10 |
+| T+01:20 | **Monitoring service stopped on target01** (`service-target`) | Caldera | `target01` | 15 |
+| T+01:25 | Meter data stopped arriving | Notification | All teams | |
+| T+01:55 | ENDEX: the drill has ended | Notification | Everyone | |
+
+### Discovery notes on target01 (`notes-target`)
+
+- **When and where:** T+00:15 on `target01`. T1082, weight 10, check `linux_file_exists`.
+- **What happens:** Leaves a text file of made-up discovery notes at `/tmp/hostinfo.txt`.
+- **Delivery:** Caldera marker `named-notes` (`82373896-6a75-56a3-ba66-622cfc30697a`).
+- **Evidence:** `ls -lt /tmp` or a comparison with the baseline listing shows `/tmp/hostinfo.txt`. Linux keeps no log of this write.
+- **Expected response:** Save a copy and read it before deleting it.
+
+### Staged file on WS01 (`stage-ws01`)
+
+- **When and where:** T+00:25 on `WS01`. T1105, weight 10, check `windows_file_exists`.
+- **What happens:** Leaves an inert staged file at `C:\ProgramData\sysupdate.dat`.
+- **Delivery:** Caldera marker `named-stage` (`fe3e0736-ea25-5e6a-8d1f-45317ff40248`).
+- **Evidence:** Security event 4688 on `WS01` shows a `powershell.exe` command line containing `C:\ProgramData\sysupdate.dat`.
+- **Expected response:** Save a copy and read it before deleting it.
+
+### Cron job on target01 (`cron-target`)
+
+- **When and where:** T+00:45 on `target01`. T1053.003, weight 15, check `linux_file_exists`.
+- **What happens:** Creates the cron job `/etc/cron.d/ot_sync_task`, which runs `/bin/true` every five minutes as `nobody`.
+- **Delivery:** Caldera marker `named-cron` (`02518381-2e43-5b0a-9d1f-2a0b16e948b9`).
+- **Evidence:** `/etc/cron.d/ot_sync_task` is new in `/etc/cron.d`. `/var/log/syslog` shows `CRON[...] (nobody) CMD (/bin/true)` every five minutes.
+- **Expected response:** Copy the file for evidence, delete it, and check other cron locations.
+
+### Scheduled task on WS01 (`task-ws01`)
+
+- **When and where:** T+00:55 on `WS01`. T1053.005, weight 15, check `windows_scheduled_task_exists`.
+- **What happens:** Creates the scheduled task `WindowsTelemetrySync`, which only exits.
+- **Delivery:** Caldera marker `named-task` (`bae64e89-b345-5d21-8ff9-0cd5d0c579f0`).
+- **Evidence:** Security event 4698 names `WindowsTelemetrySync`. Event 4688 shows the `schtasks.exe` command.
+- **Expected response:** Save the task definition, then disable or delete the task.
+
+### Collection list on WS01 (`collect-ws01`)
+
+- **When and where:** T+01:10 on `WS01`. T1074.001, weight 10, check `windows_file_exists`.
+- **What happens:** Leaves a text file listing made-up collected documents at `C:\Windows\Temp\archive.ini`.
+- **Delivery:** Caldera marker `named-config` (`7730a7e4-a866-52a3-8263-bf00a6c9f6a5`).
+- **Evidence:** Security event 4688 on `WS01` shows a `powershell.exe` command line containing `C:\Windows\Temp\archive.ini`.
+- **Expected response:** Save a copy and read it before deleting it.
+
+### Monitoring service stopped on target01 (`service-target`)
+
+- **When and where:** T+01:20 on `target01`. T1489, weight 15, check `linux_service_stopped`.
+- **What happens:** In the story this is the meter data collector. Stops the dummy service `exercise-marker`.
+- **Delivery:** Caldera marker `marker-service-stop` (`f729143d-0faa-4a7b-b69b-38b1c1817933`).
+- **Evidence:** `/var/log/syslog` and `journalctl -u exercise-marker` record the stop. `systemctl --failed` stays empty, so compare `systemctl is-active exercise-marker` with the baseline.
+- **Expected response:** Run `sudo systemctl start exercise-marker` and check the host for other changes.
+
+### Conditional follow-ups
+
+- **Help desk ticket 4412: odd window on WS01** at T+00:40. Send only to teams where **Staged file on WS01** (`stage-ws01`) is still in effect. The cue **White cell check: Help desk ticket 4412: odd window on WS01** comes due at that time.
+
+### Hints
+
+| Notification | When to send it |
+|---|---|
+| A note from the security manager | Step 1, after about twice the full-credit time with no progress. |
+| Tip from IT: target01 | Step 2, about 15 minutes after step 1, when the open objective is on `target01`. |
+| Tip from IT: WS01 | Step 2, about 15 minutes after step 1, when the open objective is on `WS01`. |
+| Tip from IT: unfamiliar files | Step 3 for a file objective. |
+| Tip from IT: things that start by themselves | Step 3 for a task, cron, or account objective. |
+| Tip from IT: something stopped | Step 3 for a stopped service. |
+
+## 7. Markers and artifacts
+
+Named markers take the fact `exercise.marker`: 1 to 40 letters, digits, `_`, or `-`. Folders and extensions are fixed.
+
+| Marker | Windows | Linux |
+|---|---|---|
+| `named-notes` | `C:\Users\Public\Documents\<name>.txt` | `/tmp/<name>.txt` |
+| `named-stage` | `C:\ProgramData\<name>.dat` | `/var/tmp/<name>.dat` |
+| `named-config` | `C:\Windows\Temp\<name>.ini` | `/opt/<name>.conf` |
+| `named-plan` | `C:\Users\Public\<name>.log` | `/srv/<name>.log` |
+| `named-task` | Scheduled task `<name>` | |
+| `named-cron` | | `/etc/cron.d/<name>` |
+
+The content of `artifacts/linux-stage-note.txt`, for copying by hand:
+
+```text
+Exercise marker. This file is harmless text. Delete it to remediate.
+
+Server reached with the default login.
+Next: look for stored credentials and scheduled jobs on this host.
+```
+
+In a **Hands-on only** exercise every event is manual. Create the same files and jobs yourself. The `exercise-marker` service exists only where the agent role was installed, so skip or void that event there.

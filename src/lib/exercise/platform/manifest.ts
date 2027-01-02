@@ -79,7 +79,7 @@ export interface ExerciseManifest {
   controlCaldera: ManifestControlCaldera | null
   seats: ManifestSeats | null
   hotclone: ManifestHotclone | null
-  markers: Array<{ key: string; abilityId: string; name: string; technique: string | null; runFrom: string | null; checks: ExerciseCheckSpec[] }>
+  markers: Array<{ key: string; abilityId: string; name: string; technique: string | null; runFrom: string | null; checks: ExerciseCheckSpec[]; nameFact?: string; defaultName?: string }>
   /** Values LUX has built in that this manifest states differently. */
   drift: string[]
 }
@@ -275,7 +275,12 @@ export function parseExerciseManifest(text: string): ExerciseManifest {
     if (runFrom && kind === "team_range" && !vms.some((v) => v.name === runFrom && v.calderaAgent)) {
       fail(`${p}.run_from`, `names ${runFrom}, which has no agent`)
     }
+    const named = k.name_fact == null ? {} : {
+      nameFact: str(k.name_fact, `${p}.name_fact`, NAME),
+      defaultName: str(k.default_name, `${p}.default_name`, /^[A-Za-z0-9_-]{1,40}$/),
+    }
     return {
+      ...named,
       runFrom,
       key: str(k.key, `${p}.key`),
       abilityId: str(k.ability_id, `${p}.ability_id`),

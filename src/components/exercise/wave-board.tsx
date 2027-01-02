@@ -159,6 +159,12 @@ function Board({ flow, effects, grades, onOpenTeam }: { flow: ExerciseFlow; effe
                         <div className="text-xs text-muted-foreground">
                           {[row.offset != null ? `${due ? "Due" : "Planned"} ${at(row.offset)}` : null, item ? (catalogItemUsesCaldera(item, flow.exercise.redOpsMode) ? "Caldera" : "By hand") : null].filter(Boolean).join(" · ")}
                         </div>
+                        {item?.summary && item.summary !== item.label && (
+                          <details className="mt-1 max-w-md text-xs text-muted-foreground">
+                            <summary className="cursor-pointer">Details</summary>
+                            <p className="mt-1 whitespace-pre-wrap">{item.summary}</p>
+                          </details>
+                        )}
                         <ConfirmBar className="mt-2" pending={pendingAction} scope={row.key} onConfirm={commitConfirm} onCancel={cancelConfirm} />
                         {scheduling === row.key && (
                           <div className="mt-2">

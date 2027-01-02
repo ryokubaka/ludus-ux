@@ -232,6 +232,9 @@ const AX_RELAY_PREAMBLE = [
 const AX_INSPECT_SCRIPT_LINES = [
   "token = login()",
   "st, raw_listeners, err = call('GET', '/listener/list', token=token)",
+  // Adaptix answers 200 with null when it has no listeners yet.
+  "if st == 200 and raw_listeners is None:",
+  "  raw_listeners = []",
   "if st != 200 or not isinstance(raw_listeners, list):",
   "  msg = raw_listeners.get('message') if isinstance(raw_listeners, dict) else None",
   "  emit({'ok': False, 'error': 'Could not list Adaptix listeners: ' + str(msg or err or ('HTTP ' + str(st)))})",

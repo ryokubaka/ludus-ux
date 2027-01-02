@@ -157,7 +157,7 @@ Things that are easiest to forget — complete these before STARTEX so Day 1 run
 - [ ] Create the exercise in LUX with **New exercise**: pick the scenario, add one blue team per slot, and drag each user to a team or cell.
 - [ ] Deploy each team range (Blueprint or Hot Clone). LUX adds its VMs when the deploy ends; **Sync VMs** in the team's menu reads them again. Confirm VM classification (`cell`, `zone`, `os`, `roleTag`) matches expectations (`DC01`, `WS01`, `WS02`, `ANALYST01`, `velo`, `openvas`, `so`, `hmi`, `plc`, `sim` = Blue; `kali01`, `kali02`, `caldera` = Red).
 - [ ] Complete post-deploy manual setup on every slot:
-  - Configure FUXA HMI (`http://10.X.40.10:1881`) Modbus TCP device connections to `10.X.40.20:502` (OpenPLC) and `10.X.40.30:502` (process simulator) so Blue Team sees live tank level (reg 0), pump state (reg 1), setpoint `50` (reg 2), and inlet valve (reg 3).
+  - Open FUXA (`http://10.X.40.10:1881`) and confirm the **Plant** screen shows live values from the process simulator (`10.X.40.30:502`): tank level (reg 0), pump (reg 1), setpoint `50` (reg 2), and inlet valve (reg 3). The range deploy sets this up. Blue restores the setpoint by typing it there. OpenPLC (`10.X.40.20:8443`) answers Modbus only after someone uploads a program.
   - Verify Security Onion 3.5 (`https://10.X.20.20`) is receiving Elastic Agent + Sysmon telemetry from `DC01`, `WS01`, `WS02`, `ANALYST01`.
   - Verify Velociraptor (`https://10.X.10.20:8889`) shows all 4 Windows hosts online and green.
   - Verify Caldera (**Red operations** tab in LUX) shows **4 live trusted Sandcat agents** per slot: `DC01`, `WS01`, `WS02` (`blue-it`), and `hmi` (`blue-ot`).
@@ -168,7 +168,7 @@ Things that are easiest to forget — complete these before STARTEX so Day 1 run
 - [ ] Take a **Clean Baseline Snapshot** (`exercise_clean_snapshot`) on every slot via LUX!
 
 ### T-1 Day (Final Readiness)
-- [ ] Confirm no team under **Teams & users** shows **Testing mode off**. LUX turns testing mode on for deployed Blue ranges; if a team shows it off, click **Turn on testing mode** after all roles and FUXA setup are complete.
+- [ ] Confirm no team under **Teams & users** shows **Testing mode off**. LUX turns testing mode on for deployed Blue ranges; if a team shows it off, click **Turn on testing mode** after every role has finished.
 - [ ] Confirm out-of-band communications channels (voice/chat rooms: `#ex-announcements`, `#blue-team-N`, `#white-cell`, `#red-cell`, `#excon-private`).
 - [ ] Distribute [blue-team-inbrief.md](blue-team-inbrief.md) and individual LUX login credentials to Blue Teams.
 - [ ] Hold a 30-minute Red + White + Control sync to confirm Day 1 MSEL timing, safety phrase (**"REAL WORLD / NO DUFF"**), and emergency kill-switch ownership.

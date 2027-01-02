@@ -222,8 +222,14 @@ export function isCalderaOperationActive(op: Pick<CalderaOperation, "state">): b
   return !FINISHED_STATES.has(op.state)
 }
 
+/** Caldera lists operations by name. Put the oldest first. */
+function byStart(ops: CalderaOperation[]): CalderaOperation[] {
+  return [...ops].sort((x, y) => (x.start || "").localeCompare(y.start || ""))
+}
+
 /** Every active operation plus the newest finished ones of each agent group. */
-function trimOperations(ops: CalderaOperation[]): CalderaOperation[] {
+function trimOperations(unsorted: CalderaOperation[]): CalderaOperation[] {
+  const ops = byStart(unsorted)
   const kept = new Map<string, number>()
   const out: CalderaOperation[] = []
   for (let i = ops.length - 1; i >= 0; i--) {
@@ -250,7 +256,7 @@ const PY_SLIM_OPS = [
   "  return {'id': o.get('id'), 'name': o.get('name'), 'state': o.get('state'), 'autonomous': o.get('autonomous'), 'group': o.get('group'), 'start': o.get('start'), 'adversary': {'adversary_id': adv.get('adversary_id'), 'name': adv.get('name')}, 'chain': chain}",
   "def trim_ops(ops, group=None, limit=4000, tail=200):",
   "  kept, out = {}, []",
-  "  for o in reversed([o for o in ops if isinstance(o, dict)]):",
+  "  for o in reversed(sorted([o for o in ops if isinstance(o, dict)], key=lambda o: o.get('start') or '')):",
   "    g = (o.get('group') or '').lower()",
   "    if group and g != group: continue",
   "    n = kept.get(g, 0)",
@@ -611,8 +617,9 @@ export async function calderaListAbilities(slot: ExerciseSlot): Promise<CalderaR
 export async function calderaListOperations(slot: ExerciseSlot): Promise<CalderaResponse<CalderaOperation[]>> {
   const res = await calderaRequest<CalderaOperation[]>(slot, "GET", "/api/v2/operations")
   const group = sharedCalderaGroupForSlot(slot)
-  if (!group || !res.ok || !Array.isArray(res.data)) return res
-  return { ...res, data: res.data.filter((op) => inAgentGroup(op, group)) }
+  if (!res.ok || !Array.isArray(res.data)) return res
+  const ops = byStart(res.data)
+  return { ...res, data: group ? ops.filter((op) => inAgentGroup(op, group)) : ops }
 }
 
 async function calderaOperationOutsideSlot(slot: ExerciseSlot, operationId: string): Promise<string | null> {

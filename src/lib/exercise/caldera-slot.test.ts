@@ -12,6 +12,7 @@ import {
   calderaFetchSlotSnapshot,
   calderaGetLinkResult,
   calderaKillOperation,
+  calderaListOperations,
   dispatchApprovedEffectToCaldera,
   invalidateCalderaSlotSnapshotCache,
   resolveCalderaTargetForSlot,
@@ -268,5 +269,28 @@ describe("Slot VM classification and per-slot Caldera connector", () => {
     expect((fetchMock.mock.calls[1]![0] as string)).toBe(
       "http://10.1.99.10:8888/api/v2/operations/op-5/links/link-5/result",
     )
+  })
+
+  it("keeps the newest operations when Caldera lists them by name", async () => {
+    const ex = createExerciseRecord({ name: "Order", createdBy: "admin" })
+    const slot = createExerciseSlot({
+      exerciseId: ex.id,
+      name: "Blue Team 1",
+      rangeId: "CAL5",
+      calderaUrl: "http://10.8.99.10:8888",
+      calderaApiKey: "caldera-red-secret",
+      calderaTransport: "direct",
+    })
+    const caldera = fakeCaldera()
+    for (let i = 29; i >= 0; i--) {
+      const n = String(i).padStart(2, "0")
+      caldera.addOperation({ id: `op-${n}`, state: "finished", start: `2027-01-02T10:${n}:00Z` })
+    }
+    fetchMock.mockImplementation(caldera.fetch)
+    const snap = await calderaFetchSlotSnapshot(slot)
+    expect(snap.operations).toHaveLength(25)
+    expect(snap.operations[0]?.id).toBe("op-05")
+    expect(snap.operations.at(-1)?.id).toBe("op-29")
+    expect((await calderaListOperations(slot)).data?.[0]?.id).toBe("op-00")
   })
 })

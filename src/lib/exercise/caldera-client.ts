@@ -4,7 +4,7 @@ import http from "http"
 import https from "https"
 import { Client as SSHClient, type ConnectConfig } from "ssh2"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
-import { proxmoxGuestExec } from "@/lib/proxmox/proxmox-guest-agent"
+import { execRelay, PY_EMIT } from "@/lib/exercise/caldera-relay"
 import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import { findVmForHost, vmMatchesHost } from "@/lib/exercise/effect-targets"
 import {
@@ -497,6 +497,7 @@ async function calderaRequestViaGuestAgent<T>(
     "headers = {'KEY': req_data['key'], 'Content-Type': 'application/json', 'Accept': 'application/json'}",
     "req = urllib.request.Request(req_data['url'], data=body_bytes, headers=headers, method=req_data['method'])",
     "ctx = ssl._create_unverified_context() if req_data['url'].startswith('https://') else None",
+    ...PY_EMIT,
     ...PY_SLIM_OPS,
     "def trim_body(text):",
     "  if req_data.get('project') in ('operations', 'operation'):",
@@ -517,9 +518,9 @@ async function calderaRequestViaGuestAgent<T>(
     "  return text",
     "try:",
     "  with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:",
-    "    print(json.dumps({'status': resp.status, 'body': trim_body(resp.read().decode('utf-8', 'replace'))}))",
+    "    emit({'status': resp.status, 'body': trim_body(resp.read().decode('utf-8', 'replace'))})",
     "except urllib.error.HTTPError as e:",
-    "  print(json.dumps({'status': e.code, 'body': e.read().decode('utf-8', 'replace')}))",
+    "  emit({'status': e.code, 'body': e.read().decode('utf-8', 'replace')})",
   ].join("\n")
 
   const cleanPath = path.startsWith("/") ? path : `/${path}`
@@ -535,7 +536,7 @@ async function calderaRequestViaGuestAgent<T>(
       : {}),
   })
 
-  const execRes = await proxmoxGuestExec(creds, vmProxmoxId, ["/usr/bin/python3", "-c", relayScript], {
+  const execRes = await execRelay(creds, vmProxmoxId, relayScript, {
     inputData,
     timeoutMs: 25_000,
   })
@@ -682,10 +683,11 @@ async function calderaFetchSlotSnapshotViaGuestAgent(
     "    return e.code, None, e.read().decode('utf-8', 'replace')[:240]",
     "  except Exception as e:",
     "    return 0, None, str(e)[:240]",
+    ...PY_EMIT,
     ...PY_SLIM_OPS,
     "s_ag, agents, e_ag = fetch('/api/v2/agents')",
     "if s_ag < 200 or s_ag >= 300:",
-    "  print(json.dumps({'reachable': False, 'error': e_ag or f'HTTP {s_ag}', 'agents': [], 'adversaries': [], 'abilities': [], 'operations': []}))",
+    "  emit({'reachable': False, 'error': e_ag or f'HTTP {s_ag}', 'agents': [], 'adversaries': [], 'abilities': [], 'operations': []})",
     "  sys.exit(0)",
     "s_adv, advs, e_adv = fetch('/api/v2/adversaries') if cfg.get('catalog') else (200, [], None)",
     "s_ab, abs_raw, e_ab = fetch('/api/v2/abilities') if cfg.get('catalog') else (200, [], None)",
@@ -699,10 +701,10 @@ async function calderaFetchSlotSnapshotViaGuestAgent(
     "slim_ops = trim_ops(ops_raw, None, 240, 40) if isinstance(ops_raw, list) else []",
     "slim_advs = [{'adversary_id': x.get('adversary_id'), 'name': x.get('name'), 'description': (x.get('description') or '')[:160]} for x in (advs or []) if isinstance(x, dict)] if isinstance(advs, list) else []",
     "err = e_op or e_adv or e_ab or None",
-    "print(json.dumps({'reachable': True, 'error': err, 'agents': agents if isinstance(agents, list) else [], 'adversaries': slim_advs, 'abilities': slim_abs, 'operations': slim_ops}))",
+    "emit({'reachable': True, 'error': err, 'agents': agents if isinstance(agents, list) else [], 'adversaries': slim_advs, 'abilities': slim_abs, 'operations': slim_ops})",
   ].join("\n")
 
-  const execRes = await proxmoxGuestExec(creds, vmProxmoxId, ["/usr/bin/python3", "-c", batchScript], {
+  const execRes = await execRelay(creds, vmProxmoxId, batchScript, {
     inputData: JSON.stringify({ base, key: apiKey, catalog: withCatalog }),
     timeoutMs: 25_000,
   })
@@ -1060,9 +1062,9 @@ async function findPotentialLink(
       "        break",
       "except Exception:",
       "  pass",
-      "print(json.dumps(found))",
+      "emit(found)",
     ].join("\n")
-    const res = await proxmoxGuestExec(resolveExerciseProxmoxCredentials(), target.vmProxmoxId, ["/usr/bin/python3", "-c", script], {
+    const res = await execRelay(resolveExerciseProxmoxCredentials(), target.vmProxmoxId, script, {
       inputData: JSON.stringify({ url, key: target.apiKey, ability_id: abilityId }),
       timeoutMs: 30_000,
     })

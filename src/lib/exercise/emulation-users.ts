@@ -74,6 +74,8 @@ async function runPowerShellJson(
   const full = [
     "$ErrorActionPreference = 'Stop'",
     "$ProgressPreference = 'SilentlyContinue'",
+    // Uncaught, PowerShell writes errors as CLIXML, which nobody can read.
+    "trap { [Console]::Error.Write($_.Exception.GetBaseException().Message); exit 1 }",
     "$cfg = [Console]::In.ReadToEnd() | ConvertFrom-Json",
     script,
   ].join("\n")
@@ -108,7 +110,8 @@ $context = New-Object System.DirectoryServices.AccountManagement.PrincipalContex
 $found = -1
 $index = 0
 foreach ($password in @($cfg.passwords)) {
-  if ($context.ValidateCredentials($cfg.username, $password)) { $found = $index; break }
+  # The default options fail on a domain controller that requires LDAP signing.
+  if ($context.ValidateCredentials($cfg.username, $password, 'Negotiate, Signing, Sealing')) { $found = $index; break }
   $index++
 }
 [ordered]@{ found = $found } | ConvertTo-Json -Compress

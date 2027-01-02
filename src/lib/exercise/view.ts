@@ -45,11 +45,25 @@ import {
   type ExerciseVm,
 } from "@/lib/exercise/types"
 
+/** Blue learns neither the red infrastructure nor the plot, which the description often gives away. */
+function blueSafeExercise(exercise: ExerciseRecord): ExerciseRecord {
+  return {
+    ...exercise,
+    description: "",
+    controlRangeId: null,
+    controlCalderaUrl: null,
+    controlCalderaHasApiKey: false,
+    controlCalderaVmProxmoxId: null,
+  }
+}
+
 export function exercisesForActor(actor: ExerciseActor): ExerciseRecord[] {
   ensureExerciseCheckScheduler()
   if (actor.isAdmin) return listExerciseRecords()
-  const ids = new Set(listExerciseMembershipsForUser(actor.username).map((row) => row.exerciseId))
-  return listExerciseRecords().filter((exercise) => ids.has(exercise.id))
+  const cells = new Map(listExerciseMembershipsForUser(actor.username).map((row) => [row.exerciseId, row.cell]))
+  return listExerciseRecords()
+    .filter((exercise) => cells.has(exercise.id))
+    .map((exercise) => (cells.get(exercise.id) === "blue" ? blueSafeExercise(exercise) : exercise))
 }
 
 /**
@@ -206,30 +220,20 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
         }))
     : []
 
-  const visibleExercise =
-    !actor.isAdmin && cell === "blue"
-      ? {
-          ...exercise,
-          controlRangeId: null,
-          controlCalderaUrl: null,
-          controlCalderaHasApiKey: false,
-          controlCalderaVmProxmoxId: null,
-          elapsedMs: computeExerciseElapsedMs(exercise),
-        }
-      : {
-          ...exercise,
-          elapsedMs: computeExerciseElapsedMs(exercise),
-        }
+  const isBlue = !actor.isAdmin && cell === "blue"
 
   return {
-    exercise: visibleExercise,
+    exercise: {
+      ...(isBlue ? blueSafeExercise(exercise) : exercise),
+      elapsedMs: computeExerciseElapsedMs(exercise),
+    },
     activeScenario: scenario ? {
       id: scenario.id,
       slug: scenario.slug,
       name: scenario.name,
       version: scenario.version,
       status: scenario.status,
-      description: scenario.description,
+      description: isBlue ? "" : scenario.description,
     } : null,
     cell: actor.isAdmin ? ("admin" as const) : cell,
     username: actor.username,

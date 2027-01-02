@@ -5,8 +5,8 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest"
 import { resetDbForTests } from "@/lib/core/db"
 import { createExerciseScenarioVersion } from "@/lib/exercise/gateway-store"
 import { DEFAULT_TRAINING_SCENARIO_YAML } from "@/lib/exercise/scenario"
-import { chooseExerciseEffect, createExerciseRecord, createExerciseSlot, setExerciseMember } from "@/lib/exercise/store"
-import { exerciseView } from "@/lib/exercise/view"
+import { chooseExerciseEffect, createExerciseRecord, createExerciseSlot, setExerciseMember, updateExerciseSettings } from "@/lib/exercise/store"
+import { exerciseView, exercisesForActor } from "@/lib/exercise/view"
 
 const prevData = process.env.DATA_DIR
 const dirs: string[] = []
@@ -36,9 +36,32 @@ describe("exerciseView slot visibility", () => {
       yamlContent: DEFAULT_TRAINING_SCENARIO_YAML, createdBy: "admin", status: "approved",
     })
     const ex = createExerciseRecord({ name: "Assigned", scenarioId: scenario.id, createdBy: "admin" })
-    setExerciseMember(ex.id, "blue1", "blue")
+    setExerciseMember(ex.id, "white1", "white")
     const { id, slug, name, version, status, description } = scenario
-    expect(exerciseView(actor("blue1"), ex.id)!.activeScenario).toEqual({ id, slug, name, version, status, description })
+    expect(exerciseView(actor("white1"), ex.id)!.activeScenario).toEqual({ id, slug, name, version, status, description })
+  })
+
+  it("keeps the plot and the red control server from blue in the detail and the list", () => {
+    const yamlContent = DEFAULT_TRAINING_SCENARIO_YAML.replace(/^description:.*$/m, 'description: "ADVERSARY PLOT"')
+    const scenario = createExerciseScenarioVersion({ yamlContent, createdBy: "admin", status: "approved" })
+    expect(scenario.description).toBe("ADVERSARY PLOT")
+    const ex = createExerciseRecord({
+      name: "Spoilers",
+      description: "ADVERSARY PLOT",
+      scenarioId: scenario.id,
+      createdBy: "admin",
+    })
+    updateExerciseSettings(ex.id, { controlCalderaUrl: "http://10.9.99.10:8888" })
+    setExerciseMember(ex.id, "blue1", "blue")
+    setExerciseMember(ex.id, "white1", "white")
+
+    const seenBy = (username: string) =>
+      JSON.stringify([exerciseView(actor(username), ex.id), exercisesForActor(actor(username))])
+    expect(seenBy("blue1")).not.toContain("ADVERSARY PLOT")
+    expect(seenBy("blue1")).not.toContain("10.9.99.10")
+    expect(seenBy("white1")).toContain("ADVERSARY PLOT")
+    expect(seenBy("white1")).toContain("10.9.99.10")
+    expect(exercisesForActor(actor("blue1")).map((e) => e.name)).toEqual(["Spoilers"])
   })
 
   it("never shows blue the red Caldera address, other teams' slots, or any slot when unassigned", () => {

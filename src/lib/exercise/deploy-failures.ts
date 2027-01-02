@@ -26,6 +26,7 @@ const TASK_LINE = /(?:TASK|RUNNING HANDLER) \[(.*)\] \**\s*$/
 const FAILURE_LINE = /(?:^|\s)(?:fatal|failed): \[([^\]]+)\]:?(?: (FAILED|UNREACHABLE)!)?(?: \(item=.*?\))? => (.*)$/
 const RECAP_LINE = /(?:^|\s)(\S+)\s+: ok=\d+\s+changed=\d+\s+unreachable=(\d+)\s+failed=(\d+)/
 const TOP_LEVEL_ERROR = /^\s*(?:ERROR!|\[ERROR\]:?)\s+(.*)$/
+const BARE_EXIT = /^(?:non-zero return code|MODULE FAILURE[\s\S]*)$/i
 const LOOP_SUMMARY = /^(One or more items failed|All items completed)$/i
 
 interface LoggedFailure {
@@ -42,10 +43,12 @@ function shorten(text: string): string {
 function failureMessage(payload: string): string {
   try {
     const parsed = JSON.parse(payload) as Record<string, unknown>
-    const detail = [parsed.msg, parsed.stderr, parsed.module_stderr, parsed.reason].find(
-      (value) => typeof value === "string" && value.trim(),
+    const texts = [parsed.msg, parsed.stderr, parsed.module_stderr, parsed.reason, parsed.stdout].filter(
+      (value): value is string => typeof value === "string" && value.trim() !== "",
     )
-    if (typeof detail === "string") return shorten(detail)
+    // A failed command says only "non-zero return code" in `msg`. What it printed says why.
+    const detail = texts.find((value) => !BARE_EXIT.test(value.trim())) ?? texts[0]
+    if (detail) return shorten(detail)
   } catch {
     // Not one line of JSON. Show it as it is.
   }

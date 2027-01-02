@@ -32,7 +32,33 @@ const NODE_TTL_MS = 5 * 60_000
 const authCache = new Map<string, { at: number; auth: Promise<ProxmoxAuth> }>()
 const nodeCache = new Map<string, { at: number; node: string }>()
 
+/** Proxmox gives up on a silent guest sooner. This only stops a dead connection holding the queue. */
+const AGENT_REQUEST_TIMEOUT_MS = 30_000
+
+/** Last agent request per VM. */
+const agentQueue = new Map<string, Promise<unknown>>()
+
+/**
+ * A guest has one agent channel. Requests that overlap on it time out or get each other's
+ * answers, so LUX sends one at a time per VM. The commands themselves still run side by side.
+ */
+async function agentFetch(host: string, vmid: number, url: string, init: Parameters<typeof ludusFetch>[1]) {
+  const key = `${host}\n${vmid}`
+  const before = agentQueue.get(key)
+  const request = (async () => {
+    await before?.catch(() => {})
+    return ludusFetch(url, { ...init, signal: AbortSignal.timeout(AGENT_REQUEST_TIMEOUT_MS) })
+  })()
+  agentQueue.set(key, request)
+  try {
+    return await request
+  } finally {
+    if (agentQueue.get(key) === request) agentQueue.delete(key)
+  }
+}
+
 export function resetProxmoxGuestExecCacheForTests(): void {
+  agentQueue.clear()
   authCache.clear()
   nodeCache.clear()
 }
@@ -65,6 +91,17 @@ async function cachedNode(host: string, auth: ProxmoxAuth, vmid: number): Promis
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** Proxmox answers errors as `{"data":null,"message":"…"}`. People need only the message. */
+function proxmoxErrorText(body: string): string {
+  try {
+    const message = (JSON.parse(body) as { message?: unknown } | null)?.message
+    if (typeof message === "string" && message.trim()) return message.trim().slice(0, 220)
+  } catch {
+    // Not JSON. Show it as it is.
+  }
+  return body.trim().slice(0, 220)
 }
 
 function decodeMaybeBase64(raw: unknown): string {
@@ -121,7 +158,9 @@ export async function proxmoxGuestExec(
       if (!/^[a-zA-Z0-9._-]+$/.test(node)) {
         throw new Error("Invalid Proxmox node name returned for VM.")
       }
-      const startRes = await ludusFetch(
+      const startRes = await agentFetch(
+        creds.host,
+        vmid,
         `https://${creds.host}:8006/api2/json/nodes/${encodeURIComponent(node)}/qemu/${vmid}/agent/exec`,
         {
           method: "POST",
@@ -156,7 +195,7 @@ export async function proxmoxGuestExec(
         stdout: "",
         stderr: "",
         durationMs: Date.now() - started,
-        error: `Proxmox guest-agent exec failed (HTTP ${startRes.status}): ${text.slice(0, 220)}`,
+        error: `Proxmox guest-agent exec failed (HTTP ${startRes.status}): ${proxmoxErrorText(text)}`,
       }
     }
 
@@ -176,10 +215,13 @@ export async function proxmoxGuestExec(
     const deadline = started + timeoutMs
     // Most commands finish quickly, so look early and then back off to `pollMs`.
     let wait = Math.min(100, pollMs)
+    let pollError: string | null = null
     while (Date.now() < deadline) {
       await sleep(wait)
       wait = Math.min(pollMs, Math.ceil(wait * 1.6))
-      const statusRes = await ludusFetch(
+      const statusRes = await agentFetch(
+        creds.host,
+        vmid,
         `https://${creds.host}:8006/api2/json/nodes/${encodeURIComponent(node)}/qemu/${vmid}/agent/exec-status?pid=${pid}`,
         {
           headers: {
@@ -190,15 +232,19 @@ export async function proxmoxGuestExec(
       )
       if (!statusRes.ok) {
         const text = await statusRes.text().catch(() => "")
+        pollError = `Proxmox guest-agent exec-status failed (HTTP ${statusRes.status}): ${proxmoxErrorText(text)}`
+        // A busy guest can miss one poll while the command still runs. Asking again is harmless.
+        if (/got timeout|got wrong command id/i.test(text)) continue
         return {
           ok: false,
           exitCode: null,
           stdout: "",
           stderr: "",
           durationMs: Date.now() - started,
-          error: `Proxmox guest-agent exec-status failed (HTTP ${statusRes.status}): ${text.slice(0, 220)}`,
+          error: pollError,
         }
       }
+      pollError = null
       const statusJson = (await statusRes.json()) as {
         data?: {
           exited?: number | boolean
@@ -225,7 +271,7 @@ export async function proxmoxGuestExec(
       stdout: "",
       stderr: "",
       durationMs: Date.now() - started,
-      error: `Guest-agent command timed out after ${Math.round(timeoutMs / 1000)} s.`,
+      error: pollError ?? `Guest-agent command timed out after ${Math.round(timeoutMs / 1000)} s.`,
     }
   } catch (err) {
     return {
@@ -266,7 +312,7 @@ export async function proxmoxVmPowerAction(
     )
     if (!res.ok) {
       const text = await res.text().catch(() => "")
-      return { ok: false, error: `Proxmox VM ${action} failed (HTTP ${res.status}): ${text.slice(0, 220)}` }
+      return { ok: false, error: `Proxmox VM ${action} failed (HTTP ${res.status}): ${proxmoxErrorText(text)}` }
     }
     const json = (await res.json().catch(() => ({}))) as { data?: string }
     return { ok: true, upid: json.data }

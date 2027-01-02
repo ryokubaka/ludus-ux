@@ -48,6 +48,15 @@ describe("parseDeployFailures", () => {
     ])
   })
 
+  it("shows what a failed command printed instead of its bare exit message", () => {
+    const failed = (payload: object) =>
+      parseDeployFailures(`TASK [Run] ***\nfatal: [a]: FAILED! => ${JSON.stringify(payload)}`)[0]!.message
+    expect(failed({ msg: "non-zero return code", rc: 127, stderr: "foo: command not found", stdout: "" })).toBe(
+      "foo: command not found",
+    )
+    expect(failed({ msg: "non-zero return code", rc: 1, stderr: "", stdout: "" })).toBe("non-zero return code")
+  })
+
   it("reports a play that never started", () => {
     expect(parseDeployFailures("ERROR! the role 'x' was not found")).toEqual([
       { host: "", task: null, message: "the role 'x' was not found", unreachable: false },

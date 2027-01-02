@@ -163,13 +163,13 @@ export async function inspectFakeInternetVm(vm: ExerciseVm): Promise<FakeInterne
       "custom_dir = pathlib.Path('/var/lib/hollownet/custom')",
       "if custom_dir.exists():",
       "  out['customSiteCount'] = sum(1 for p in custom_dir.iterdir() if p.is_dir())",
-      "for cand in list(pathlib.Path('/opt/hollownet').glob('**/hollownet/data/sites.json')):",
+      // The service runs from the venv. The source checkout next to it keeps the shorter upstream list.
+      "for cand in pathlib.Path('/opt/hollownet/venv').glob('lib/*/site-packages/hollownet/data/sites.json'):",
       "  try:",
       "    data = json.loads(cand.read_text('utf-8'))",
       "    sites = data.get('sites') if isinstance(data, dict) else data",
       "    if isinstance(sites, list):",
       "      out['siteCount'] = len(sites)",
-      "      break",
       "  except Exception: pass",
       "print(json.dumps(out))",
     ].join("\n")
@@ -236,7 +236,8 @@ export async function inspectWorkstationEmulation(vm: ExerciseVm): Promise<Emula
       creds,
       vm.proxmoxId,
       ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-      { timeoutMs: 25_000 },
+      // PowerShell alone can take half a minute while a workstation is starting up.
+      { timeoutMs: 60_000 },
     )
     if (!res.ok) {
       return { ...base, error: res.error || res.stderr || "Guest agent unreachable" }
@@ -396,9 +397,15 @@ export async function controlWorkstationEmulation(
 
   const creds = resolveExerciseProxmoxCredentials()
 
-  const lines: string[] = ["$ErrorActionPreference = 'Stop'"]
+  const lines: string[] = ["$ErrorActionPreference = 'Stop'", "$ProgressPreference = 'SilentlyContinue'"]
   if (input.action === "stop" || input.action === "update_profile") {
-    lines.push("Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue")
+    lines.push(
+      "Stop-ScheduledTask -TaskName 'LUX-GHOSTS-Emulation' -ErrorAction SilentlyContinue",
+      "Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue",
+      // A busy VM needs half a minute to end the process, and Windows ignores a start until it has.
+      "foreach ($i in 1..60) { if (-not (Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue) -and (Get-ScheduledTask -TaskName 'LUX-GHOSTS-Emulation' -ErrorAction SilentlyContinue).State -ne 'Running') { break }; Start-Sleep -Seconds 1 }",
+      "if (Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue) { [Console]::Error.Write('GHOSTS did not stop within a minute. Try again.'); exit 1 }",
+    )
   }
   if (input.action === "update_profile") {
     const profile: EmulationProfileId = input.profile ?? "office_worker"
@@ -423,14 +430,14 @@ export async function controlWorkstationEmulation(
     )
     lines.push("$hasExe = Test-Path 'C:\\opt\\ghosts\\ghosts.exe'")
     lines.push(
-      "if (-not $hasTask -and -not $hasExe) { Write-Error 'GHOSTS client is not installed on this workstation (missing C:\\opt\\ghosts\\ghosts.exe and LUX-GHOSTS-Emulation task).'; exit 1 }",
+      "if (-not $hasTask -and -not $hasExe) { [Console]::Error.Write('GHOSTS client is not installed on this workstation (missing C:\\opt\\ghosts\\ghosts.exe and LUX-GHOSTS-Emulation task).'); exit 1 }",
     )
     lines.push(
       "if ($hasTask) { Start-ScheduledTask -TaskName 'LUX-GHOSTS-Emulation' } else { Start-Process -FilePath 'C:\\opt\\ghosts\\ghosts.exe' -WorkingDirectory 'C:\\opt\\ghosts' -WindowStyle Hidden }",
     )
-    lines.push("Start-Sleep -Seconds 2")
+    lines.push("Start-Sleep -Seconds 5")
     lines.push(
-      "if (-not (Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue)) { Write-Error 'GHOSTS client did not stay running after start. Verify .NET Desktop Runtime and C:\\opt\\ghosts\\logs.'; exit 1 }",
+      "if (-not (Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue)) { [Console]::Error.Write('GHOSTS client did not stay running after start. Verify .NET Desktop Runtime and C:\\opt\\ghosts\\logs.'); exit 1 }",
     )
   }
   const encoded = Buffer.from(lines.join("\n"), "utf16le").toString("base64")
@@ -438,7 +445,7 @@ export async function controlWorkstationEmulation(
     creds,
     vm.proxmoxId,
     ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-    { timeoutMs: 25_000 },
+    { timeoutMs: 100_000 },
   )
   if (!res.ok || res.exitCode !== 0) {
     return { ok: false, error: res.error || res.stderr || "GHOSTS command failed on Windows workstation." }

@@ -62,9 +62,54 @@ describe("proxmoxGuestExec", () => {
     answerStarts()
     await run()
     api.fetch.mockClear()
-    answerStarts(() => new Response("QEMU guest agent is not running", { status: 500 }))
-    expect((await run()).ok).toBe(false)
+    answerStarts(() => reply({ data: null, message: "QEMU guest agent is not running\n" }, 500))
+    expect((await run()).error).toBe("Proxmox guest-agent exec failed (HTTP 500): QEMU guest agent is not running")
     expect(api.fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it("keeps waiting when a busy guest misses a status poll", async () => {
+    const polls = [
+      () => new Response("VM 101 qga command 'guest-exec-status' failed - got timeout", { status: 500 }),
+      exited,
+    ]
+    let starts = 0
+    api.fetch.mockImplementation(async (url: string) => {
+      if (url.includes("exec-status")) return polls.shift()!()
+      starts++
+      return reply({ data: { pid: 7 } })
+    })
+    expect(await run()).toMatchObject({ ok: true, stdout: "ok" })
+    expect(starts).toBe(1)
+  })
+
+  it("stops when a status poll fails for another reason", async () => {
+    api.fetch.mockImplementation(async (url: string) =>
+      url.includes("exec-status")
+        ? new Response("QEMU guest agent is not running", { status: 500 })
+        : reply({ data: { pid: 7 } }),
+    )
+    expect((await run()).error).toContain("not running")
+    expect(api.fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it("never has two agent requests open on one VM, but lets other VMs go ahead", async () => {
+    const open = new Map<string, number>()
+    let most = 0
+    let vmsAtOnce = 0
+    api.fetch.mockImplementation(async (url: string) => {
+      const vm = /qemu\/(\d+)\//.exec(url)![1]!
+      open.set(vm, (open.get(vm) ?? 0) + 1)
+      most = Math.max(most, open.get(vm)!)
+      vmsAtOnce = Math.max(vmsAtOnce, [...open.values()].filter((n) => n > 0).length)
+      await new Promise((resolve) => setTimeout(resolve, 3))
+      open.set(vm, open.get(vm)! - 1)
+      return url.includes("exec-status") ? exited() : reply({ data: { pid: 7 } })
+    })
+    const onVm = (vmid: number) => proxmoxGuestExec(creds, vmid, ["/bin/true"], { pollMs: 1 })
+    const results = await Promise.all([onVm(101), onVm(101), onVm(101), onVm(102)])
+    expect(results.every((r) => r.ok)).toBe(true)
+    expect(most).toBe(1)
+    expect(vmsAtOnce).toBe(2)
   })
 
   it("does not remember a failed sign-in", async () => {

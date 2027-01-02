@@ -13,6 +13,7 @@ import {
   calderaSetOperationState,
   calderaStopEffect,
   dispatchApprovedEffectToCaldera,
+  effectOperationName,
   fillCalderaFacts,
   invalidateCalderaSlotSnapshotCache,
   isCalderaLinkUncollected,
@@ -454,8 +455,45 @@ export function syncCalderaOutcomes(slot: ExerciseSlot, operations: readonly Cal
 }
 
 const STALE_SEND_MS = 10 * 60_000
+/** Operations closed per team in one pass, so a backlog does not hold up upkeep. */
+const MAX_CLOSES = 10
+const g = globalThis as typeof globalThis & { __luxClosedEffectOps?: Set<string> }
+const closedOps = () => (g.__luxClosedEffectOps ??= new Set())
 
-/** Background upkeep: settle sends a restart interrupted, retry failed releases, and follow outcomes. */
+/**
+ * Finish the operation LUX opened for an effect once its one step is done. Finished operations
+ * fall under the per-team limit, and their results stay readable. The outcome is already stored.
+ */
+async function closeFinishedEffectOperations(slot: ExerciseSlot, operations: readonly CalderaOperation[]): Promise<void> {
+  const closed = closedOps()
+  if (closed.size > 5000) closed.clear()
+  const byId = new Map(operations.map((op) => [op.id, op]))
+  let closes = 0
+  for (const fx of listExerciseEffects(slot.exerciseId, slot.id)) {
+    const id = fx.calderaOperationId
+    const key = `${fx.id}|${id}`
+    if (fx.status !== "sent" || !id || !fx.calderaLinkId || closed.has(key)) continue
+    if (!calderaLinkOutcome(fx.calderaLinkStatus).done) continue
+    const op = byId.get(id)
+    const chain = op?.chain ?? []
+    const own = op && op.name === effectOperationName(fx) && op.adversary?.adversary_id === "ad-hoc" && chain.length === 1
+    if (!op || !own || !isCalderaOperationActive(op)) {
+      closed.add(key)
+      continue
+    }
+    // A paused operation belongs to a hold, which releases it first.
+    const link = chain[0]!
+    // An untrusted agent (-4) can still report, so only a result or a discard ends it.
+    if (op.state !== "running" || link.id !== fx.calderaLinkId || (link.status < 0 && link.status !== -2)) continue
+    if (closes++ >= MAX_CLOSES) break
+    const res = await calderaSetOperationState(slot, id, "finished")
+    if (res.ok || /already finished/i.test(res.error ?? "")) closed.add(key)
+  }
+  if (closes > 0) dropCalderaCache(slot)
+}
+
+
+/** Background upkeep: settle sends a restart interrupted, retry failed releases, follow outcomes, and close finished operations. */
 export async function maintainExerciseEffects(exercise: ExerciseRecord): Promise<void> {
   for (const fx of listStaleSendingEffects(exercise.id, STALE_SEND_MS)) {
     const slot = fx.slotId ? getExerciseSlot(fx.slotId) : null
@@ -466,12 +504,14 @@ export async function maintainExerciseEffects(exercise: ExerciseRecord): Promise
   if (listCalderaHolds(exercise.id).length > 0) await releaseExerciseCaldera(exercise.id)
   const waiting = new Set(
     listExerciseEffects(exercise.id)
-      .filter((fx) => fx.status === "sent" && fx.calderaLinkId && !calderaLinkOutcome(fx.calderaLinkStatus).done)
+      .filter((fx) => fx.status === "sent" && fx.calderaLinkId && !closedOps().has(`${fx.id}|${fx.calderaOperationId}`))
       .map((fx) => fx.slotId),
   )
   for (const slot of connectedSlots(exercise.id)) {
     if (!waiting.has(slot.id)) continue
     const ops = await calderaListOperations(slot)
-    if (ops.ok && Array.isArray(ops.data)) syncCalderaOutcomes(slot, ops.data)
+    if (!ops.ok || !Array.isArray(ops.data)) continue
+    syncCalderaOutcomes(slot, ops.data)
+    await closeFinishedEffectOperations(slot, ops.data)
   }
 }

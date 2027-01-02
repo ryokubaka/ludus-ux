@@ -1231,6 +1231,11 @@ export interface CalderaDispatchResult {
   retryable?: boolean
 }
 
+/** Name of the operation LUX opens for one effect. */
+export function effectOperationName(effect: Pick<ExerciseEffect, "id" | "label">): string {
+  return `LUX-${effect.label.slice(0, 32)}-${effect.id.slice(-8)}`
+}
+
 function notSent(error: string, retryable = true): CalderaDispatchResult {
   return { dispatchedViaCaldera: false, error, retryable }
 }
@@ -1272,7 +1277,7 @@ export async function dispatchApprovedEffectToCaldera(
     return { dispatchedViaCaldera: true, calderaOperationId: op.data.id, calderaLinkId: link.id }
   }
 
-  const opName = `LUX-${effect.label.slice(0, 32)}-${effect.id.slice(-8)}`
+  const opName = effectOperationName(effect)
 
   // Case 2: a manual-mode operation for an adversary profile.
   if (effect.calderaAdversaryId) {

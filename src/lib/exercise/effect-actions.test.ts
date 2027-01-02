@@ -12,6 +12,7 @@ import {
   sendApprovedExerciseEffect,
   stopExerciseCaldera,
   stopExerciseEffect,
+  syncCalderaOutcomes,
   type EffectProposal,
 } from "@/lib/exercise/effect-actions"
 import { fakeCaldera } from "@/lib/exercise/fixtures/fake-caldera"
@@ -111,6 +112,35 @@ describe("automated effects", () => {
     caldera.operations[0]!.chain[0]!.status = 1
     await maintainExerciseEffects(getExerciseRecord(exId)!)
     expect(getExerciseEffect(fx.id)?.calderaLinkStatus).toBe(1)
+  })
+
+  it("closes an effect's operation once its step is done and keeps the effect gradable", async () => {
+    const done = await approved()
+    const queued = await approved({ catalogId: "fixed" })
+    await sendApprovedExerciseEffect(done.id, "red1")
+    await sendApprovedExerciseEffect(queued.id, "red1")
+    const other = caldera.addOperation({ id: "manual", group: "exa-blue", adversary: { adversary_id: "ad-hoc" }, chain: [{ id: "m1", paw: "pa", status: 0 }] })
+    const [first, second] = caldera.operations
+    first!.chain[0]!.status = 0
+    // The panel may record the outcome before upkeep runs.
+    syncCalderaOutcomes(alpha, caldera.operations)
+    await maintainExerciseEffects(getExerciseRecord(exId)!)
+    expect([first!.state, second!.state, other.state]).toEqual(["finished", "running", "running"])
+    expect(getExerciseEffect(done.id)).toMatchObject({ status: "sent", calderaLinkStatus: 0 })
+    expect(getExerciseGradeForEffect(done.id)?.status).toBe("awaiting")
+
+    second!.chain[0]!.status = 1
+    second!.state = "paused"
+    await maintainExerciseEffects(getExerciseRecord(exId)!)
+    expect(second!.state).toBe("paused")
+    second!.state = "running"
+    await maintainExerciseEffects(getExerciseRecord(exId)!)
+    expect(second!.state).toBe("finished")
+
+    caldera.calls.length = 0
+    await maintainExerciseEffects(getExerciseRecord(exId)!)
+    expect(caldera.calls).toEqual([])
+    expect((await stopExerciseEffect(getExerciseEffect(done.id)!, "white1", "test")).warning).toBeUndefined()
   })
 
   it("passes parameters as facts and runs from another host when the scenario says so", async () => {

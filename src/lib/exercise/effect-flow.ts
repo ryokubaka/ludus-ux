@@ -7,6 +7,7 @@ import {
   calderaGetSlotOperation,
   calderaListAgents,
   calderaStopEffect,
+  effectOperationName,
   invalidateCalderaSlotSnapshotCache,
   resolveCalderaTargetForSlot,
 } from "@/lib/exercise/caldera-client"
@@ -223,7 +224,7 @@ export async function retryEffect(fx: ExerciseEffect, by: string): Promise<Exerc
   if (!slot || !resolveCalderaTargetForSlot(slot)) throw new Error("Caldera is not connected for this team.")
   const op = await calderaGetSlotOperation(slot, fx.calderaOperationId)
   if (!op.ok && op.status !== 404) throw new Error(`Could not reach Caldera: ${op.error || "no answer"}`)
-  const own = !op.data || op.data.name === `LUX-${fx.label.slice(0, 32)}-${fx.id.slice(-8)}`
+  const own = !op.data || op.data.name === effectOperationName(fx)
   if (!own) return markEffectRetried(fx, by, false)
   if (op.data) {
     const stopped = await calderaStopEffect(slot, { calderaOperationId: fx.calderaOperationId, calderaLinkId: null })

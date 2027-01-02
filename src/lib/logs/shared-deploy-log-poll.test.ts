@@ -103,4 +103,25 @@ describe("shared deploy log polling", () => {
     notifyInvalidation("ludus-write", "/range/abort")
     expect((await readSharedRangeState(Q, "k")).data?.rangeState).toBe("ABORTED")
   })
+
+  it.each([
+    ["omits the cursor", 5, () => ({ data: { result: log }, status: 200 })],
+    ["rejects the cursor", 6, (path: string) =>
+      path.includes("cursor=")
+        ? { error: "unknown parameter", status: 400 }
+        : { data: { cursor: log.split("\n").length - 1, result: log }, status: 200 }],
+    ["returns an empty reply", 9, (path: string) => ({
+      data: { cursor: log.split("\n").length - 1, result: path.includes("cursor=") ? "" : log },
+      status: 200,
+    })],
+  ])("keeps logs working when the server %s", async (_name, calls, reply: (path: string) => { data?: object; error?: string; status: number }) => {
+    vi.mocked(ludusGet).mockReset()
+    vi.mocked(ludusGet).mockImplementation(async (path: string) => reply(path))
+    for (let i = 0; i < 5; i++) {
+      log += `line ${i}\n`
+      expect((await readSharedDeployLog(Q, "k")).data?.lines).toEqual(expected())
+      tick()
+    }
+    expect(ludusGet).toHaveBeenCalledTimes(calls)
+  })
 })

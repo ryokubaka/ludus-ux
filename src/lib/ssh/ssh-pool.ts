@@ -42,7 +42,10 @@ export interface SshPoolOptions {
   fresh?: boolean
 }
 
+type PendingOpen = ((err: Error | undefined, chan?: ClientChannel) => void) & { type?: string }
+
 type SshInternals = SSHClient & {
+  _chanMgr?: { _channels?: Record<string, unknown> }
   _sock?: Socket
   _callbacks?: Array<(failed: boolean) => void>
   _protocol?: { ping?: () => void }
@@ -294,9 +297,41 @@ function commandNotSent(err: Error): boolean {
   return err.message.startsWith("(SSH) Channel open failure") || err.message === "Channel is not open"
 }
 
+function channelIds(client: SshInternals): Set<string> {
+  return new Set(Object.keys(client._chanMgr?._channels ?? {}))
+}
+
+/**
+ * ssh2 sends the exec request only after the server confirms the channel, and
+ * reports a disconnect on either side of that with the same error. Watch the
+ * confirmation so a disconnect before it is known to be safe to retry.
+ * Returns whether the channel is still unconfirmed.
+ */
+function watchChannelOpen(client: SshInternals, before: Set<string>, abandoned: () => boolean): () => boolean {
+  const channels = client._chanMgr?._channels
+  const added = channels ? Object.keys(channels).filter((id) => !before.has(id)) : []
+  const pending = added.length === 1 ? (channels![added[0]] as PendingOpen) : undefined
+  if (typeof pending !== "function") return () => false
+  let unconfirmed = true
+  const watched: PendingOpen = (err, chan) => {
+    if (!err) {
+      if (abandoned()) {
+        chan?.close()
+        return
+      }
+      unconfirmed = false
+    }
+    pending(err, chan)
+  }
+  watched.type = pending.type
+  channels![added[0]] = watched
+  return () => unconfirmed
+}
+
 function run(conn: PooledConnection, command: string, stdin: string | undefined): Promise<SshCommandResult> {
   return new Promise((resolve, reject) => {
     let settled = false
+    let unconfirmed = () => false
     const finish = (settle: () => void) => {
       if (settled) return
       settled = true
@@ -305,15 +340,16 @@ function run(conn: PooledConnection, command: string, stdin: string | undefined)
     }
     const onDead = (err: Error) => {
       // Let a channel that already received its exit status report it.
-      setImmediate(() => finish(() => reject(new CommandFailure(err, false))))
+      setImmediate(() => finish(() => reject(new CommandFailure(err, unconfirmed()))))
     }
     conn.onDead.add(onDead)
     try {
+      const before = channelIds(conn.client)
       // codeql[js/command-line-injection] codeql[js/indirect-command-line-injection]
       conn.client.exec(command, (err: Error | undefined, stream: ClientChannel) => {
         if (err) {
           if (!conn.dead) retire(conn)
-          finish(() => reject(new CommandFailure(conn.error ?? err, commandNotSent(err))))
+          finish(() => reject(new CommandFailure(conn.error ?? err, unconfirmed() || commandNotSent(err))))
           return
         }
         if (settled) {
@@ -347,6 +383,7 @@ function run(conn: PooledConnection, command: string, stdin: string | undefined)
         })
         if (stdin != null) stream.end(stdin)
       })
+      unconfirmed = watchChannelOpen(conn.client, before, () => settled)
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err))
       retire(conn)

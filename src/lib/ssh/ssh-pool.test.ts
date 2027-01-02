@@ -18,6 +18,7 @@ let commands: string[] = []
 let clients: Connection[] = []
 let links: Array<{ drop: () => void; freeze: () => void }> = []
 let refuseSessions = 0
+let dropOnOpen = 0
 const defaults = { ...sshPoolTiming }
 
 const run = (command: string, opts?: Parameters<typeof sshExec>[5], password = "pw") =>
@@ -37,6 +38,11 @@ beforeAll(async () => {
     })
     client.on("ready", () => {
       client.on("session", (acceptSession, rejectSession) => {
+        if (dropOnOpen > 0) {
+          dropOnOpen--
+          client.end()
+          return
+        }
         if (refuseSessions > 0) {
           refuseSessions--
           rejectSession()
@@ -178,6 +184,13 @@ describe("SSH pool", () => {
   it("retries once when the server refused to open a channel", async () => {
     await run("a")
     refuseSessions = 1
+    expect(await run("b")).toBe("root:b")
+    expect(commands).toEqual(["a", "b"])
+  })
+
+  it("retries when the connection drops before the channel opens", async () => {
+    await run("a")
+    dropOnOpen = 1
     expect(await run("b")).toBe("root:b")
     expect(commands).toEqual(["a", "b"])
   })

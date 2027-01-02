@@ -115,7 +115,14 @@ async function readIncremental(entry: Entry, path: string, apiKey: string): Prom
   if (Date.now() - buffer.fullAt >= FULL_READ_EVERY_MS) return null
   const from = buffer.raw.length - OVERLAP_LINES
   const res = await ludusGet<LogPayload>(`${path}${path.includes("?") ? "&" : "?"}cursor=${from}`, { apiKey })
-  if (!res.data) return { error: res.error, status: res.status }
+  if (!res.data) {
+    // A server that rejects `cursor` may still serve the whole log.
+    if (res.status >= 400 && res.status < 500 && ![401, 403, 408, 429].includes(res.status)) {
+      entry.cursorIgnored = true
+      return null
+    }
+    return { error: res.error, status: res.status }
+  }
   const text = typeof res.data.result === "string" ? res.data.result : ""
   const cursor = res.data.cursor
   // Ludus returns the whole file when `cursor` is past its end.

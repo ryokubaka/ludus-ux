@@ -35,7 +35,6 @@ export interface EmulationWorkstationStatus {
   vmProxmoxId: number
   vmName: string
   ip: string | null
-  os: "windows" | "linux" | "unknown"
   reachable: boolean
   ghostsInstalled: boolean
   ghostsRunning: boolean
@@ -63,73 +62,6 @@ export interface SlotEmulationStatus {
 
 const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i
 
-/** Curated Fake Internet URLs used when LUX pushes updated GHOSTS timelines. */
-const PROFILE_URLS: Record<EmulationProfileId, string[]> = {
-  office_worker: [
-    "https://google.com/",
-    "https://bbc.com/",
-    "https://wikipedia.org/",
-    "https://ironwater-municipal.gov/",
-    "https://epa-water-alerts.gov/",
-    "https://reuters.com/",
-    "https://weather.com/",
-    "https://office.com/",
-    "https://linkedin.com/",
-    "https://amazon.com/",
-    "https://nytimes.com/",
-    "https://regional-weather.org/",
-  ],
-  executive: [
-    "https://wsj.com/",
-    "https://bloomberg.com/",
-    "https://reuters.com/",
-    "https://ft.com/",
-    "https://ironwater-municipal.gov/",
-    "https://epa-water-alerts.gov/",
-    "https://linkedin.com/",
-    "https://forbes.com/",
-    "https://cnbc.com/",
-    "https://economist.com/",
-  ],
-  it_admin: [
-    "https://github.com/",
-    "https://stackoverflow.com/",
-    "https://learn.microsoft.com/",
-    "https://cve-feed.org/",
-    "https://scada-vendor-updates.com/",
-    "https://debian.org/",
-    "https://ubuntu.com/",
-    "https://aws.amazon.com/",
-    "https://cloudflare.com/",
-    "https://cisa.gov/",
-    "https://nist.gov/",
-    "https://reddit.com/",
-  ],
-  heavy_browser: [
-    "https://google.com/",
-    "https://youtube.com/",
-    "https://reddit.com/",
-    "https://cnn.com/",
-    "https://bbc.com/",
-    "https://espn.com/",
-    "https://amazon.com/",
-    "https://ebay.com/",
-    "https://wikipedia.org/",
-    "https://netflix.com/",
-    "https://twitch.tv/",
-    "https://yahoo.com/",
-    "https://nytimes.com/",
-    "https://theguardian.com/",
-    "https://stackoverflow.com/",
-    "https://github.com/",
-  ],
-  quiet: [
-    "https://ironwater-municipal.gov/",
-    "https://regional-weather.org/",
-    "https://wikipedia.org/",
-  ],
-}
-
 function isRedirectorVm(vm: ExerciseVm): boolean {
   return (
     vm.roleTag === "redirector" ||
@@ -141,121 +73,61 @@ function isRedirectorVm(vm: ExerciseVm): boolean {
 export function findFakeInternetVm(vms: ExerciseVm[]): ExerciseVm | null {
   return (
     vms.find((v) => v.roleTag === "inet" && !isRedirectorVm(v)) ??
-    vms.find((v) => v.zone === "inet" && v.cell !== "red" && !isRedirectorVm(v) && !/ghosts/i.test(v.name)) ??
+    vms.find((v) => v.zone === "inet" && v.cell !== "red" && !isRedirectorVm(v)) ??
     vms.find((v) => /-(inet|hollownet|fakeinet)\b/i.test(v.name)) ??
     null
   )
 }
 
+/** GHOSTS is installed on Windows workstations only. */
 export function findEmulationWorkstations(vms: ExerciseVm[]): ExerciseVm[] {
   return vms.filter(
     (v) =>
       v.cell === "blue" &&
-      (v.roleTag === "workstation" ||
-        (v.zone === "it" && v.os === "windows" && v.roleTag !== "dc" && v.roleTag !== "analyst")),
+      v.os === "windows" &&
+      (v.roleTag === "workstation" || (v.zone === "it" && v.roleTag !== "dc" && v.roleTag !== "analyst")),
   )
 }
 
 export function buildGhostsTimelineJson(opts: {
-  os: "windows" | "linux" | "unknown"
   profile: EmulationProfileId
   browseEnabled: boolean
   officeEnabled: boolean
   intervalMinutes: number
 }): string {
   const delayMs = Math.max(1, Math.min(60, Math.round(opts.intervalMinutes))) * 60_000
-  const urls = PROFILE_URLS[opts.profile] ?? PROFILE_URLS.office_worker
   const handlers: Record<string, unknown>[] = []
+  const addCommands = (commands: string[], delayAfter: number, delayBefore: number) =>
+    handlers.push({
+      HandlerType: "Command",
+      Initial: "",
+      UtcTimeOn: "00:00:00",
+      UtcTimeOff: "24:00:00",
+      Loop: true,
+      TimeLineEvents: [
+        { Command: "random", CommandArgs: commands, DelayAfter: delayAfter, DelayBefore: delayBefore },
+      ],
+    })
+  const helper = (script: string) =>
+    `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\\opt\\ghosts\\${script} -Profile ${opts.profile}`
 
   if (opts.browseEnabled) {
-    if (opts.os === "windows") {
-      // GHOSTS 9.9.2's BrowserChrome handler relies on Selenium Manager fetching
-      // chromedriver over the public Internet, which fails when Testing Mode
-      // isolates the range. Invoke-BrowseActivity.ps1 launches real Chrome
-      // directly against Hollownet Fake Internet URLs 100% offline.
-      handlers.push({
-        HandlerType: "Command",
-        Initial: "",
-        UtcTimeOn: "00:00:00",
-        UtcTimeOff: "24:00:00",
-        Loop: true,
-        TimeLineEvents: [
-          {
-            Command: "random",
-            CommandArgs: [
-              `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\\opt\\ghosts\\Invoke-BrowseActivity.ps1 -Profile ${opts.profile}`,
-            ],
-            DelayAfter: delayMs,
-            DelayBefore: 5_000,
-          },
-        ],
-      })
-    } else {
-      handlers.push({
-        HandlerType: "BrowserFirefox",
-        Initial: urls[0] ?? "https://ironwater-municipal.gov/",
-        UtcTimeOn: "00:00:00",
-        UtcTimeOff: "24:00:00",
-        HandlerArgs: {
-          "is-headless": true,
-          "stickiness": 60,
-          "stickiness-depth-min": 1,
-          "stickiness-depth-max": 3,
-        },
-        Loop: true,
-        TimeLineEvents: [
-          {
-            Command: "random",
-            CommandArgs: urls,
-            DelayAfter: delayMs,
-            DelayBefore: 5_000,
-          },
-        ],
-      })
-    }
+    // GHOSTS 9.9.2's BrowserChrome handler relies on Selenium Manager fetching
+    // chromedriver over the public Internet, which fails when Testing Mode
+    // isolates the range. Invoke-BrowseActivity.ps1 launches real Chrome
+    // directly against Hollownet Fake Internet URLs 100% offline.
+    addCommands([helper("Invoke-BrowseActivity.ps1")], delayMs, 5_000)
   }
-
-  if (opts.officeEnabled && opts.os === "windows") {
-    handlers.push({
-      HandlerType: "Command",
-      Initial: "",
-      UtcTimeOn: "00:00:00",
-      UtcTimeOff: "24:00:00",
-      Loop: true,
-      TimeLineEvents: [
-        {
-          Command: "random",
-          CommandArgs: [
-            `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\\opt\\ghosts\\Invoke-OfficeActivity.ps1 -Profile ${opts.profile}`,
-          ],
-          DelayAfter: Math.max(delayMs, 180_000),
-          DelayBefore: 15_000,
-        },
-      ],
-    })
+  if (opts.officeEnabled) {
+    addCommands([helper("Invoke-OfficeActivity.ps1")], Math.max(delayMs, 180_000), 15_000)
   }
-
-  if (opts.os === "windows") {
-    const cmds =
-      opts.profile === "it_admin"
-        ? ["whoami /all", "ipconfig /all", "nltest /dclist:", "net view", "systeminfo"]
-        : ["whoami", "ipconfig", "dir %USERPROFILE%\\Documents"]
-    handlers.push({
-      HandlerType: "Command",
-      Initial: "",
-      UtcTimeOn: "00:00:00",
-      UtcTimeOff: "24:00:00",
-      Loop: true,
-      TimeLineEvents: [
-        {
-          Command: "random",
-          CommandArgs: cmds,
-          DelayAfter: Math.max(delayMs * 2, 300_000),
-          DelayBefore: 30_000,
-        },
-      ],
-    })
-  }
+  addCommands(
+    opts.profile === "it_admin"
+      ? ["whoami /all", "ipconfig /all", "nltest /dclist:", "net view", "systeminfo"]
+      : ["whoami", "ipconfig", "dir %USERPROFILE%\\Documents"],
+    Math.max(delayMs * 2, 300_000),
+    30_000,
+  )
 
   // Omit Id: GHOSTS 9.9.2 deserializes Timeline.Id as System.Guid and rejects
   // non-GUID strings.
@@ -336,7 +208,6 @@ export async function inspectWorkstationEmulation(vm: ExerciseVm): Promise<Emula
     vmProxmoxId: vm.proxmoxId,
     vmName: vm.name,
     ip: vm.ip,
-    os: vm.os,
     reachable: false,
     ghostsInstalled: false,
     ghostsRunning: false,
@@ -344,65 +215,29 @@ export async function inspectWorkstationEmulation(vm: ExerciseVm): Promise<Emula
     autologon: null,
     profile: null,
     browseEnabled: true,
-    officeEnabled: vm.os === "windows",
+    officeEnabled: true,
     intervalMinutes: 5,
   }
   try {
     const creds = resolveExerciseProxmoxCredentials()
-    if (vm.os === "windows") {
-      const ps = [
-        "$out = [ordered]@{ ghostsInstalled=$false; ghostsRunning=$false; activeUser=$null; autologon=$null; profile=$null; browseEnabled=$true; officeEnabled=$true; intervalMinutes=5 }",
-        "try { $al = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'; if ($al.AutoAdminLogon -eq '1' -and $al.DefaultUserName) { $out.autologon = [ordered]@{ domain = [string]$al.DefaultDomainName; username = [string]$al.DefaultUserName; password = [string]$al.DefaultPassword } } } catch {}",
-        "$out.ghostsInstalled = (Test-Path 'C:\\opt\\ghosts\\ghosts.exe') -or (Test-Path 'C:\\ludus\\ghosts-client\\ghosts.exe')",
-        "$proc = Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue | Select-Object -First 1",
-        "$out.ghostsRunning = $null -ne $proc",
-        "try { $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue; if ($cs -and $cs.UserName) { $out.activeUser = $cs.UserName } } catch {}",
-        "if (-not $out.activeUser) { try { $w = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -ErrorAction SilentlyContinue; if ($w.DefaultUserName) { $dom = if ($w.DefaultDomainName) { $w.DefaultDomainName + '\\' } else { '' }; $out.activeUser = $dom + $w.DefaultUserName } } catch {} }",
-        "if (Test-Path 'C:\\opt\\ghosts\\lux-profile.json') { try { $p = Get-Content 'C:\\opt\\ghosts\\lux-profile.json' -Raw | ConvertFrom-Json; if ($p.profile) { $out.profile = $p.profile }; if ($null -ne $p.browseEnabled) { $out.browseEnabled = [bool]$p.browseEnabled }; if ($null -ne $p.officeEnabled) { $out.officeEnabled = [bool]$p.officeEnabled }; if ($p.intervalMinutes) { $out.intervalMinutes = [int]$p.intervalMinutes }; if (-not $out.activeUser -and $p.domainUser) { $out.activeUser = $p.domainUser } } catch {} }",
-        "$out | ConvertTo-Json -Compress",
-      ].join("; ")
-      const encoded = Buffer.from(ps, "utf16le").toString("base64")
-      const res = await proxmoxGuestExec(
-        creds,
-        vm.proxmoxId,
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-        { timeoutMs: 25_000 },
-      )
-      if (!res.ok) {
-        return { ...base, error: res.error || res.stderr || "Guest agent unreachable" }
-      }
-      const parsed = JSON.parse(res.stdout.trim() || "{}") as Record<string, unknown>
-      return {
-        ...base,
-        reachable: true,
-        ghostsInstalled: parsed.ghostsInstalled === true,
-        ghostsRunning: parsed.ghostsRunning === true,
-        activeUser: typeof parsed.activeUser === "string" && parsed.activeUser.trim() ? parsed.activeUser.trim() : null,
-        autologon: parseAutologon(parsed.autologon),
-        profile: isEmulationProfileId(parsed.profile) ? parsed.profile : null,
-        browseEnabled: parsed.browseEnabled !== false,
-        officeEnabled: parsed.officeEnabled !== false,
-        intervalMinutes: typeof parsed.intervalMinutes === "number" ? parsed.intervalMinutes : 5,
-      }
-    }
-
-    const py = [
-      "import json, pathlib, subprocess",
-      "out = {'ghostsInstalled': pathlib.Path('/opt/ghosts').exists(), 'ghostsRunning': False, 'activeUser': None, 'profile': None, 'browseEnabled': True, 'officeEnabled': False, 'intervalMinutes': 5}",
-      "r = subprocess.run(['systemctl', 'is-active', 'ghosts-client'], capture_output=True, text=True)",
-      "out['ghostsRunning'] = (r.returncode == 0 and r.stdout.strip() == 'active')",
-      "pf = pathlib.Path('/opt/ghosts/lux-profile.json')",
-      "if pf.exists():",
-      "  try:",
-      "    p = json.loads(pf.read_text('utf-8'))",
-      "    out.update({k: p[k] for k in ('profile', 'browseEnabled', 'officeEnabled', 'intervalMinutes') if k in p})",
-      "    if p.get('domainUser'): out['activeUser'] = p['domainUser']",
-      "  except Exception: pass",
-      "print(json.dumps(out))",
-    ].join("\n")
-    const res = await proxmoxGuestExec(creds, vm.proxmoxId, ["/usr/bin/python3", "-c", py], {
-      timeoutMs: 15_000,
-    })
+    const ps = [
+      "$out = [ordered]@{ ghostsInstalled=$false; ghostsRunning=$false; activeUser=$null; autologon=$null; profile=$null; browseEnabled=$true; officeEnabled=$true; intervalMinutes=5 }",
+      "try { $al = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'; if ($al.AutoAdminLogon -eq '1' -and $al.DefaultUserName) { $out.autologon = [ordered]@{ domain = [string]$al.DefaultDomainName; username = [string]$al.DefaultUserName; password = [string]$al.DefaultPassword } } } catch {}",
+      "$out.ghostsInstalled = (Test-Path 'C:\\opt\\ghosts\\ghosts.exe') -or (Test-Path 'C:\\ludus\\ghosts-client\\ghosts.exe')",
+      "$proc = Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue | Select-Object -First 1",
+      "$out.ghostsRunning = $null -ne $proc",
+      "try { $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue; if ($cs -and $cs.UserName) { $out.activeUser = $cs.UserName } } catch {}",
+      "if (-not $out.activeUser) { try { $w = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -ErrorAction SilentlyContinue; if ($w.DefaultUserName) { $dom = if ($w.DefaultDomainName) { $w.DefaultDomainName + '\\' } else { '' }; $out.activeUser = $dom + $w.DefaultUserName } } catch {} }",
+      "if (Test-Path 'C:\\opt\\ghosts\\lux-profile.json') { try { $p = Get-Content 'C:\\opt\\ghosts\\lux-profile.json' -Raw | ConvertFrom-Json; if ($p.profile) { $out.profile = $p.profile }; if ($null -ne $p.browseEnabled) { $out.browseEnabled = [bool]$p.browseEnabled }; if ($null -ne $p.officeEnabled) { $out.officeEnabled = [bool]$p.officeEnabled }; if ($p.intervalMinutes) { $out.intervalMinutes = [int]$p.intervalMinutes }; if (-not $out.activeUser -and $p.domainUser) { $out.activeUser = $p.domainUser } } catch {} }",
+      "$out | ConvertTo-Json -Compress",
+    ].join("; ")
+    const encoded = Buffer.from(ps, "utf16le").toString("base64")
+    const res = await proxmoxGuestExec(
+      creds,
+      vm.proxmoxId,
+      ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+      { timeoutMs: 25_000 },
+    )
     if (!res.ok) {
       return { ...base, error: res.error || res.stderr || "Guest agent unreachable" }
     }
@@ -412,10 +247,11 @@ export async function inspectWorkstationEmulation(vm: ExerciseVm): Promise<Emula
       reachable: true,
       ghostsInstalled: parsed.ghostsInstalled === true,
       ghostsRunning: parsed.ghostsRunning === true,
-      activeUser: typeof parsed.activeUser === "string" ? parsed.activeUser : null,
+      activeUser: typeof parsed.activeUser === "string" && parsed.activeUser.trim() ? parsed.activeUser.trim() : null,
+      autologon: parseAutologon(parsed.autologon),
       profile: isEmulationProfileId(parsed.profile) ? parsed.profile : null,
       browseEnabled: parsed.browseEnabled !== false,
-      officeEnabled: parsed.officeEnabled === true,
+      officeEnabled: parsed.officeEnabled !== false,
       intervalMinutes: typeof parsed.intervalMinutes === "number" ? parsed.intervalMinutes : 5,
     }
   } catch (err) {
@@ -555,88 +391,57 @@ export async function controlWorkstationEmulation(
   },
 ): Promise<{ ok: boolean; error?: string }> {
   const vms = listExerciseVms(slot.exerciseId, slot.id)
-  const vm = vms.find((v) => v.proxmoxId === input.vmProxmoxId)
-  if (!vm) return { ok: false, error: "Workstation VM not found in this slot." }
+  const vm = findEmulationWorkstations(vms).find((v) => v.proxmoxId === input.vmProxmoxId)
+  if (!vm) return { ok: false, error: "Windows workstation not found in this slot." }
 
   const creds = resolveExerciseProxmoxCredentials()
 
-  if (vm.os === "windows") {
-    const lines: string[] = ["$ErrorActionPreference = 'Stop'"]
-    if (input.action === "stop" || input.action === "update_profile") {
-      lines.push("Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue")
-    }
-    if (input.action === "update_profile") {
-      const profile: EmulationProfileId = input.profile ?? "office_worker"
-      const browseEnabled = input.browseEnabled !== false
-      const officeEnabled = input.officeEnabled !== false
-      const intervalMinutes = Math.max(1, Math.min(60, Math.round(input.intervalMinutes ?? 5)))
-      const timelineB64 = Buffer.from(
-        buildGhostsTimelineJson({ os: "windows", profile, browseEnabled, officeEnabled, intervalMinutes }),
-        "utf8",
-      ).toString("base64")
-      const metaB64 = Buffer.from(
-        JSON.stringify({ profile, browseEnabled, officeEnabled, intervalMinutes }),
-        "utf8",
-      ).toString("base64")
-      lines.push("New-Item -ItemType Directory -Force -Path 'C:\\opt\\ghosts\\config' | Out-Null")
-      lines.push(`[IO.File]::WriteAllBytes('C:\\opt\\ghosts\\config\\timeline.json', [Convert]::FromBase64String('${timelineB64}'))`)
-      lines.push(`[IO.File]::WriteAllBytes('C:\\opt\\ghosts\\lux-profile.json', [Convert]::FromBase64String('${metaB64}'))`)
-    }
-    if (input.action === "start" || input.action === "update_profile") {
-      lines.push(
-        "$hasTask = $null -ne (Get-ScheduledTask -TaskName 'LUX-GHOSTS-Emulation' -ErrorAction SilentlyContinue)",
-      )
-      lines.push("$hasExe = Test-Path 'C:\\opt\\ghosts\\ghosts.exe'")
-      lines.push(
-        "if (-not $hasTask -and -not $hasExe) { Write-Error 'GHOSTS client is not installed on this workstation (missing C:\\opt\\ghosts\\ghosts.exe and LUX-GHOSTS-Emulation task).'; exit 1 }",
-      )
-      lines.push(
-        "if ($hasTask) { Start-ScheduledTask -TaskName 'LUX-GHOSTS-Emulation' } else { Start-Process -FilePath 'C:\\opt\\ghosts\\ghosts.exe' -WorkingDirectory 'C:\\opt\\ghosts' -WindowStyle Hidden }",
-      )
-      lines.push("Start-Sleep -Seconds 2")
-      lines.push(
-        "if (-not (Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue)) { Write-Error 'GHOSTS client did not stay running after start. Verify .NET Desktop Runtime and C:\\opt\\ghosts\\logs.'; exit 1 }",
-      )
-    }
-    const encoded = Buffer.from(lines.join("\n"), "utf16le").toString("base64")
-    const res = await proxmoxGuestExec(
-      creds,
-      vm.proxmoxId,
-      ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-      { timeoutMs: 25_000 },
-    )
-    if (!res.ok || res.exitCode !== 0) {
-      return { ok: false, error: res.error || res.stderr || "GHOSTS command failed on Windows workstation." }
-    }
-    return { ok: true }
+  const lines: string[] = ["$ErrorActionPreference = 'Stop'"]
+  if (input.action === "stop" || input.action === "update_profile") {
+    lines.push("Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue")
   }
-
-  // Linux workstation
-  const pyLines = ["import base64, pathlib, subprocess"]
   if (input.action === "update_profile") {
     const profile: EmulationProfileId = input.profile ?? "office_worker"
     const browseEnabled = input.browseEnabled !== false
-    const officeEnabled = input.officeEnabled === true
+    const officeEnabled = input.officeEnabled !== false
     const intervalMinutes = Math.max(1, Math.min(60, Math.round(input.intervalMinutes ?? 5)))
     const timelineB64 = Buffer.from(
-      buildGhostsTimelineJson({ os: "linux", profile, browseEnabled, officeEnabled, intervalMinutes }),
+      buildGhostsTimelineJson({ profile, browseEnabled, officeEnabled, intervalMinutes }),
       "utf8",
     ).toString("base64")
     const metaB64 = Buffer.from(
       JSON.stringify({ profile, browseEnabled, officeEnabled, intervalMinutes }),
       "utf8",
     ).toString("base64")
-    pyLines.push("pathlib.Path('/opt/ghosts/config').mkdir(parents=True, exist_ok=True)")
-    pyLines.push(`pathlib.Path('/opt/ghosts/config/timeline.json').write_bytes(base64.b64decode('${timelineB64}'))`)
-    pyLines.push(`pathlib.Path('/opt/ghosts/lux-profile.json').write_bytes(base64.b64decode('${metaB64}'))`)
+    lines.push("New-Item -ItemType Directory -Force -Path 'C:\\opt\\ghosts\\config' | Out-Null")
+    lines.push(`[IO.File]::WriteAllBytes('C:\\opt\\ghosts\\config\\timeline.json', [Convert]::FromBase64String('${timelineB64}'))`)
+    lines.push(`[IO.File]::WriteAllBytes('C:\\opt\\ghosts\\lux-profile.json', [Convert]::FromBase64String('${metaB64}'))`)
   }
-  const sysAction = input.action === "stop" ? "stop" : "restart"
-  pyLines.push(`subprocess.run(['systemctl', '${sysAction}', 'ghosts-client'], check=True)`)
-  const res = await proxmoxGuestExec(creds, vm.proxmoxId, ["/usr/bin/python3", "-c", pyLines.join("\n")], {
-    timeoutMs: 25_000,
-  })
+  if (input.action === "start" || input.action === "update_profile") {
+    lines.push(
+      "$hasTask = $null -ne (Get-ScheduledTask -TaskName 'LUX-GHOSTS-Emulation' -ErrorAction SilentlyContinue)",
+    )
+    lines.push("$hasExe = Test-Path 'C:\\opt\\ghosts\\ghosts.exe'")
+    lines.push(
+      "if (-not $hasTask -and -not $hasExe) { Write-Error 'GHOSTS client is not installed on this workstation (missing C:\\opt\\ghosts\\ghosts.exe and LUX-GHOSTS-Emulation task).'; exit 1 }",
+    )
+    lines.push(
+      "if ($hasTask) { Start-ScheduledTask -TaskName 'LUX-GHOSTS-Emulation' } else { Start-Process -FilePath 'C:\\opt\\ghosts\\ghosts.exe' -WorkingDirectory 'C:\\opt\\ghosts' -WindowStyle Hidden }",
+    )
+    lines.push("Start-Sleep -Seconds 2")
+    lines.push(
+      "if (-not (Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue)) { Write-Error 'GHOSTS client did not stay running after start. Verify .NET Desktop Runtime and C:\\opt\\ghosts\\logs.'; exit 1 }",
+    )
+  }
+  const encoded = Buffer.from(lines.join("\n"), "utf16le").toString("base64")
+  const res = await proxmoxGuestExec(
+    creds,
+    vm.proxmoxId,
+    ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+    { timeoutMs: 25_000 },
+  )
   if (!res.ok || res.exitCode !== 0) {
-    return { ok: false, error: res.error || res.stderr || "GHOSTS command failed on Linux workstation." }
+    return { ok: false, error: res.error || res.stderr || "GHOSTS command failed on Windows workstation." }
   }
   return { ok: true }
 }

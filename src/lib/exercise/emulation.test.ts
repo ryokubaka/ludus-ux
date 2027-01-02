@@ -121,6 +121,8 @@ describe("exercise infrastructure classification & emulation helpers", () => {
 
     expect(findFakeInternetVm(vms)?.proxmoxId).toBe(103)
     expect(findEmulationWorkstations(vms).map((v) => v.proxmoxId)).toEqual([102])
+    const linuxDesktop: ExerciseVm = { ...vms[1], proxmoxId: 105, name: "EX1-ws03", os: "linux" }
+    expect(findEmulationWorkstations([linuxDesktop])).toEqual([])
   })
 
   it("classifies the grey-space redirector as red/inet and never as the Fake Internet VM", () => {
@@ -184,7 +186,6 @@ describe("exercise infrastructure classification & emulation helpers", () => {
 
   it("builds valid GHOSTS 9.9.2 timeline JSON with offline browser + Office activity on Windows", () => {
     const raw = buildGhostsTimelineJson({
-      os: "windows",
       profile: "office_worker",
       browseEnabled: true,
       officeEnabled: true,

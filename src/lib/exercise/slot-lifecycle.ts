@@ -74,7 +74,7 @@ export function classifyLudusVmForExercise(vm: {
   const isControlInfra =
     !isRedirector &&
     (vlan === 50 ||
-      /-(inet|hollownet|fakeinet|ghosts-server|ghosts)\b/.test(name) ||
+      /-(inet|hollownet|fakeinet)\b/.test(name) ||
       /\b(hollownet|fakeinet)\b/.test(name))
   const isRedByName = /\b(kali|caldera|red|adaptix|sliver|c2)\b/.test(name) || /-(kali|caldera|red)\d*/.test(name)
   const cell: ExerciseVmCell = isRedirector
@@ -100,14 +100,13 @@ export function classifyLudusVmForExercise(vm: {
     os = "linux"
   } else if (/-(dc\d*|ws\d*|win\d*|analyst\d*)\b/.test(name) && !rawOs.includes("linux")) {
     os = "windows"
-  } else if (/-(kali\d*|caldera|so\d*|velo|openvas|hmi|plc|sim|target\d*|inet|hollownet|ghosts|cdn\d*|redirector\d*)\b/.test(name)) {
+  } else if (/-(kali\d*|caldera|so\d*|velo|openvas|hmi|plc|sim|target\d*|inet|hollownet|cdn\d*|redirector\d*)\b/.test(name)) {
     os = "linux"
   }
 
   let roleTag: string | null = null
   if (isRedirector) roleTag = "redirector"
   else if (/-(inet|hollownet|fakeinet)\b|\bhollownet\b/.test(name)) roleTag = "inet"
-  else if (/ghosts/.test(name)) roleTag = "ghosts_server"
   else if (/caldera/.test(name)) roleTag = "caldera"
   else if (/kali/.test(name)) roleTag = "kali"
   else if (/-dc\d*/.test(name)) roleTag = "dc"

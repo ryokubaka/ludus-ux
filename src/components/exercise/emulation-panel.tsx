@@ -38,7 +38,6 @@ export interface EmulationWorkstationStatus {
   vmProxmoxId: number
   vmName: string
   ip: string | null
-  os: "windows" | "linux" | "unknown"
   reachable: boolean
   ghostsInstalled: boolean
   ghostsRunning: boolean
@@ -96,12 +95,6 @@ const PROFILE_OPTIONS: ReadonlyArray<{ id: EmulationProfileId; label: string }> 
 ]
 
 const INTERVAL_OPTIONS = [2, 5, 10, 20]
-
-const OS_LABELS: Record<EmulationWorkstationStatus["os"], string> = {
-  windows: "Windows",
-  linux: "Linux",
-  unknown: "Unknown OS",
-}
 
 function serviceBadge(inet: FakeInternetStatus) {
   if (!inet.reachable) return <Badge className={statusBadge("error")}>Unreachable</Badge>
@@ -350,7 +343,6 @@ function WorkstationRow({
         <span className="text-xs text-muted-foreground">
           {[
             workstation.ip,
-            workstation.os === "unknown" ? null : OS_LABELS[workstation.os],
             workstation.activeUser ? `${workstation.activeUser} is logged in` : null,
           ]
             .filter(Boolean)
@@ -363,7 +355,7 @@ function WorkstationRow({
           The simulated-user client is not on this VM yet. The range deploy installs it.
         </p>
       )}
-      {workstation.os === "windows" && workstation.reachable && (
+      {workstation.reachable && (
         <WorkstationAccount
           workstation={workstation}
           directory={directory}

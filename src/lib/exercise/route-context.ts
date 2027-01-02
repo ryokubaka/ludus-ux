@@ -3,10 +3,11 @@ import "server-only"
 import { NextResponse, type NextRequest } from "next/server"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
+import { isExerciseClosed } from "@/lib/exercise/platform/closure-state"
 import { getExerciseMember, getExerciseRecord } from "@/lib/exercise/store"
 import type { ExerciseActor, ExerciseCell, ExerciseMember, ExerciseRecord } from "@/lib/exercise/types"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
-import { requireSession } from "@/lib/session/require-session"
+import type { ResolvedSession } from "@/lib/session/session"
 
 export interface ExerciseRouteContext {
   exercise: ExerciseRecord
@@ -22,26 +23,27 @@ export const routeError = (error: string, status = 400) => NextResponse.json({ e
 
 /** Resolve who is calling an exercise route. Non-members get 404. */
 export async function exerciseRouteContext(
+  session: ResolvedSession,
   request: NextRequest,
   context: { params: Promise<{ id: string }> },
+  opts: { writes?: boolean } = { writes: true },
 ): Promise<ExerciseRouteContext | NextResponse> {
-  const gate = await requireSession(request)
-  if (!gate.ok) return gate.response
   const disabled = exerciseDisabledResponse()
   if (disabled) return disabled
   const { id } = await context.params
   const exercise = getExerciseRecord(id)
   if (!exercise) return routeError("Exercise not found", 404)
-  const actor = await resolveExerciseActor(gate.session, request)
+  const actor = await resolveExerciseActor(session, request)
   const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
   if (!actor.isAdmin && !member) return routeError("Exercise not found", 404)
+  if (opts.writes && isExerciseClosed(id)) return routeError("This exercise is closed and archived.", 409)
   return {
     exercise,
     actor,
     member,
     cell: member?.cell ?? null,
-    adminKey: actor.isAdmin ? gate.session.apiKey : undefined,
-    audit: (detail) => logLuxRouteAction(request, gate.session, { detail: `exercise=${id} ${detail}` }),
+    adminKey: actor.isAdmin ? session.apiKey : undefined,
+    audit: (detail) => logLuxRouteAction(request, session, { detail: `exercise=${id} ${detail}` }),
   }
 }
 

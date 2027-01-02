@@ -3,6 +3,7 @@ import "server-only"
 import { NextResponse, type NextRequest } from "next/server"
 import { canActExerciseWide, canControlExercise } from "@/lib/exercise/access"
 import { exerciseRouteContext, routeError, type ExerciseRouteContext } from "@/lib/exercise/route-context"
+import { requireSession } from "@/lib/session/require-session"
 
 export type RouteContext = { params: Promise<{ id: string }> }
 
@@ -16,7 +17,9 @@ export async function exerciseRouteGate(
   context: RouteContext,
   need: "member" | "control" | "admin",
 ): Promise<{ ok: true; caller: ExerciseRouteContext } | { ok: false; response: NextResponse }> {
-  const caller = await exerciseRouteContext(request, context)
+  const gate = await requireSession(request)
+  if (!gate.ok) return gate
+  const caller = await exerciseRouteContext(gate.session, request, context, { writes: false })
   if (caller instanceof NextResponse) return { ok: false, response: caller }
   const allowed =
     caller.actor.isAdmin || need === "member" || (need === "control" && canControlExercise(false, caller.cell) && canActExerciseWide(false, caller.member))

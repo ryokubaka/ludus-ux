@@ -33,6 +33,7 @@ import {
   setSlotHold,
 } from "@/lib/exercise/flow-store"
 import type { BulkOutcome } from "@/lib/exercise/flow-types"
+import { withManifestTargets } from "@/lib/exercise/platform/manifest-cache"
 import {
   decideExerciseEffect,
   getCatalogForExercise,
@@ -104,7 +105,7 @@ export async function proposeEffectWave(input: WaveProposal): Promise<{ waveId: 
       const existing = item && listExerciseEffects(input.exerciseId, slot.id).find((fx) => fx.catalogId === item.id && LIVE.has(fx.status))
       if (existing) throw new Error("Already has this effect.")
       const teamVms = listExerciseVms(input.exerciseId, slot.id)
-      const blue = teamVms.filter((vm) => vm.cell === "blue")
+      const blue = withManifestTargets(teamVms.filter((vm) => vm.cell === "blue"))
       let target: ExerciseVm | null = null
       if (host) {
         target = chosen!.slotId === slot.id ? chosen : findVmForHost(blue, host)

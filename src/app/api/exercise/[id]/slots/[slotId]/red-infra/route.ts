@@ -98,15 +98,7 @@ export async function GET(
   return NextResponse.json(inspection)
 }
 
-export async function POST(request: NextRequest, context: { params: Promise<{ id: string; slotId: string }> }) {
-  try {
-    return await act(request, context)
-  } finally {
-    inspections.drop((await context.params).slotId)
-  }
-}
-
-async function act(
+export async function POST(
   request: NextRequest,
   context: { params: Promise<{ id: string; slotId: string }> },
 ) {
@@ -215,6 +207,8 @@ async function act(
       }
       break
   }
+
+  inspections.drop(slot.id)
 
   logLuxRouteAction(request, gate.session, {
     outcome: result.ok ? "success" : "failure",

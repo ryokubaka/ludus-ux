@@ -3,11 +3,13 @@ import { canRecordGrade, memberCanActOnSlot } from "@/lib/exercise/access"
 import { bodyText, errorText, exerciseRouteContext, routeError } from "@/lib/exercise/route-context"
 import { isSubmissionKind, isSubmissionStatus } from "@/lib/exercise/submission-types"
 import { createSubmission, getSubmission, reviewSubmission, setRubricScore } from "@/lib/exercise/submissions"
-import { parseJsonBody } from "@/lib/session/require-session"
+import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 
 /** Blue files reports. White cell reviews them and records rubric scores. */
 export async function POST(request: NextRequest, context: { params: Promise<{ id: string }> }) {
-  const ctx = await exerciseRouteContext(request, context)
+  const gate = await requireSession(request)
+  if (!gate.ok) return gate.response
+  const ctx = await exerciseRouteContext(gate.session, request, context)
   if (ctx instanceof NextResponse) return ctx
   const { exercise, actor, member, cell } = ctx
   const body = await parseJsonBody<Record<string, unknown>>(request)

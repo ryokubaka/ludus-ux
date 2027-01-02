@@ -50,7 +50,6 @@ export async function requireExerciseGradingPage(): Promise<void> {
 export async function redirectExerciseOnlyUser(session: ResolvedSession | null): Promise<void> {
   if (!session || !getSettings().exerciseEnabled || !hasExerciseMembers()) return
   if ((await cookies()).get(FULL_NAV_COOKIE)?.value === "1") return
-  if (session.isAdmin && !session.impersonationApiKey) return
   const actor = await resolveExerciseActorFromLayoutSession(session)
   if (actor.isAdmin || listExerciseMembershipsForUser(actor.username).length === 0) return
   if (await isExerciseOnlyUser(session.impersonationApiKey || session.apiKey)) redirect("/exercise")

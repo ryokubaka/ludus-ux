@@ -4,13 +4,15 @@ import { bulkEffectAction, decideEffect, proposeEffectWave, scheduleEffect, send
 import { bodyText, errorText, exerciseRouteContext, routeError } from "@/lib/exercise/route-context"
 import { getExerciseEffect, listExerciseSlots } from "@/lib/exercise/store"
 import type { ExerciseEffect } from "@/lib/exercise/types"
-import { parseJsonBody } from "@/lib/session/require-session"
+import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 
 const ids = (value: unknown) => (Array.isArray(value) ? [...new Set(value.filter((v): v is string => typeof v === "string"))].slice(0, 200) : [])
 
 /** Propose one effect for several teams, or act on several effects at once. */
 export async function POST(request: NextRequest, context: { params: Promise<{ id: string }> }) {
-  const ctx = await exerciseRouteContext(request, context)
+  const gate = await requireSession(request)
+  if (!gate.ok) return gate.response
+  const ctx = await exerciseRouteContext(gate.session, request, context)
   if (ctx instanceof NextResponse) return ctx
   const { exercise, actor, member, cell } = ctx
   const body = await parseJsonBody<Record<string, unknown>>(request)

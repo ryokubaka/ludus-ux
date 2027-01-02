@@ -55,15 +55,7 @@ export async function GET(
   return NextResponse.json({ status })
 }
 
-export async function POST(request: NextRequest, context: { params: Promise<{ id: string; slotId: string }> }) {
-  try {
-    return await act(request, context)
-  } finally {
-    inspections.drop((await context.params).slotId)
-  }
-}
-
-async function act(
+export async function POST(
   request: NextRequest,
   context: { params: Promise<{ id: string; slotId: string }> },
 ) {
@@ -106,6 +98,7 @@ async function act(
   const action = typeof body.action === "string" ? body.action : ""
   if (action === "enable_testing") {
     const res = await ensureExerciseSlotTestingMode(slot, gate.session.apiKey)
+    inspections.drop(slot.id)
     logLuxRouteAction(request, gate.session, {
       outcome: res.ok ? "success" : "failure",
       detail: `exercise=${id} slot=${slotId} enable_testing`,
@@ -116,6 +109,7 @@ async function act(
 
   if (action === "restart_fake_internet") {
     const res = await restartSlotFakeInternet(slot)
+    inspections.drop(slot.id)
     logLuxRouteAction(request, gate.session, {
       outcome: res.ok ? "success" : "failure",
       detail: `exercise=${id} slot=${slotId} restart_fake_internet`,
@@ -131,6 +125,7 @@ async function act(
       headline: typeof body.headline === "string" ? body.headline : "",
       body: typeof body.body === "string" ? body.body : "",
     })
+    inspections.drop(slot.id)
     logLuxRouteAction(request, gate.session, {
       outcome: res.ok ? "success" : "failure",
       detail: `exercise=${id} slot=${slotId} publish_custom_site=${res.domain || ""}`,
@@ -146,6 +141,7 @@ async function act(
       return NextResponse.json({ error: "Valid vmProxmoxId and username are required." }, { status: 400 })
     }
     const res = await setWorkstationUser(slot, { vmProxmoxId, username })
+    inspections.drop(slot.id)
     logLuxRouteAction(request, gate.session, {
       outcome: res.ok ? "success" : "failure",
       detail: `exercise=${id} slot=${slotId} emulation=set_user vm=${vmProxmoxId} user=${username.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64)}`,
@@ -170,6 +166,7 @@ async function act(
           ? Number(body.intervalMinutes)
           : undefined,
     })
+    inspections.drop(slot.id)
     logLuxRouteAction(request, gate.session, {
       outcome: res.ok ? "success" : "failure",
       detail: `exercise=${id} slot=${slotId} emulation=${action} vm=${vmProxmoxId}`,

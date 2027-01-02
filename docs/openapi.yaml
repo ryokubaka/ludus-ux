@@ -2547,13 +2547,14 @@ paths:
         `no_caldera`, `not_deployed`, `missing`, `custom`, `none`, or `unknown`). A slot whose range is not on Ludus has status
         `not_deployed`. `cleanSnapshotAt` is null until the snapshot is taken, and again after a
         redeploy. VMs deleted on Ludus are left out of `vms`; `effects[].targetName` keeps the name
-        of an attack's target VM.
+        of an attack's target VM. With `?poll=1` the answer has an `ETag` and `catalogVersion`; a matching
+        `If-None-Match` gets 304, and `?catalog=<version>` leaves the catalog out.
       operationId: getExerciseRecord
       security:
         - sessionCookie: []
     patch:
       tags: [Range]
-      summary: Update the name, description, scoring, red cell mode, and blue access policy (`accessPolicy`), the shared Control Zone Caldera connection, or the exercise clock
+      summary: Update the name, description, scoring, red cell mode, and blue access policy (`accessPolicy`), the shared Control Zone Caldera connection, or the exercise clock (`pause` takes optional `pauseReason` and `pauseResumeAt`)
       operationId: updateExerciseRecord
       security:
         - sessionCookie: []
@@ -2677,7 +2678,7 @@ paths:
   /api/exercise/{id}/vms/{proxmoxId}/power:
     post:
       tags: [Range]
-      summary: Brokered single-VM power control for allowed cell users
+      summary: Brokered single-VM power control (start, reboot, shutdown, reset, stop) for allowed cell users
       operationId: powerExerciseVm
       security:
         - sessionCookie: []
@@ -2690,15 +2691,50 @@ paths:
         - sessionCookie: []
     post:
       tags: [Range]
-      summary: Propose a pending red effect (red or admin). Label, target, and command come from the scenario or Caldera
+      summary: Propose a pending red effect (red or admin). Label, target, and command come from the scenario or Caldera. `byHand` records a Caldera effect as carried out by hand
       operationId: chooseExerciseEffect
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/effects/bulk:
+    post:
+      tags: [Range]
+      summary: Propose one effect for several teams, or approve, reject, send, schedule, or withdraw several effects
+      operationId: bulkExerciseEffects
       security:
         - sessionCookie: []
   /api/exercise/{id}/effects/{effectId}:
     post:
       tags: [Range]
-      summary: Approve/reject (white, control, admin), send/execute an approved effect (red, admin), or kill (white, control, admin). Sending requires a running exercise; decisions take an optional `note`
+      summary: Approve/reject (white, control, admin), send/execute an approved effect (red, admin), or kill (white, control, admin). Sending requires a running exercise; decisions take an optional `note`. Also withdraw, retry, schedule (`atMs`), void, and prevent
       operationId: decideExerciseEffect
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/flow:
+    post:
+      tags: [Range]
+      summary: Hold or release a team, freeze or release red, set the clock, or edit pause details
+      operationId: controlExerciseFlow
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/preflight:
+    post:
+      tags: [Range]
+      summary: Check whether the exercise is ready to start
+      operationId: runExercisePreflight
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/submissions:
+    post:
+      tags: [Range]
+      summary: File a blue report, review one, or record a rubric score
+      operationId: manageExerciseSubmissions
+      security:
+        - sessionCookie: []
+  /api/exercise/{id}/team-kit:
+    get:
+      tags: [Range]
+      summary: Tool addresses and blue accounts of one team (`slotId`)
+      operationId: getExerciseTeamKit
       security:
         - sessionCookie: []
   /api/exercise/{id}/grades:
@@ -2958,10 +2994,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/exercise/inbox:
+    get:
+      tags: [Range]
+      summary: Unread notifications for the caller in an exercise VM console (`vmId`)
+      operationId: getExerciseInbox
+      security:
+        - sessionCookie: []
   /api/exercise/me:
     get:
       tags: [Range]
-      summary: Whether the exercise module is visible to the caller, their cells, and grading access
+      summary: Whether the exercise module is visible to the caller, their cells, grading access, and whether they have no range of their own
       operationId: getExerciseMe
       security:
         - sessionCookie: []
@@ -3023,7 +3066,7 @@ paths:
   /api/exercise/options:
     get:
       tags: [Range]
-      summary: Autopopulated setup options for LUX admins and unscoped exercise control (Ludus users, blueprints, ranges, and Hot Clone sources are admin-only; scenarios, inject presets, live host resources, and pre-flight status)
+      summary: Autopopulated setup options for LUX admins and unscoped exercise control (blueprints, ranges, host resources, and Hot Clone sources are admin-only; control gets assignable users, scenarios, inject presets, and pre-flight status). `?estimate=<blueprint>` sizes one blueprint
       operationId: getExerciseSetupOptions
       security:
         - sessionCookie: []
@@ -3038,6 +3081,19 @@ paths:
       tags: [Range]
       summary: Create a new scenario YAML version, seed default, or review status
       operationId: manageExerciseScenarios
+      security:
+        - sessionCookie: []
+  /api/exercise/scenarios/samples:
+    get:
+      tags: [Range]
+      summary: List the sample scenarios bundled with LUX
+      operationId: listExerciseSampleScenarios
+      security:
+        - sessionCookie: []
+    post:
+      tags: [Range]
+      summary: Add a bundled sample scenario
+      operationId: addExerciseSampleScenario
       security:
         - sessionCookie: []
   /api/exercise/gateways:

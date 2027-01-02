@@ -6,6 +6,7 @@ import { buildBatchedCheckCommand, buildGuestAgentCheckCommand, canBatchCheck, i
 import { resolveCheckForTarget, suggestEffectTarget } from "@/lib/exercise/effect-targets"
 import { catalogItemUsesCaldera } from "@/lib/exercise/flow-types"
 import { withVmGuestExecLock } from "@/lib/exercise/grading-engine"
+import { withManifestTargets } from "@/lib/exercise/platform/manifest-cache"
 import type { PreflightItem, PreflightLevel, PreflightResult } from "@/lib/exercise/preflight-types"
 import { exerciseVmPoweredOn, isSlotConfirmedLive, refreshExercisePresenceWithin } from "@/lib/exercise/range-presence"
 import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
@@ -74,7 +75,7 @@ async function checkTeam(
   add: Add,
 ): Promise<void> {
   const vms = listExerciseVms(exercise.id, slot.id)
-  const blue = vms.filter((vm) => vm.cell === "blue")
+  const blue = withManifestTargets(vms.filter((vm) => vm.cell === "blue"))
   if (slot.status !== "ready" && slot.status !== "running") {
     add("Range", "fail", slot.status === "error" ? `The range has an error. ${slot.lastError ?? ""}`.trim() : "The range is not ready.")
     return

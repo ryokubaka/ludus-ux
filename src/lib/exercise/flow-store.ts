@@ -2,6 +2,7 @@ import "server-only"
 
 import { getDb } from "@/lib/core/db"
 import { EFFECT_EVENT_KINDS, type EffectEvent, type EffectEventKind } from "@/lib/exercise/flow-types"
+import { assertExerciseOpen } from "@/lib/exercise/platform/closure-state"
 import { getExerciseEffect, getExerciseRecord, getExerciseSlot, recordExerciseGrade } from "@/lib/exercise/store"
 import { computeExerciseElapsedMs, effectHasAutoCheck, normalizeExerciseUsername, type ExerciseEffect, type ExerciseRecord, type ExerciseSlot } from "@/lib/exercise/types"
 
@@ -24,6 +25,7 @@ export function listEffectEvents(exerciseId: string, limit = 500): EffectEvent[]
 
 /** Change one effect and log it together. `sql` must be a guarded UPDATE whose last parameter is the id. */
 function transition(fx: ExerciseEffect, kind: EffectEventKind, actor: string, note: string | null | undefined, refused: string, sql: string, ...args: unknown[]): ExerciseEffect {
+  assertExerciseOpen(fx.exerciseId)
   const db = getDb()
   db.transaction(() => {
     if (!db.prepare(sql).run(...args, fx.id).changes) throw new Error(refused)
@@ -105,6 +107,7 @@ export function markEffectRetried(fx: ExerciseEffect, actor: string, freshOperat
 }
 
 export function markEffectPrevented(fx: ExerciseEffect, actor: string, note?: string | null): ExerciseEffect {
+  assertExerciseOpen(fx.exerciseId)
   if (fx.status !== "sent") throw new Error("Only an effect that ran can be marked prevented.")
   const db = getDb()
   db.transaction(() => {

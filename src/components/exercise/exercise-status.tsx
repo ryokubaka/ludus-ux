@@ -4,6 +4,7 @@ import { useEffect, useState } from "react"
 import { Badge } from "@/components/ui/badge"
 import { formatDurationShort } from "@/lib/exercise/format-time"
 import { statusBadge } from "@/lib/ui/status-colors"
+import { calderaLinkOutcome, effectExecutes, effectUsesCaldera } from "@/lib/exercise/types"
 import type {
   ControlZoneState,
   ExerciseCell,
@@ -43,8 +44,8 @@ export function EffectWaiting({
   return <span className="text-xs text-muted-foreground">for {formatDurationShort(Math.max(0, now - since))}</span>
 }
 
-export function SlotStatusBadge({ status }: { status: ExerciseSlotStatus }) {
-  const { label, tone } = SLOT_STATUS[status]
+export function SlotStatusBadge({ status, queued }: { status: ExerciseSlotStatus; queued?: boolean }) {
+  const { label, tone } = queued ? { label: "Waiting for Control Zone", tone: "warning" as const } : SLOT_STATUS[status]
   return <Badge className={statusBadge(tone)}>{label}</Badge>
 }
 
@@ -81,14 +82,25 @@ export function controlZoneDetail(state: ControlZoneState, rangeId: string | nul
 const EFFECT_STATUS: Record<ExerciseEffectStatus, { label: string; tone: Tone }> = {
   pending: { label: "Needs approval", tone: "warning" },
   approved: { label: "Approved", tone: "info" },
+  sending: { label: "Sending", tone: "info" },
   sent: { label: "Done", tone: "success" },
   rejected: { label: "Rejected", tone: "neutral" },
   killed: { label: "Stopped", tone: "neutral" },
   failed: { label: "Failed", tone: "error" },
 }
 
-export function EffectStatusBadge({ status }: { status: ExerciseEffectStatus }) {
-  const { label, tone } = EFFECT_STATUS[status]
+function effectStatusMeta(effect: ExerciseEffect): { label: string; tone: Tone } {
+  if (effect.status !== "sent") return EFFECT_STATUS[effect.status]
+  if (!effectExecutes(effect)) return { label: "Recorded", tone: "success" }
+  if (!effectUsesCaldera(effect)) return EFFECT_STATUS.sent
+  if (effect.killedAt) return EFFECT_STATUS.killed
+  if (!effect.calderaLinkId) return { label: "Started in Caldera", tone: "info" }
+  const outcome = calderaLinkOutcome(effect.calderaLinkStatus)
+  return { label: outcome.label, tone: outcome.failed ? "error" : outcome.done ? "success" : "info" }
+}
+
+export function EffectStatusBadge({ effect }: { effect: ExerciseEffect }) {
+  const { label, tone } = effectStatusMeta(effect)
   return <Badge className={statusBadge(tone)}>{label}</Badge>
 }
 

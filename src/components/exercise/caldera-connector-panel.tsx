@@ -1,5 +1,6 @@
 "use client"
 
+import { useMemberName } from "@/components/exercise/member-names"
 import { useEffect, useMemo, useRef, useState } from "react"
 import {
   CheckCircle2,
@@ -21,12 +22,22 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
 import { ConfirmBar } from "@/components/ui/confirm-bar"
+import { EffectDetails, RejectEffect, readableKey, sendLabel, type EffectAction } from "@/components/exercise/effect-details"
 import { EffectStatusBadge, EffectWaiting } from "@/components/exercise/exercise-status"
 import { useConfirm } from "@/hooks/use-confirm"
 import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
 import { formatActionDateTime } from "@/lib/exercise/format-time"
+import { allowedEffectTargets, editableEffectParams, type EffectTargetVm } from "@/lib/exercise/effect-targets"
 import { pickDefaultTargetVmId } from "@/lib/exercise/options-helpers"
+import {
+  effectCanStop,
+  effectExecutes,
+  effectProposalBlock,
+  effectScoringText,
+  effectSendBlock,
+  type ExerciseStatus,
+} from "@/lib/exercise/types"
 import type {
   ExerciseCatalogItem,
   ExerciseCell,
@@ -113,14 +124,8 @@ function calderaLinkStatusMeta(status: number): {
   }
 }
 
-/** "filePath" to "File path". */
-function readableKey(key: string): string {
-  const words = key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/_/g, " ").toLowerCase()
-  return words.charAt(0).toUpperCase() + words.slice(1)
-}
-
 export function isCalderaOperationRunning(operation: CalderaSlotState["operations"][number]): boolean {
-  return operation.state !== "finished" && operation.state !== "cleanup"
+  return operation.state !== "finished" && operation.state !== "cleanup" && operation.state !== "out_of_time"
 }
 
 export interface CalderaConnectorPanelProps {
@@ -128,13 +133,8 @@ export interface CalderaConnectorPanelProps {
   selectedSlotId: string
   onSelectSlotId: (slotId: string) => void
   catalog: readonly ExerciseCatalogItem[]
-  effectTargets: Array<{
-    proxmoxId: number
-    slotId: string
-    name: string
-    zone: string
-    roleTag: string | null
-  }>
+  effectTargets: Array<EffectTargetVm & { slotId: string }>
+  exerciseStatus: ExerciseStatus
   effects: Array<ExerciseEffect & { targetName?: string | null }>
   caldera: CalderaSlotState | null
   calderaLoading: boolean
@@ -158,12 +158,9 @@ export interface CalderaConnectorPanelProps {
   onProposeCalderaAbility: (input: {
     slotId: string | null
     abilityId: string
-    label: string
-    mitreTactic?: string | null
-    mitreTechnique?: string | null
     agentPaw: string
   }) => Promise<void>
-  onEffectAction: (effectId: string, action: "approve" | "reject" | "send" | "kill") => Promise<void>
+  onEffectAction: EffectAction
   onCalderaAction: (
     slotId: string,
     action: "start_manual_operation" | "sync_pending_links" | "import_link" | "kill" | "kill_all",
@@ -191,6 +188,7 @@ export function CalderaConnectorPanel({
   onSelectSlotId,
   catalog,
   effectTargets,
+  exerciseStatus,
   effects,
   caldera,
   calderaLoading,
@@ -213,11 +211,14 @@ export function CalderaConnectorPanel({
   onJumpToScenarios,
   onJumpToSetup,
 }: CalderaConnectorPanelProps) {
+  const who = useMemberName()
   const [pickedEffectMode, setEffectMode] = useState<"catalog" | "caldera_ability">("catalog")
   const effectMode = serverAvailable ? pickedEffectMode : "catalog"
   const { pendingAction, confirm, cancelConfirm, commitConfirm } = useConfirm()
   const [catalogId, setCatalogId] = useState(() => catalog[0]?.id ?? "")
-  const [targetVm, setTargetVm] = useState("")
+  const [pickedTarget, setPickedTarget] = useState("")
+  const sendBlock = effectSendBlock({ status: exerciseStatus })
+  const proposalBlock = effectProposalBlock({ status: exerciseStatus })
   const [paramValue, setParamValue] = useState("")
 
   const [selectedAdversaryId, setSelectedAdversaryId] = useState("")
@@ -286,28 +287,27 @@ export function CalderaConnectorPanel({
     [catalog, catalogId],
   )
 
-  const filteredEffectTargets = useMemo(
+  const teamTargets = useMemo(
     () => (selectedSlotId ? effectTargets.filter((t) => t.slotId === selectedSlotId) : effectTargets),
     [effectTargets, selectedSlotId],
   )
+  const filteredEffectTargets = useMemo(
+    () => (selectedCatalogItem ? allowedEffectTargets(selectedCatalogItem, teamTargets) : teamTargets),
+    [selectedCatalogItem, teamTargets],
+  )
+  const catalogById = useMemo(() => new Map(catalog.map((c) => [c.id, c])), [catalog])
+  const automated = !!(selectedCatalogItem?.calderaAbilityId || selectedCatalogItem?.calderaAdversaryId)
 
   const firstParamKey = selectedCatalogItem?.defaultParams
-    ? Object.keys(selectedCatalogItem.defaultParams)[0]
+    ? Object.keys(selectedCatalogItem.defaultParams).find((key) => editableEffectParams(selectedCatalogItem, automated).includes(key))
     : undefined
 
-  useEffect(() => {
-    if (!selectedCatalogItem) return
-    const best = pickDefaultTargetVmId(selectedCatalogItem, filteredEffectTargets)
-    setTargetVm((cur) => {
-      if (cur && filteredEffectTargets.some((t) => String(t.proxmoxId) === cur)) {
-        const curVm = filteredEffectTargets.find((t) => String(t.proxmoxId) === cur)
-        if (!selectedCatalogItem.targetRoles?.length || (curVm?.roleTag && selectedCatalogItem.targetRoles.includes(curVm.roleTag))) {
-          return cur
-        }
-      }
-      return best ? String(best) : ""
-    })
-  }, [selectedCatalogItem, filteredEffectTargets])
+  const suggestedTarget = pickDefaultTargetVmId(selectedCatalogItem, teamTargets)
+  const targetVm = filteredEffectTargets.some((t) => String(t.proxmoxId) === pickedTarget)
+    ? pickedTarget
+    : suggestedTarget != null
+      ? String(suggestedTarget)
+      : ""
 
   useEffect(() => {
     if (!firstParamKey || !selectedCatalogItem?.defaultParams) {
@@ -444,10 +444,11 @@ export function CalderaConnectorPanel({
   )
 
   const filteredQueueEffects = useMemo(() => {
-    return effects.filter((fx) => {
+    const rank = (fx: ExerciseEffect) => (fx.status === "pending" ? 0 : fx.status === "approved" || fx.status === "sending" ? 1 : 2)
+    return [...effects].sort((a, b) => rank(a) - rank(b)).filter((fx) => {
       if (queueSlotFilter !== "all" && fx.slotId !== queueSlotFilter) return false
       if (queueStatusFilter === "pending") return fx.status === "pending"
-      if (queueStatusFilter === "approved") return fx.status === "approved"
+      if (queueStatusFilter === "approved") return fx.status === "approved" || fx.status === "sending"
       if (queueStatusFilter === "sent") return fx.status === "sent"
       if (queueStatusFilter === "closed") {
         return fx.status === "rejected" || fx.status === "killed" || fx.status === "failed"
@@ -483,6 +484,236 @@ export function CalderaConnectorPanel({
     }))
   }
 
+  const queue = (
+    <Card>
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 space-y-0">
+        <div>
+          <CardTitle className="text-base font-semibold">Attacks</CardTitle>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {slots.length > 1 && (
+            <select
+              aria-label="Filter attacks by blue team"
+              className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+              value={queueSlotFilter}
+              onChange={(e) => setQueueSlotFilter(e.target.value)}
+            >
+              <option value="all">
+                All teams
+              </option>
+              {slots.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          )}
+          <div className="flex flex-wrap gap-1">
+            {(
+              [
+                ["all", "All", 0],
+                ["pending", "To approve", countsBySlot.totalPending],
+                ["approved", "To run", countsBySlot.totalApproved],
+                ["sent", "Run", 0],
+                ["closed", "Closed", 0],
+              ] as const
+            ).map(([id, label, count]) => (
+              <Button
+                key={id}
+                type="button"
+                size="sm"
+                variant={queueStatusFilter === id ? "secondary" : "ghost"}
+                aria-pressed={queueStatusFilter === id}
+                onClick={() => setQueueStatusFilter(id)}
+              >
+                {label}
+                {count > 0 ? ` (${count})` : ""}
+              </Button>
+            ))}
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent>
+        {sendBlock && (countsBySlot.totalApproved > 0 || proposalBlock) && (
+          <p className="mb-3 text-sm text-muted-foreground">
+            {proposalBlock ? "This exercise has ended." : `Approved attacks can run once the exercise is running. ${sendBlock}`}
+          </p>
+        )}
+        {filteredQueueEffects.length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            {effects.length === 0 ? "None proposed yet." : "None match this filter."}
+          </p>
+        ) : (
+          <ul className="space-y-3">
+            {filteredQueueEffects.map((effect) => {
+              const slot = effect.slotId ? slotById.get(effect.slotId) : undefined
+              const canViewEffectOutput = Boolean(
+                serverAvailable && effect.status === "sent" && effect.slotId && effect.calderaOperationId && effect.calderaLinkId,
+              )
+              const outKey =
+                effect.calderaOperationId && effect.calderaLinkId
+                  ? `${effect.calderaOperationId}:${effect.calderaLinkId}`
+                  : ""
+              const outState = outKey ? linkOutputs[outKey] : undefined
+              const targetVmInfo = effect.targetProxmoxId ? targetVmByProxmoxId.get(effect.targetProxmoxId) : undefined
+              const agentInfo = effect.calderaAgentPaw ? agentByPaw.get(effect.calderaAgentPaw) : undefined
+              const hostDisplay = targetVmInfo?.name || effect.targetName || effect.calderaHost || agentInfo?.host || null
+
+              return (
+                <li
+                  key={effect.id}
+                  className={cn(
+                    "rounded-md border p-3 text-sm",
+                    effect.status === "pending"
+                      ? statusSurface("warning")
+                      : effect.status === "approved"
+                        ? statusSurface("info")
+                        : "border-border",
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {hostDisplay && (
+                        <Badge className="gap-1 border border-primary/30 bg-primary/15 font-mono text-xs font-semibold text-primary">
+                          <Monitor className="h-3 w-3" />
+                          {hostDisplay}
+                        </Badge>
+                      )}
+                      <span className="font-medium text-foreground">{effect.label}</span>
+                      <EffectStatusBadge effect={effect} />
+                      <EffectWaiting effect={effect} />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {/* Stage 1: White Cell / Control / Admin approves ONLY (never sends!) */}
+                      {canApproveEffect && effect.status === "pending" && (
+                        <>
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={busy !== null || !!proposalBlock}
+                            title={proposalBlock ?? undefined}
+                            onClick={() => void onEffectAction(effect.id, "approve")}
+                          >
+                            <CheckCircle2 /> Approve
+                          </Button>
+                          <RejectEffect effectId={effect.id} disabled={busy !== null} onEffectAction={onEffectAction} />
+                        </>
+                      )}
+
+                      {/* Stage 2: Red Cell / Admin executes approved effect */}
+                      {canSendApprovedEffect && effect.status === "approved" && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={busy !== null || !!sendBlock}
+                          title={sendBlock ?? undefined}
+                          onClick={() => void onEffectAction(effect.id, "send")}
+                        >
+                          {effectExecutes(effect) ? <Play /> : <CheckCircle2 />} {sendLabel(effect)}
+                        </Button>
+                      )}
+
+                      {/* View Caldera Output */}
+                      {canViewEffectOutput && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() =>
+                            void toggleOutput(effect.slotId!, effect.calderaOperationId!, effect.calderaLinkId!)
+                          }
+                        >
+                          <Terminal className="mr-1.5 h-3.5 w-3.5" />
+                          {outState ? "Hide output" : "View output"}
+                        </Button>
+                      )}
+
+                      {/* Kill switch */}
+                      {canKillCaldera && effectCanStop(effect) && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={busy !== null}
+                            onClick={() => void onEffectAction(effect.id, "kill")}
+                          >
+                            <ShieldAlert /> Stop
+                          </Button>
+                        )}
+                    </div>
+                  </div>
+
+                  <EffectDetails effect={effect} targetName={hostDisplay} catalogItem={catalogById.get(effect.catalogId)} />
+
+                  {/* Full Date/Time Action Audit Trail */}
+                  <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                    {slot && slots.length > 1 && <span>{slot.name}</span>}
+                    {effect.mitreTechnique && <span>{effect.mitreTechnique}</span>}
+                    <span>
+                      Proposed by <strong>{who(effect.chosenBy)}</strong> · {formatActionDateTime(effect.chosenAt)}
+                    </span>
+                    {effect.decidedBy && (
+                      <span>
+                        {effect.status === "rejected" ? "Rejected" : "Approved"} by <strong>{who(effect.decidedBy)}</strong> ·{" "}
+                        {formatActionDateTime(effect.decidedAt)}
+                      </span>
+                    )}
+                    {effect.sentAt && (
+                      <span>
+                        {effectExecutes(effect) ? "Run" : "Marked done"}{effect.sentBy ? ` by ${who(effect.sentBy)}` : ""} · {formatActionDateTime(effect.sentAt)}
+                      </span>
+                    )}
+                    {effect.killedAt && (
+                      <span>
+                        Stopped{effect.killedBy ? ` by ${who(effect.killedBy)}` : ""} · {formatActionDateTime(effect.killedAt)}
+                      </span>
+                    )}
+                  </div>
+
+                  {effect.errorMessage && (
+                    <p className="mt-1 text-xs text-destructive">{effect.errorMessage}</p>
+                  )}
+
+                  {outState && (
+                    <div className="mt-2 rounded border border-border bg-background p-2 font-mono text-[11px]">
+                      {outState.loading ? (
+                        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          Loading output…
+                        </span>
+                      ) : outState.error ? (
+                        <span className="text-destructive">{outState.error}</span>
+                      ) : (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[10px] text-muted-foreground">
+                            <span>Output</span>
+                            {outState.exitCode != null && <span>Exit code {outState.exitCode}</span>}
+                          </div>
+                          {outState.stdout ? (
+                            <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all text-foreground">
+                              {outState.stdout}
+                            </pre>
+                          ) : (
+                            <span className="text-muted-foreground">No output</span>
+                          )}
+                          {outState.stderr && (
+                            <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all text-destructive">
+                              {outState.stderr}
+                            </pre>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </CardContent>
+    </Card>
+  )
+
   return (
     <div className="space-y-6">
       {slots.length > 1 && (
@@ -510,6 +741,8 @@ export function CalderaConnectorPanel({
           </select>
         </div>
       )}
+
+      {canApproveEffect && queue}
 
       {/* ── PROPOSE RED EFFECT (CATALOG OR DIRECT CALDERA ABILITY) ─────────── */}
       {canChooseEffect && (
@@ -557,7 +790,10 @@ export function CalderaConnectorPanel({
                       id="exercise-effect"
                       className={SELECT_CLASS}
                       value={catalogId}
-                      onChange={(e) => setCatalogId(e.target.value)}
+                      onChange={(e) => {
+                        setCatalogId(e.target.value)
+                        setPickedTarget("")
+                      }}
                     >
                       {catalog.map((item) => (
                         <option key={item.id} value={item.id}>
@@ -573,10 +809,10 @@ export function CalderaConnectorPanel({
                       className={SELECT_CLASS}
                       disabled={filteredEffectTargets.length === 0}
                       value={targetVm}
-                      onChange={(e) => setTargetVm(e.target.value)}
+                      onChange={(e) => setPickedTarget(e.target.value)}
                     >
                       {filteredEffectTargets.length === 0 ? (
-                        <option value="">This team has no VMs yet</option>
+                        <option value="">{teamTargets.length === 0 ? "This team has no VMs yet" : "No VM fits this attack"}</option>
                       ) : (
                         filteredEffectTargets.map((vm) => (
                           <option key={vm.proxmoxId} value={vm.proxmoxId}>
@@ -603,8 +839,16 @@ export function CalderaConnectorPanel({
                 {selectedCatalogItem && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
                     <span>
-                      {selectedCatalogItem.summary} Blue loses {selectedCatalogItem.pointsPenalty} points if it
-                      works, and gets {selectedCatalogItem.pointsRecovery} back for recovering.
+                      {selectedCatalogItem.summary}{" "}
+                      <strong className="font-medium text-foreground">
+                        {automated ? "LUX runs this through Caldera." : "Recorded only. Red carries it out by hand."}
+                      </strong>{" "}
+                      {effectScoringText({
+                        pointsPenalty: selectedCatalogItem.pointsPenalty,
+                        pointsRecovery: selectedCatalogItem.pointsRecovery,
+                        autoChecked: !!selectedCatalogItem.check,
+                        hardening: selectedCatalogItem.check?.objective === "hardening",
+                      })}
                       {canManageScenarios && (
                         <>
                           {" "}
@@ -616,7 +860,8 @@ export function CalderaConnectorPanel({
                     </span>
                     <Button
                       type="button"
-                      disabled={busy !== null || !selectedSlotId || filteredEffectTargets.length === 0}
+                      disabled={busy !== null || !!proposalBlock || !selectedSlotId || filteredEffectTargets.length === 0}
+                      title={proposalBlock ?? undefined}
                       onClick={() =>
                         void onProposeCatalogEffect({
                           slotId: selectedSlotId || null,
@@ -712,15 +957,12 @@ export function CalderaConnectorPanel({
                   </span>
                   <Button
                     type="button"
-                    disabled={busy !== null || !selectedAbilityId || !selectedAgentPaw}
+                    disabled={busy !== null || !!proposalBlock || !selectedAbilityId || !selectedAgentPaw}
                     onClick={() => {
                       if (!selectedCalderaAbility) return
                       void onProposeCalderaAbility({
                         slotId: selectedSlotId || null,
                         abilityId: selectedCalderaAbility.ability_id,
-                        label: selectedCalderaAbility.name,
-                        mitreTactic: selectedCalderaAbility.tactic || null,
-                        mitreTechnique: selectedCalderaAbility.technique_id || null,
                         agentPaw: selectedAgentPaw,
                       })
                     }}
@@ -767,7 +1009,7 @@ export function CalderaConnectorPanel({
                 </Button>
               </>
             )}
-            {caldera?.calderaVmProxmoxId && (isAdmin || cell === "red") && (
+            {caldera?.calderaVmProxmoxId && (isAdmin || (cell === "red" && caldera.source === "slot")) && (
               <Button asChild type="button" size="sm" variant="outline">
                 <a
                   href={`/novnc-console.html?vmId=${caldera.calderaVmProxmoxId}&vmName=${encodeURIComponent("Caldera Server")}`}
@@ -977,7 +1219,8 @@ export function CalderaConnectorPanel({
                       <Button
                         type="button"
                         className="w-full"
-                        disabled={busy !== null || selectedTargetAgents.length === 0 || !selectedSlotId}
+                        disabled={busy !== null || !!sendBlock || selectedTargetAgents.length === 0 || !selectedSlotId}
+                        title={sendBlock ?? undefined}
                         onClick={() => {
                           setTargetDropdownOpen(false)
                           void onCalderaAction(selectedSlotId, "start_manual_operation", {
@@ -1105,13 +1348,18 @@ export function CalderaConnectorPanel({
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   {linkedEffect ? (
                                     <>
-                                      <EffectStatusBadge status={linkedEffect.status} />
+                                      {linkedEffect.status === "sent" ? (
+                                        <Badge className={statusBadge(meta.tone)}>{meta.label}</Badge>
+                                      ) : (
+                                        <EffectStatusBadge effect={linkedEffect} />
+                                      )}
                                       {linkedEffect.status === "approved" && canSendApprovedEffect && (
                                         <Button
                                           type="button"
                                           size="sm"
                                           className="h-7 px-2 text-xs"
-                                          disabled={busy !== null}
+                                          disabled={busy !== null || !!sendBlock}
+                                          title={sendBlock ?? undefined}
                                           onClick={() => void onEffectAction(linkedEffect.id, "send")}
                                         >
                                           <Play /> Run
@@ -1201,240 +1449,7 @@ export function CalderaConnectorPanel({
       </Card>
       )}
 
-      {/* ── RED EFFECTS APPROVAL QUEUE & AUDIT LOG ─────────────────────────── */}
-      <Card>
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 space-y-0">
-          <div>
-            <CardTitle className="text-base font-semibold">Attacks</CardTitle>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {slots.length > 1 && (
-              <select
-                aria-label="Filter attacks by blue team"
-                className="h-8 rounded-md border border-input bg-background px-2 text-xs"
-                value={queueSlotFilter}
-                onChange={(e) => setQueueSlotFilter(e.target.value)}
-              >
-                <option value="all">
-                  All teams
-                </option>
-                {slots.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            )}
-            <div className="flex flex-wrap gap-1">
-              {(
-                [
-                  ["all", "All", 0],
-                  ["pending", "To approve", countsBySlot.totalPending],
-                  ["approved", "To run", countsBySlot.totalApproved],
-                  ["sent", "Done", 0],
-                  ["closed", "Closed", 0],
-                ] as const
-              ).map(([id, label, count]) => (
-                <Button
-                  key={id}
-                  type="button"
-                  size="sm"
-                  variant={queueStatusFilter === id ? "secondary" : "ghost"}
-                  aria-pressed={queueStatusFilter === id}
-                  onClick={() => setQueueStatusFilter(id)}
-                >
-                  {label}
-                  {count > 0 ? ` (${count})` : ""}
-                </Button>
-              ))}
-            </div>
-          </div>
-        </CardHeader>
-        <CardContent>
-          {filteredQueueEffects.length === 0 ? (
-            <p className="text-sm text-muted-foreground">
-              {effects.length === 0 ? "None proposed yet." : "None match this filter."}
-            </p>
-          ) : (
-            <ul className="space-y-3">
-              {filteredQueueEffects.map((effect) => {
-                const slot = effect.slotId ? slotById.get(effect.slotId) : undefined
-                const canViewEffectOutput = Boolean(
-                  serverAvailable && effect.status === "sent" && effect.slotId && effect.calderaOperationId && effect.calderaLinkId,
-                )
-                const outKey =
-                  effect.calderaOperationId && effect.calderaLinkId
-                    ? `${effect.calderaOperationId}:${effect.calderaLinkId}`
-                    : ""
-                const outState = outKey ? linkOutputs[outKey] : undefined
-
-                return (
-                  <li
-                    key={effect.id}
-                    className={cn(
-                      "rounded-md border p-3 text-sm",
-                      effect.status === "pending"
-                        ? statusSurface("warning")
-                        : effect.status === "approved"
-                          ? statusSurface("info")
-                          : "border-border",
-                    )}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        {(() => {
-                          const targetVmInfo = effect.targetProxmoxId
-                            ? targetVmByProxmoxId.get(effect.targetProxmoxId)
-                            : undefined
-                          const agentInfo = effect.calderaAgentPaw
-                            ? agentByPaw.get(effect.calderaAgentPaw)
-                            : undefined
-                          const hostDisplay = targetVmInfo?.name || effect.targetName || agentInfo?.host || null
-                          return hostDisplay ? (
-                            <Badge className="gap-1 border border-primary/30 bg-primary/15 font-mono text-xs font-semibold text-primary">
-                              <Monitor className="h-3 w-3" />
-                              {hostDisplay}
-                            </Badge>
-                          ) : null
-                        })()}
-                        <span className="font-medium text-foreground">{effect.label}</span>
-                        <EffectStatusBadge status={effect.status} />
-                        <EffectWaiting effect={effect} />
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {/* Stage 1: White Cell / Control / Admin approves ONLY (never sends!) */}
-                        {canApproveEffect && effect.status === "pending" && (
-                          <>
-                            <Button
-                              type="button"
-                              size="sm"
-                              disabled={busy !== null}
-                              onClick={() => void onEffectAction(effect.id, "approve")}
-                            >
-                              <CheckCircle2 /> Approve
-                            </Button>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              disabled={busy !== null}
-                              onClick={() => void onEffectAction(effect.id, "reject")}
-                            >
-                              Reject
-                            </Button>
-                          </>
-                        )}
-
-                        {/* Stage 2: Red Cell / Admin executes approved effect */}
-                        {canSendApprovedEffect && effect.status === "approved" && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={busy !== null}
-                            onClick={() => void onEffectAction(effect.id, "send")}
-                          >
-                            <Play /> Run
-                          </Button>
-                        )}
-
-                        {/* View Caldera Output */}
-                        {canViewEffectOutput && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            onClick={() =>
-                              void toggleOutput(effect.slotId!, effect.calderaOperationId!, effect.calderaLinkId!)
-                            }
-                          >
-                            <Terminal className="mr-1.5 h-3.5 w-3.5" />
-                            {outState ? "Hide output" : "View output"}
-                          </Button>
-                        )}
-
-                        {/* Kill switch */}
-                        {canKillCaldera &&
-                          (effect.status === "approved" || effect.status === "sent") && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              disabled={busy !== null}
-                              onClick={() => void onEffectAction(effect.id, "kill")}
-                            >
-                              <ShieldAlert /> Stop
-                            </Button>
-                          )}
-                      </div>
-                    </div>
-
-                    {/* Full Date/Time Action Audit Trail */}
-                    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-                      {slot && slots.length > 1 && <span>{slot.name}</span>}
-                      {effect.mitreTechnique && <span>{effect.mitreTechnique}</span>}
-                      <span>
-                        Proposed by <strong>{effect.chosenBy}</strong> · {formatActionDateTime(effect.chosenAt)}
-                      </span>
-                      {effect.decidedBy && (
-                        <span>
-                          {effect.status === "rejected" ? "Rejected" : "Approved"} by <strong>{effect.decidedBy}</strong> ·{" "}
-                          {formatActionDateTime(effect.decidedAt)}
-                        </span>
-                      )}
-                      {effect.sentAt && (
-                        <span>
-                          Run{effect.sentBy ? ` by ${effect.sentBy}` : ""} · {formatActionDateTime(effect.sentAt)}
-                        </span>
-                      )}
-                      {effect.killedAt && (
-                        <span>
-                          Stopped{effect.killedBy ? ` by ${effect.killedBy}` : ""} · {formatActionDateTime(effect.killedAt)}
-                        </span>
-                      )}
-                    </div>
-
-                    {effect.errorMessage && (
-                      <p className="mt-1 text-xs text-destructive">{effect.errorMessage}</p>
-                    )}
-
-                    {outState && (
-                      <div className="mt-2 rounded border border-border bg-background p-2 font-mono text-[11px]">
-                        {outState.loading ? (
-                          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                            Loading output…
-                          </span>
-                        ) : outState.error ? (
-                          <span className="text-destructive">{outState.error}</span>
-                        ) : (
-                          <div className="space-y-1.5">
-                            <div className="flex items-center justify-between text-[10px] text-muted-foreground">
-                              <span>Output</span>
-                              {outState.exitCode != null && <span>Exit code {outState.exitCode}</span>}
-                            </div>
-                            {outState.stdout ? (
-                              <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all text-foreground">
-                                {outState.stdout}
-                              </pre>
-                            ) : (
-                              <span className="text-muted-foreground">No output</span>
-                            )}
-                            {outState.stderr && (
-                              <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all text-destructive">
-                                {outState.stderr}
-                              </pre>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-        </CardContent>
-      </Card>
+      {!canApproveEffect && queue}
     </div>
   )
 }

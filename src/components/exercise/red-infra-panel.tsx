@@ -154,7 +154,7 @@ const BUSY_LABELS: Record<string, string> = {
   stop_listener: "Stopping the listener…",
   generate_payload: "Building the payload. This can take a few minutes…",
   publish_artifact: "Publishing to the redirector…",
-  deliver_payload: "Delivering to the target…",
+  deliver_payload: "Sending for approval…",
 }
 
 function formatBytes(size: number): string {
@@ -535,12 +535,16 @@ export function RedInfraPanel({
   selectedSlotId,
   onSelectSlotId,
   canAct,
+  canDownload = false,
+  onDeliveryProposed,
 }: {
   exerciseId: string
   slots: Array<Pick<ExerciseSlot, "id" | "name" | "rangeId" | "status">>
   selectedSlotId: string
   onSelectSlotId: (slotId: string) => void
   canAct: boolean
+  canDownload?: boolean
+  onDeliveryProposed?: () => void
 }) {
   const { toast } = useToast()
   const [data, setData] = useState<Inspection | null>(null)
@@ -1066,12 +1070,14 @@ export function RedInfraPanel({
                                   </td>
                                   <td className="py-1.5">
                                     <div className="flex flex-wrap gap-1.5">
-                                      <Button asChild size="sm" variant="outline">
-                                        <a href={downloadUrl} download={file.name}>
-                                          <Download />
-                                          Download
-                                        </a>
-                                      </Button>
+                                      {canDownload && (
+                                        <Button asChild size="sm" variant="outline">
+                                          <a href={downloadUrl} download={file.name}>
+                                            <Download />
+                                            Download
+                                          </a>
+                                        </Button>
+                                      )}
                                       {canAct && !file.published && (
                                         <Button
                                           type="button"
@@ -1121,17 +1127,14 @@ export function RedInfraPanel({
                                                 targetProxmoxId: Number(targetProxmoxId),
                                                 domain: deliveryDomain,
                                               },
-                                              `Delivered ${file.name} from redirector`,
-                                              (res) => {
-                                                const target = res.target as { name?: string } | undefined
-                                                const path = typeof res.path === "string" ? res.path : ""
-                                                const tls = res.tlsVerified === false ? " (target did not trust the Hollownet CA; downloaded without TLS verification)" : ""
-                                                return `${target?.name ?? "Target"}: ${path}${tls}`
-                                              },
-                                            )
+                                              `Delivery of ${file.name} sent for approval`,
+                                              () => "Run it from the attacks list once white cell approves.",
+                                            ).then((queued) => {
+                                              if (queued) onDeliveryProposed?.()
+                                            })
                                           }
                                         >
-                                          Deliver
+                                          Ask to deliver
                                         </Button>
                                       )}
                                     </div>
@@ -1159,7 +1162,7 @@ export function RedInfraPanel({
                       onChange={(e) => setTargetProxmoxId(e.target.value)}
                     >
                       {data.targets.length === 0 ? (
-                        <option value="">This team has no VMs yet</option>
+                        <option value="">This team has no VMs to deliver to</option>
                       ) : (
                         data.targets.map((target) => (
                           <option key={target.proxmoxId} value={String(target.proxmoxId)}>
@@ -1191,7 +1194,7 @@ export function RedInfraPanel({
                     </select>
                   </div>
                   <p className="text-muted-foreground md:col-span-2">
-                    Saved to <code>C:\Users\Public\Downloads\</code> on Windows or <code>/tmp/</code> on Linux, then checked against its SHA256. LUX does not run it.
+                    Saved to <code>C:\Users\Public\Downloads\</code> on Windows or <code>/tmp/</code> on Linux, then checked against its SHA256. LUX does not run it. White cell approves each delivery first, and defender hosts are left out.
                   </p>
                 </div>
               )}

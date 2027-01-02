@@ -31,6 +31,7 @@ import {
   findControlZoneRange,
   generateNextRangeId,
   generateRangeIdBatch,
+  isAttachableRange,
   type ExerciseSetupOptions,
 } from "@/lib/exercise/options-helpers"
 import type {
@@ -77,6 +78,7 @@ export interface ExerciseWizardCreatedResult {
     ok: boolean
     syncedCount?: number
     hotcloneJobId?: string
+    queued?: boolean
     error?: string
   }>
 }
@@ -100,10 +102,6 @@ export function ExerciseSetupWizard({
   const approvedScenarios = useMemo(
     () => options.scenarios.filter((s) => s.status !== "archived"),
     [options.scenarios],
-  )
-  const availableExistingRanges = useMemo(
-    () => options.existingRanges.filter((r) => !r.alreadyAttached),
-    [options.existingRanges],
   )
 
   const initialScenarioChoice = approvedScenarios[0]?.id ?? "__seed_default__"
@@ -133,6 +131,10 @@ export function ExerciseSetupWizard({
   )
 
   // Step 2: Blue Team Ranges
+  const availableExistingRanges = useMemo(
+    () => options.existingRanges.filter((r) => isAttachableRange(r) && r.rangeId !== controlRangeId),
+    [options.existingRanges, controlRangeId],
+  )
   const hotcloneAvailable = options.hotclone.pluginReady && options.hotclone.sources.length > 0
   const hotcloneHasRecommended = hotcloneAvailable && options.hotclone.sources.some((s) => s.recommended)
   const [rangeMode, setRangeMode] = useState<RangeMode>(() => {
@@ -395,10 +397,10 @@ export function ExerciseSetupWizard({
     redOpsMode === "manual" || controlZoneState === "ready"
       ? null
       : controlZoneState === "deploying"
-        ? "The Control Zone is still deploying. LUX connects to Caldera when it finishes."
+        ? "The Control Zone is still deploying. Team deploys that need Caldera wait and start by themselves when it is ready."
         : controlRangeId
-          ? `Control Zone ${controlRangeId} is not ready (${selectedControlZone?.rangeState?.toLowerCase() ?? "not on Ludus"}).`
-          : "No Control Zone is selected. Red cell cannot run Caldera attacks until you attach one.",
+          ? `Control Zone ${controlRangeId} is not ready (${selectedControlZone?.rangeState?.toLowerCase() ?? "not on Ludus"}). Team deploys that need Caldera wait for it.`
+          : "No Control Zone is selected. Team deploys that need Caldera wait until you attach one.",
   ].filter((text): text is string => text !== null)
 
   async function handleDeployControlZone() {
@@ -850,8 +852,8 @@ export function ExerciseSetupWizard({
                 </div>
                 <p className="mt-1.5 text-xs text-muted-foreground">
                   {availableExistingRanges.length > 0
-                    ? "Gives each team a range that is already on Ludus."
-                    : "No free range is on Ludus."}
+                    ? "Gives each team a range that is already on Ludus. Ranges regular users can access are left out."
+                    : "No free range that only admins can access is on Ludus."}
                 </p>
               </button>
             </div>

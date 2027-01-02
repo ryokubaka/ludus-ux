@@ -60,6 +60,8 @@ export const ROLE_LABELS: Record<string, string> = {
   hmi: "HMI",
   plc: "PLC",
   sim: "Process simulator",
+  target: "Target host",
+  unassigned: "Needs a cell",
 }
 
 export const AUDIENCE_LABEL: Record<ExerciseInjectAudience, string> = {
@@ -83,7 +85,8 @@ export function describeCheck(effect: ScenarioEffectDraft): string {
   if (info.kind === "modbus_register_changed") {
     return `${info.label}: register ${effect.checkModbusRegister}, baseline ${effect.checkModbusBaseline}`
   }
-  return info.paramKey ? `${info.label}: ${effect.checkParamValue || "not set"}` : info.label
+  const text = info.paramKey ? `${info.label}: ${effect.checkParamValue || "not set"}` : info.label
+  return `${text}${effect.checkGroupName ? ` in ${effect.checkGroupName}` : ""}${effect.checkObjective === "hardening" ? " (hardening)" : ""}`
 }
 
 /** Read a scenario without loading it into the builder. Works while the exercise is running. */

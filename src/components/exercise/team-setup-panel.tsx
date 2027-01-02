@@ -23,7 +23,7 @@ import { Label } from "@/components/ui/label"
 import { useConfirm } from "@/hooks/use-confirm"
 import { cn } from "@/lib/core/utils"
 import { formatActionDateTime } from "@/lib/exercise/format-time"
-import { generateNextRangeId, type ExerciseSetupOptions } from "@/lib/exercise/options-helpers"
+import { generateNextRangeId, isAttachableRange, type ExerciseSetupOptions } from "@/lib/exercise/options-helpers"
 import type {
   ControlZoneStatus,
   ExerciseCalderaTransport,
@@ -38,7 +38,7 @@ import { SELECT_CLASS } from "@/components/exercise/select-class"
 
 const DEFAULT_BLUEPRINT = "ryokubaka-ludus-source-meow/training-range"
 
-export type SlotAction = "sync_vms" | "provision" | "clean_snapshot" | "reset" | "enable_testing"
+export type SlotAction = "sync_vms" | "provision" | "cancel_queued" | "clean_snapshot" | "reset" | "enable_testing"
 
 export interface NewTeamInput {
   mode: "hotclone" | "new" | "existing"
@@ -158,7 +158,7 @@ function BlueTeamsCard(props: TeamSetupPanelProps) {
                   onRename={(name) => onRenameTeam(slot.id, name)}
                   onAction={(action) => {
                     const ask: Partial<Record<SlotAction, string>> = {
-                      reset: `Reset ${slot.name}? Every VM in ${slot.rangeId} goes back to the clean snapshot, and work since then is lost.`,
+                      reset: `Reset ${slot.name}? Every VM in ${slot.rangeId} goes back to the clean snapshot, and work since then is lost. Its Caldera operations stop and its attacks and scores are cleared.`,
                       provision: isSlotDeployed(slot, vms.filter((vm) => vm.slotId === slot.id).length)
                         ? `Redeploy ${slot.rangeId}? Ludus deploys over the existing VMs, and you need to take a new clean snapshot afterwards.`
                         : undefined,
@@ -204,7 +204,8 @@ function TeamRow({
   const [draftName, setDraftName] = useState<string | null>(null)
   const deployed = isSlotDeployed(slot, vmCount)
   const deploying = slot.status === "provisioning"
-  const working = busy?.startsWith(`slot-${slot.id}-`) || deploying || slot.status === "resetting"
+  const queued = !!slot.deployQueuedAt
+  const working = busy?.startsWith(`slot-${slot.id}-`) || (deploying && !queued) || slot.status === "resetting"
   const facts = [
     slot.rangeId,
     deployed ? `${vmCount} VM${vmCount === 1 ? "" : "s"}` : slot.hotcloneSourceId ? "Hot Clone" : null,
@@ -241,7 +242,7 @@ function TeamRow({
         ) : (
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-medium">{slot.name}</span>
-            <SlotStatusBadge status={slot.status} />
+            <SlotStatusBadge status={slot.status} queued={!!slot.deployQueuedAt} />
             {deployed && !slot.testingEnabled && (
               <Badge className={statusBadge("warning")} title="VMs in this range can reach the internet">
                 Testing mode off
@@ -250,6 +251,7 @@ function TeamRow({
           </div>
         )}
         <p className="text-xs text-muted-foreground">{facts.join(" · ")}</p>
+        {queued && <p className="text-xs text-muted-foreground">The deploy starts by itself once the Control Zone is ready.</p>}
         {slot.status === "error" ? (
           <SlotFailureDetails exerciseId={slot.exerciseId} slotId={slot.id} lastError={slot.lastError} />
         ) : (
@@ -262,14 +264,19 @@ function TeamRow({
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
         {working && <Loader2 aria-label="Working" className="h-4 w-4 animate-spin text-muted-foreground" />}
+        {queued && (
+          <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => onAction("cancel_queued")}>
+            Cancel deploy
+          </Button>
+        )}
         {!deployed && !deploying && (
           <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => onAction("provision")}>
             <Rocket /> Deploy
           </Button>
         )}
-        {deployed && !slot.testingEnabled && (
+        {deployed && (!slot.testingEnabled || slot.lastError?.startsWith("Testing mode: ")) && (
           <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => onAction("enable_testing")}>
-            <ShieldCheck /> Turn on testing mode
+            <ShieldCheck /> {slot.testingEnabled ? "Retry now" : "Turn on testing mode"}
           </Button>
         )}
         {deployed &&
@@ -328,7 +335,7 @@ function AddTeamForm({
     [setupOptions],
   )
   const existingRanges = useMemo(
-    () => (setupOptions?.existingRanges ?? []).filter((r) => !r.alreadyAttached),
+    () => (setupOptions?.existingRanges ?? []).filter(isAttachableRange),
     [setupOptions],
   )
   const blueprints = setupOptions?.blueprints ?? []
@@ -453,6 +460,7 @@ function AddTeamForm({
             />
           )}
           {taken && <p className="text-sm text-destructive">{finalRangeId} is already in use.</p>}
+          {mode === "existing" && <p className="text-xs text-muted-foreground">Only ranges that no regular user can access are listed.</p>}
         </div>
       </div>
       <div className="flex justify-end gap-2">

@@ -90,7 +90,9 @@ function acceptOutcome(proposal: ExerciseGatewayProposal): string {
       ? "Accept adds this as a notification for the blue team."
       : "This proposal names no exercise, so Accept only marks it accepted."
   }
-  return "Accept marks this as accepted. It does not run the ability."
+  return proposal.exerciseId
+    ? "Accept queues this as a suggestion for the red team. It does not run the ability."
+    : "This proposal names no exercise, so Accept only marks it accepted."
 }
 
 export function GatewayBridgeCard({

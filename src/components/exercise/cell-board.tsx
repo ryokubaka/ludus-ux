@@ -31,6 +31,7 @@ export interface CellBoardMember {
   cell: ExerciseCell
   /** The blue team. For other cells, null means every team. */
   slotId: string | null
+  displayName?: string
 }
 
 /** Where a user goes. Null takes the user out of the exercise. */
@@ -71,10 +72,10 @@ export function CellBoard({ users, members, teams, lockedTeamId = null, pending,
   const [query, setQuery] = useState("")
 
   const columns = useMemo<Column[]>(() => {
-    const userFor = (username: string): CellBoardUser =>
-      users.find((u) => sameName(u.username, username)) ?? { username }
+    const userFor = ({ username, displayName }: CellBoardMember): CellBoardUser =>
+      users.find((u) => sameName(u.username, username)) ?? { username, displayName }
     const inCell = (match: (m: CellBoardMember) => boolean) =>
-      members.filter(match).map((member) => ({ user: userFor(member.username), member }))
+      members.filter(match).map((member) => ({ user: userFor(member), member }))
     const others: Array<{ cell: ExerciseCell; title: string; hint: string }> = [
       { cell: "red", title: "Red cell", hint: "Runs attacks from the red VMs" },
       { cell: "white", title: "White cell", hint: "Approves attacks, watches consoles, grades" },
@@ -277,7 +278,7 @@ function UserChip({
     >
       <GripVertical aria-hidden className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
       <span className="min-w-0 flex-1 truncate" title={user.displayName ?? user.username}>
-        {user.username}
+        {user.displayName ?? user.username}
         {note && <span className="ml-1.5 text-xs text-muted-foreground">{note}</span>}
       </span>
       {saving ? (

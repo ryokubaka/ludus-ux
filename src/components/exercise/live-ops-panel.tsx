@@ -18,7 +18,7 @@ import type {
 } from "@/lib/exercise/types"
 
 export interface LiveOpsPanelProps {
-  slots: Array<Pick<ExerciseSlot, "id" | "name" | "status">>
+  slots: Array<Pick<ExerciseSlot, "id" | "name" | "status" | "deployQueuedAt">>
   scoreboard: readonly SlotScoreSummary[]
   effects: readonly Pick<ExerciseEffect, "slotId" | "status">[]
   injects: readonly ExerciseInject[]
@@ -90,6 +90,7 @@ export function LiveOpsPanel({
                     proposalsWaiting && `${proposalsWaiting} to approve`,
                     readyToRun && `${readyToRun} to run`,
                     score.effectsInEffect && `${score.effectsInEffect} in effect`,
+                    score.effectsAwaiting && `${score.effectsAwaiting} not seen yet`,
                     score.effectsBlocked && `${score.effectsBlocked} blocked`,
                   ].filter(Boolean)
                   return (
@@ -97,7 +98,7 @@ export function LiveOpsPanel({
                       <td className="py-2 pr-4">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-medium">{score.slotName}</span>
-                          {slot && slot.status !== "ready" && <SlotStatusBadge status={slot.status} />}
+                          {slot && slot.status !== "ready" && <SlotStatusBadge status={slot.status} queued={!!slot.deployQueuedAt} />}
                         </div>
                       </td>
                       <td className="py-2 pr-4 tabular-nums">
@@ -161,7 +162,9 @@ export function LiveOpsPanel({
                     {state === "sent" && (
                       <span>
                         Sent {inject.deliveredAt != null && formatActionDateTime(inject.deliveredAt)}
-                        {inject.acknowledgedBy ? ` · acknowledged by ${inject.acknowledgedBy}` : ""}
+                        {inject.acks
+                          ? inject.acks.length > 0 ? ` · read by ${inject.acks.length} of ${slots.length} teams` : ""
+                          : inject.acknowledgedBy ? ` · acknowledged by ${inject.acknowledgedBy}` : ""}
                       </span>
                     )}
                     {state === "overdue" && canSend && (

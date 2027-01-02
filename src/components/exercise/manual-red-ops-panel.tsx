@@ -1,7 +1,9 @@
 "use client"
 
+import { useMemberName } from "@/components/exercise/member-names"
 import { useMemo, useRef, useState } from "react"
 import { CheckCircle2 } from "lucide-react"
+import { EffectDetails, RejectEffect, sendLabel, type EffectAction } from "@/components/exercise/effect-details"
 import { EffectStatusBadge, EffectWaiting } from "@/components/exercise/exercise-status"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -10,7 +12,9 @@ import { Label } from "@/components/ui/label"
 import { statusSurface } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
 import { formatActionDateTime } from "@/lib/exercise/format-time"
+import { allowedEffectTargets, type EffectTargetVm } from "@/lib/exercise/effect-targets"
 import { AUTO_TARGET_VM, resolveTargetVmSelection } from "@/lib/exercise/options-helpers"
+import { effectCanStop, effectExecutes, effectProposalBlock, effectSendBlock, type ExerciseStatus } from "@/lib/exercise/types"
 import type {
   ExerciseCatalogItem,
   ExerciseCell,
@@ -41,13 +45,8 @@ export interface ManualRedOpsPanelProps {
   selectedSlotId: string
   onSelectSlotId: (slotId: string) => void
   catalog: readonly ExerciseCatalogItem[]
-  effectTargets: Array<{
-    proxmoxId: number
-    slotId: string
-    name: string
-    zone: string
-    roleTag: string | null
-  }>
+  effectTargets: Array<EffectTargetVm & { slotId: string }>
+  exerciseStatus: ExerciseStatus
   effects: Array<ExerciseEffect & { targetName?: string | null }>
   cell: ExerciseCell | "admin"
   canChooseEffect: boolean
@@ -66,7 +65,7 @@ export interface ManualRedOpsPanelProps {
     targetProxmoxId: number | null
     params?: Record<string, string>
   }) => Promise<boolean>
-  onEffectAction: (effectId: string, action: "approve" | "reject" | "send" | "kill") => Promise<void>
+  onEffectAction: EffectAction
 }
 
 export function ManualRedOpsPanel({
@@ -75,6 +74,7 @@ export function ManualRedOpsPanel({
   onSelectSlotId,
   catalog,
   effectTargets,
+  exerciseStatus,
   effects,
   canChooseEffect,
   canApproveEffect,
@@ -85,6 +85,7 @@ export function ManualRedOpsPanel({
   onProposeEffect,
   onEffectAction,
 }: ManualRedOpsPanelProps) {
+  const who = useMemberName()
   const [proposalMode, setProposalMode] = useState<"custom" | "catalog">(
     catalog.length > 0 ? "catalog" : "custom",
   )
@@ -105,9 +106,13 @@ export function ManualRedOpsPanel({
     () => catalog.find((c) => c.id === catalogId) ?? catalog[0] ?? null,
     [catalog, catalogId],
   )
+  const sendBlock = effectSendBlock({ status: exerciseStatus })
+  const proposalBlock = effectProposalBlock({ status: exerciseStatus })
+  const formItem = proposalMode === "catalog" ? activeCatalogItem : null
+  const formTargets = useMemo(() => (formItem ? allowedEffectTargets(formItem, slotTargets) : slotTargets), [formItem, slotTargets])
   const resolvedTargetId = useMemo(
-    () => resolveTargetVmSelection(targetVmId, activeCatalogItem, slotTargets),
-    [targetVmId, slotTargets, activeCatalogItem],
+    () => resolveTargetVmSelection(targetVmId, formItem, formTargets),
+    [targetVmId, formTargets, formItem],
   )
 
   const slotEffects = useMemo(() => {
@@ -183,6 +188,157 @@ export function ManualRedOpsPanel({
     setObjectiveNote("")
   }
 
+  const queue = (
+    <Card>
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <CardTitle className="text-base font-semibold">Attacks</CardTitle>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {(["all", "pending", "approved", "sent"] as const).map((f) => (
+            <Button
+              key={f}
+              type="button"
+              size="sm"
+              variant={statusFilter === f ? "secondary" : "ghost"}
+              aria-pressed={statusFilter === f}
+              onClick={() => setStatusFilter(f)}
+            >
+              {
+                {
+                  all: "All",
+                  pending: pendingCount > 0 ? `To approve (${pendingCount})` : "To approve",
+                  approved: approvedCount > 0 ? `To run (${approvedCount})` : "To run",
+                  sent: "Done",
+                }[f]
+              }
+            </Button>
+          ))}
+        </div>
+      </CardHeader>
+      <CardContent>
+        {sendBlock && (approvedCount > 0 || proposalBlock) && (
+          <p className="mb-3 text-sm text-muted-foreground">
+            {proposalBlock ? "This exercise has ended." : `Approved attacks can be marked done once the exercise is running. ${sendBlock}`}
+          </p>
+        )}
+        {slotEffects.length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            {statusFilter === "all" ? "None proposed yet." : "None match this filter."}
+          </p>
+        ) : (
+          <ul className="space-y-3">
+            {slotEffects.map((fx) => {
+              const targetName = fx.targetProxmoxId
+                ? (targetNameById.get(fx.targetProxmoxId) ?? fx.targetName ?? null)
+                : null
+              const facts = [targetName, fx.mitreTactic, fx.mitreTechnique].filter(Boolean)
+              return (
+                <li
+                  key={fx.id}
+                  className={cn(
+                    "rounded-md border p-3 text-sm",
+                    fx.status === "pending"
+                      ? statusSurface("warning")
+                      : fx.status === "approved"
+                        ? statusSurface("info")
+                        : "border-border",
+                  )}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-foreground">{fx.label}</span>
+                        <EffectStatusBadge effect={fx} />
+                        <EffectWaiting effect={fx} />
+                      </div>
+                      {facts.length > 0 && <p className="text-xs text-muted-foreground">{facts.join(" · ")}</p>}
+                      <p className="text-xs text-muted-foreground">
+                        Proposed by <strong>{who(fx.chosenBy)}</strong> · {formatActionDateTime(fx.chosenAt)}
+                        {fx.decidedBy && fx.decidedAt ? (
+                          <>
+                            {" "}
+                            · {fx.status === "rejected" ? "Rejected" : "Approved"} by{" "}
+                            <strong>{who(fx.decidedBy)}</strong> ({formatActionDateTime(fx.decidedAt)})
+                          </>
+                        ) : null}
+                        {fx.sentAt ? (
+                          <>
+                            {" "}
+                            · {effectExecutes(fx) ? "Run" : "Marked done"}{fx.sentBy ? ` by ${who(fx.sentBy)}` : ""} ({formatActionDateTime(fx.sentAt)})
+                          </>
+                        ) : null}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {canChooseEffect && !fx.catalogId.startsWith("caldera:") && !fx.catalogId.startsWith("delivery:") && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`Use again: ${fx.label}`}
+                          onClick={() =>
+                            reuse({
+                              catalogId: fx.catalogId,
+                              label: fx.label,
+                              mitreTactic: fx.mitreTactic,
+                              mitreTechnique: fx.mitreTechnique,
+                              objectiveNote: fx.params?.objectiveNote ?? "",
+                              targetName: fx.targetName ?? null,
+                            })
+                          }
+                        >
+                          Use again
+                        </Button>
+                      )}
+                      {fx.status === "pending" && canApproveEffect && (
+                        <>
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={busy !== null || !!proposalBlock}
+                            onClick={() => void onEffectAction(fx.id, "approve")}
+                          >
+                            <CheckCircle2 /> Approve
+                          </Button>
+                          <RejectEffect effectId={fx.id} disabled={busy !== null} onEffectAction={onEffectAction} />
+                        </>
+                      )}
+                      {fx.status === "approved" && canSendApprovedEffect && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={busy !== null || !!sendBlock}
+                          title={sendBlock ?? undefined}
+                          onClick={() => void onEffectAction(fx.id, "send")}
+                        >
+                          {sendLabel(fx)}
+                        </Button>
+                      )}
+                      {effectCanStop(fx) && canKillCaldera && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={busy !== null}
+                          onClick={() => void onEffectAction(fx.id, "kill")}
+                        >
+                          Cancel attack
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  <EffectDetails effect={fx} targetName={targetName} catalogItem={catalog.find((c) => c.id === fx.catalogId)} />
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </CardContent>
+    </Card>
+  )
+
   return (
     <div className="space-y-6">
       {slots.length > 1 && (
@@ -202,6 +358,8 @@ export function ManualRedOpsPanel({
           </select>
         </div>
       )}
+
+      {canApproveEffect && queue}
 
       {canChooseEffect && (
         <Card ref={formRef}>
@@ -269,7 +427,10 @@ export function ManualRedOpsPanel({
                     id="manual-cat-select"
                     className={SELECT_CLASS}
                     value={activeCatalogItem.id}
-                    onChange={(e) => setCatalogId(e.target.value)}
+                    onChange={(e) => {
+                      setCatalogId(e.target.value)
+                      setTargetVmId(AUTO_TARGET_VM)
+                    }}
                   >
                     {catalog.map((c) => (
                       <option key={c.id} value={c.id}>
@@ -288,8 +449,8 @@ export function ManualRedOpsPanel({
                     value={resolvedTargetId}
                     onChange={(e) => setTargetVmId(e.target.value)}
                   >
-                    <option value="">Any VM</option>
-                    {slotTargets.map((t) => (
+                    {!activeCatalogItem.targetHost && <option value="">Any VM</option>}
+                    {formTargets.map((t) => (
                       <option key={t.proxmoxId} value={String(t.proxmoxId)}>
                         {t.name}
                       </option>
@@ -364,7 +525,8 @@ export function ManualRedOpsPanel({
             <div className="flex justify-end">
               <Button
                 type="button"
-                disabled={busy !== null || (proposalMode === "custom" && !customTitle.trim())}
+                disabled={busy !== null || !!proposalBlock || (proposalMode === "custom" && !customTitle.trim())}
+                title={proposalBlock ?? undefined}
                 onClick={() => void handleSubmit()}
               >
                 Ask for approval
@@ -374,157 +536,7 @@ export function ManualRedOpsPanel({
         </Card>
       )}
 
-      <Card>
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <CardTitle className="text-base font-semibold">Attacks</CardTitle>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {(["all", "pending", "approved", "sent"] as const).map((f) => (
-              <Button
-                key={f}
-                type="button"
-                size="sm"
-                variant={statusFilter === f ? "secondary" : "ghost"}
-                aria-pressed={statusFilter === f}
-                onClick={() => setStatusFilter(f)}
-              >
-                {
-                  {
-                    all: "All",
-                    pending: pendingCount > 0 ? `To approve (${pendingCount})` : "To approve",
-                    approved: approvedCount > 0 ? `To run (${approvedCount})` : "To run",
-                    sent: "Done",
-                  }[f]
-                }
-              </Button>
-            ))}
-          </div>
-        </CardHeader>
-        <CardContent>
-          {slotEffects.length === 0 ? (
-            <p className="text-sm text-muted-foreground">
-              {statusFilter === "all" ? "None proposed yet." : "None match this filter."}
-            </p>
-          ) : (
-            <ul className="space-y-3">
-              {slotEffects.map((fx) => {
-                const targetName = fx.targetProxmoxId
-                  ? (targetNameById.get(fx.targetProxmoxId) ?? fx.targetName ?? null)
-                  : null
-                const facts = [targetName, fx.mitreTactic, fx.mitreTechnique].filter(Boolean)
-                const note = fx.params?.objectiveNote
-                return (
-                  <li
-                    key={fx.id}
-                    className={cn(
-                      "rounded-md border p-3 text-sm",
-                      fx.status === "pending"
-                        ? statusSurface("warning")
-                        : fx.status === "approved"
-                          ? statusSurface("info")
-                          : "border-border",
-                    )}
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-medium text-foreground">{fx.label}</span>
-                          <EffectStatusBadge status={fx.status} />
-                          <EffectWaiting effect={fx} />
-                        </div>
-                        {facts.length > 0 && <p className="text-xs text-muted-foreground">{facts.join(" · ")}</p>}
-                        {note && <p className="text-xs text-muted-foreground">{note}</p>}
-                        <p className="text-xs text-muted-foreground">
-                          Proposed by <strong>{fx.chosenBy}</strong> · {formatActionDateTime(fx.chosenAt)}
-                          {fx.decidedBy && fx.decidedAt ? (
-                            <>
-                              {" "}
-                              · {fx.status === "rejected" ? "Rejected" : "Approved"} by{" "}
-                              <strong>{fx.decidedBy}</strong> ({formatActionDateTime(fx.decidedAt)})
-                            </>
-                          ) : null}
-                          {fx.sentAt ? (
-                            <>
-                              {" "}
-                              · Run{fx.sentBy ? ` by ${fx.sentBy}` : ""} ({formatActionDateTime(fx.sentAt)})
-                            </>
-                          ) : null}
-                        </p>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {canChooseEffect && !fx.catalogId.startsWith("caldera:") && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            aria-label={`Use again: ${fx.label}`}
-                            onClick={() =>
-                              reuse({
-                                catalogId: fx.catalogId,
-                                label: fx.label,
-                                mitreTactic: fx.mitreTactic,
-                                mitreTechnique: fx.mitreTechnique,
-                                objectiveNote: fx.params?.objectiveNote ?? "",
-                                targetName: fx.targetName ?? null,
-                              })
-                            }
-                          >
-                            Use again
-                          </Button>
-                        )}
-                        {fx.status === "pending" && canApproveEffect && (
-                          <>
-                            <Button
-                              type="button"
-                              size="sm"
-                              disabled={busy !== null}
-                              onClick={() => void onEffectAction(fx.id, "approve")}
-                            >
-                              <CheckCircle2 /> Approve
-                            </Button>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              disabled={busy !== null}
-                              onClick={() => void onEffectAction(fx.id, "reject")}
-                            >
-                              Reject
-                            </Button>
-                          </>
-                        )}
-                        {fx.status === "approved" && canSendApprovedEffect && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={busy !== null}
-                            onClick={() => void onEffectAction(fx.id, "send")}
-                          >
-                            Mark done
-                          </Button>
-                        )}
-                        {fx.status === "sent" && canKillCaldera && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            disabled={busy !== null}
-                            onClick={() => void onEffectAction(fx.id, "kill")}
-                          >
-                            Mark stopped
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-        </CardContent>
-      </Card>
+      {!canApproveEffect && queue}
     </div>
   )
 }

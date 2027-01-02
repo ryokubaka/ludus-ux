@@ -18,7 +18,8 @@ import {
 import { Label } from "@/components/ui/label"
 import { useConfirm } from "@/hooks/use-confirm"
 import { cn } from "@/lib/core/utils"
-import type { ExerciseCell, ExerciseSlot, ExerciseStatus, ExerciseVm, ExerciseVmCell } from "@/lib/exercise/types"
+import { isBlueAccessClosed } from "@/lib/exercise/access"
+import type { ExerciseAccessPolicy, ExerciseCell, ExerciseSlot, ExerciseStatus, ExerciseVm, ExerciseVmCell } from "@/lib/exercise/types"
 import { statusSurface } from "@/lib/ui/status-colors"
 
 export type ExerciseVmView = ExerciseVm & { viewOnly: boolean; canPower: boolean }
@@ -32,6 +33,7 @@ const GROUPS: ReadonlyArray<{ cell: ExerciseVmCell; title: string }> = [
 
 interface ExerciseVmsPanelProps {
   exerciseStatus: ExerciseStatus
+  accessPolicy?: ExerciseAccessPolicy
   cell: ExerciseCell | "admin"
   slots: ExerciseSlot[]
   vms: ExerciseVmView[]
@@ -41,12 +43,14 @@ interface ExerciseVmsPanelProps {
   busy: string | null
   onPower: (vm: ExerciseVmView, action: VmPowerAction) => void
   onRemoveVm: (vm: ExerciseVmView) => void
+  onAssignVm?: (vm: ExerciseVmView, cell: ExerciseVmCell) => void
   onDeploy: (slotId: string) => void
   onOpenSetup?: () => void
 }
 
 export function ExerciseVmsPanel({
   exerciseStatus,
+  accessPolicy,
   cell,
   slots,
   vms,
@@ -55,6 +59,7 @@ export function ExerciseVmsPanel({
   busy,
   onPower,
   onRemoveVm,
+  onAssignVm,
   onDeploy,
   onOpenSetup,
 }: ExerciseVmsPanelProps) {
@@ -65,6 +70,16 @@ export function ExerciseVmsPanel({
     return (
       <div className={cn("rounded-md border p-4 text-sm", statusSurface("warning"), "text-foreground")}>
         The exercise is paused. Your VMs come back when exercise control resumes it.
+      </div>
+    )
+  }
+
+  if (cell === "blue" && isBlueAccessClosed(false, cell, exerciseStatus, accessPolicy)) {
+    return (
+      <div className={cn("rounded-md border p-4 text-sm", statusSurface("info"), "text-foreground")}>
+        {exerciseStatus === "ended"
+          ? "The exercise has ended, so your VMs are closed."
+          : "Your VMs open when exercise control starts the exercise."}
       </div>
     )
   }
@@ -116,6 +131,7 @@ export function ExerciseVmsPanel({
           busy={busy}
           onPower={onPower}
           onRemoveVm={onRemoveVm}
+          onAssignVm={onAssignVm}
           onDeploy={() => onDeploy(slot.id)}
         />
       ))}
@@ -128,7 +144,9 @@ function emptyText(slot: ExerciseSlot, canManage: boolean): string {
     case "not_deployed":
       return canManage ? `${slot.rangeId} is not on Ludus.` : "This team's VMs are not deployed yet."
     case "provisioning":
-      return "VMs appear here when the deploy finishes."
+      return slot.deployQueuedAt
+        ? "The deploy starts by itself once the Control Zone is ready."
+        : "VMs appear here when the deploy finishes."
     case "error":
       return slot.lastError || "This range has a problem. Ask a LUX admin to check it."
     default:
@@ -144,6 +162,7 @@ function TeamVms({
   busy,
   onPower,
   onRemoveVm,
+  onAssignVm,
   onDeploy,
 }: {
   slot: ExerciseSlot
@@ -153,6 +172,7 @@ function TeamVms({
   busy: string | null
   onPower: ExerciseVmsPanelProps["onPower"]
   onRemoveVm: ExerciseVmsPanelProps["onRemoveVm"]
+  onAssignVm: ExerciseVmsPanelProps["onAssignVm"]
   onDeploy: () => void
 }) {
   const { pendingAction, confirm, cancelConfirm, commitConfirm } = useConfirm()
@@ -165,7 +185,7 @@ function TeamVms({
           <span className="font-mono text-xs text-muted-foreground">{slot.rangeId}</span>
           {/* "Ready" says nothing the VM list does not. */}
           {(vms.length === 0 || slot.status === "resetting" || slot.status === "error") && (
-            <SlotStatusBadge status={slot.status} />
+            <SlotStatusBadge status={slot.status} queued={!!slot.deployQueuedAt} />
           )}
         </div>
         {canManage && !isSlotDeployed(slot, vms.length) && slot.status !== "provisioning" && (
@@ -179,6 +199,9 @@ function TeamVms({
           <SlotFailureDetails exerciseId={slot.exerciseId} slotId={slot.id} lastError={slot.lastError} />
         ) : (
           groups.length === 0 && <p className="text-sm text-muted-foreground">{emptyText(slot, canManage)}</p>
+        )}
+        {slot.status !== "error" && slot.lastError && canReadDeployLog && groups.length > 0 && (
+          <p className={cn("rounded-md border px-3 py-2 text-sm", statusSurface("warning"), "text-foreground")}>{slot.lastError}</p>
         )}
         {groups.map((group) => (
           <div key={group.cell} className="space-y-2">
@@ -201,6 +224,16 @@ function TeamVms({
                       </p>
                     </div>
                     <div className="flex items-center gap-1.5">
+                      {canManage && onAssignVm && vm.roleTag === "unassigned" && (
+                        <>
+                          <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => onAssignVm(vm, "blue")}>
+                            Give to blue
+                          </Button>
+                          <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => onAssignVm(vm, "red")}>
+                            Give to red
+                          </Button>
+                        </>
+                      )}
                       <Button asChild variant="outline" size="sm">
                         <a
                           href={`/novnc-console.html?vmId=${vm.proxmoxId}&vmName=${encodeURIComponent(vm.name)}`}

@@ -10,6 +10,8 @@ import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
 import { formatActionDateTime, formatDurationShort } from "@/lib/exercise/format-time"
 import { canAcknowledgeInject } from "@/lib/exercise/access"
+import { useMemberName } from "@/components/exercise/member-names"
+import { isInjectAcknowledged } from "@/lib/exercise/types"
 import type {
   ExerciseCell,
   ExerciseInject,
@@ -49,6 +51,7 @@ export interface NotificationsQueuePanelProps {
   onUpdateNotification: (
     injectId: string,
     action: "deliver" | "cancel" | "acknowledge" | "rescind_ack",
+    slotId?: string,
   ) => Promise<void>
 }
 
@@ -83,6 +86,7 @@ export function NotificationsQueuePanel({
   onCreateNotification,
   onUpdateNotification,
 }: NotificationsQueuePanelProps) {
+  const who = useMemberName()
   const [presetId, setPresetId] = useState("")
   const [title, setTitle] = useState("")
   const [body, setBody] = useState("")
@@ -96,8 +100,8 @@ export function NotificationsQueuePanel({
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   const hasPendingAck = useMemo(
-    () => injects.some((i) => i.status === "delivered" && !i.acknowledgedBy),
-    [injects],
+    () => injects.some((i) => i.status === "delivered" && !isInjectAcknowledged(i, slots.length)),
+    [injects, slots.length],
   )
 
   useEffect(() => {
@@ -109,8 +113,8 @@ export function NotificationsQueuePanel({
   const slotById = useMemo(() => new Map(slots.map((s) => [s.id, s])), [slots])
 
   const pendingAckCount = useMemo(
-    () => injects.filter((i) => i.status === "delivered" && !i.acknowledgedBy).length,
-    [injects],
+    () => injects.filter((i) => i.status === "delivered" && !isInjectAcknowledged(i, slots.length)).length,
+    [injects, slots.length],
   )
 
   const filteredInjects = useMemo(() => {
@@ -119,12 +123,12 @@ export function NotificationsQueuePanel({
       if (filterSlotId !== "all" && filterSlotId !== "__global__" && inj.slotId !== filterSlotId) {
         return false
       }
-      if (filterStatus === "pending_ack") return inj.status === "delivered" && !inj.acknowledgedBy
-      if (filterStatus === "acknowledged") return inj.status === "delivered" && Boolean(inj.acknowledgedBy)
+      if (filterStatus === "pending_ack") return inj.status === "delivered" && !isInjectAcknowledged(inj, slots.length)
+      if (filterStatus === "acknowledged") return inj.status === "delivered" && isInjectAcknowledged(inj, slots.length)
       if (filterStatus === "scheduled") return inj.status === "scheduled"
       return true
     })
-  }, [injects, filterSlotId, filterStatus])
+  }, [injects, filterSlotId, filterStatus, slots.length])
 
   const scheduledCount = useMemo(
     () => injects.filter((i) => i.status === "scheduled").length,
@@ -331,8 +335,9 @@ export function NotificationsQueuePanel({
             <ul className="space-y-3">
               {filteredInjects.map((inj) => {
                 const isDelivered = inj.status === "delivered"
-                const isAcknowledged = isDelivered && Boolean(inj.acknowledgedBy)
-                const needsAck = isDelivered && !inj.acknowledgedBy
+                const isAcknowledged = isDelivered && isInjectAcknowledged(inj, slots.length)
+                const needsAck = isDelivered && !isAcknowledged
+                const teamAcks = isDelivered ? inj.acks : undefined
                 const isQueued = inj.status === "scheduled"
                 const isDueToSend = canManageClockAndInjects && isQueuedNotificationDue(inj, elapsedClockMs, exerciseStatus)
                 const elapsedMin = elapsedClockMs / 60_000
@@ -362,7 +367,9 @@ export function NotificationsQueuePanel({
                         {isAcknowledged ? (
                           <Badge className={statusBadge("success")}>Read</Badge>
                         ) : needsAck ? (
-                          <Badge className={statusBadge("warning")}>Unread</Badge>
+                          <Badge className={statusBadge("warning")}>
+                            {teamAcks && teamAcks.length > 0 ? `Read by ${teamAcks.length} of ${slots.length} teams` : "Unread"}
+                          </Badge>
                         ) : isDueToSend ? (
                           <Badge className={statusBadge("warning")}>Time to send</Badge>
                         ) : isQueued ? (
@@ -407,7 +414,7 @@ export function NotificationsQueuePanel({
                             Mark as read
                           </Button>
                         )}
-                        {isAcknowledged && canRescind(inj) && (
+                        {isAcknowledged && !teamAcks && canRescind(inj) && (
                           <Button
                             type="button"
                             size="sm"
@@ -427,11 +434,11 @@ export function NotificationsQueuePanel({
                       </span>
                       {inj.deliveredAt != null ? (
                         <span>
-                          Sent{inj.deliveredBy ? ` by ${inj.deliveredBy}` : ""} · {formatActionDateTime(inj.deliveredAt)}
+                          Sent{inj.deliveredBy ? ` by ${who(inj.deliveredBy)}` : ""} · {formatActionDateTime(inj.deliveredAt)}
                         </span>
                       ) : (
                         <span>
-                          Written by {inj.createdBy} · {formatActionDateTime(inj.createdAt)}
+                          Written by {who(inj.createdBy)} · {formatActionDateTime(inj.createdAt)}
                         </span>
                       )}
                       {isQueued && inj.offsetMinutes != null && (
@@ -444,13 +451,39 @@ export function NotificationsQueuePanel({
                               : ""}
                         </span>
                       )}
-                      {isAcknowledged && (
+                      {isAcknowledged && !teamAcks && (
                         <span>
-                          Read by {inj.acknowledgedBy} · {formatActionDateTime(inj.acknowledgedAt)}
+                          Read by {who(inj.acknowledgedBy)} · {formatActionDateTime(inj.acknowledgedAt)}
                           {ackLatencyMs != null ? ` (after ${formatDurationShort(ackLatencyMs)})` : ""}
                         </span>
                       )}
                     </div>
+                    {teamAcks && teamAcks.length > 0 && (
+                      <ul className="mt-2 space-y-1 text-xs text-muted-foreground">
+                        {teamAcks.map((ack) => {
+                          const team = slotById.get(ack.slotId)?.name ?? "A team"
+                          return (
+                            <li key={ack.slotId} className="flex flex-wrap items-center gap-2">
+                              <span>
+                                {team}: read by {who(ack.acknowledgedBy)} · {formatActionDateTime(ack.acknowledgedAt)} (after{" "}
+                                {formatDurationShort(Math.max(0, ack.acknowledgedAt - sentTs))})
+                              </span>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                className="h-6 px-2 text-xs"
+                                aria-label={`Mark as unread for ${team}`}
+                                disabled={busy !== null}
+                                onClick={() => void onUpdateNotification(inj.id, "rescind_ack", ack.slotId)}
+                              >
+                                Mark as unread
+                              </Button>
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    )}
                   </li>
                 )
               })}

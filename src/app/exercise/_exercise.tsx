@@ -62,6 +62,9 @@ import {
   isExerciseControlZoneReady,
   type ExerciseSetupOptions,
 } from "@/lib/exercise/options-helpers"
+import { MemberNamesContext } from "@/components/exercise/member-names"
+import type { EffectTargetVm } from "@/lib/exercise/effect-targets"
+import { effectIsDelivery, isInjectAcknowledged } from "@/lib/exercise/types"
 import type {
   ControlZoneStatus,
   ExerciseCatalogItem,
@@ -121,13 +124,8 @@ type ExerciseView = {
   members: ExerciseMember[]
   vms: ExerciseVmView[]
   catalog: readonly ExerciseCatalogItem[]
-  effectTargets: Array<{
-    proxmoxId: number
-    slotId: string
-    name: string
-    zone: string
-    roleTag: string | null
-  }>
+  effectTargets: Array<EffectTargetVm & { slotId: string }>
+  displayNames?: Record<string, string>
   effects: Array<ExerciseEffect & { targetName?: string | null }>
   injects: ExerciseInject[]
   scoreboard: SlotScoreSummary[]
@@ -162,6 +160,7 @@ const STATUS_BADGE: Record<ExerciseStatus, { label: string; tone: Parameters<typ
 
 const SLOT_ACTION_DONE: Record<Exclude<SlotAction, "sync_vms">, string> = {
   provision: "Deploy started",
+  cancel_queued: "Deploy cancelled",
   clean_snapshot: "Clean snapshot taken",
   reset: "Team reset",
   enable_testing: "Testing mode is on",
@@ -556,8 +555,8 @@ export function ExercisePageClient() {
   const seenDueQueuedIdsRef = useRef<Set<string>>(new Set())
 
   const pendingNotifications = useMemo(
-    () => (view?.injects || []).filter((inj) => inj.status === "delivered" && !inj.acknowledgedBy),
-    [view?.injects],
+    () => (view?.injects || []).filter((inj) => inj.status === "delivered" && !isInjectAcknowledged(inj, view?.slots.length ?? 0)),
+    [view?.injects, view?.slots.length],
   )
   const pendingNotificationCount = pendingNotifications.length
 
@@ -643,7 +642,8 @@ export function ExercisePageClient() {
 
     const results = result.slotResults || []
     const failed = results.filter((r) => !r.ok)
-    const deploying = results.filter((r) => r.ok && r.action !== "sync_vms").length
+    const queued = results.filter((r) => r.ok && r.queued).length
+    const deploying = results.filter((r) => r.ok && !r.queued && r.action !== "sync_vms").length
     if (failed.length > 0) {
       showErrorToast(
         failed.map((f) => `${f.rangeId}: ${f.error}`).join("; "),
@@ -652,7 +652,9 @@ export function ExercisePageClient() {
     } else {
       showSuccessToast(
         `${result.exercise.name} created`,
-        deploying > 0 ? `${deploying} range${deploying === 1 ? " is" : "s are"} deploying.` : undefined,
+        queued > 0
+          ? `${plural(queued, "deploy")} will start once the Control Zone is ready.`
+          : deploying > 0 ? `${deploying} range${deploying === 1 ? " is" : "s are"} deploying.` : undefined,
       )
     }
   }
@@ -699,12 +701,14 @@ export function ExercisePageClient() {
       const data = (await res.json().catch(() => ({}))) as {
         error?: string
         disconnectedBlueConsoles?: number
+        warning?: string
       }
       if (!res.ok) {
         showErrorToast(data.error || "Could not update exercise clock.")
         return
       }
       await loadView(selectedId)
+      if (data.warning) showErrorToast(data.warning, "Check Caldera")
       if (clockAction === "pause") {
         const cut = data.disconnectedBlueConsoles ?? 0
         showSuccessToast(
@@ -911,6 +915,7 @@ export function ExercisePageClient() {
     await runAction(teams.length === 1 ? `slot-${teams[0]!.id}-${action}` : `slots-${action}`, async () => {
       const problems: string[] = []
       let vmCount = 0
+      let queued = false
       for (const slot of teams) {
         const res = await fetch(
           `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(slot.id)}`,
@@ -924,13 +929,16 @@ export function ExercisePageClient() {
           problems.push(`${slot.name}: ${await errorFrom(res, "That did not work.")}`)
           continue
         }
-        const data = (await res.json().catch(() => ({}))) as { synced?: unknown[]; missing?: boolean }
+        const data = (await res.json().catch(() => ({}))) as { synced?: unknown[]; missing?: boolean; queued?: boolean }
+        if (data.queued) queued = true
         if (data.missing) problems.push(`${slot.name}: ${slot.rangeId} is not on Ludus. Deploy it to use this team.`)
         vmCount += data.synced?.length ?? 0
       }
       await Promise.all([loadView(selectedId), loadOptions()])
       if (problems.length > 0) {
         showErrorToast(problems.join(" "), action === "sync_vms" ? "Range not found" : "Action failed")
+      } else if (queued) {
+        showSuccessToast("Deploy queued", "It starts by itself once the Control Zone is ready.")
       } else {
         showSuccessToast(
           action === "sync_vms" ? `Found ${plural(vmCount, "VM")}` : SLOT_ACTION_DONE[action],
@@ -1180,9 +1188,6 @@ export function ExercisePageClient() {
   async function proposeCalderaAbility(input: {
     slotId: string | null
     abilityId: string
-    label: string
-    mitreTactic?: string | null
-    mitreTechnique?: string | null
     agentPaw: string
   }) {
     if (!selectedId) return
@@ -1193,24 +1198,21 @@ export function ExercisePageClient() {
         body: JSON.stringify({
           slotId: input.slotId,
           catalogId: `caldera:${input.abilityId}`,
-          label: input.label,
-          mitreTactic: input.mitreTactic || null,
-          mitreTechnique: input.mitreTechnique || null,
           calderaAbilityId: input.abilityId,
           calderaAgentPaw: input.agentPaw,
         }),
       })
-      const data = (await res.json().catch(() => ({}))) as { error?: string }
+      const data = (await res.json().catch(() => ({}))) as { error?: string; effect?: ExerciseEffect }
       if (!res.ok) {
         showErrorToast(data.error || "Could not propose that ability.")
         return
       }
       await loadView(selectedId)
-      showSuccessToast("Sent for approval", input.label)
+      showSuccessToast("Sent for approval", data.effect?.label)
     })
   }
 
-  async function handleEffectAction(effectId: string, action: "approve" | "reject" | "send" | "kill") {
+  async function handleEffectAction(effectId: string, action: "approve" | "reject" | "send" | "kill", note?: string) {
     if (!selectedId) return
     await runAction(`effect-${effectId}-${action}`, async () => {
       const res = await fetch(
@@ -1218,11 +1220,12 @@ export function ExercisePageClient() {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action }),
+          body: JSON.stringify({ action, note }),
         },
       )
       const data = (await res.json().catch(() => ({}))) as {
         error?: string
+        effect?: ExerciseEffect
         warning?: string
         dispatchedViaCaldera?: boolean
       }
@@ -1239,7 +1242,9 @@ export function ExercisePageClient() {
         showSuccessToast("Attack approved", "Red cell can run it now.")
       } else if (action === "send") {
         showSuccessToast(
-          data.dispatchedViaCaldera ? "Running in Caldera" : "Marked as done",
+          data.dispatchedViaCaldera
+            ? "Sent to Caldera"
+            : data.effect && effectIsDelivery(data.effect) ? "File delivered" : "Marked as done",
         )
       } else if (action === "reject") {
         showSuccessToast("Attack rejected")
@@ -1379,13 +1384,14 @@ export function ExercisePageClient() {
   async function updateNotification(
     injectId: string,
     action: "deliver" | "cancel" | "acknowledge" | "rescind_ack",
+    teamSlotId?: string,
   ) {
     if (!selectedId) return
     await runAction(`inject-${injectId}-${action}`, async () => {
       const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/injects`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ injectId, action }),
+        body: JSON.stringify({ injectId, action, slotId: teamSlotId }),
       })
       if (!res.ok) {
         const d = (await res.json().catch(() => ({}))) as { error?: string }
@@ -1639,7 +1645,9 @@ export function ExercisePageClient() {
                       disabled={clockBusy !== null}
                       onClick={() =>
                         confirm(
-                          "Pause the exercise? Blue cell loses VM access and their open consoles close.",
+                          view.exercise.redOpsMode === "caldera"
+                            ? "Pause the exercise? Blue cell loses VM access, their open consoles close, and queued Caldera steps wait."
+                            : "Pause the exercise? Blue cell loses VM access and their open consoles close.",
                           () => void controlClock("pause"),
                         )
                       }
@@ -1665,7 +1673,12 @@ export function ExercisePageClient() {
                       variant="outline"
                       disabled={clockBusy !== null}
                       onClick={() =>
-                        confirm("End the exercise? This stops the clock and automatic grading.", () => void controlClock("end"))
+                        confirm(
+                          view.exercise.redOpsMode === "caldera"
+                            ? "End the exercise? This stops the clock, automatic grading, and every Caldera operation."
+                            : "End the exercise? This stops the clock and automatic grading.",
+                          () => void controlClock("end"),
+                        )
                       }
                     >
                       End
@@ -1747,7 +1760,7 @@ export function ExercisePageClient() {
 
       {/* ── ACTIVE EXERCISE WORKSPACE ───────────────────────────────────────── */}
       {!showWizard && view && (
-        <>
+        <MemberNamesContext.Provider value={view.displayNames ?? {}}>
           {view.canControl && (
             <ExerciseLaunchChecklist
               exercise={view.exercise}
@@ -1858,6 +1871,7 @@ export function ExercisePageClient() {
           <TabsContent value="vms" className="mt-0">
             <ExerciseVmsPanel
               exerciseStatus={view.exercise.status}
+              accessPolicy={view.exercise.accessPolicy}
               cell={view.cell}
               slots={view.slots}
               vms={view.vms}
@@ -1866,6 +1880,7 @@ export function ExercisePageClient() {
               busy={busy}
               onPower={(vm, action) => void powerVm(vm, action)}
               onRemoveVm={(vm) => void removeVm(vm)}
+              onAssignVm={(vm, cell) => void mapVm({ slotId: vm.slotId, proxmoxId: vm.proxmoxId, name: vm.name, cell })}
               onDeploy={(slotId) => void slotLifecycle([slotId], "provision")}
               onOpenSetup={view.canControl ? () => setTab("setup") : undefined}
             />
@@ -1897,6 +1912,7 @@ export function ExercisePageClient() {
                 onSelectSlotId={setSlotId}
                 catalog={view.catalog}
                 effectTargets={view.effectTargets}
+                exerciseStatus={view.exercise.status}
                 effects={view.effects}
                 cell={view.cell}
                 canChooseEffect={view.canChooseEffect}
@@ -1921,7 +1937,7 @@ export function ExercisePageClient() {
                     <p>
                       {view.canManage || controlZoneState === "deploying"
                         ? controlZoneDetail(controlZoneState, view.controlZone?.rangeId ?? null)
-                        : "Caldera is not running, so approved attacks cannot run yet. Ask a LUX admin to set it up."}
+                        : "Caldera is not running, so attacks that use it cannot run yet. Ask a LUX admin to set it up."}
                     </p>
                     {view.canManage && controlZoneState !== "deploying" && (
                       <Button type="button" size="sm" onClick={() => setTab("setup")}>
@@ -1936,6 +1952,7 @@ export function ExercisePageClient() {
                   onSelectSlotId={setSlotId}
                   catalog={view.catalog}
                   effectTargets={view.effectTargets}
+                  exerciseStatus={view.exercise.status}
                   effects={view.effects}
                   caldera={caldera}
                   calderaLoading={calderaLoading}
@@ -1971,6 +1988,8 @@ export function ExercisePageClient() {
               selectedSlotId={slotId}
               onSelectSlotId={setSlotId}
               canAct={view.canChooseEffect}
+              canDownload={view.cell === "admin"}
+              onDeliveryProposed={() => void loadView(selectedId)}
             />
             </TabsContent>
           )}
@@ -2103,7 +2122,7 @@ export function ExercisePageClient() {
             onDelete={deleteExercise}
           />
           <ScenarioViewerDialog scenario={viewedScenario} onClose={() => setViewedScenario(null)} />
-        </>
+        </MemberNamesContext.Provider>
       )}
     </div>
   )

@@ -11,7 +11,8 @@ import { Textarea } from "@/components/ui/textarea"
 import { useConfirm } from "@/hooks/use-confirm"
 import { cn } from "@/lib/core/utils"
 import { SCENARIO_LIMITS } from "@/lib/exercise/scenario-builder"
-import type { ExerciseRecord, ExerciseRedOpsMode } from "@/lib/exercise/types"
+import { isExerciseAccessPolicy, type ExerciseAccessPolicy, type ExerciseRecord, type ExerciseRedOpsMode } from "@/lib/exercise/types"
+import { SELECT_CLASS } from "@/components/exercise/select-class"
 
 export interface ExerciseEdit {
   name: string
@@ -19,13 +20,14 @@ export interface ExerciseEdit {
   startingScore: number
   checkIntervalSeconds: number
   redOpsMode: ExerciseRedOpsMode
+  accessPolicy: ExerciseAccessPolicy
 }
 
 export const RED_OPS_MODES: ReadonlyArray<{ id: ExerciseRedOpsMode; title: string; detail: string }> = [
   {
     id: "caldera",
     title: "Caldera",
-    detail: "LUX sends approved attacks through a Caldera server in a separate Control Zone range.",
+    detail: "Attacks with a Caldera ability run through a server in a separate Control Zone. Other attacks are recorded only.",
   },
   {
     id: "manual",
@@ -69,6 +71,7 @@ function ExerciseEditForm({
   const [score, setScore] = useState(String(exercise.startingScore))
   const [interval, setInterval] = useState(String(exercise.checkIntervalSeconds))
   const [mode, setMode] = useState<ExerciseRedOpsMode>(exercise.redOpsMode)
+  const [access, setAccess] = useState<ExerciseAccessPolicy>(exercise.accessPolicy ?? "always")
   const [busy, setBusy] = useState<"save" | "delete" | null>(null)
   const [error, setError] = useState<string | null>(null)
   const { pendingAction, confirm, cancelConfirm, commitConfirm } = useConfirm()
@@ -97,6 +100,7 @@ function ExerciseEditForm({
         startingScore: Number(score),
         checkIntervalSeconds: Number(interval),
         redOpsMode: mode,
+        accessPolicy: access,
       }),
     )
   }
@@ -160,6 +164,18 @@ function ExerciseEditForm({
           ))}
         </div>
       </fieldset>
+      <div className="space-y-2">
+        <Label htmlFor="edit-ex-access">Blue team VM access</Label>
+        <select
+          id="edit-ex-access"
+          className={SELECT_CLASS}
+          value={access}
+          onChange={(e) => isExerciseAccessPolicy(e.target.value) && setAccess(e.target.value)}
+        >
+          <option value="always">Always, except while paused</option>
+          <option value="running_only">Only while the exercise is running</option>
+        </select>
+      </div>
       {error && (
         <p role="alert" className="text-sm text-destructive">
           {error}

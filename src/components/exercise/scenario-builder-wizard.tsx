@@ -30,7 +30,7 @@ import { cn, downloadTextFile } from "@/lib/core/utils"
 import { EXERCISE_EFFECT_CATALOG } from "@/lib/exercise/catalog"
 import { formatActionDateTime } from "@/lib/exercise/format-time"
 import { EXERCISE_INJECT_TEMPLATES } from "@/lib/exercise/options-helpers"
-import { slugifyScenarioName } from "@/lib/exercise/scenario"
+import { parseScenarioYaml, slugifyScenarioName } from "@/lib/exercise/scenario"
 import {
   DEFAULT_SCENARIO_BLUEPRINT,
   SCENARIO_CHECK_KINDS,
@@ -373,7 +373,7 @@ export function ScenarioBuilderWizard({
         busy={busy}
         onUseBuiltIn={() =>
           confirm(
-            "Use the built-in catalog instead? It replaces this scenario's attacks and checks.",
+            "Use the built-in catalog instead? It replaces this scenario's attacks and checks and removes its unsent notifications.",
             () => void run(() => onAttachScenario(null)),
             "active-callout",
           )
@@ -410,7 +410,7 @@ export function ScenarioBuilderWizard({
         }}
         onAttach={(sc) =>
           confirm(
-            `Use "${sc.name} v${sc.version}"? It replaces the current attacks and checks.`,
+            `Use "${sc.name} v${sc.version}"? ${attachPreview(sc.yamlContent)}`,
             () => void run(() => onAttachScenario(sc.id)),
             `row-${sc.id}`,
           )
@@ -938,6 +938,17 @@ function EffectCard({
           </fieldset>
 
           <div className="grid gap-4 md:grid-cols-2">
+            <Field label="Specific host (optional)" htmlFor={`${id}-target-host`} hint="Limits the attack to one host, such as ws02.">
+              <Input
+                id={`${id}-target-host`}
+                className="font-mono"
+                value={effect.targetHost ?? ""}
+                onChange={(e) => patch({ targetHost: e.target.value })}
+              />
+            </Field>
+          </div>
+
+          <div className="grid gap-4 md:grid-cols-2">
             <Field
               label="Automated check"
               htmlFor={`${id}-check`}
@@ -968,6 +979,33 @@ function EffectCard({
                 />
               </Field>
             )}
+            {info?.paramKey === "username" && (
+              <Field label="Group (optional)" htmlFor={`${id}-group`} hint="Removing the account from this group also counts as fixed.">
+                <Input
+                  id={`${id}-group`}
+                  className="font-mono"
+                  value={effect.checkGroupName ?? ""}
+                  onChange={(e) => patch({ checkGroupName: e.target.value })}
+                />
+              </Field>
+            )}
+            {effect.checkKind && (
+              <Field
+                label="Objective"
+                htmlFor={`${id}-objective`}
+                hint="Choose hardening for a weakness that exists before play. A team that fixed it early earns the recovery points."
+              >
+                <select
+                  id={`${id}-objective`}
+                  className={SELECT_CLASS}
+                  value={effect.checkObjective ?? "response"}
+                  onChange={(e) => patch({ checkObjective: e.target.value === "hardening" ? "hardening" : undefined })}
+                >
+                  <option value="response">Response: fix it after it happens</option>
+                  <option value="hardening">Hardening: fix a weakness seeded earlier</option>
+                </select>
+              </Field>
+            )}
             {effect.checkKind === "modbus_register_changed" && (
               <>
                 <Field label="Holding register" htmlFor={`${id}-register`}>
@@ -986,7 +1024,7 @@ function EffectCard({
                     onChange={(n) => n !== null && patch({ checkModbusBaseline: n })}
                   />
                 </Field>
-                <Field label="Modbus host" htmlFor={`${id}-host`} hint="The address as seen from the target VM.">
+                <Field label="Modbus host" htmlFor={`${id}-host`} hint="An address or a host name such as sim. LUX fills in each team's address.">
                   <Input
                     id={`${id}-host`}
                     className="font-mono"
@@ -1037,7 +1075,7 @@ function EffectCard({
           </div>
 
           <div className="grid gap-4 md:grid-cols-2">
-            <Field label="Penalty points" htmlFor={`${id}-penalty`} hint="Taken from the blue team while the attack works.">
+            <Field label="Penalty points" htmlFor={`${id}-penalty`} hint="Taken once from the blue team when the attack takes effect.">
               <NumberInput
                 id={`${id}-penalty`}
                 {...SCENARIO_LIMITS.points}
@@ -1061,7 +1099,7 @@ function EffectCard({
                 onChange={(e) => patch({ calderaAdversaryId: e.target.value })}
               />
             </Field>
-            <Field label="Caldera ability ID (optional)" htmlFor={`${id}-ability`}>
+            <Field label="Caldera ability ID (optional)" htmlFor={`${id}-ability`} hint="Without one, red carries the attack out by hand.">
               <Input
                 id={`${id}-ability`}
                 className="font-mono"
@@ -1069,11 +1107,31 @@ function EffectCard({
                 onChange={(e) => patch({ calderaAbilityId: e.target.value })}
               />
             </Field>
+            {effect.calderaAbilityId.trim() && (
+              <Field label="Run from host (optional)" htmlFor={`${id}-run-host`} hint="Only when another host runs the ability, such as hmi.">
+                <Input
+                  id={`${id}-run-host`}
+                  className="font-mono"
+                  value={effect.calderaHost ?? ""}
+                  onChange={(e) => patch({ calderaHost: e.target.value })}
+                />
+              </Field>
+            )}
           </div>
         </div>
       )}
     </div>
   )
+}
+
+function attachPreview(yamlContent: string): string {
+  const base = "It replaces the current attacks and checks"
+  try {
+    const next = parseScenarioYaml(yamlContent)
+    return `${base}, sets the starting score to ${next.startingScore} and checks every ${next.checkIntervalSeconds} seconds, and swaps unsent scenario notifications for its ${plural(next.injects.length, "notification")}.`
+  } catch {
+    return `${base}.`
+  }
 }
 
 function NotificationsStep({

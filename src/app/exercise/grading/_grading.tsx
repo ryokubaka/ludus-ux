@@ -12,6 +12,7 @@ import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
 import { formatActionDateTime } from "@/lib/exercise/format-time"
 import { EXERCISE_ROE_RULES, getExerciseRoeRule } from "@/lib/exercise/roe"
+import { calderaLinkOutcome, effectHasAutoCheck } from "@/lib/exercise/types"
 import type {
   ExerciseCandidateAlert,
   ExerciseCheckRun,
@@ -39,13 +40,27 @@ type ExerciseView = {
   checkRuns: ExerciseCheckRun[]
   candidateAlerts: ExerciseCandidateAlert[]
   roeViolations: ExerciseRoeViolation[]
+  displayNames?: Record<string, string>
 }
 
 const CHECK_LABEL: Record<string, string> = {
   in_effect: "still working",
-  blocked: "blocked",
+  blocked: "not present",
   unknown: "could not tell",
   error: "check failed",
+}
+
+function gradeBadge(effect: ExerciseEffect, grade: ExerciseGrade | undefined): { label: string; tone: "success" | "neutral" | "warning" | "info" } {
+  switch (grade?.status) {
+    case "awaiting":
+      return { label: "Not seen yet", tone: "info" }
+    case "blocked":
+      return { label: grade.firstInEffectAt == null ? "Prevented" : "Blocked", tone: "success" }
+    case "unknown":
+      return { label: "Unknown", tone: "neutral" }
+    default:
+      return { label: effectHasAutoCheck(effect) ? "Still working" : "Needs a grade", tone: "warning" }
+  }
 }
 
 function formatMs(ms: number | null): string {
@@ -72,7 +87,7 @@ export function ExerciseGradingPageClient() {
   const [savingFinding, setSavingFinding] = useState(false)
   const [runningChecks, setRunningChecks] = useState(false)
   const [noteByEffect, setNoteByEffect] = useState<Record<string, string>>({})
-  const [effectFilter, setEffectFilter] = useState<"all" | "manual" | "in_effect" | "blocked">("all")
+  const [effectFilter, setEffectFilter] = useState<"all" | "manual" | "awaiting" | "in_effect" | "blocked">("all")
   const [roeNoteById, setRoeNoteById] = useState<Record<string, string>>({})
   const [roePenaltyById, setRoePenaltyById] = useState<Record<string, string>>({})
   const [roeBusyId, setRoeBusyId] = useState<string | null>(null)
@@ -297,6 +312,7 @@ export function ExerciseGradingPageClient() {
           inEffect: number
           blocked: number
           errors: number
+          awaiting?: number
           skippedManual?: number
           manualPendingReview?: number
         }
@@ -311,6 +327,7 @@ export function ExerciseGradingPageClient() {
         const pendingManual = data.sweep.manualPendingReview ?? data.sweep.skippedManual ?? 0
         const { checked, inEffect, blocked, errors } = data.sweep
         const results = [
+          data.sweep.awaiting ? `${data.sweep.awaiting} not seen yet` : "",
           inEffect > 0 ? `${inEffect} still working` : "",
           blocked > 0 ? `${blocked} blocked` : "",
           errors > 0 ? `${errors} could not be checked` : "",
@@ -331,7 +348,7 @@ export function ExerciseGradingPageClient() {
     }
   }
 
-  async function setGrade(effectId: string, status: ExerciseGradeStatus, label?: string) {
+  async function setGrade(effectId: string, status: ExerciseGradeStatus | "auto", label?: string) {
     if (!selectedId || gradingIds.has(effectId)) return
     const setSaving = (saving: boolean) =>
       setGradingIds((current) => {
@@ -345,7 +362,9 @@ export function ExerciseGradingPageClient() {
       const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/grades`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ effectId, status, note: noteByEffect[effectId] || null }),
+        body: JSON.stringify(
+          status === "auto" ? { action: "clear_override", effectId } : { effectId, status, note: noteByEffect[effectId] || null },
+        ),
       }).catch(() => null)
       const data = (await res?.json().catch(() => ({}))) as { error?: string } | undefined
       if (!res?.ok) {
@@ -353,7 +372,7 @@ export function ExerciseGradingPageClient() {
         return
       }
       setNoteByEffect((prev) => ({ ...prev, [effectId]: "" }))
-      const graded = { blocked: "blocked", unknown: "cannot tell", in_effect: "still working" }[status]
+      const graded = { blocked: "blocked", unknown: "cannot tell", in_effect: "still working", awaiting: "not seen yet", auto: "graded automatically again" }[status]
       say(`${label ?? "Attack"}: ${graded}.`)
       await loadView(selectedId)
     } finally {
@@ -419,11 +438,14 @@ export function ExerciseGradingPageClient() {
       const status = g?.status ?? "in_effect"
       const isAuto = fx.checkSpec != null && fx.targetProxmoxId != null
       if (effectFilter === "manual") return !isAuto && status === "in_effect"
+      if (effectFilter === "awaiting") return status === "awaiting"
       if (effectFilter === "in_effect") return status === "in_effect"
       if (effectFilter === "blocked") return status === "blocked"
       return true
     })
   }, [sentEffects, effectFilter, gradeByEffect])
+
+  const who = (id: string | null) => (id ? (view?.displayNames?.[id] ?? id) : "")
 
   return (
     <div className="space-y-6">
@@ -493,6 +515,9 @@ export function ExerciseGradingPageClient() {
                 <CardContent className="space-y-2 text-xs text-muted-foreground">
                   <div className="flex flex-wrap gap-2">
                     {team.effectsSent === 0 && <span>No attacks run yet.</span>}
+                    {!!team.effectsAwaiting && (
+                      <Badge className={statusBadge("info")}>{team.effectsAwaiting} not seen yet</Badge>
+                    )}
                     {team.effectsInEffectAuto > 0 && (
                       <Badge className={statusBadge("warning")}>{team.effectsInEffectAuto} still working</Badge>
                     )}
@@ -524,7 +549,9 @@ export function ExerciseGradingPageClient() {
                     )}
                   </div>
                   {team.meanTimeToRemediateMs != null && (
-                    <p>Average time to fix an attack: {formatMs(team.meanTimeToRemediateMs)}</p>
+                    <p title="Measured on the exercise clock. Attacks still working count with the time they have been open.">
+                      Average time to fix an attack: {formatMs(team.meanTimeToRemediateMs)}
+                    </p>
                   )}
                   {team.notificationsDelivered > 0 && (
                     <p>
@@ -694,7 +721,7 @@ export function ExerciseGradingPageClient() {
                             {[
                               slot?.name,
                               v.targetHost,
-                              v.actorUsername ? `by ${v.actorUsername}` : null,
+                              v.actorUsername ? `by ${who(v.actorUsername)}` : null,
                               v.source === "auto" ? "found by LUX" : "reported",
                               formatActionDateTime(v.createdAt),
                             ]
@@ -711,7 +738,7 @@ export function ExerciseGradingPageClient() {
                         )}
                         {v.reviewNote && (
                           <p className="mt-1 text-xs text-muted-foreground">
-                            Reviewed by <strong>{v.reviewedBy}</strong>: {v.reviewNote}
+                            Reviewed by <strong>{who(v.reviewedBy)}</strong>: {v.reviewNote}
                           </p>
                         )}
                         {isPending && (
@@ -788,7 +815,7 @@ export function ExerciseGradingPageClient() {
                   Attacks
                 </CardTitle>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  LUX checks most of these by itself. Grade the rest by hand.
+                  LUX checks most of these by itself, and points count once a check sees the attack. A grade you set by hand stays until you hand it back.
                 </p>
               </div>
               <div className="flex flex-wrap gap-1">
@@ -796,6 +823,7 @@ export function ExerciseGradingPageClient() {
                   [
                     ["all", "All"],
                     ["manual", manualPendingCount > 0 ? `To grade (${manualPendingCount})` : "To grade"],
+                    ["awaiting", "Not seen yet"],
                     ["in_effect", "Still working"],
                     ["blocked", "Blocked"],
                   ] as const
@@ -826,29 +854,15 @@ export function ExerciseGradingPageClient() {
                       const targetName = effect.targetProxmoxId
                         ? (vmByProxmoxId.get(effect.targetProxmoxId)?.name ?? effect.targetName)
                         : null
-                      const hasAutoCheck = effect.checkSpec != null && effect.targetProxmoxId != null
+                      const badge = gradeBadge(effect, grade)
+                      const outcome = effect.calderaLinkId ? calderaLinkOutcome(effect.calderaLinkStatus) : null
                       return (
                         <li key={effect.id} className="rounded-md border border-border p-3 text-sm">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="font-medium">{effect.label}</span>
-                              <Badge
-                                className={statusBadge(
-                                  grade?.status === "blocked"
-                                    ? "success"
-                                    : grade?.status === "unknown"
-                                      ? "neutral"
-                                      : "warning",
-                                )}
-                              >
-                                {grade?.status === "blocked"
-                                  ? "Blocked"
-                                  : grade?.status === "unknown"
-                                    ? "Unknown"
-                                    : hasAutoCheck
-                                      ? "Still working"
-                                      : "Needs a grade"}
-                              </Badge>
+                              <Badge className={statusBadge(badge.tone)}>{badge.label}</Badge>
+                              {grade?.override && <Badge variant="outline">Set by hand</Badge>}
                             </div>
                             <span className="text-xs text-muted-foreground">
                               {[
@@ -864,12 +878,18 @@ export function ExerciseGradingPageClient() {
                           </div>
                           {grade?.lastOutput && (
                             <p className="mt-1 font-mono text-xs text-muted-foreground">
-                              Last check: {grade.lastOutput}
+                              Last check{grade.lastCheckedAt ? ` ${formatActionDateTime(grade.lastCheckedAt)}` : ""}: {grade.lastOutput}
                             </p>
                           )}
-                          {grade && (
+                          {grade?.lastError && <p className="mt-1 text-xs text-destructive">Check failed: {grade.lastError}</p>}
+                          {grade?.status === "awaiting" && (
+                            <p className={cn("mt-1 text-xs", outcome?.failed ? "text-destructive" : "text-muted-foreground")}>
+                              {outcome ? `${outcome.label}. ` : ""}No points count until a check sees this on the target.
+                            </p>
+                          )}
+                          {grade && grade.status !== "awaiting" && (
                             <p className="mt-1 text-xs text-muted-foreground">
-                              Graded {formatActionDateTime(grade.recordedAt)} by {grade.recordedBy}
+                              Graded {formatActionDateTime(grade.recordedAt)} by {who(grade.recordedBy)}
                               {grade.note ? `: ${grade.note}` : ""}
                             </p>
                           )}
@@ -908,6 +928,17 @@ export function ExerciseGradingPageClient() {
                             >
                               Cannot tell
                             </Button>
+                            {grade?.override && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={gradingIds.has(effect.id)}
+                                onClick={() => void setGrade(effect.id, "auto", effect.label)}
+                              >
+                                Return to automatic
+                              </Button>
+                            )}
                           </div>
                         </li>
                       )

@@ -1,4 +1,5 @@
 import "server-only"
+import { logWarn } from "@/lib/logs/log-safe"
 
 import type { RangeObject, VMObject } from "@/lib/core/types"
 import { bustAdminCache } from "@/lib/admin/admin-data"
@@ -1010,7 +1011,7 @@ export async function provisionExerciseSlotRange(
       }
       const seats = getSlotPlan(slot.id).analystSeats
       const { manifest, problem } = await loadManifest(slot.blueprintId, apiKey)
-      if (problem) console.warn(`[exercise] ignoring the manifest of ${slot.blueprintId}: ${problem}`)
+      if (problem) logWarn(`[exercise] ignoring the manifest of ${slot.blueprintId}: ${problem}`)
       if (seats > 1) {
         if (!manifest?.seats) throw new Error(problem ?? `LUX could not read how ${slot.blueprintId} adds analyst seats. Try again, or use one seat.`)
         const expanded = expandAnalystSeats(configYaml, manifest.seats, seats)

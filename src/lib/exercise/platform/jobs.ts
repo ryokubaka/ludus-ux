@@ -1,4 +1,5 @@
 import "server-only"
+import { logError } from "@/lib/logs/log-safe"
 
 import { randomUUID } from "crypto"
 import { getDb } from "@/lib/core/db"
@@ -203,7 +204,7 @@ function start(id: string, kind: ExerciseJobKind): void {
   if (!handler || st.running.has(id)) return
   const p = Promise.resolve()
     .then(() => run(id, handler))
-    .catch((err) => console.error(`[exercise-jobs] ${id}:`, message(err)))
+    .catch((err) => logError(`[exercise-jobs] ${id}: ${message(err)}`))
     .finally(() => st.running.delete(id))
   st.running.set(id, p)
 }

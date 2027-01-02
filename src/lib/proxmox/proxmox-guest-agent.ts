@@ -8,7 +8,6 @@
  * feed or tamper with grading results.
  */
 
-import { createHash } from "node:crypto"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
 import { proxmoxAuthHeaders, proxmoxTokenAuth } from "@/lib/proxmox/proxmox-auth"
 import { proxmoxGetNodeForVmid, proxmoxLogin, type ProxmoxAuth } from "@/lib/proxmox/proxmox-http"
@@ -30,7 +29,7 @@ export const GUEST_EXEC_INPUT_MAX = 65_536
 const AUTH_TTL_MS = 30 * 60_000
 const NODE_TTL_MS = 5 * 60_000
 
-const authCache = new Map<string, { at: number; auth: Promise<ProxmoxAuth> }>()
+const authCache = new Map<string, { at: number; password: string; auth: Promise<ProxmoxAuth> }>()
 const nodeCache = new Map<string, { at: number; node: string }>()
 
 /** Proxmox gives up on a silent guest sooner. This only stops a dead connection holding the queue. */
@@ -65,8 +64,7 @@ export function resetProxmoxGuestExecCacheForTests(): void {
 }
 
 function authKey(creds: ExerciseProxmoxCredentials): string {
-  const secret = createHash("sha256").update(creds.password).digest("hex")
-  return `${creds.host}\n${creds.user}\n${secret}`
+  return `${creds.host}\n${creds.user}`
 }
 
 function serviceAuth(creds: ExerciseProxmoxCredentials): Promise<ProxmoxAuth> {
@@ -81,9 +79,10 @@ function cachedLogin(creds: ExerciseProxmoxCredentials): Promise<ProxmoxAuth> {
   if (creds.apiToken) return serviceAuth(creds)
   const key = authKey(creds)
   const hit = authCache.get(key)
-  if (hit && Date.now() - hit.at < AUTH_TTL_MS) return hit.auth
+  // A changed password must sign in again.
+  if (hit && hit.password === creds.password && Date.now() - hit.at < AUTH_TTL_MS) return hit.auth
   const auth = serviceAuth(creds)
-  authCache.set(key, { at: Date.now(), auth })
+  authCache.set(key, { at: Date.now(), password: creds.password, auth })
   auth.catch(() => {
     if (authCache.get(key)?.auth === auth) authCache.delete(key)
   })

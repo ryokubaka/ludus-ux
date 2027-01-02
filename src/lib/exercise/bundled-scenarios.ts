@@ -1,4 +1,5 @@
 import "server-only"
+import { logWarn } from "@/lib/logs/log-safe"
 
 import fs from "fs"
 import path from "path"
@@ -54,7 +55,7 @@ export function listBundledScenarios(): BundledScenario[] {
         scenarioId: savedCopy(yaml, saved)?.id ?? null,
       }]
     } catch (err) {
-      console.warn(`[exercise] sample scenario ${id} is invalid:`, err instanceof Error ? err.message : err)
+      logWarn(`[exercise] sample scenario ${id} is invalid: ${err instanceof Error ? err.message : String(err)}`)
       return []
     }
   })

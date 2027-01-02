@@ -1,4 +1,5 @@
 import "server-only"
+import { logWarn } from "@/lib/logs/log-safe"
 
 import { parseExerciseManifest, summarizeManifest, type ExerciseManifest } from "@/lib/exercise/platform/manifest"
 import { cachedManifest, storeManifest, type CachedManifest } from "@/lib/exercise/platform/manifest-cache"
@@ -70,7 +71,7 @@ async function refresh(blueprintId: string, apiKey: string): Promise<CachedManif
   } catch (err) {
     // Keep the last good copy while the source is unreachable.
     retryAt.set(blueprintId, Date.now() + RETRY_MS)
-    console.warn(`[exercise] could not read the manifest of ${blueprintId}:`, err instanceof Error ? err.message : err)
+    logWarn(`[exercise] could not read the manifest of ${blueprintId}: ${err instanceof Error ? err.message : String(err)}`)
     return previous ?? { manifest: null, problem: null, fetchedAt: 0 }
   }
   let manifest: ExerciseManifest | null = null

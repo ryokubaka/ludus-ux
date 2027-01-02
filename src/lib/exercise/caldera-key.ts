@@ -1,4 +1,5 @@
 import "server-only"
+import { logInfo } from "@/lib/logs/log-safe"
 
 import { proxmoxGuestExec } from "@/lib/proxmox/proxmox-guest-agent"
 import { cachedControlManifest } from "@/lib/exercise/platform/manifest-cache"
@@ -71,7 +72,7 @@ export async function recoverControlCalderaKey(exerciseId: string, rejected: str
     if (!found || found === rejected) return null
     updateExerciseSettings(exerciseId, { controlCalderaApiKey: found })
     attempts().delete(exerciseId)
-    console.log(`[exercise] ${exerciseId}: read a new Caldera key from its VM`)
+    logInfo(`[exercise] ${exerciseId}: read a new Caldera key from its VM`)
     return found
   })()
   attempts().set(exerciseId, attempt)

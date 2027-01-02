@@ -1,4 +1,5 @@
 import "server-only"
+import { logWarn } from "@/lib/logs/log-safe"
 
 import {
   calderaAgentForVm,
@@ -350,7 +351,7 @@ export async function stopExerciseEffect(
       error: err instanceof Error ? err.message : String(err),
     }))
     if (!stopped.ok) {
-      console.warn(`[exercise] Caldera did not stop ${killed.calderaOperationId}: ${stopped.error}`)
+      logWarn(`[exercise] Caldera did not stop ${killed.calderaOperationId}: ${stopped.error}`)
       warning = `Caldera did not stop the operation: ${stopped.error || "no reason given"}`
     }
     dropCalderaCache(slot)
@@ -364,7 +365,7 @@ export async function discardRejectedLink(effect: ExerciseEffect): Promise<void>
   const op = await calderaGetSlotOperation(slot, effect.calderaOperationId).catch(() => null)
   if (!op?.ok) return
   const res = await calderaDecideLink(slot, effect.calderaOperationId, effect.calderaLinkId, "discard").catch(() => null)
-  if (!res?.ok) console.warn(`[exercise] Caldera did not discard a rejected step: ${res?.error}`)
+  if (!res?.ok) logWarn(`[exercise] Caldera did not discard a rejected step: ${res?.error}`)
   dropCalderaCache(slot)
 }
 

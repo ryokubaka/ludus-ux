@@ -1,4 +1,5 @@
 import "server-only"
+import { logWarn } from "@/lib/logs/log-safe"
 import { isExerciseClosed } from "@/lib/exercise/platform/closure-state"
 
 /**
@@ -334,7 +335,7 @@ function followSlot(slotId: string, work: () => Promise<unknown>): void {
   state.provisionCheckedAt.set(slotId, now)
   void work()
     .catch((err: unknown) => {
-      console.warn(`[exercise] follow-up for slot ${slotId} failed:`, err instanceof Error ? err.message : err)
+      logWarn(`[exercise] follow-up for slot ${slotId} failed: ${err instanceof Error ? err.message : String(err)}`)
     })
     .finally(() => {
       state.provisionInflight.delete(slotId)

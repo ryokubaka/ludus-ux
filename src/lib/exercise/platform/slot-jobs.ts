@@ -1,4 +1,5 @@
 import "server-only"
+import { logError, logWarn } from "@/lib/logs/log-safe"
 
 import { sweepExpiredParticipantSessions } from "@/lib/exercise/platform/accounts"
 import { BACKGROUND_SNAPSHOT_TIMEOUT_MS, registerCloseJob } from "@/lib/exercise/platform/closure"
@@ -134,13 +135,13 @@ export function startExercisePlatform(): void {
   try {
     resumeExerciseJobs()
   } catch (err) {
-    console.error("[exercise-jobs] resume failed:", err instanceof Error ? err.message : err)
+    logError(`[exercise-jobs] resume failed: ${err instanceof Error ? err.message : String(err)}`)
   }
   g.__luxExercisePlatformTimer = setInterval(() => {
     try {
       sweepExpiredParticipantSessions(Date.now(), !getSettings().exerciseEnabled)
     } catch (err) {
-      console.warn("[exercise] session sweep failed:", err instanceof Error ? err.message : err)
+      logWarn(`[exercise] session sweep failed: ${err instanceof Error ? err.message : String(err)}`)
     }
   }, 10_000)
   g.__luxExercisePlatformTimer.unref?.()

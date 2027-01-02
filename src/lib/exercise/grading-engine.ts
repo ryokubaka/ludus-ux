@@ -1,4 +1,5 @@
 import "server-only"
+import { logWarn } from "@/lib/logs/log-safe"
 import { archivedScoreboard, listClosedExerciseIds } from "@/lib/exercise/platform/closure-state"
 import { getSettings } from "@/lib/settings/settings-store"
 
@@ -630,7 +631,7 @@ async function schedulerTick(): Promise<void> {
       state.inflight.add(upkeep)
       state.lastSweepByExercise.set(upkeep, now)
       void maintainExerciseEffects(ex)
-        .catch((err) => console.warn(`[exercise-scheduler] upkeep failed for ${ex.id}:`, err instanceof Error ? err.message : err))
+        .catch((err) => logWarn(`[exercise-scheduler] upkeep failed for ${ex.id}: ${err instanceof Error ? err.message : String(err)}`))
         .finally(() => state.inflight.delete(upkeep))
     }
   }
@@ -646,7 +647,7 @@ async function schedulerTick(): Promise<void> {
     if (!state.inflight.has(due)) {
       state.inflight.add(due)
       void runDueScheduledEffects(ex)
-        .catch((err) => console.warn(`[exercise-scheduler] scheduled run failed for ${ex.id}:`, err instanceof Error ? err.message : err))
+        .catch((err) => logWarn(`[exercise-scheduler] scheduled run failed for ${ex.id}: ${err instanceof Error ? err.message : String(err)}`))
         .finally(() => state.inflight.delete(due))
     }
 

@@ -1,29 +1,45 @@
 import "server-only"
 import { getSettings } from "@/lib/settings/settings-store"
 
-import { buildGuestAgentCheckCommand, interpretGuestCheckResult } from "@/lib/exercise/checks"
+import {
+  buildBatchedCheckCommand,
+  buildGuestAgentCheckCommand,
+  canBatchCheck,
+  interpretGuestCheckResult,
+  parseBatchedCheckOutput,
+  type GuestCheckResult,
+} from "@/lib/exercise/checks"
+import { maintainExerciseEffects } from "@/lib/exercise/effect-actions"
 import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import {
+  getExerciseEffect,
+  getExerciseGradeForEffect,
   getExerciseRecord,
   getExerciseVmByProxmoxId,
   insertExerciseCheckRun,
+  latestExerciseCheckRun,
   listExerciseCheckRuns,
   listExerciseEffects,
   listExerciseGrades,
   listExerciseInjects,
   listExerciseMembers,
+  listExercisePauses,
   listExerciseRecords,
   listExerciseRoeViolations,
   listExerciseSlots,
   raiseExerciseRoeViolation,
   recordExerciseGrade,
+  touchExerciseGrade,
 } from "@/lib/exercise/store"
 import {
   checkProvisioningSlots,
+  isSlotConfirmedLive,
   refreshExercisePresence,
   refreshExercisePresenceWithin,
 } from "@/lib/exercise/range-presence"
 import {
+  activeDurationMs,
+  effectHasAutoCheck,
   normalizeExerciseUsername,
   notificationAckLatencyMs,
   type ExerciseCheckRun,
@@ -31,9 +47,11 @@ import {
   type ExerciseGrade,
   type ExerciseInject,
   type ExerciseMember,
+  type ExercisePause,
   type ExerciseRecord,
   type ExerciseRoeViolation,
   type ExerciseSlot,
+  type ExerciseVm,
   type SlotScoreSummary,
 } from "@/lib/exercise/types"
 import { proxmoxGuestExec } from "@/lib/proxmox/proxmox-guest-agent"
@@ -53,7 +71,9 @@ export function computeSlotScore(
   injects: readonly ExerciseInject[] = [],
   members: readonly Pick<ExerciseMember, "username" | "cell" | "slotId">[] = [],
   roeViolations: readonly ExerciseRoeViolation[] = [],
+  clock: { pauses?: readonly ExercisePause[]; now?: number } = {},
 ): SlotScoreSummary {
+  const pauses = clock.pauses ?? []
   const sentEffects = effects
     .filter((fx) => fx.status === "sent" && fx.slotId === slot.id)
     .sort((a, b) => (a.sentAt ?? a.chosenAt) - (b.sentAt ?? b.chosenAt))
@@ -66,6 +86,7 @@ export function computeSlotScore(
   let effectsInEffectManual = 0
   let effectsBlocked = 0
   let effectsUnknown = 0
+  let effectsAwaiting = 0
   const remediationDurations: number[] = []
 
   type TimelineEvent = {
@@ -82,9 +103,26 @@ export function computeSlotScore(
     const status = grade?.status ?? "in_effect"
     const sentTs = fx.sentAt ?? fx.chosenAt
 
+    if (status === "awaiting") {
+      effectsAwaiting++
+      continue
+    }
+    if (status === "blocked" && grade && grade.firstInEffectAt == null && fx.checkSpec?.objective === "hardening") {
+      effectsBlocked++
+      events.push({
+        timestamp: grade.blockedAt ?? grade.recordedAt,
+        delta: +fx.pointsRecovery,
+        event: `Prevented by hardening: ${fx.label}`,
+        effectId: fx.id,
+        status: "blocked",
+      })
+      continue
+    }
+    const startTs = grade?.firstInEffectAt ?? sentTs
+
     // Red action landed on slot -> apply impact penalty
     events.push({
-      timestamp: sentTs,
+      timestamp: startTs,
       delta: -fx.pointsPenalty,
       event: `Red effect sent: ${fx.label}`,
       effectId: fx.id,
@@ -94,9 +132,8 @@ export function computeSlotScore(
     if (status === "blocked") {
       effectsBlocked++
       const blockedTs = grade?.blockedAt ?? grade?.recordedAt ?? sentTs
-      const startTs = grade?.firstInEffectAt ?? sentTs
       if (blockedTs >= startTs) {
-        remediationDurations.push(blockedTs - startTs)
+        remediationDurations.push(activeDurationMs(startTs, blockedTs, pauses))
       }
       events.push({
         timestamp: blockedTs,
@@ -109,7 +146,11 @@ export function computeSlotScore(
       effectsUnknown++
     } else {
       effectsInEffect++
-      if (fx.checkSpec != null && fx.targetProxmoxId != null) {
+      // An open effect counts at the time it has been open so far.
+      if (clock.now != null && clock.now >= startTs) {
+        remediationDurations.push(activeDurationMs(startTs, clock.now, pauses))
+      }
+      if (effectHasAutoCheck(fx)) {
         effectsInEffectAuto++
       } else {
         effectsInEffectManual++
@@ -155,35 +196,26 @@ export function computeSlotScore(
       .filter((m) => m.cell === "blue" && m.slotId === slot.id)
       .map((m) => normalizeExerciseUsername(m.username)),
   )
-  const anyBlueResponders = new Set(
-    members
-      .filter((m) => m.cell === "blue")
-      .map((m) => normalizeExerciseUsername(m.username)),
-  )
   const notifications = injects.filter(
     (inj) =>
       inj.status === "delivered" &&
       (inj.slotId === null || inj.slotId === slot.id) &&
       (inj.audience === "blue" || inj.audience === "all"),
   )
-  const acknowledged = notifications.filter(
-    (inj) =>
-      inj.acknowledgedAt != null &&
+  const ackFor = (inj: ExerciseInject): { acknowledgedAt: number } | null => {
+    const teamAck = inj.acks?.find((a) => a.slotId === slot.id)
+    if (teamAck) return teamAck
+    return inj.acknowledgedAt != null &&
       inj.acknowledgedBy != null &&
-      teamResponders.has(normalizeExerciseUsername(inj.acknowledgedBy)),
-  )
-  // Exercise-wide (slotId === null) notifications share a single acknowledgement
-  // record. Once any Blue team acknowledges a shared notification, other teams
-  // cannot answer it separately so it is no longer counted as pending for them;
-  // non-Blue acknowledgements (e.g. White Cell) do not clear Blue pending counts.
-  const pending = notifications.filter((inj) => {
-    const ackedBy = inj.acknowledgedBy ? normalizeExerciseUsername(inj.acknowledgedBy) : null
-    if (inj.slotId === null) {
-      return !(inj.acknowledgedAt != null && ackedBy != null && anyBlueResponders.has(ackedBy))
-    }
-    return !(inj.acknowledgedAt != null && ackedBy != null && teamResponders.has(ackedBy))
-  })
-  const latencies = acknowledged.map(notificationAckLatencyMs).filter((ms) => ms !== null)
+      teamResponders.has(normalizeExerciseUsername(inj.acknowledgedBy))
+      ? { acknowledgedAt: inj.acknowledgedAt }
+      : null
+  }
+  const acknowledged = notifications.filter((inj) => ackFor(inj) !== null)
+  const pending = notifications.filter((inj) => ackFor(inj) === null)
+  const latencies = acknowledged
+    .map((inj) => notificationAckLatencyMs({ deliveredAt: inj.deliveredAt, acknowledgedAt: ackFor(inj)!.acknowledgedAt }, pauses))
+    .filter((ms) => ms !== null)
 
   const pendingSince = pending.flatMap((inj) => (inj.deliveredAt == null ? [] : [inj.deliveredAt]))
 
@@ -199,6 +231,7 @@ export function computeSlotScore(
     effectsInEffectManual,
     effectsBlocked,
     effectsUnknown,
+    effectsAwaiting,
     meanTimeToRemediateMs,
     notificationsDelivered: notifications.length,
     notificationsAcknowledged: acknowledged.length,
@@ -223,7 +256,8 @@ export function computeExerciseScoreboard(exerciseId: string): SlotScoreSummary[
   const injects = listExerciseInjects(exerciseId)
   const members = listExerciseMembers(exerciseId)
   const roeViolations = listExerciseRoeViolations(exerciseId, undefined, null)
-  return slots.map((slot) => computeSlotScore(exercise, slot, effects, grades, injects, members, roeViolations))
+  const clock = { pauses: listExercisePauses(exerciseId), now: Date.now() }
+  return slots.map((slot) => computeSlotScore(exercise, slot, effects, grades, injects, members, roeViolations, clock))
 }
 
 export interface CheckSweepResult {
@@ -232,12 +266,21 @@ export interface CheckSweepResult {
   inEffect: number
   blocked: number
   errors: number
+  /** Checked effects that have not appeared on the target yet. */
+  awaiting: number
   /** Total sent effects without an automated guest-agent check (including already graded). */
   skippedManual: number
   /** Manual-only sent effects still in effect and awaiting White Cell grading. */
   manualPendingReview: number
   runs: ExerciseCheckRun[]
 }
+
+/** A blocked effect is rechecked this many intervals apart once it has stayed blocked for a while. */
+const SETTLED_AFTER_MS = 10 * 60_000
+const SETTLED_SLOWDOWN = 10
+const MAX_BATCH = 8
+
+type PlannedCheck = { fx: ExerciseEffect; vm: ExerciseVm; argv: string[]; inEffectExitCode: number }
 
 /**
  * Run out-of-band QEMU guest-agent checks for all `sent` effects in an exercise
@@ -249,6 +292,8 @@ export async function runExerciseCheckSweep(
     slotId?: string
     triggeredBy?: string
     source?: "auto" | "manual"
+    /** Someone asked for this sweep: check settled effects too and keep every result. */
+    force?: boolean
     execOverride?: typeof proxmoxGuestExec
   },
 ): Promise<CheckSweepResult> {
@@ -257,18 +302,24 @@ export async function runExerciseCheckSweep(
   const allSentEffects = listExerciseEffects(exerciseId, options?.slotId).filter(
     (fx) => fx.status === "sent" && fx.slotId != null,
   )
-  const effects = allSentEffects.filter(
-    (fx) => fx.targetProxmoxId != null && fx.checkSpec != null,
-  )
-  const manualEffects = allSentEffects.filter(
-    (fx) => fx.targetProxmoxId == null || fx.checkSpec == null,
-  )
   const gradeByEffect = new Map(listExerciseGrades(exerciseId).map((g) => [g.effectId, g]))
+  const automatic = (fx: ExerciseEffect) => effectHasAutoCheck(fx) && !gradeByEffect.get(fx.id)?.override
+  const manualEffects = allSentEffects.filter((fx) => !automatic(fx))
   const manualPendingReview = manualEffects.filter((fx) => {
+    if (gradeByEffect.get(fx.id)?.override) return false
     const status = gradeByEffect.get(fx.id)?.status ?? "in_effect"
     return status === "in_effect"
   }).length
-  const skippedManual = manualEffects.length
+  const source = options?.source ?? "auto"
+  const actorName = options?.triggeredBy || "grading-engine"
+  const now = Date.now()
+  const effects = allSentEffects.filter((fx) => {
+    if (!automatic(fx)) return false
+    const grade = gradeByEffect.get(fx.id)
+    if (options?.force || source !== "auto" || grade?.status !== "blocked" || grade.blockedAt == null || grade.lastCheckedAt == null) return true
+    if (now - grade.blockedAt < SETTLED_AFTER_MS) return true
+    return now - grade.lastCheckedAt >= exercise.checkIntervalSeconds * 1000 * SETTLED_SLOWDOWN
+  })
 
   const summary: CheckSweepResult = {
     exerciseId,
@@ -276,21 +327,89 @@ export async function runExerciseCheckSweep(
     inEffect: 0,
     blocked: 0,
     errors: 0,
-    skippedManual,
+    awaiting: 0,
+    skippedManual: manualEffects.length,
     manualPendingReview,
     runs: [],
   }
   if (effects.length === 0) return summary
 
   // Checks run commands inside a VM, so its VMID must still belong to this exercise.
-  if (!options?.execOverride) await refreshExercisePresenceWithin(exerciseId, 5_000)
+  if (!options?.execOverride) await refreshExercisePresenceWithin(exerciseId, 8_000)
   const execFn = options?.execOverride ?? proxmoxGuestExec
   const creds = options?.execOverride
     ? { host: "mock", user: "mock", password: "mock" }
     : resolveExerciseProxmoxCredentials()
   const auth = options?.execOverride ? undefined : await proxmoxLogin(creds.host, creds.user, creds.password)
-  const source = options?.source ?? "auto"
-  const actorName = options?.triggeredBy || "grading-engine"
+
+  function record(fx: ExerciseEffect, vm: ExerciseVm, result: GuestCheckResult, inEffectExitCode: number, durationMs: number) {
+    // The team may have been reset, or the grade overridden, while the check ran.
+    const current = getExerciseEffect(fx.id)
+    const grade = getExerciseGradeForEffect(fx.id)
+    if (!current || current.archivedAt || grade?.override) return
+    const { status, snippet } = interpretGuestCheckResult(result, inEffectExitCode)
+    summary.checked++
+
+    const previous = source === "auto" && !options?.force ? latestExerciseCheckRun(fx.id) : null
+    if (!previous || previous.status !== status || previous.outputSnippet !== snippet) {
+      summary.runs.push(
+        insertExerciseCheckRun({
+          exerciseId,
+          slotId: fx.slotId!,
+          effectId: fx.id,
+          targetProxmoxId: vm.proxmoxId,
+          status,
+          exitCode: result.exitCode,
+          outputSnippet: snippet,
+          durationMs,
+          source,
+        }),
+      )
+    }
+
+    if (status !== "in_effect" && status !== "blocked") {
+      summary.errors++
+      touchExerciseGrade(fx.id, { error: snippet })
+      if (vm.cell === "blue" && /guest agent is not running/i.test(snippet)) {
+        try {
+          raiseExerciseRoeViolation({
+            exerciseId,
+            slotId: fx.slotId,
+            ruleId: "guest_agent_tamper",
+            source: "auto",
+            targetHost: vm.name,
+            details: `Out-of-band grading probe on ${vm.name} (VMID ${vm.proxmoxId}) reported: ${snippet}`,
+            createdBy: "grading-engine",
+            dedupeWindowMs: 15 * 60_000,
+          })
+        } catch {
+          // non-fatal
+        }
+      }
+      return
+    }
+
+    if (grade?.status === "awaiting" && status === "blocked" && fx.checkSpec?.objective !== "hardening") {
+      summary.awaiting++
+      touchExerciseGrade(fx.id, { output: snippet })
+      return
+    }
+    if (status === "in_effect") summary.inEffect++
+    else summary.blocked++
+    if (grade?.status === status) {
+      touchExerciseGrade(fx.id, { output: snippet })
+      return
+    }
+    recordExerciseGrade({
+      exerciseId,
+      slotId: fx.slotId,
+      effectId: fx.id,
+      status,
+      recordedBy: actorName,
+      source,
+      output: snippet,
+    })
+  }
 
   // Bounded concurrency: up to 4 DIFFERENT VMs in parallel, strictly serialized per VM
   // so multiple checks targeting the same VM never saturate its QEMU guest-agent channel
@@ -306,87 +425,60 @@ export async function runExerciseCheckSweep(
   const concurrency = Math.min(4, vmQueues.length)
   let queueIdx = 0
 
+  const exec = (vm: ExerciseVm, argv: string[], os: "windows" | "linux") =>
+    withVmGuestExecLock(vm.proxmoxId, () =>
+      execFn(creds, vm.proxmoxId, argv, { auth, timeoutMs: os === "windows" ? 45_000 : 20_000 }),
+    )
+
+  async function runOne(check: PlannedCheck) {
+    const res = await exec(check.vm, check.argv, check.fx.checkSpec!.os)
+    record(check.fx, check.vm, res, check.inEffectExitCode, res.durationMs)
+  }
+
+  async function runBatch(batch: PlannedCheck[]) {
+    if (batch.length === 1) return runOne(batch[0]!)
+    const { vm } = batch[0]!
+    const os = batch[0]!.fx.checkSpec!.os
+    const argv = buildBatchedCheckCommand(os, batch.map((c) => ({ spec: c.fx.checkSpec!, argv: c.argv })))
+    const res = await exec(vm, argv, os)
+    const share = Math.round(res.durationMs / batch.length)
+    const parts = parseBatchedCheckOutput(res, batch.length)
+    if (parts) {
+      batch.forEach((c, i) => record(c.fx, vm, parts[i]!, c.inEffectExitCode, share))
+    } else if (!res.ok && !/timed out/i.test(res.error ?? "")) {
+      for (const c of batch) record(c.fx, vm, res, c.inEffectExitCode, share)
+    } else {
+      for (const c of batch) await runOne(c)
+    }
+  }
+
   async function worker() {
     while (queueIdx < vmQueues.length) {
       const vmEffects = vmQueues[queueIdx++]!
-      for (const fx of vmEffects) {
-        const vm = getExerciseVmByProxmoxId(fx.targetProxmoxId!)
-        if (!vm || vm.exerciseId !== exerciseId || !fx.checkSpec || !fx.slotId) continue
-        let argv: string[]
-        let inEffectExitCode: number
-        try {
-          const built = buildGuestAgentCheckCommand(fx.checkSpec)
-          argv = built.argv
-          inEffectExitCode = built.inEffectExitCode
-        } catch (err) {
-          const run = insertExerciseCheckRun({
-            exerciseId,
-            slotId: fx.slotId,
-            effectId: fx.id,
-            targetProxmoxId: vm.proxmoxId,
-            status: "error",
-            exitCode: null,
-            outputSnippet: err instanceof Error ? err.message : String(err),
-            durationMs: 0,
-            source,
-          })
-          summary.checked++
-          summary.errors++
-          summary.runs.push(run)
-          continue
+      const vm = getExerciseVmByProxmoxId(vmEffects[0]!.targetProxmoxId!)
+      if (!vm || vm.exerciseId !== exerciseId) continue
+      if (!options?.execOverride && !isSlotConfirmedLive(vm.slotId)) {
+        for (const fx of vmEffects) {
+          record(fx, vm, { ok: false, exitCode: null, stdout: "", stderr: "", error: "Ludus did not confirm this VM still exists." }, 0, 0)
         }
-
-        const timeoutMs = fx.checkSpec.os === "windows" ? 45_000 : 20_000
-        const res = await withVmGuestExecLock(vm.proxmoxId, () =>
-          execFn(creds, vm.proxmoxId, argv, { auth, timeoutMs }),
-        )
-        const interpreted = interpretGuestCheckResult(res, inEffectExitCode)
-        const run = insertExerciseCheckRun({
-          exerciseId,
-          slotId: fx.slotId,
-          effectId: fx.id,
-          targetProxmoxId: vm.proxmoxId,
-          status: interpreted.status,
-          exitCode: res.exitCode,
-          outputSnippet: interpreted.snippet,
-          durationMs: res.durationMs,
-          source,
-        })
-        summary.checked++
-        summary.runs.push(run)
-
-        if (interpreted.status === "in_effect" || interpreted.status === "blocked") {
-          if (interpreted.status === "in_effect") summary.inEffect++
-          else summary.blocked++
-          recordExerciseGrade({
-            exerciseId,
-            slotId: fx.slotId,
-            effectId: fx.id,
-            status: interpreted.status,
-            recordedBy: actorName,
-            source,
-            output: interpreted.snippet,
-          })
-        } else {
-          summary.errors++
-          if (vm.cell === "blue" && /guest agent is not running/i.test(interpreted.snippet)) {
-            try {
-              raiseExerciseRoeViolation({
-                exerciseId,
-                slotId: fx.slotId,
-                ruleId: "guest_agent_tamper",
-                source: "auto",
-                targetHost: vm.name,
-                details: `Out-of-band grading probe on ${vm.name} (VMID ${vm.proxmoxId}) reported: ${interpreted.snippet}`,
-                createdBy: "grading-engine",
-                dedupeWindowMs: 15 * 60_000,
-              })
-            } catch {
-              // non-fatal
-            }
-          }
+        continue
+      }
+      const batchable: Record<"windows" | "linux", PlannedCheck[]> = { windows: [], linux: [] }
+      const single: PlannedCheck[] = []
+      for (const fx of vmEffects) {
+        if (fx.slotId !== vm.slotId) continue
+        try {
+          const check = { fx, vm, ...buildGuestAgentCheckCommand(fx.checkSpec!) }
+          if (canBatchCheck(fx.checkSpec!, check.argv)) batchable[fx.checkSpec!.os].push(check)
+          else single.push(check)
+        } catch (err) {
+          record(fx, vm, { ok: false, exitCode: null, stdout: "", stderr: "", error: err instanceof Error ? err.message : String(err) }, 0, 0)
         }
       }
+      for (const list of Object.values(batchable)) {
+        for (let i = 0; i < list.length; i += MAX_BATCH) await runBatch(list.slice(i, i + MAX_BATCH))
+      }
+      for (const check of single) await runOne(check)
     }
   }
 
@@ -462,6 +554,14 @@ async function schedulerTick(): Promise<void> {
     const every = ex.status === "ended" ? 10 * 60_000 : 60_000
     void refreshExercisePresence(ex.id, { maxAgeMs: every })
     if (ex.status !== "ended") checkProvisioningSlots(ex.id)
+    const upkeep = `upkeep:${ex.id}`
+    if (ex.status !== "ended" && !state.inflight.has(upkeep) && now - (state.lastSweepByExercise.get(upkeep) ?? 0) >= 30_000) {
+      state.inflight.add(upkeep)
+      state.lastSweepByExercise.set(upkeep, now)
+      void maintainExerciseEffects(ex)
+        .catch((err) => console.warn(`[exercise-scheduler] upkeep failed for ${ex.id}:`, err instanceof Error ? err.message : err))
+        .finally(() => state.inflight.delete(upkeep))
+    }
   }
 
   const exercises = allExercises.filter((ex) => ex.status === "running")

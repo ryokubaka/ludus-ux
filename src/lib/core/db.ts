@@ -1158,6 +1158,75 @@ function runMigrations(db: BetterSqlite3.Database): void {
     (db) => {
       db.exec(`CREATE INDEX IF NOT EXISTS idx_exercise_grades_exercise ON exercise_grades(exercise_id)`)
     },
+    // v34 — Confirmed grading, sticky overrides, per-team acknowledgements, clock pauses,
+    // stable member identity, queued deploys, and bound Caldera actions.
+    (db) => {
+      const add = (table: string, column: string, type: string) => {
+        const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+        if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`)
+      }
+      add("exercises", "access_policy", "TEXT NOT NULL DEFAULT 'always'")
+      add("exercise_effects", "caldera_command", "TEXT")
+      add("exercise_effects", "caldera_host", "TEXT")
+      add("exercise_effects", "caldera_facts_json", "TEXT")
+      add("exercise_effects", "caldera_link_status", "INTEGER")
+      add("exercise_effects", "decision_note", "TEXT")
+      add("exercise_effects", "archived_at", "INTEGER")
+      add("exercise_effects", "sending_at", "INTEGER")
+      add("exercise_grades", "override", "INTEGER NOT NULL DEFAULT 0")
+      add("exercise_grades", "last_error", "TEXT")
+      add("exercise_injects", "from_scenario", "INTEGER NOT NULL DEFAULT 0")
+      add("exercise_vms", "hostname", "TEXT")
+      add("exercise_vms", "manual_mapping", "INTEGER NOT NULL DEFAULT 0")
+      add("exercise_slots", "deploy_queued_at", "INTEGER")
+      add("exercise_slots", "testing_attempts", "INTEGER NOT NULL DEFAULT 0")
+      add("exercise_slots", "testing_retry_at", "INTEGER")
+      db.exec(`
+        UPDATE exercise_grades SET note = NULL WHERE note IN (
+          'Recorded when the approved effect was sent.', 'Manual Red Cell objective logged as executed.',
+          'Approved effect dispatched to Caldera.', 'Approved effect recorded as sent.');
+        UPDATE exercise_injects SET from_scenario = 1
+        WHERE created_at = (SELECT e.created_at FROM exercises e WHERE e.id = exercise_injects.exercise_id);
+        CREATE TABLE IF NOT EXISTS exercise_inject_acks (
+          inject_id       TEXT    NOT NULL,
+          slot_id         TEXT    NOT NULL,
+          acknowledged_by TEXT    NOT NULL,
+          acknowledged_at INTEGER NOT NULL,
+          PRIMARY KEY (inject_id, slot_id),
+          FOREIGN KEY (inject_id) REFERENCES exercise_injects(id) ON DELETE CASCADE,
+          FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+        );
+        INSERT OR IGNORE INTO exercise_inject_acks (inject_id, slot_id, acknowledged_by, acknowledged_at)
+          SELECT i.id, m.slot_id, i.acknowledged_by, i.acknowledged_at
+          FROM exercise_injects i
+          JOIN exercise_members m ON m.exercise_id = i.exercise_id AND m.username = lower(i.acknowledged_by)
+          WHERE i.slot_id IS NULL AND i.acknowledged_at IS NOT NULL AND m.cell = 'blue' AND m.slot_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS exercise_pauses (
+          exercise_id TEXT    NOT NULL,
+          paused_at   INTEGER NOT NULL,
+          resumed_at  INTEGER,
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_pauses_exercise ON exercise_pauses(exercise_id, paused_at);
+        CREATE TABLE IF NOT EXISTS exercise_identities (
+          user_id      TEXT PRIMARY KEY,
+          login        TEXT,
+          display_name TEXT,
+          updated_at   INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_identities_login ON exercise_identities(login);
+        CREATE TABLE IF NOT EXISTS exercise_caldera_holds (
+          exercise_id  TEXT NOT NULL,
+          slot_id      TEXT NOT NULL,
+          operation_id TEXT NOT NULL,
+          link_id      TEXT NOT NULL DEFAULT '',
+          kind         TEXT NOT NULL,
+          PRIMARY KEY (slot_id, operation_id, link_id),
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+          FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+        );
+      `)
+    },
   ]
 
   for (let v = current; v < migrations.length; v++) {

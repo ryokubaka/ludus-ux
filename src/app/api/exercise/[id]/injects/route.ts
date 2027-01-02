@@ -10,7 +10,7 @@ import {
   listExerciseInjects,
   updateExerciseInjectStatus,
 } from "@/lib/exercise/store"
-import { isExerciseInjectAudience } from "@/lib/exercise/types"
+import { injectForTeam, isExerciseInjectAudience } from "@/lib/exercise/types"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function GET(
@@ -98,7 +98,7 @@ export async function PATCH(
     return NextResponse.json({ error: "Not assigned to this exercise." }, { status: 403 })
   }
 
-  const body = await parseJsonBody<{ injectId?: unknown; action?: unknown }>(request)
+  const body = await parseJsonBody<{ injectId?: unknown; action?: unknown; slotId?: unknown }>(request)
   const injectId = typeof body.injectId === "string" ? body.injectId : ""
   const action = body.action
   if (!injectId || (action !== "deliver" && action !== "cancel" && action !== "acknowledge" && action !== "rescind_ack")) {
@@ -109,10 +109,22 @@ export async function PATCH(
     return NextResponse.json({ error: "Only white cell, exercise control, or admins can deliver or cancel injects." }, { status: 403 })
   }
 
-  const target = listExerciseInjects(id).find((inj) => inj.id === injectId)
-  if (!target || !canSeeInject(actor.isAdmin, member?.cell ?? null, member?.slotId ?? null, target)) {
+  const stored = listExerciseInjects(id).find((inj) => inj.id === injectId)
+  if (!stored || !canSeeInject(actor.isAdmin, member?.cell ?? null, member?.slotId ?? null, stored)) {
     return NextResponse.json({ error: "Inject not found." }, { status: 404 })
   }
+  const isBlue = !actor.isAdmin && member?.cell === "blue"
+  const teamSlotId = stored.acks
+    ? isBlue
+      ? member.slotId
+      : typeof body.slotId === "string" && body.slotId
+        ? body.slotId
+        : (member?.slotId ?? null)
+    : null
+  if (action === "rescind_ack" && stored.acks && !memberCanActOnSlot(actor.isAdmin, member, teamSlotId)) {
+    return NextResponse.json({ error: "That acknowledgement is outside your exercise assignment." }, { status: 403 })
+  }
+  const target = injectForTeam(stored, teamSlotId)
   if (action === "acknowledge" && !canAcknowledgeInject(actor.isAdmin, member?.cell ?? null, target)) {
     return NextResponse.json({ error: "Only the notification's recipients can acknowledge it." }, { status: 403 })
   }
@@ -124,7 +136,8 @@ export async function PATCH(
   }
 
   try {
-    const inject = updateExerciseInjectStatus(id, injectId, action, actor.username, target)
+    const updated = updateExerciseInjectStatus(id, injectId, action, actor.username, target, teamSlotId)
+    const inject = isBlue ? injectForTeam(updated, teamSlotId) : updated
     logLuxRouteAction(request, gate.session, { detail: `exercise=${id} inject=${injectId} action=${action}` })
     return NextResponse.json({ inject })
   } catch (err) {

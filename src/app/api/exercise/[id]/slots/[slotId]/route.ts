@@ -2,12 +2,16 @@ import { NextRequest, NextResponse } from "next/server"
 import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { parseJsonBody } from "@/lib/session/require-session"
+import { assertExerciseHotcloneAllowed } from "@/lib/exercise/hotclone-support"
+import { revokeExerciseVncSessions } from "@/lib/proxmox/vnc-token-store"
 import {
   deleteExerciseSlot,
   getExerciseSlot,
+  listExerciseVms,
   updateExerciseSlot,
 } from "@/lib/exercise/store"
 import {
+  cancelQueuedDeploy,
   ensureExerciseSlotTestingMode,
   provisionExerciseSlotRange,
   resetExerciseSlotToClean,
@@ -45,6 +49,7 @@ export async function PATCH(
   }>(request)
 
   try {
+    if (typeof body.hotcloneSourceId === "string" && body.hotcloneSourceId.trim()) assertExerciseHotcloneAllowed()
     const updated = updateExerciseSlot(slotId, {
       name: typeof body.name === "string" ? body.name : undefined,
       blueprintId: typeof body.blueprintId === "string" ? body.blueprintId : undefined,
@@ -111,6 +116,11 @@ export async function POST(
       })
       return finishAdminResponse(NextResponse.json(result), admin)
     }
+    if (action === "cancel_queued") {
+      const updated = cancelQueuedDeploy(slot)
+      logLuxRouteAction(request, admin.session, { detail: `slot=${slotId} cancel_queued` })
+      return finishAdminResponse(NextResponse.json({ slot: updated }), admin)
+    }
     if (action === "clean_snapshot") {
       const result = await snapshotExerciseSlotClean(slot, fallbackKey)
       logLuxRouteAction(request, admin.session, { detail: `slot=${slotId} clean_snapshot` })
@@ -137,7 +147,7 @@ export async function POST(
     }
     return finishAdminResponse(
       NextResponse.json(
-        { error: "Action must be sync_vms, provision, clean_snapshot, reset, or enable_testing." },
+        { error: "Action must be sync_vms, provision, cancel_queued, clean_snapshot, reset, or enable_testing." },
         { status: 400 },
       ),
       admin,
@@ -162,7 +172,9 @@ export async function DELETE(
   if (!slot || slot.exerciseId !== id) {
     return finishAdminResponse(NextResponse.json({ error: "Slot not found" }, { status: 404 }), admin)
   }
+  const vmids = new Set(listExerciseVms(id, slotId).map((vm) => String(vm.proxmoxId)))
   deleteExerciseSlot(slotId)
+  revokeExerciseVncSessions(id, (s) => !!s.vmid && vmids.has(s.vmid), "This team was removed from the exercise")
   invalidateExercisePresence(id)
   logLuxRouteAction(request, admin.session, { detail: `exercise=${id} slot=${slotId} deleted` })
   return finishAdminResponse(NextResponse.json({ ok: true }), admin)

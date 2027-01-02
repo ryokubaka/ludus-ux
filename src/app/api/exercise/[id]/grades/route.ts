@@ -5,6 +5,7 @@ import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { canRecordGrade, canSeeGrading, memberCanActOnSlot } from "@/lib/exercise/access"
 import { computeExerciseScoreboard, runExerciseCheckSweep } from "@/lib/exercise/grading-engine"
 import {
+  clearExerciseGradeOverride,
   getExerciseEffect,
   getExerciseMember,
   getExerciseRecord,
@@ -12,7 +13,7 @@ import {
   listExerciseGrades,
   recordExerciseGrade,
 } from "@/lib/exercise/store"
-import { isExerciseGradeStatus } from "@/lib/exercise/types"
+import { effectHasAutoCheck, isExerciseGradeStatus } from "@/lib/exercise/types"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function GET(
@@ -73,6 +74,7 @@ export async function POST(
         slotId,
         triggeredBy: actor.username,
         source: "auto",
+        force: true,
       })
       logLuxRouteAction(request, gate.session, {
         detail: `exercise=${id} run_checks checked=${sweep.checked} in_effect=${sweep.inEffect} blocked=${sweep.blocked} errors=${sweep.errors}`,
@@ -88,7 +90,20 @@ export async function POST(
     }
   }
 
-  if (!isExerciseGradeStatus(body.status) || typeof body.effectId !== "string") {
+  if (body.action === "clear_override" && typeof body.effectId === "string") {
+    const effect = getExerciseEffect(body.effectId)
+    if (!effect || effect.exerciseId !== id) return NextResponse.json({ error: "Effect not found." }, { status: 404 })
+    if (!inScope(effect)) return outOfScope
+    try {
+      const grade = clearExerciseGradeOverride(effect.id)
+      logLuxRouteAction(request, gate.session, { detail: `exercise=${id} clear_override effect=${effect.id}` })
+      return NextResponse.json({ grade, scoreboard: computeExerciseScoreboard(id).filter(inScope) })
+    } catch (err) {
+      return NextResponse.json({ error: err instanceof Error ? err.message : "Could not clear that override." }, { status: 400 })
+    }
+  }
+
+  if (!isExerciseGradeStatus(body.status) || body.status === "awaiting" || typeof body.effectId !== "string") {
     return NextResponse.json(
       { error: "Grade needs an effectId and status of in_effect, blocked, or unknown." },
       { status: 400 },
@@ -103,6 +118,7 @@ export async function POST(
       status: body.status,
       recordedBy: actor.username,
       source: "manual",
+      override: !!effect && effectHasAutoCheck(effect),
       note: typeof body.note === "string" ? body.note : null,
     })
     logLuxRouteAction(request, gate.session, {

@@ -66,6 +66,7 @@ export async function GET(request: NextRequest) {
       viewOnly: exerciseConsole.viewOnly,
       exerciseId: exerciseConsole.vm?.exerciseId,
       exerciseCell: exerciseConsole.cell ?? undefined,
+      exerciseUser: exerciseConsole.username,
     })
 
     logLuxRouteAction(request, session, {

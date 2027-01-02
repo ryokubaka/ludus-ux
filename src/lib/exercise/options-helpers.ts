@@ -1,3 +1,4 @@
+import { suggestEffectTarget, type EffectTargetVm } from "@/lib/exercise/effect-targets"
 import type { ControlZoneStatus, ExerciseCatalogItem, ExerciseInjectAudience } from "@/lib/exercise/types"
 
 export interface ExerciseBlueprintOption {
@@ -67,7 +68,13 @@ export interface ExerciseExistingRangeOption {
   owner: string | null
   alreadyAttached: boolean
   attachedSlotName: string | null
+  /** Why this range cannot be a team's range. */
+  attachBlocked?: string | null
   vms: ExerciseExistingRangeVmOption[]
+}
+
+export function isAttachableRange(range: Pick<ExerciseExistingRangeOption, "alreadyAttached" | "attachBlocked">): boolean {
+  return !range.alreadyAttached && !range.attachBlocked
 }
 
 export interface ExerciseScenarioSummary {
@@ -458,24 +465,10 @@ export function suggestExerciseName(existingNames: Iterable<string>, now = new D
 /**
  * Pick the best default Blue Team target VM for a catalog effect based on `targetRoles`.
  */
-export function pickDefaultTargetVmId(
-  effect: ExerciseCatalogItem | null,
-  targets: Array<{ proxmoxId: number; roleTag: string | null; zone: string; name: string }>,
-): number | null {
+export function pickDefaultTargetVmId(effect: ExerciseCatalogItem | null, targets: EffectTargetVm[]): number | null {
   if (targets.length === 0) return null
-  if (effect?.targetRoles && effect.targetRoles.length > 0) {
-    for (const role of effect.targetRoles) {
-      const normalized = role.toLowerCase()
-      const byRole = targets.find((t) => (t.roleTag || "").toLowerCase() === normalized)
-      if (byRole) return byRole.proxmoxId
-    }
-    for (const role of effect.targetRoles) {
-      const normalized = role.toLowerCase()
-      const byName = targets.find((t) => t.name.toLowerCase().includes(normalized))
-      if (byName) return byName.proxmoxId
-    }
-  }
-  return targets[0]!.proxmoxId
+  if (!effect) return targets[0]!.proxmoxId
+  return suggestEffectTarget(effect, targets)?.proxmoxId ?? null
 }
 
 /** Target choice before the operator picks one: suggest a VM that fits the effect. */
@@ -489,7 +482,7 @@ export const AUTO_TARGET_VM = "__auto__"
 export function resolveTargetVmSelection(
   selection: string,
   effect: ExerciseCatalogItem | null,
-  targets: Array<{ proxmoxId: number; roleTag: string | null; zone: string; name: string }>,
+  targets: EffectTargetVm[],
 ): string {
   if (selection === "") return ""
   if (targets.some((t) => String(t.proxmoxId) === selection)) return selection

@@ -23,6 +23,7 @@ export const SCENARIO_TARGET_ROLES = [
   "hmi",
   "plc",
   "sim",
+  "target",
 ] as const
 
 /** Same limits `parseScenarioYaml` clamps to. */
@@ -64,6 +65,11 @@ export interface ScenarioEffectDraft {
   calderaAdversaryId: string
   /** `default_params` the check fields above do not cover, kept so a load and save loses nothing. */
   extraParams: Record<string, string>
+  targetHost?: string
+  calderaHost?: string
+  calderaFacts?: Record<string, string>
+  checkGroupName?: string
+  checkObjective?: ExerciseCheckSpec["objective"]
 }
 
 export interface ScenarioNotificationDraft {
@@ -200,6 +206,11 @@ function itemToEffectDraft(item: ExerciseCatalogItem, id: string): ScenarioEffec
     calderaAbilityId: item.calderaAbilityId ?? "",
     calderaAdversaryId: item.calderaAdversaryId ?? "",
     extraParams: Object.fromEntries(Object.entries(params).filter(([key]) => !owned.includes(key))),
+    ...(item.targetHost ? { targetHost: item.targetHost } : {}),
+    ...(item.calderaHost ? { calderaHost: item.calderaHost } : {}),
+    ...(item.calderaFacts ? { calderaFacts: { ...item.calderaFacts } } : {}),
+    ...(check?.groupName ? { checkGroupName: check.groupName } : {}),
+    ...(check?.objective ? { checkObjective: check.objective } : {}),
   }
 }
 
@@ -259,6 +270,8 @@ export function effectDraftToCheckSpec(effect: ScenarioEffectDraft): ExerciseChe
     spec[effect.checkParamKey] = effect.checkParamValue.trim()
   }
   if (effect.checkInEffectExitCode !== null) spec.inEffectExitCode = effect.checkInEffectExitCode
+  if (effect.checkParamKey === "username" && effect.checkGroupName?.trim()) spec.groupName = effect.checkGroupName.trim()
+  if (effect.checkObjective) spec.objective = effect.checkObjective
   return spec
 }
 
@@ -279,14 +292,19 @@ function effectToYamlObject(effect: ScenarioEffectDraft): Record<string, unknown
   if (effect.mitreTechnique.trim()) out.mitre_technique = effect.mitreTechnique.trim()
   if (effect.summary.trim()) out.summary = effect.summary.trim()
   if (effect.targetRoles.length > 0) out.target_roles = [...effect.targetRoles]
+  if (effect.targetHost?.trim()) out.target_host = effect.targetHost.trim()
   const params = effectDefaultParams(effect)
   if (Object.keys(params).length > 0) out.default_params = params
   out.points_penalty = effect.pointsPenalty
   out.points_recovery = effect.pointsRecovery
-  const caldera: Record<string, string> = {}
+  const caldera: Record<string, unknown> = {}
   if (effect.calderaAdversaryId.trim()) caldera.adversary_id = effect.calderaAdversaryId.trim()
   if (effect.calderaAbilityId.trim()) caldera.ability_id = effect.calderaAbilityId.trim()
-  if (Object.keys(caldera).length > 0) out.caldera = caldera
+  if (Object.keys(caldera).length > 0) {
+    if (effect.calderaHost?.trim()) caldera.host = effect.calderaHost.trim()
+    if (effect.calderaFacts) caldera.facts = { ...effect.calderaFacts }
+    out.caldera = caldera
+  }
   const check = effectDraftToCheckSpec(effect)
   if (check) out.check = check
   return out

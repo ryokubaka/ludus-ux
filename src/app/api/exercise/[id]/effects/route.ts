@@ -3,8 +3,8 @@ import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { canChooseEffect, canSeeEffects, memberCanActOnSlot } from "@/lib/exercise/access"
+import { proposeExerciseEffect } from "@/lib/exercise/effect-actions"
 import {
-  chooseExerciseEffect,
   getExerciseMember,
   getExerciseRecord,
   listExerciseEffects,
@@ -77,29 +77,27 @@ export async function POST(
   }
 
   const catalogId = typeof body.catalogId === "string" ? body.catalogId : ""
-  const allowCustomMitre = catalogId.startsWith("caldera:") || catalogId.startsWith("manual:")
-  const mitreField = (value: unknown) =>
-    allowCustomMitre && typeof value === "string" ? value.trim().slice(0, 120) || null : null
+  const text = (value: unknown, max = 200) => (typeof value === "string" ? value.trim().slice(0, max) || null : null)
 
   try {
-    const effect = chooseExerciseEffect({
+    const effect = await proposeExerciseEffect({
       exerciseId: id,
       slotId: member?.slotId ?? requestedSlotId,
       catalogId,
-      label: typeof body.label === "string" ? body.label : undefined,
-      mitreTactic: mitreField(body.mitreTactic),
-      mitreTechnique: mitreField(body.mitreTechnique),
+      label: text(body.label) ?? undefined,
+      mitreTactic: text(body.mitreTactic, 120),
+      mitreTechnique: text(body.mitreTechnique, 120),
       chosenBy: actor.username,
       targetProxmoxId:
         body.targetProxmoxId == null || body.targetProxmoxId === ""
           ? null
           : Number(body.targetProxmoxId),
       params,
-      calderaOperationId: typeof body.calderaOperationId === "string" ? body.calderaOperationId.trim() || null : null,
-      calderaLinkId: typeof body.calderaLinkId === "string" ? body.calderaLinkId.trim() || null : null,
-      calderaAdversaryId: typeof body.calderaAdversaryId === "string" ? body.calderaAdversaryId.trim() || null : null,
-      calderaAbilityId: typeof body.calderaAbilityId === "string" ? body.calderaAbilityId.trim() || null : null,
-      calderaAgentPaw: typeof body.calderaAgentPaw === "string" ? body.calderaAgentPaw.trim() || null : null,
+      calderaOperationId: text(body.calderaOperationId),
+      calderaLinkId: text(body.calderaLinkId),
+      calderaAdversaryId: text(body.calderaAdversaryId),
+      calderaAbilityId: text(body.calderaAbilityId),
+      calderaAgentPaw: text(body.calderaAgentPaw),
     })
     logLuxRouteAction(request, gate.session, {
       detail: `exercise=${id} choose_effect=${effect.id} catalog=${effect.catalogId}`,

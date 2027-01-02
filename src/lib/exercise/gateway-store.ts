@@ -588,6 +588,16 @@ function applyGatewayDecision(input: {
         createdBy: input.decidedBy,
       })
       createdInjectId = inject.id
+    } else if (proposal.kind === "ability" && proposal.exerciseId) {
+      // LUX never runs a proposed ability. Red receives it and proposes it through approval.
+      const inject = createExerciseInject({
+        exerciseId: proposal.exerciseId,
+        title: `Suggested ability: ${proposal.title}`,
+        body: [proposal.summary, proposal.payloadText].filter(Boolean).join("\n\n"),
+        audience: "red",
+        createdBy: input.decidedBy,
+      })
+      createdInjectId = inject.id
     }
   }
 

@@ -204,9 +204,9 @@ describe("exercise presence", () => {
     expect(names(exerciseId)).toEqual(["EX1-dc01", "EX1-ws02"])
   })
 
-  it("keeps an admin's cell change and unmapped VM, until an admin syncs", async () => {
+  it("keeps an admin's cell change and unmapped VM across syncs", async () => {
     const dc = listExerciseVms(exerciseId).find((v) => v.name === "EX1-dc01")!
-    upsertExerciseVm({ ...dc, cell: "control" })
+    upsertExerciseVm({ ...dc, cell: "control", manualMapping: true })
     removeExerciseVm(exerciseId, 202)
     setRange("EX1", [vm(201, "EX1-dc01", "10.5.10.99"), vm(202, "EX1-ws01")])
     await check(exerciseId)
@@ -215,6 +215,7 @@ describe("exercise presence", () => {
     clearLudusRangeFetchCache()
     await syncSlotVmsFromLudus(getExerciseSlot(slotId)!, undefined, { manual: true })
     expect(names(exerciseId)).toEqual(["EX1-dc01", "EX1-ws01"])
+    expect(listExerciseVms(exerciseId)[0]!.cell).toBe("control")
   })
 
   it("says the VMs were deleted when the range is left empty", async () => {

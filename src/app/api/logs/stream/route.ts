@@ -67,12 +67,10 @@ export async function GET(request: NextRequest) {
   }
 
   const earlyRangeId = request.nextUrl.searchParams.get("rangeId") || ""
-  if (earlyRangeId) {
-    const denied = await denyExerciseRangeIfNeeded(session, request, earlyRangeId, false)
-    if (denied) {
-      const body = await denied.json().catch(() => ({ error: "Range logs are limited to LUX admins." })) as { error?: string }
-      return new Response(`data: [ERROR] ${body.error || "Range logs are limited to LUX admins."}\n\n`, { status: 403 })
-    }
+  const denied = await denyExerciseRangeIfNeeded(session, request, earlyRangeId, false)
+  if (denied) {
+    const body = await denied.json().catch(() => ({ error: "Range logs are limited to LUX admins." })) as { error?: string }
+    return new Response(`data: [ERROR] ${body.error || "Range logs are limited to LUX admins."}\n\n`, { status: 403 })
   }
 
   const encoder = new TextEncoder()

@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server"
 import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { parseJsonBody } from "@/lib/session/require-session"
+import { assertExerciseHotcloneAllowed } from "@/lib/exercise/hotclone-support"
+import { assertRangesAttachable } from "@/lib/exercise/range-attach"
 import { createExerciseSlot, getExerciseRecord } from "@/lib/exercise/store"
 import { invalidateExercisePresence } from "@/lib/exercise/range-presence"
 import { isExerciseCalderaTransport } from "@/lib/exercise/types"
@@ -33,6 +35,8 @@ export async function POST(
   }>(request)
 
   try {
+    if (typeof body.hotcloneSourceId === "string" && body.hotcloneSourceId.trim()) assertExerciseHotcloneAllowed()
+    if (typeof body.rangeId === "string") await assertRangesAttachable([body.rangeId], admin.session.apiKey)
     const slot = createExerciseSlot({
       exerciseId: id,
       name: typeof body.name === "string" ? body.name : "",

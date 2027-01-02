@@ -3,6 +3,8 @@ import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { requireAdmin, finishAdminResponse } from "@/lib/session/require-admin"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
+import { assertExerciseHotcloneAllowed } from "@/lib/exercise/hotclone-support"
+import { assertRangesAttachable } from "@/lib/exercise/range-attach"
 import { seedDefaultTrainingScenario } from "@/lib/exercise/gateway-store"
 import {
   discoverControlRangeCaldera,
@@ -14,6 +16,7 @@ import {
   createExerciseSlot,
   deleteExerciseRecord,
   getExerciseRecord,
+  getExerciseSlot,
   setExerciseMember,
   updateExerciseSettings,
 } from "@/lib/exercise/store"
@@ -81,6 +84,13 @@ export async function POST(request: NextRequest) {
 
   let createdExerciseId: string | null = null
   try {
+    if (rawSlots.some((s) => s.mode === "hotclone")) assertExerciseHotcloneAllowed()
+    await assertRangesAttachable(
+      rawSlots.length === 0 ? [rangeId] : rawSlots.map((s) => (typeof s.rangeId === "string" ? s.rangeId : "")),
+      admin.session.apiKey,
+      typeof body.controlRangeId === "string" ? body.controlRangeId : null,
+    )
+
     let resolvedScenarioId =
       typeof body.scenarioId === "string" && body.scenarioId.trim() ? body.scenarioId.trim() : null
 
@@ -176,6 +186,7 @@ export async function POST(request: NextRequest) {
       ok: boolean
       syncedCount?: number
       hotcloneJobId?: string
+      queued?: boolean
       error?: string
     }> = []
 
@@ -214,6 +225,7 @@ export async function POST(request: NextRequest) {
               action: entry.mode === "hotclone" ? "hotclone" : "provision",
               ok: true,
               hotcloneJobId: res.hotcloneJobId,
+              ...(res.queued ? { queued: true } : {}),
             })
           } catch (err) {
             slotResults.push({
@@ -234,7 +246,7 @@ export async function POST(request: NextRequest) {
     return finishAdminResponse(
       NextResponse.json({
         exercise: getExerciseRecord(exercise.id) ?? exercise,
-        slots: createdSlots.map((c) => c.slot),
+        slots: createdSlots.map((c) => getExerciseSlot(c.slot.id) ?? c.slot),
         members: assignedMembers,
         slotResults,
       }),

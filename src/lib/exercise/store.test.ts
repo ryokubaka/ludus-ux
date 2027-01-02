@@ -121,9 +121,9 @@ describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway in
   })
 
   it("clears only a current acknowledgement and keeps the original delivery time", () => {
-    const { exercise } = seed()
+    const { exercise, slot } = seed()
     const { id } = createExerciseInject({
-      exerciseId: exercise.id, title: "Check in", body: "Confirm attendance.", audience: "blue", createdBy: "white1",
+      exerciseId: exercise.id, slotId: slot.id, title: "Check in", body: "Confirm attendance.", audience: "blue", createdBy: "white1",
     })
     const rescind = () => updateExerciseInjectStatus(exercise.id, id, "rescind_ack", "white1")
     expect(rescind).toThrow(/delivered/)
@@ -173,7 +173,7 @@ describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway in
     expect(listExerciseGrades(exercise.id)).toEqual([])
   })
 
-  it("records a grade as in effect when an approved effect is sent and allows blocking", () => {
+  it("records a checked grade as awaiting when an approved effect is sent and allows blocking", () => {
     const { exercise, slot } = seed()
     const effect = chooseExerciseEffect({
       exerciseId: exercise.id,
@@ -186,7 +186,7 @@ describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway in
     expect(sent.status).toBe("sent")
     const grades = listExerciseGrades(exercise.id)
     expect(grades).toHaveLength(1)
-    expect(grades[0]?.status).toBe("in_effect")
+    expect(grades[0]?.status).toBe("awaiting")
     const blocked = recordExerciseGrade({
       exerciseId: exercise.id,
       effectId: sent.id,
@@ -218,6 +218,7 @@ describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway in
       }).id,
       "white1",
     )
+    recordExerciseGrade({ exerciseId: exercise.id, effectId: landed.id, status: "in_effect", recordedBy: "grading-engine", source: "auto" })
     const before = computeExerciseScoreboard(exercise.id)[0]!
     expect(before.effectsInEffect).toBe(1)
 
@@ -361,8 +362,9 @@ describe("Exercise effect hold, slots, scenarios, clock, injects, and gateway in
       createdBy: "white1",
       deliverImmediately: true,
     })
+    setExerciseMember(ex.id, "blue1", "blue")
     const acked = updateExerciseInjectStatus(ex.id, customInj.id, "acknowledge", "blue1")
-    expect(acked.acknowledgedBy).toBe("blue1")
+    expect(acked.acks).toMatchObject([{ acknowledgedBy: "blue1" }])
 
     const other = createExerciseRecord({ name: "Other", rangeId: "SC2", createdBy: "admin" })
     expect(() => updateExerciseInjectStatus(other.id, customInj.id, "cancel", "white1")).toThrow(/Inject not found/)

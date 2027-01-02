@@ -116,6 +116,10 @@ export async function GET(request: NextRequest) {
   if (spiceConsole.viewOnly) {
     return NextResponse.json({ error: "White cell consoles are strictly view-only." }, { status: 403 })
   }
+  // A SPICE session connects straight to Proxmox, so LUX could not close it on a pause or removal.
+  if (spiceConsole.isExerciseVm && spiceConsole.cell) {
+    return NextResponse.json({ error: "Exercise participants use the browser console. SPICE is limited to LUX admins." }, { status: 403 })
+  }
 
   try {
     let sshHost: string

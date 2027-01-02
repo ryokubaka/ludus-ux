@@ -9,12 +9,13 @@ import {
   listExerciseGrades,
   listExerciseInjects,
   listExerciseMembers,
+  listExercisePauses,
   listExerciseRoeViolations,
   listExerciseSlots,
   listExerciseVmHistory,
   listExerciseVms,
 } from "@/lib/exercise/store"
-import { computeExerciseElapsedMs, notificationAckLatencyMs } from "@/lib/exercise/types"
+import { computeExerciseElapsedMs, injectForTeam, notificationAckLatencyMs } from "@/lib/exercise/types"
 
 function formatDuration(ms: number | null): string {
   if (ms == null) return "—"
@@ -25,6 +26,10 @@ function formatDuration(ms: number | null): string {
   if (h > 0) return `${h}h ${m}m ${s}s`
   if (m > 0) return `${m}m ${s}s`
   return `${s}s`
+}
+
+function gradeLabel(status: string | undefined): string {
+  return status === "awaiting" ? "awaiting confirmation" : (status ?? "in_effect")
 }
 
 function escapeHtml(text: string): string {
@@ -52,8 +57,10 @@ export function buildExerciseReportData(exerciseId: string) {
   // displayed history slice below.
   const allRoeViolations = listExerciseRoeViolations(exerciseId, undefined, null)
   const roeViolations = allRoeViolations.slice(0, 250)
+  const pauses = listExercisePauses(exerciseId)
+  const clock = { pauses, now: Date.now() }
   const scoreboard = slots.map((slot) =>
-    computeSlotScore(exercise, slot, effects, grades, injects, members, allRoeViolations),
+    computeSlotScore(exercise, slot, effects, grades, injects, members, allRoeViolations, clock),
   )
   const elapsedMs = computeExerciseElapsedMs(exercise)
 
@@ -78,6 +85,8 @@ export function buildExerciseReportData(exerciseId: string) {
       vmCount: vms.filter((v) => v.slotId === s.id).length,
     })),
     effects,
+    archivedEffects: listExerciseEffects(exerciseId, undefined, { includeArchived: true }).filter((fx) => fx.archivedAt),
+    pauses,
     grades,
     checkRuns,
     injects,
@@ -100,12 +109,14 @@ function notificationTables(data: NonNullable<ReturnType<typeof buildExerciseRep
     },
     {
       headers: ["Team", "Audience", "Notification", "Message", "Sent at", "Acknowledged at", "Acknowledged by", "Ack latency"],
-      rows: data.injects.filter((inj) => inj.status === "delivered").map((inj) => [
+      rows: data.injects.filter((inj) => inj.status === "delivered").flatMap((inj) =>
+        inj.acks && data.slots.length > 0 ? data.slots.map((slot) => ({ ...injectForTeam(inj, slot.id), slotId: slot.id })) : [inj],
+      ).map((inj) => [
         inj.slotId ? teams.get(inj.slotId) ?? "—" : "Exercise-wide",
         inj.audience, inj.title, inj.body,
         inj.deliveredAt == null ? "—" : new Date(inj.deliveredAt).toISOString(),
         inj.acknowledgedAt == null ? "Pending" : new Date(inj.acknowledgedAt).toISOString(),
-        inj.acknowledgedBy ?? "—", latency(notificationAckLatencyMs(inj)),
+        inj.acknowledgedBy ?? "—", latency(notificationAckLatencyMs(inj, data.pauses)),
       ]),
       empty: "No notifications delivered.",
     },
@@ -154,7 +165,7 @@ export function renderExerciseReportMarkdown(exerciseId: string): string | null 
       const vm = fx.targetProxmoxId ? vmById.get(fx.targetProxmoxId) : undefined
       const grade = gradeByEffect.get(fx.id)
       lines.push(
-        `| ${slot?.name ?? "—"} | ${fx.label} | ${fx.mitreTechnique ?? "—"} | ${vm?.name ?? (fx.targetProxmoxId ? `VM ${fx.targetProxmoxId}` : "—")} | ${grade?.status ?? "in_effect"} | ${grade?.lastCheckSource ?? "manual"} | ${fx.sentAt ? new Date(fx.sentAt).toISOString() : "—"} | ${grade?.blockedAt ? new Date(grade.blockedAt).toISOString() : "—"} |`,
+        `| ${slot?.name ?? "—"} | ${fx.label} | ${fx.mitreTechnique ?? "—"} | ${vm?.name ?? (fx.targetProxmoxId ? `VM ${fx.targetProxmoxId}` : "—")} | ${gradeLabel(grade?.status)} | ${grade?.lastCheckSource ?? "manual"} | ${fx.sentAt ? new Date(fx.sentAt).toISOString() : "—"} | ${grade?.blockedAt ? new Date(grade.blockedAt).toISOString() : "—"} |`,
       )
     }
   }
@@ -233,7 +244,7 @@ export function renderExerciseReportHtml(exerciseId: string): string | null {
     .map((fx) => {
       const grade = gradeByEffect.get(fx.id)
       const slot = fx.slotId ? slotById.get(fx.slotId) : undefined
-      return `<tr><td>${escapeHtml(slot?.name ?? "—")}</td><td>${escapeHtml(fx.label)}</td><td>${escapeHtml(fx.mitreTechnique ?? "—")}</td><td>${escapeHtml(grade?.status ?? "in_effect")}</td><td>${escapeHtml(grade?.lastCheckSource ?? "manual")}</td><td>${escapeHtml(fx.sentAt ? new Date(fx.sentAt).toISOString() : "—")}</td></tr>`
+      return `<tr><td>${escapeHtml(slot?.name ?? "—")}</td><td>${escapeHtml(fx.label)}</td><td>${escapeHtml(fx.mitreTechnique ?? "—")}</td><td>${escapeHtml(gradeLabel(grade?.status))}</td><td>${escapeHtml(grade?.lastCheckSource ?? "manual")}</td><td>${escapeHtml(fx.sentAt ? new Date(fx.sentAt).toISOString() : "—")}</td></tr>`
     })
     .join("")
 

@@ -4,7 +4,7 @@ import type { LogHistoryDetail, LogHistoryEntry } from "@/lib/core/types"
 import { extractArray } from "@/lib/core/utils"
 import { parseDeployFailures, type SlotDeployReport } from "@/lib/exercise/deploy-failures"
 import { resolveExerciseLudusApiKey } from "@/lib/exercise/service-auth"
-import { DEPLOY_FAILED_MESSAGE } from "@/lib/exercise/slot-lifecycle"
+import { DEPLOY_ABORTED_MESSAGE, DEPLOY_FAILED_MESSAGE } from "@/lib/exercise/slot-lifecycle"
 import type { ExerciseSlot } from "@/lib/exercise/types"
 import { getJob } from "@/lib/hotclone/store"
 import { omitBlankLogLines } from "@/lib/logs/log-line-timestamp"
@@ -62,7 +62,7 @@ export async function readSlotDeployReport(slot: ExerciseSlot): Promise<SlotDepl
       return report
     }
   }
-  if (slot.lastError && slot.lastError !== DEPLOY_FAILED_MESSAGE) {
+  if (slot.lastError && slot.lastError !== DEPLOY_FAILED_MESSAGE && slot.lastError !== DEPLOY_ABORTED_MESSAGE) {
     report.note = "The problem above was not reported by this deploy. It is shown in case it helps."
   }
   report.failures = parseDeployFailures(log)

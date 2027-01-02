@@ -78,6 +78,11 @@ function parseCheckSpec(raw: unknown): ExerciseCheckSpec | undefined {
     const num = Number(obj.expected_baseline_value ?? obj.expectedBaselineValue)
     if (Number.isFinite(num)) spec.expectedBaselineValue = Math.round(num)
   }
+  const groupName = asString(obj.group_name ?? obj.groupName)
+  if (groupName) spec.groupName = groupName
+  const objective = asString(obj.objective)
+  if (objective === "hardening" || objective === "response") spec.objective = objective
+  else if (objective) throw new Error(`Unsupported objective "${objective}". Use response or hardening.`)
   if (asString(obj.command)) spec.command = asString(obj.command)
   if (obj.in_effect_exit_code != null || obj.inEffectExitCode != null) {
     const code = Number(obj.in_effect_exit_code ?? obj.inEffectExitCode)
@@ -147,8 +152,27 @@ export function parseScenarioYaml(yamlText: string): ParsedScenarioDocument {
         )
       : undefined
 
+    const check = parseCheckSpec(item.check)
+    const objective = asString(item.objective)
+    if (objective && objective !== "hardening" && objective !== "response") {
+      throw new Error(`effects[${i}].objective must be response or hardening.`)
+    }
+    if (check && objective === "hardening") check.objective = "hardening"
+    const factsObj = asRecord(caldera?.facts)
+    const calderaFacts = factsObj
+      ? Object.fromEntries(Object.entries(factsObj).map(([k, v]) => [k.trim(), String(v ?? "").trim()]))
+      : undefined
+    for (const trait of Object.keys(calderaFacts ?? {})) {
+      if (!/^[A-Za-z0-9_.-]{1,120}$/.test(trait)) throw new Error(`effects[${i}].caldera.facts has an invalid trait "${trait}".`)
+    }
+    const targetHost = asString(item.target_host ?? item.targetHost)
+    const calderaHost = asString(caldera?.host)
+
     effects.push({
       id,
+      ...(targetHost ? { targetHost } : {}),
+      ...(calderaHost ? { calderaHost } : {}),
+      ...(calderaFacts && Object.keys(calderaFacts).length > 0 ? { calderaFacts } : {}),
       label,
       summary: asString(item.summary) || label,
       mitreTactic: asString(item.mitre_tactic ?? item.mitreTactic) || undefined,
@@ -159,7 +183,7 @@ export function parseScenarioYaml(yamlText: string): ParsedScenarioDocument {
       pointsRecovery: asPositiveInt(item.points_recovery ?? item.pointsRecovery, 5, 0, 1000),
       calderaAbilityId: asString(caldera?.ability_id ?? caldera?.abilityId) || undefined,
       calderaAdversaryId: asString(caldera?.adversary_id ?? caldera?.adversaryId) || undefined,
-      check: parseCheckSpec(item.check),
+      check,
     })
   }
 
@@ -283,7 +307,7 @@ effects:
     mitre_tactic: "impact"
     mitre_technique: "T0836"
     summary: "Alter holding register 2 (setpoint) on the OT Modbus process simulator."
-    target_roles: ["sim", "plc", "hmi"]
+    target_roles: ["sim"]
     default_params:
       modbusRegister: "2"
       expectedBaselineValue: "50"

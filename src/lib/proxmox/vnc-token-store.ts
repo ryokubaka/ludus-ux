@@ -30,6 +30,8 @@ export interface VncSession {
   /** Exercise metadata for targeted console revocation (e.g., PAUSEX blue-cell cutoff). */
   exerciseId?: string
   exerciseCell?: string
+  /** Exercise member the console was opened for. Differs from `username` under impersonation. */
+  exerciseUser?: string
 }
 
 export interface ActiveVncConsoleHandle {
@@ -37,6 +39,8 @@ export interface ActiveVncConsoleHandle {
   vmid?: string
   exerciseId?: string
   exerciseCell?: string
+  /** Exercise member the console was opened for. Differs from `username` under impersonation. */
+  exerciseUser?: string
   close: (code: number, reason: string) => void
 }
 
@@ -94,9 +98,18 @@ export function revokeExerciseCellVncSessions(
   cell: string,
   reason = "Exercise paused (PAUSEX) — VM access suspended",
 ): { revokedTokens: number; closedConnections: number } {
+  return revokeExerciseVncSessions(exerciseId, (s) => s.exerciseCell === cell, reason)
+}
+
+/** Revoke the consoles of one exercise that match. Without a filter, every member console closes. */
+export function revokeExerciseVncSessions(
+  exerciseId: string,
+  match: (session: Pick<VncSession, "exerciseCell" | "exerciseUser" | "vmid">) => boolean,
+  reason: string,
+): { revokedTokens: number; closedConnections: number } {
   let revokedTokens = 0
   for (const [token, session] of store) {
-    if (session.exerciseId === exerciseId && session.exerciseCell === cell) {
+    if (session.exerciseId === exerciseId && match(session)) {
       store.delete(token)
       revokedTokens++
     }
@@ -104,7 +117,7 @@ export function revokeExerciseCellVncSessions(
 
   let closedConnections = 0
   for (const handle of Array.from(activeConsoles)) {
-    if (handle.exerciseId === exerciseId && handle.exerciseCell === cell) {
+    if (handle.exerciseId === exerciseId && match(handle)) {
       activeConsoles.delete(handle)
       closedConnections++
       try {

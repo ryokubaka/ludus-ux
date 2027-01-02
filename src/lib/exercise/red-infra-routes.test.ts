@@ -7,8 +7,14 @@ import { resetDbForTests } from "@/lib/core/db"
 import {
   createExerciseRecord,
   createExerciseSlot,
+  decideExerciseEffect,
+  listExerciseEffects,
+  listExerciseGrades,
   setExerciseMember,
+  updateExerciseLifecycle,
+  upsertExerciseVm,
 } from "@/lib/exercise/store"
+import { sendApprovedExerciseEffect } from "@/lib/exercise/effect-actions"
 
 const sessionState = vi.hoisted(() => ({
   username: "admin",
@@ -24,6 +30,7 @@ const redInfraMock = vi.hoisted(() => ({
   generateReflectraPayload: vi.fn(),
   publishPayloadArtifact: vi.fn(),
   deliverPayloadToTarget: vi.fn(),
+  planPayloadDelivery: vi.fn(),
   downloadPayloadArtifact: vi.fn(),
 }))
 
@@ -145,6 +152,14 @@ describe("Red infrastructure API route permissions and inspection", () => {
     const { ex, slot } = seedExercise()
     sessionState.username = "red1"
     sessionState.isAdmin = false
+    const refused = await GET(
+      new NextRequest(`http://localhost/api/exercise/${ex.id}/slots/${slot.id}/red-infra?download=1&artifactId=art-1&file=stub.exe`),
+      ctx(ex.id, slot.id),
+    )
+    expect(refused.status).toBe(403)
+    expect(redInfraMock.downloadPayloadArtifact).not.toHaveBeenCalled()
+    sessionState.username = "admin"
+    sessionState.isAdmin = true
 
     redInfraMock.downloadPayloadArtifact.mockResolvedValueOnce({
       ok: true,
@@ -236,7 +251,8 @@ describe("Red infrastructure API route mutations", () => {
     redInfraMock.stopAdaptixListener.mockResolvedValue({ ok: true })
     redInfraMock.generateReflectraPayload.mockResolvedValue({ ok: true, artifact: { id: "art-1" } })
     redInfraMock.publishPayloadArtifact.mockResolvedValue({ ok: true, urlPath: "/_dl/art-1-stub.exe" })
-    redInfraMock.deliverPayloadToTarget.mockResolvedValue({ ok: true, path: "/tmp/stub.exe" })
+    const target = upsertExerciseVm({ exerciseId: ex.id, slotId: slot.id, proxmoxId: 123, name: "REX1-target01", cell: "blue", os: "linux" })
+    redInfraMock.planPayloadDelivery.mockResolvedValue({ ok: true, target, artifactId: "art-1", fileName: "stub.exe", domain: "cdn.example", path: "/tmp/stub.exe" })
 
     const cases: Array<[string, Record<string, unknown>, keyof typeof redInfraMock, unknown[]]> = [
       [
@@ -294,7 +310,7 @@ describe("Red infrastructure API route mutations", () => {
       [
         "deliver_payload",
         { artifactId: "art-1", fileName: "stub.exe", targetProxmoxId: 123, domain: "cdn.example" },
-        "deliverPayloadToTarget",
+        "planPayloadDelivery",
         [
           expect.anything(),
           { targetProxmoxId: 123, artifactId: "art-1", fileName: "stub.exe", domain: "cdn.example" },
@@ -319,6 +335,41 @@ describe("Red infrastructure API route mutations", () => {
       expect(auditMeta.detail).toContain(`action=${action}`)
       if (action === "generate_payload") expect(auditMeta.detail).toContain("artifact=art-1")
     }
+  })
+
+  it("delivers only after approval and while the exercise runs, and grades the delivered file", async () => {
+    const { ex, slot } = seedExercise()
+    sessionState.username = "red1"
+    sessionState.isAdmin = false
+    const target = upsertExerciseVm({ exerciseId: ex.id, slotId: slot.id, proxmoxId: 123, name: "REX1-ws01", cell: "blue", os: "windows" })
+    const dest = "C:\\Users\\Public\\Downloads\\stub.exe"
+    redInfraMock.planPayloadDelivery.mockResolvedValue({ ok: true, target, artifactId: "art-1", fileName: "stub.exe", domain: "cdn.example", path: dest })
+    redInfraMock.deliverPayloadToTarget.mockResolvedValue({ ok: true, path: dest })
+    const ask = () =>
+      POST(
+        jsonReq(`http://localhost/api/exercise/${ex.id}/slots/${slot.id}/red-infra`, "POST", {
+          action: "deliver_payload", artifactId: "art-1", fileName: "stub.exe", targetProxmoxId: 123,
+        }),
+        ctx(ex.id, slot.id),
+      )
+    expect((await ask()).status).toBe(200)
+    const [effect] = listExerciseEffects(ex.id)
+    expect(effect).toMatchObject({ status: "pending", checkSpec: { kind: "windows_file_exists", filePath: dest } })
+
+    decideExerciseEffect({ effectId: effect!.id, decidedBy: "white1", decision: "approve" })
+    expect(await sendApprovedExerciseEffect(effect!.id, "red1")).toMatchObject({ ok: false, status: 409 })
+    expect(redInfraMock.deliverPayloadToTarget).not.toHaveBeenCalled()
+
+    updateExerciseLifecycle(ex.id, "start")
+    expect(await sendApprovedExerciseEffect(effect!.id, "red1")).toMatchObject({ ok: true })
+    expect(redInfraMock.deliverPayloadToTarget).toHaveBeenCalledWith(
+      expect.objectContaining({ id: slot.id }),
+      expect.objectContaining({ targetProxmoxId: 123, artifactId: "art-1", fileName: "stub.exe", domain: "cdn.example" }),
+    )
+    expect(listExerciseGrades(ex.id)).toMatchObject([{ effectId: effect!.id, status: "awaiting" }])
+
+    updateExerciseLifecycle(ex.id, "end")
+    expect((await ask()).status).toBe(409)
   })
 
   it("maps handler failure codes to HTTP statuses, sanitizes audit tokens, and rejects unknown actions", async () => {

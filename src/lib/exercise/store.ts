@@ -4,6 +4,9 @@ import { randomUUID } from "crypto"
 import { getDb } from "@/lib/core/db"
 import { exerciseCatalogItem } from "@/lib/exercise/catalog"
 import { canSendEffect } from "@/lib/exercise/access"
+import { buildGuestAgentCheckCommand } from "@/lib/exercise/checks"
+import { editableEffectParams, effectTargetProblem, resolveCheckForTarget } from "@/lib/exercise/effect-targets"
+import { canonicalExerciseUsername } from "@/lib/exercise/identity"
 import { getExerciseRoeRule } from "@/lib/exercise/roe"
 import { parseScenarioYaml } from "@/lib/exercise/scenario"
 import {
@@ -11,6 +14,8 @@ import {
   encryptSettingsValueAtRest,
 } from "@/lib/settings/settings-value-at-rest"
 import {
+  effectHasAutoCheck,
+  isExerciseAccessPolicy,
   isExerciseCalderaTransport,
   isExerciseCell,
   isExerciseGradeStatus,
@@ -22,6 +27,7 @@ import {
   isExerciseVmOs,
   isExerciseVmZone,
   normalizeExerciseUsername,
+  type ExerciseAccessPolicy,
   type ExerciseCalderaTransport,
   type ExerciseCandidateAlert,
   type ExerciseCatalogItem,
@@ -34,9 +40,11 @@ import {
   type ExerciseGrade,
   type ExerciseGradeStatus,
   type ExerciseInject,
+  type ExerciseInjectAck,
   type ExerciseInjectAudience,
   type ExerciseInjectStatus,
   type ExerciseMember,
+  type ExercisePause,
   type ExerciseRecord,
   type ExerciseRedOpsMode,
   type ExerciseRoeViolation,
@@ -67,6 +75,7 @@ type ExerciseRow = {
   clock_started_at: number | null
   clock_elapsed_ms: number
   red_ops_mode?: string | null
+  access_policy: string | null
   control_range_id: string | null
   control_caldera_url: string | null
   control_caldera_api_key_enc: string | null
@@ -96,6 +105,9 @@ type SlotRow = {
   clean_snapshot_at: number | null
   status: string
   last_error: string | null
+  deploy_queued_at: number | null
+  testing_attempts: number
+  testing_retry_at: number | null
   created_at: number
   updated_at: number
 }
@@ -122,6 +134,8 @@ type VmRow = {
   cell: string
   removed_at: number | null
   removed_reason: string | null
+  hostname: string | null
+  manual_mapping: number
 }
 
 type EffectRow = {
@@ -152,6 +166,13 @@ type EffectRow = {
   killed_by: string | null
   killed_at: number | null
   error_message: string | null
+  caldera_command: string | null
+  caldera_host: string | null
+  caldera_facts_json: string | null
+  caldera_link_status: number | null
+  decision_note: string | null
+  archived_at: number | null
+  sending_at: number | null
 }
 
 type GradeRow = {
@@ -168,6 +189,8 @@ type GradeRow = {
   recorded_by: string
   recorded_at: number
   note: string | null
+  override: number
+  last_error: string | null
 }
 
 type CheckRunRow = {
@@ -238,6 +261,7 @@ function asExercise(row: ExerciseRow): ExerciseRecord {
     clockStartedAt: row.clock_started_at,
     clockElapsedMs: row.clock_elapsed_ms ?? 0,
     redOpsMode: isExerciseRedOpsMode(row.red_ops_mode) ? row.red_ops_mode : "caldera",
+    accessPolicy: isExerciseAccessPolicy(row.access_policy) ? row.access_policy : "always",
     controlRangeId: row.control_range_id ?? null,
     controlCalderaUrl: row.control_caldera_url ?? null,
     controlCalderaHasApiKey: !!row.control_caldera_api_key_enc,
@@ -271,6 +295,7 @@ function asSlot(row: SlotRow): ExerciseSlot {
     cleanSnapshotAt: row.clean_snapshot_at ?? null,
     status: isExerciseSlotStatus(row.status) ? row.status : "not_deployed",
     lastError: row.last_error,
+    deployQueuedAt: row.deploy_queued_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
@@ -301,6 +326,7 @@ function asVm(row: VmRow): ExerciseVm | null {
     zone: isExerciseVmZone(row.zone) ? row.zone : row.cell === "red" ? "red" : "it",
     roleTag: row.role_tag,
     cell: row.cell,
+    hostname: row.hostname ?? null,
   }
 }
 
@@ -309,6 +335,7 @@ function asEffect(row: EffectRow): ExerciseEffect | null {
   if (
     status !== "pending" &&
     status !== "approved" &&
+    status !== "sending" &&
     status !== "rejected" &&
     status !== "sent" &&
     status !== "killed" &&
@@ -344,6 +371,12 @@ function asEffect(row: EffectRow): ExerciseEffect | null {
     killedBy: row.killed_by ?? null,
     killedAt: row.killed_at ?? null,
     errorMessage: row.error_message,
+    calderaCommand: row.caldera_command ?? null,
+    calderaHost: row.caldera_host ?? null,
+    calderaFacts: parseJsonSafe<Record<string, string>>(row.caldera_facts_json),
+    calderaLinkStatus: row.caldera_link_status ?? null,
+    decisionNote: row.decision_note ?? null,
+    archivedAt: row.archived_at ?? null,
   }
 }
 
@@ -363,6 +396,8 @@ function asGrade(row: GradeRow): ExerciseGrade | null {
     recordedBy: row.recorded_by,
     recordedAt: row.recorded_at,
     note: row.note,
+    override: row.override === 1,
+    lastError: row.last_error ?? null,
   }
 }
 
@@ -463,6 +498,22 @@ function usableScenarioYaml(scenarioId: string): string {
   return row.yaml_content
 }
 
+function insertScenarioInjects(
+  exerciseId: string,
+  injects: ReturnType<typeof parseScenarioYaml>["injects"],
+  createdBy: string,
+  now: number,
+): void {
+  const insert = getDb().prepare(
+    `INSERT INTO exercise_injects (
+       id, exercise_id, slot_id, title, body, audience, offset_minutes, status, created_by, created_at, from_scenario
+     ) VALUES (?, ?, NULL, ?, ?, ?, ?, 'scheduled', ?, ?, 1)`,
+  )
+  for (const inj of injects) {
+    insert.run(`exin_${randomUUID()}`, exerciseId, inj.title, inj.body, inj.audience, inj.offsetMinutes, createdBy, now)
+  }
+}
+
 export function createExerciseRecord(input: {
   name: string
   description?: string
@@ -513,6 +564,7 @@ export function createExerciseRecord(input: {
     clockStartedAt: null,
     clockElapsedMs: 0,
     redOpsMode,
+    accessPolicy: "always",
     controlRangeId,
     controlCalderaUrl: null,
     controlCalderaHasApiKey: false,
@@ -564,22 +616,7 @@ export function createExerciseRecord(input: {
       )
     }
 
-    for (const inj of scenarioInjects) {
-      db.prepare(
-        `INSERT INTO exercise_injects (
-           id, exercise_id, slot_id, title, body, audience, offset_minutes, status, created_by, created_at
-         ) VALUES (?, ?, NULL, ?, ?, ?, ?, 'scheduled', ?, ?)`,
-      ).run(
-        `exin_${randomUUID()}`,
-        exercise.id,
-        inj.title,
-        inj.body,
-        inj.audience,
-        inj.offsetMinutes,
-        exercise.createdBy,
-        now,
-      )
-    }
+    insertScenarioInjects(exercise.id, scenarioInjects, exercise.createdBy, now)
   })()
 
   return exercise
@@ -642,14 +679,28 @@ export function updateExerciseLifecycle(
     }
   }
 
-  getDb()
-    .prepare(
+  const db = getDb()
+  db.transaction(() => {
+    db.prepare(
       `UPDATE exercises
        SET status = ?, clock_running = ?, clock_started_at = ?, clock_elapsed_ms = ?, updated_at = ?
        WHERE id = ?`,
-    )
-    .run(status, clockRunning ? 1 : 0, clockStartedAt, clockElapsedMs, now, id)
+    ).run(status, clockRunning ? 1 : 0, clockStartedAt, clockElapsedMs, now, id)
+    // Time off the clock does not count toward remediation or acknowledgement times.
+    if (clockRunning) {
+      db.prepare("UPDATE exercise_pauses SET resumed_at = ? WHERE exercise_id = ? AND resumed_at IS NULL").run(now, id)
+    } else if (current.clockRunning) {
+      db.prepare("INSERT INTO exercise_pauses (exercise_id, paused_at) VALUES (?, ?)").run(id, now)
+    }
+  })()
   return getExerciseRecord(id)!
+}
+
+export function listExercisePauses(exerciseId: string): ExercisePause[] {
+  const rows = getDb()
+    .prepare("SELECT paused_at, resumed_at FROM exercise_pauses WHERE exercise_id = ? ORDER BY paused_at")
+    .all(exerciseId) as Array<{ paused_at: number; resumed_at: number | null }>
+  return rows.map((r) => ({ pausedAt: r.paused_at, resumedAt: r.resumed_at }))
 }
 
 export function getExerciseControlCalderaApiKey(exerciseId: string): string | null {
@@ -673,6 +724,7 @@ export function updateExerciseSettings(
     startingScore?: number
     checkIntervalSeconds?: number
     redOpsMode?: ExerciseRedOpsMode
+    accessPolicy?: ExerciseAccessPolicy
     controlRangeId?: string | null
     controlCalderaUrl?: string | null
     controlCalderaApiKey?: string | null
@@ -690,15 +742,17 @@ export function updateExerciseSettings(
   if (scenarioChanged && current.status === "running") {
     throw new Error("Pause the exercise before changing or detaching the active scenario.")
   }
-  if (patch.scenarioId) usableScenarioYaml(patch.scenarioId)
+  const scenarioYaml = patch.scenarioId ? usableScenarioYaml(patch.scenarioId) : null
+  const nextScenario = scenarioChanged && scenarioYaml ? parseScenarioYaml(scenarioYaml) : null
   const startingScore =
     patch.startingScore !== undefined
       ? Math.max(10, Math.min(10000, Math.round(patch.startingScore)))
-      : current.startingScore
+      : (nextScenario?.startingScore ?? current.startingScore)
   const checkIntervalSeconds =
     patch.checkIntervalSeconds !== undefined
       ? Math.max(15, Math.min(3600, Math.round(patch.checkIntervalSeconds)))
-      : current.checkIntervalSeconds
+      : (nextScenario?.checkIntervalSeconds ?? current.checkIntervalSeconds)
+  const accessPolicy = isExerciseAccessPolicy(patch.accessPolicy) ? patch.accessPolicy : (current.accessPolicy ?? "always")
   const controlRangeId =
     patch.controlRangeId !== undefined ? patch.controlRangeId?.trim() || null : current.controlRangeId
   // The saved URL, key, and VM belong to the previous range. Another range must
@@ -735,29 +789,38 @@ export function updateExerciseSettings(
       : controlRangeChanged
         ? null
         : current.controlCalderaVmProxmoxId
-  getDb()
-    .prepare(
-      `UPDATE exercises
-       SET name = ?, description = ?, scenario_id = ?, starting_score = ?, check_interval_s = ?,
-           red_ops_mode = ?, control_range_id = ?, control_caldera_url = ?, control_caldera_api_key_enc = ?,
-           control_caldera_transport = ?, control_caldera_vm_proxmox_id = ?, updated_at = ?
-       WHERE id = ?`,
-    )
-    .run(
-      name,
-      description,
-      scenarioId,
-      startingScore,
-      checkIntervalSeconds,
-      redOpsMode,
-      controlRangeId,
-      controlCalderaUrl,
-      apiKeyEnc,
-      controlCalderaTransport,
-      controlCalderaVmProxmoxId,
-      Date.now(),
-      id,
-    )
+  const db = getDb()
+  db.transaction(() => {
+    if (scenarioChanged) {
+      // Notifications already delivered stay as history.
+      db.prepare("DELETE FROM exercise_injects WHERE exercise_id = ? AND from_scenario = 1 AND status != 'delivered'").run(id)
+      if (nextScenario) insertScenarioInjects(id, nextScenario.injects, current.createdBy, Date.now())
+    }
+    db
+      .prepare(
+        `UPDATE exercises
+         SET name = ?, description = ?, scenario_id = ?, starting_score = ?, check_interval_s = ?,
+             red_ops_mode = ?, access_policy = ?, control_range_id = ?, control_caldera_url = ?, control_caldera_api_key_enc = ?,
+             control_caldera_transport = ?, control_caldera_vm_proxmox_id = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        name,
+        description,
+        scenarioId,
+        startingScore,
+        checkIntervalSeconds,
+        redOpsMode,
+        accessPolicy,
+        controlRangeId,
+        controlCalderaUrl,
+        apiKeyEnc,
+        controlCalderaTransport,
+        controlCalderaVmProxmoxId,
+        Date.now(),
+        id,
+      )
+  })()
   return getExerciseRecord(id)!
 }
 
@@ -779,6 +842,14 @@ export function getExerciseSlotByRangeId(rangeId: string): ExerciseSlot | null {
   const id = rangeId.trim()
   if (!id) return null
   const row = getDb().prepare("SELECT * FROM exercise_slots WHERE range_id = ?").get(id) as SlotRow | undefined
+  return row ? asSlot(row) : null
+}
+
+/** For guards: a differently cased ID must not slip past. */
+export function getExerciseSlotByRangeIdIgnoringCase(rangeId: string): ExerciseSlot | null {
+  const id = rangeId.trim()
+  if (!id) return null
+  const row = getDb().prepare("SELECT * FROM exercise_slots WHERE range_id = ? COLLATE NOCASE").get(id) as SlotRow | undefined
   return row ? asSlot(row) : null
 }
 
@@ -887,6 +958,7 @@ export function updateExerciseSlot(
     cleanSnapshotAt?: number | null
     status?: ExerciseSlotStatus
     lastError?: string | null
+    deployQueuedAt?: number | null
   },
 ): ExerciseSlot {
   const existing = getExerciseSlot(slotId)
@@ -919,6 +991,7 @@ export function updateExerciseSlot(
        clean_snapshot_at = ?,
        status = ?,
        last_error = ?,
+       deploy_queued_at = ?,
        updated_at = ?
      WHERE id = ?`,
   ).run(
@@ -941,10 +1014,23 @@ export function updateExerciseSlot(
     patch.cleanSnapshotAt !== undefined ? patch.cleanSnapshotAt : existing.cleanSnapshotAt,
     patch.status !== undefined && isExerciseSlotStatus(patch.status) ? patch.status : existing.status,
     patch.lastError !== undefined ? patch.lastError : existing.lastError,
+    patch.deployQueuedAt !== undefined ? patch.deployQueuedAt : (existing.deployQueuedAt ?? null),
     Date.now(),
     slotId,
   )
   return getExerciseSlot(slotId)!
+}
+
+/** Automatic testing-mode retries. Kept apart so recording one does not touch `updatedAt`. */
+export function getSlotTestingRetry(slotId: string): { attempts: number; retryAt: number | null } {
+  const row = getDb()
+    .prepare("SELECT testing_attempts, testing_retry_at FROM exercise_slots WHERE id = ?")
+    .get(slotId) as Pick<SlotRow, "testing_attempts" | "testing_retry_at"> | undefined
+  return { attempts: row?.testing_attempts ?? 0, retryAt: row?.testing_retry_at ?? null }
+}
+
+export function setSlotTestingRetry(slotId: string, attempts: number, retryAt: number | null): void {
+  getDb().prepare("UPDATE exercise_slots SET testing_attempts = ?, testing_retry_at = ? WHERE id = ?").run(attempts, retryAt, slotId)
 }
 
 export function deleteExerciseSlot(slotId: string): boolean {
@@ -988,7 +1074,7 @@ export function setExerciseMember(
   cell: ExerciseCell,
   slotId?: string | null,
 ): ExerciseMember {
-  const name = normalizeExerciseUsername(username)
+  const name = canonicalExerciseUsername(username)
   if (!name) throw new Error("Username is required.")
   if (!getExerciseRecord(exerciseId)) throw new Error("Exercise not found.")
   let resolvedSlotId: string | null = slotId?.trim() || null
@@ -1064,6 +1150,14 @@ export function listUnmappedExerciseVms(slotId: string): Array<{ proxmoxId: numb
   return rows.map((row) => ({ proxmoxId: row.proxmox_id, name: row.name }))
 }
 
+/** VMIDs whose mapping an admin set by hand. Syncs keep that mapping. */
+export function listManuallyMappedVmIds(slotId: string): Set<number> {
+  const rows = getDb()
+    .prepare("SELECT proxmox_id FROM exercise_vms WHERE slot_id = ? AND manual_mapping = 1")
+    .all(slotId) as Array<{ proxmox_id: number }>
+  return new Set(rows.map((r) => r.proxmox_id))
+}
+
 export function getExerciseVmByProxmoxId(proxmoxId: number): ExerciseVm | null {
   const row = getDb()
     .prepare("SELECT * FROM exercise_vms WHERE proxmox_id = ? AND removed_at IS NULL")
@@ -1090,6 +1184,9 @@ export function upsertExerciseVm(input: {
   zone?: ExerciseVmZone
   roleTag?: string | null
   cell: ExerciseVmCell
+  hostname?: string | null
+  /** An admin chose this mapping. Fields left out keep their stored values. */
+  manualMapping?: boolean
   /**
    * Set by authoritative Ludus range syncs: allows reclaiming a Proxmox VMID
    * that Proxmox recycled after an older range was deleted (different rangeId
@@ -1111,6 +1208,25 @@ export function upsertExerciseVm(input: {
   if (!name) throw new Error("VM name is required.")
   if (!Number.isInteger(input.proxmoxId) || input.proxmoxId <= 0) {
     throw new Error("Proxmox VM id is required.")
+  }
+
+  if (input.manualMapping) {
+    const prior = getDb()
+      .prepare("SELECT * FROM exercise_vms WHERE slot_id = ? AND proxmox_id = ?")
+      .get(slot.id, input.proxmoxId) as VmRow | undefined
+    const kept = prior && prior.name.toLowerCase() === name.toLowerCase() ? asVm(prior) : null
+    if (kept) {
+      input = {
+        ...input,
+        ludusId: input.ludusId ?? kept.ludusId,
+        ip: input.ip ?? kept.ip,
+        vlan: input.vlan ?? kept.vlan,
+        os: input.os ?? kept.os,
+        zone: input.zone ?? (input.cell === kept.cell ? kept.zone : undefined),
+        roleTag: input.roleTag !== undefined ? input.roleTag : kept.roleTag,
+        hostname: input.hostname ?? kept.hostname,
+      }
+    }
   }
 
   // A removed VM only keeps its VMID for reports. Proxmox may hand that VMID to another VM.
@@ -1143,8 +1259,8 @@ export function upsertExerciseVm(input: {
   getDb()
     .prepare(
       `INSERT INTO exercise_vms
-         (exercise_id, slot_id, range_id, proxmox_id, ludus_id, name, ip, vlan, os, zone, role_tag, cell)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (exercise_id, slot_id, range_id, proxmox_id, ludus_id, name, ip, vlan, os, zone, role_tag, cell, hostname, manual_mapping)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(slot_id, proxmox_id) DO UPDATE SET
          ludus_id = excluded.ludus_id,
          name = excluded.name,
@@ -1154,6 +1270,8 @@ export function upsertExerciseVm(input: {
          zone = excluded.zone,
          role_tag = excluded.role_tag,
          cell = excluded.cell,
+         hostname = excluded.hostname,
+         manual_mapping = excluded.manual_mapping,
          removed_at = NULL,
          removed_reason = NULL`,
     )
@@ -1170,6 +1288,8 @@ export function upsertExerciseVm(input: {
       zone,
       input.roleTag?.trim() || null,
       input.cell,
+      input.hostname?.trim() || null,
+      input.manualMapping ? 1 : 0,
     )
 
   return getExerciseVmByProxmoxId(input.proxmoxId)!
@@ -1216,6 +1336,7 @@ function mergeCheckParams(
   const out: ExerciseCheckSpec = { ...base }
   if (!params) return out
   if (params.username) out.username = params.username
+  if (params.groupName) out.groupName = params.groupName
   if (params.serviceName) out.serviceName = params.serviceName
   if (params.filePath) out.filePath = params.filePath
   if (params.taskName) out.taskName = params.taskName
@@ -1229,13 +1350,41 @@ function mergeCheckParams(
   return out
 }
 
-export function listExerciseEffects(exerciseId: string, slotId?: string): ExerciseEffect[] {
+const SAFE_FACT_VALUE_RE = /^[A-Za-z0-9._\\/:@-]{1,240}$/
+
+/** Fill `{param}` placeholders in the facts a scenario passes to Caldera. */
+function resolveCalderaFacts(
+  item: ExerciseCatalogItem | null,
+  params: Record<string, string>,
+  check: ExerciseCheckSpec | null,
+): Record<string, string> | null {
+  if (!item?.calderaFacts) return null
+  const out: Record<string, string> = {}
+  for (const [trait, template] of Object.entries(item.calderaFacts)) {
+    out[trait] = template.replace(/\{([A-Za-z0-9_]+)\}/g, (_, key: string) => {
+      const value = String(params[key] ?? (check as Record<string, unknown> | null)?.[key] ?? "").trim()
+      if (!value) throw new Error(`This effect needs a value for ${key}.`)
+      // The value is inserted into a command that runs on the target.
+      if (!SAFE_FACT_VALUE_RE.test(value)) throw new Error(`${key} contains characters Caldera cannot be given.`)
+      return value
+    })
+  }
+  return out
+}
+
+/** Effects in play. Effects archived by a team reset are left out unless asked for. */
+export function listExerciseEffects(
+  exerciseId: string,
+  slotId?: string,
+  opts?: { includeArchived?: boolean },
+): ExerciseEffect[] {
+  const archived = opts?.includeArchived ? "" : " AND archived_at IS NULL"
   const rows = slotId
     ? (getDb()
-        .prepare("SELECT * FROM exercise_effects WHERE exercise_id = ? AND slot_id = ? ORDER BY chosen_at DESC")
+        .prepare(`SELECT * FROM exercise_effects WHERE exercise_id = ? AND slot_id = ?${archived} ORDER BY chosen_at DESC`)
         .all(exerciseId, slotId) as EffectRow[])
     : (getDb()
-        .prepare("SELECT * FROM exercise_effects WHERE exercise_id = ? ORDER BY chosen_at DESC")
+        .prepare(`SELECT * FROM exercise_effects WHERE exercise_id = ?${archived} ORDER BY chosen_at DESC`)
         .all(exerciseId) as EffectRow[])
   return rows.map(asEffect).filter((row): row is ExerciseEffect => row !== null)
 }
@@ -1261,21 +1410,26 @@ export function chooseExerciseEffect(input: {
   calderaAdversaryId?: string | null
   calderaAbilityId?: string | null
   calderaAgentPaw?: string | null
+  calderaCommand?: string | null
+  calderaHost?: string | null
   pointsPenalty?: number
   pointsRecovery?: number
 }): ExerciseEffect {
-  if (!getExerciseRecord(input.exerciseId)) throw new Error("Exercise not found.")
+  const exercise = getExerciseRecord(input.exerciseId)
+  if (!exercise) throw new Error("Exercise not found.")
   const scenarioCatalog = getCatalogForExercise(input.exerciseId)
   const item = exerciseCatalogItem(input.catalogId, scenarioCatalog)
-  const isCalderaCustom =
-    input.catalogId.startsWith("caldera:") || !!input.calderaLinkId || !!input.calderaAbilityId || !!input.calderaAdversaryId
+  const isCalderaCustom = input.catalogId.startsWith("caldera:")
   const isManualCustom = input.catalogId.startsWith("manual:")
-  if (!item && !isCalderaCustom && !isManualCustom) throw new Error("Unknown effect.")
+  const isDelivery = input.catalogId.startsWith("delivery:") && !!input.checkSpec
+  if (!item && !isCalderaCustom && !isManualCustom && !isDelivery) throw new Error("Unknown effect.")
 
   let resolvedSlotId: string | null = input.slotId?.trim() || null
+  let target: ExerciseVm | null = null
   if (input.targetProxmoxId != null) {
     const vm = getExerciseVmByProxmoxId(input.targetProxmoxId)
     if (!vm || vm.exerciseId !== input.exerciseId) throw new Error("Target VM is not in this exercise.")
+    target = vm
     if (vm.cell !== "blue") throw new Error("Red effects target blue-team VMs.")
     if (resolvedSlotId && vm.slotId !== resolvedSlotId) {
       throw new Error("Target VM does not belong to the chosen blue-team slot.")
@@ -1291,28 +1445,51 @@ export function chooseExerciseEffect(input: {
     if (!slot || slot.exerciseId !== input.exerciseId) throw new Error("Slot not found in this exercise.")
   }
 
-  const mergedParams = {
-    ...(item?.defaultParams ?? {}),
-    ...(input.params ?? {}),
+  const usesCaldera = exercise.redOpsMode === "caldera"
+  const calderaAbilityId = input.calderaAbilityId ?? (usesCaldera ? item?.calderaAbilityId : null) ?? null
+  const calderaAdversaryId = input.calderaAdversaryId ?? (usesCaldera ? item?.calderaAdversaryId : null) ?? null
+  const given = input.params ?? {}
+  if (item) {
+    const known = new Set(editableEffectParams(item))
+    const editable = new Set(editableEffectParams(item, !!(calderaAbilityId || calderaAdversaryId)))
+    for (const [key, value] of Object.entries(given)) {
+      if (key === "objectiveNote" || editable.has(key)) continue
+      if (!known.has(key)) throw new Error(`This effect has no parameter named ${key}.`)
+      const fixed = item.defaultParams?.[key] ?? String((item.check as Record<string, unknown> | undefined)?.[key] ?? "")
+      if (value !== fixed) throw new Error(`${key} is fixed by the Caldera ability this effect runs.`)
+    }
   }
+  const mergedParams = { ...(item?.defaultParams ?? {}), ...given }
   const hasParams = Object.keys(mergedParams).length > 0
-  const checkSpec = input.checkSpec ?? mergeCheckParams(item?.check, hasParams ? mergedParams : undefined)
+  let checkSpec = input.checkSpec ?? mergeCheckParams(item?.check, hasParams ? mergedParams : undefined)
+
+  if (item && target) {
+    const teamVms = listExerciseVms(input.exerciseId, target.slotId).filter((vm) => vm.cell === "blue")
+    const problem = effectTargetProblem({ ...item, check: checkSpec ?? undefined }, target, teamVms)
+    if (problem) throw new Error(problem)
+    if (checkSpec) checkSpec = resolveCheckForTarget(checkSpec, target, teamVms)
+  }
+  if (item && !target && (calderaAbilityId || item.targetHost)) {
+    throw new Error("Choose a target VM for this effect.")
+  }
+  if (checkSpec) buildGuestAgentCheckCommand(checkSpec)
+  const calderaFacts = usesCaldera ? resolveCalderaFacts(item, mergedParams, checkSpec) : null
 
   const effect: ExerciseEffect = {
     id: `exfx_${randomUUID()}`,
     exerciseId: input.exerciseId,
     slotId: resolvedSlotId,
     catalogId: item?.id || input.catalogId.trim(),
-    label: (input.label || item?.label || input.catalogId).trim(),
-    mitreTactic: input.mitreTactic ?? item?.mitreTactic ?? null,
-    mitreTechnique: input.mitreTechnique ?? item?.mitreTechnique ?? null,
+    label: (item?.label || input.label || input.catalogId).trim(),
+    mitreTactic: (item ? item.mitreTactic : input.mitreTactic) ?? null,
+    mitreTechnique: (item ? item.mitreTechnique : input.mitreTechnique) ?? null,
     targetProxmoxId: input.targetProxmoxId ?? null,
     params: hasParams ? mergedParams : null,
     checkSpec,
     calderaOperationId: input.calderaOperationId ?? null,
     calderaLinkId: input.calderaLinkId ?? null,
-    calderaAdversaryId: input.calderaAdversaryId ?? item?.calderaAdversaryId ?? null,
-    calderaAbilityId: input.calderaAbilityId ?? item?.calderaAbilityId ?? null,
+    calderaAdversaryId,
+    calderaAbilityId,
     calderaAgentPaw: input.calderaAgentPaw ?? null,
     pointsPenalty: input.pointsPenalty ?? item?.pointsPenalty ?? 10,
     pointsRecovery: input.pointsRecovery ?? item?.pointsRecovery ?? 5,
@@ -1326,6 +1503,12 @@ export function chooseExerciseEffect(input: {
     killedBy: null,
     killedAt: null,
     errorMessage: null,
+    calderaCommand: input.calderaCommand?.slice(0, 4000) || null,
+    calderaHost: input.calderaHost || (calderaAbilityId ? item?.calderaHost : null) || null,
+    calderaFacts,
+    calderaLinkStatus: null,
+    decisionNote: null,
+    archivedAt: null,
   }
 
   getDb()
@@ -1334,8 +1517,9 @@ export function chooseExerciseEffect(input: {
          id, exercise_id, slot_id, catalog_id, label, mitre_tactic, mitre_technique,
          target_proxmox_id, params_json, check_spec_json,
          caldera_operation_id, caldera_link_id, caldera_adversary_id, caldera_ability_id, caldera_agent_paw,
-         points_penalty, points_recovery, chosen_by, chosen_at, status
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         points_penalty, points_recovery, chosen_by, chosen_at, status,
+         caldera_command, caldera_host, caldera_facts_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       effect.id,
@@ -1358,6 +1542,9 @@ export function chooseExerciseEffect(input: {
       effect.chosenBy,
       effect.chosenAt,
       effect.status,
+      effect.calderaCommand,
+      effect.calderaHost,
+      calderaFacts ? JSON.stringify(calderaFacts) : null,
     )
   return effect
 }
@@ -1366,6 +1553,7 @@ export function decideExerciseEffect(input: {
   effectId: string
   decidedBy: string
   decision: "approve" | "reject"
+  note?: string | null
 }): ExerciseEffect {
   const effect = getExerciseEffect(input.effectId)
   if (!effect) throw new Error("Effect not found.")
@@ -1373,21 +1561,124 @@ export function decideExerciseEffect(input: {
   const status: ExerciseEffectStatus = input.decision === "approve" ? "approved" : "rejected"
   const decidedAt = Date.now()
   const decidedBy = normalizeExerciseUsername(input.decidedBy)
+  const res = getDb()
+    .prepare(
+      "UPDATE exercise_effects SET status = ?, decided_by = ?, decided_at = ?, decision_note = ? WHERE id = ? AND status = 'pending'",
+    )
+    .run(status, decidedBy, decidedAt, input.note?.trim().slice(0, 500) || null, effect.id)
+  if (!res.changes) throw new Error("That effect is no longer pending.")
+  return getExerciseEffect(effect.id)!
+}
+
+/** Take sole ownership of sending an approved effect. A second caller gets an error. */
+export function claimExerciseEffectForSend(effectId: string, sentBy: string): ExerciseEffect {
+  const res = getDb()
+    .prepare(
+      "UPDATE exercise_effects SET status = 'sending', sending_at = ?, sent_by = ?, error_message = NULL WHERE id = ? AND status = 'approved' AND archived_at IS NULL",
+    )
+    .run(Date.now(), normalizeExerciseUsername(sentBy), effectId)
+  if (!res.changes) throw new Error("That effect is already being sent or is no longer approved.")
+  return getExerciseEffect(effectId)!
+}
+
+/** Give a claim back when nothing ran, so the effect can be sent again. */
+export function releaseExerciseEffectClaim(effectId: string, errorMessage: string): ExerciseEffect {
   getDb()
     .prepare(
-      "UPDATE exercise_effects SET status = ?, decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+      "UPDATE exercise_effects SET status = 'approved', sending_at = NULL, sent_by = NULL, error_message = ? WHERE id = ? AND status = 'sending'",
     )
-    .run(status, decidedBy, decidedAt, effect.id)
-  const updated = getExerciseEffect(effect.id)
-  if (!updated || updated.status !== status) throw new Error("That effect is no longer pending.")
-  return updated
+    .run(errorMessage.slice(0, 500), effectId)
+  return getExerciseEffect(effectId)!
 }
 
 export function markExerciseEffectFailed(effectId: string, errorMessage: string): ExerciseEffect {
   getDb()
-    .prepare("UPDATE exercise_effects SET status = 'failed', error_message = ? WHERE id = ?")
+    .prepare(
+      "UPDATE exercise_effects SET status = 'failed', sending_at = NULL, error_message = ? WHERE id = ? AND status IN ('approved', 'sending')",
+    )
     .run(errorMessage.slice(0, 500), effectId)
   return getExerciseEffect(effectId)!
+}
+
+/** Claims left behind by a restart. Whether Caldera ran them is unknown. */
+export function listStaleSendingEffects(exerciseId: string, olderThanMs: number): ExerciseEffect[] {
+  const rows = getDb()
+    .prepare("SELECT * FROM exercise_effects WHERE exercise_id = ? AND status = 'sending' AND COALESCE(sending_at, 0) < ?")
+    .all(exerciseId, Date.now() - olderThanMs) as EffectRow[]
+  return rows.map(asEffect).filter((row): row is ExerciseEffect => row !== null)
+}
+
+/** Record what LUX opened in Caldera for an effect, as soon as it exists. */
+export function recordEffectCalderaState(
+  effectId: string,
+  patch: { operationId?: string; linkId?: string; agentPaw?: string; host?: string | null; command?: string | null; linkStatus?: number },
+): void {
+  getDb()
+    .prepare(
+      `UPDATE exercise_effects SET
+         caldera_operation_id = COALESCE(?, caldera_operation_id),
+         caldera_link_id = COALESCE(?, caldera_link_id),
+         caldera_agent_paw = COALESCE(?, caldera_agent_paw),
+         caldera_host = COALESCE(?, caldera_host),
+         caldera_command = COALESCE(?, caldera_command),
+         caldera_link_status = COALESCE(?, caldera_link_status)
+       WHERE id = ?`,
+    )
+    .run(
+      patch.operationId ?? null,
+      patch.linkId ?? null,
+      patch.agentPaw ?? null,
+      patch.host ?? null,
+      patch.command?.slice(0, 4000) || null,
+      patch.linkStatus ?? null,
+      effectId,
+    )
+}
+
+/** Close out a team's effects after its range was reset. */
+export function archiveSlotEffects(exerciseId: string, slotId: string): number {
+  const now = Date.now()
+  const db = getDb()
+  return db.transaction(() => {
+    db.prepare(
+      `UPDATE exercise_effects SET status = 'killed', killed_by = 'system', killed_at = ?, error_message = 'The team range was reset.'
+       WHERE exercise_id = ? AND slot_id = ? AND archived_at IS NULL AND status IN ('pending', 'approved', 'sending')`,
+    ).run(now, exerciseId, slotId)
+    db.prepare("DELETE FROM exercise_caldera_holds WHERE slot_id = ?").run(slotId)
+    return db
+      .prepare("UPDATE exercise_effects SET archived_at = ? WHERE exercise_id = ? AND slot_id = ? AND archived_at IS NULL")
+      .run(now, exerciseId, slotId).changes
+  })()
+}
+
+export type CalderaHold = { slotId: string; operationId: string; linkId: string; kind: "operation" | "link" }
+
+export function addCalderaHold(exerciseId: string, hold: CalderaHold): void {
+  getDb()
+    .prepare("INSERT OR IGNORE INTO exercise_caldera_holds (exercise_id, slot_id, operation_id, link_id, kind) VALUES (?, ?, ?, ?, ?)")
+    .run(exerciseId, hold.slotId, hold.operationId, hold.linkId, hold.kind)
+}
+
+export function listCalderaHolds(exerciseId: string): CalderaHold[] {
+  const rows = getDb()
+    .prepare("SELECT * FROM exercise_caldera_holds WHERE exercise_id = ?")
+    .all(exerciseId) as Array<{ slot_id: string; operation_id: string; link_id: string; kind: string }>
+  return rows.map((r) => ({
+    slotId: r.slot_id,
+    operationId: r.operation_id,
+    linkId: r.link_id,
+    kind: r.kind === "link" ? "link" : "operation",
+  }))
+}
+
+export function removeCalderaHold(hold: CalderaHold): void {
+  getDb()
+    .prepare("DELETE FROM exercise_caldera_holds WHERE slot_id = ? AND operation_id = ? AND link_id = ?")
+    .run(hold.slotId, hold.operationId, hold.linkId)
+}
+
+export function clearCalderaHolds(exerciseId: string): void {
+  getDb().prepare("DELETE FROM exercise_caldera_holds WHERE exercise_id = ?").run(exerciseId)
 }
 
 /**
@@ -1432,7 +1723,7 @@ function markExerciseEffectSent(
 ): ExerciseEffect {
   const effect = getExerciseEffect(effectId)
   if (!effect) throw new Error("Effect not found.")
-  if (!canSendEffect(effect.status)) {
+  if (!canSendEffect(effect.status) && effect.status !== "sending") {
     throw new Error("An unapproved effect cannot be sent.")
   }
   const sentAt = Date.now()
@@ -1445,8 +1736,9 @@ function markExerciseEffectSent(
            sent_at = ?,
            caldera_operation_id = COALESCE(?, caldera_operation_id),
            caldera_link_id = COALESCE(?, caldera_link_id),
+           sending_at = NULL,
            error_message = NULL
-       WHERE id = ? AND status = 'approved'`,
+       WHERE id = ? AND status IN ('approved', 'sending')`,
     )
     .run(sentBy, sentAt, meta?.calderaOperationId ?? null, meta?.calderaLinkId ?? null, effect.id)
   const sent = getExerciseEffect(effect.id)
@@ -1457,7 +1749,8 @@ function markExerciseEffectSent(
       exerciseId: sent.exerciseId,
       slotId: sent.slotId,
       effectId: sent.id,
-      status: "in_effect",
+      // An automatic check must see the effect before it costs anything.
+      status: effectHasAutoCheck(sent) ? "awaiting" : "in_effect",
       recordedBy: sent.decidedBy || "system",
       source: "manual",
       note: meta?.note || "Recorded when the approved effect was sent.",
@@ -1500,6 +1793,8 @@ export function recordExerciseGrade(input: {
   source?: "auto" | "manual"
   output?: string | null
   note?: string | null
+  /** A person set this grade on purpose. Automatic checks leave it alone. */
+  override?: boolean
 }): ExerciseGrade {
   const effect = getExerciseEffect(input.effectId)
   if (!effect || effect.exerciseId !== input.exerciseId) throw new Error("Effect not found.")
@@ -1513,8 +1808,17 @@ export function recordExerciseGrade(input: {
   const output = input.output?.slice(0, 1000) || null
   const slotId = input.slotId ?? effect.slotId
 
-  const firstInEffectAt =
-    existing?.firstInEffectAt ?? (input.status === "in_effect" ? now : effect.sentAt ?? now)
+  if (existing?.override && !input.override) return existing
+  const override = input.override ? 1 : 0
+  const unconfirmed = !existing || (existing.status === "awaiting" || (existing.firstInEffectAt == null && existing.status !== "in_effect"))
+  let firstInEffectAt = existing?.firstInEffectAt ?? null
+  if (firstInEffectAt == null) {
+    if (input.status === "in_effect") firstInEffectAt = now
+    // A hardening objective fixed before it was ever seen has no start: it was prevented.
+    else if (input.status !== "awaiting" && !(unconfirmed && effect.checkSpec?.objective === "hardening")) {
+      firstInEffectAt = effect.sentAt ?? now
+    }
+  }
   const blockedAt =
     input.status === "blocked" ? (existing?.blockedAt ?? now) : null
 
@@ -1524,7 +1828,8 @@ export function recordExerciseGrade(input: {
         `UPDATE exercise_grades
          SET status = ?, slot_id = COALESCE(?, slot_id), first_in_effect_at = ?, blocked_at = ?,
              last_checked_at = ?, last_check_source = ?, last_output = COALESCE(?, last_output),
-             recorded_by = ?, recorded_at = ?, note = COALESCE(?, note)
+             recorded_by = ?, recorded_at = ?, note = CASE WHEN ? = 1 THEN ? ELSE COALESCE(?, note) END,
+             override = ?, last_error = NULL
          WHERE id = ?`,
       )
       .run(
@@ -1537,7 +1842,10 @@ export function recordExerciseGrade(input: {
         output,
         recordedBy,
         now,
+        override,
         note,
+        note,
+        override,
         existing.id,
       )
     return getExerciseGradeForEffect(input.effectId)!
@@ -1549,8 +1857,8 @@ export function recordExerciseGrade(input: {
       `INSERT INTO exercise_grades (
          id, exercise_id, slot_id, effect_id, status,
          first_in_effect_at, blocked_at, last_checked_at, last_check_source, last_output,
-         recorded_by, recorded_at, note
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         recorded_by, recorded_at, note, override
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       gradeId,
@@ -1566,8 +1874,39 @@ export function recordExerciseGrade(input: {
       recordedBy,
       now,
       note,
+      override,
     )
   return getExerciseGradeForEffect(input.effectId)!
+}
+
+/** Note that a check ran without changing the grade. */
+export function touchExerciseGrade(effectId: string, patch: { output?: string | null; error?: string | null }): void {
+  getDb()
+    .prepare("UPDATE exercise_grades SET last_checked_at = ?, last_output = COALESCE(?, last_output), last_error = ? WHERE effect_id = ?")
+    .run(Date.now(), patch.output?.slice(0, 1000) || null, patch.error?.slice(0, 500) || null, effectId)
+}
+
+/** Hand an overridden grade back to automatic checks. */
+export function clearExerciseGradeOverride(effectId: string): ExerciseGrade {
+  const effect = getExerciseEffect(effectId)
+  const grade = getExerciseGradeForEffect(effectId)
+  if (!effect || !grade) throw new Error("Grade not found.")
+  if (!effectHasAutoCheck(effect)) throw new Error("This effect has no automatic check.")
+  const status = grade.firstInEffectAt == null ? "awaiting" : grade.status
+  getDb()
+    .prepare(
+      `UPDATE exercise_grades SET override = 0, note = NULL, status = ?, last_checked_at = NULL,
+         blocked_at = CASE WHEN ? = 'awaiting' THEN NULL ELSE blocked_at END WHERE id = ?`,
+    )
+    .run(status, status, grade.id)
+  return getExerciseGradeForEffect(effectId)!
+}
+
+export function latestExerciseCheckRun(effectId: string): ExerciseCheckRun | null {
+  const row = getDb()
+    .prepare("SELECT * FROM exercise_check_runs WHERE effect_id = ? ORDER BY checked_at DESC, rowid DESC LIMIT 1")
+    .get(effectId) as CheckRunRow | undefined
+  return row ? asCheckRun(row) : null
 }
 
 export function insertExerciseCheckRun(input: {
@@ -1627,11 +1966,34 @@ export function listExerciseCheckRuns(exerciseId: string, limit = 100): Exercise
 
 // ── Injects ───────────────────────────────────────────────────────────────────
 
+type AckRow = { inject_id: string; slot_id: string; acknowledged_by: string; acknowledged_at: number }
+
+function asAck(row: AckRow): ExerciseInjectAck {
+  return { slotId: row.slot_id, acknowledgedBy: row.acknowledged_by, acknowledgedAt: row.acknowledged_at }
+}
+
+/** Exercise-wide notifications to blue are acknowledged by each team separately. */
+function acksPerTeam(row: Pick<InjectRow, "slot_id" | "audience">): boolean {
+  return row.slot_id === null && (row.audience === "blue" || row.audience === "all")
+}
+
 export function listExerciseInjects(exerciseId: string): ExerciseInject[] {
   const rows = getDb()
     .prepare("SELECT * FROM exercise_injects WHERE exercise_id = ? ORDER BY COALESCE(offset_minutes, 999999) ASC, created_at ASC")
     .all(exerciseId) as InjectRow[]
-  return rows.map(asInject)
+  const acks = getDb()
+    .prepare(
+      `SELECT a.* FROM exercise_inject_acks a JOIN exercise_injects i ON i.id = a.inject_id
+       WHERE i.exercise_id = ? ORDER BY a.acknowledged_at`,
+    )
+    .all(exerciseId) as AckRow[]
+  const byInject = new Map<string, ExerciseInjectAck[]>()
+  for (const ack of acks) byInject.set(ack.inject_id, [...(byInject.get(ack.inject_id) ?? []), asAck(ack)])
+  return rows.map((row) =>
+    acksPerTeam(row)
+      ? { ...asInject(row), acknowledgedBy: null, acknowledgedAt: null, acks: byInject.get(row.id) ?? [] }
+      : asInject(row),
+  )
 }
 
 export function createExerciseInject(input: {
@@ -1688,16 +2050,38 @@ export function updateExerciseInjectStatus(
   action: "deliver" | "cancel" | "acknowledge" | "rescind_ack",
   username: string,
   observedAck?: Pick<ExerciseInject, "acknowledgedBy" | "acknowledgedAt">,
+  teamSlotId?: string | null,
 ): ExerciseInject {
   const row = getDb().prepare("SELECT * FROM exercise_injects WHERE id = ?").get(injectId) as InjectRow | undefined
   if (!row || row.exercise_id !== exerciseId) throw new Error("Inject not found.")
   const now = Date.now()
   const by = normalizeExerciseUsername(username)
+  const current = () => listExerciseInjects(exerciseId).find((inj) => inj.id === injectId)!
+  if (acksPerTeam(row) && (action === "acknowledge" || action === "rescind_ack")) {
+    const slotId = teamSlotId ?? getExerciseMember(exerciseId, by)?.slotId ?? null
+    if (!slotId) throw new Error("Choose the team this acknowledgement belongs to.")
+    if (action === "acknowledge") {
+      if (row.status !== "delivered") throw new Error("Only delivered injects can be acknowledged.")
+      getDb()
+        .prepare("INSERT OR IGNORE INTO exercise_inject_acks (inject_id, slot_id, acknowledged_by, acknowledged_at) VALUES (?, ?, ?, ?)")
+        .run(injectId, slotId, by, now)
+    } else {
+      const ack = observedAck ?? current().acks?.find((a) => a.slotId === slotId)
+      const result = getDb()
+        .prepare("DELETE FROM exercise_inject_acks WHERE inject_id = ? AND slot_id = ? AND acknowledged_by = ? AND acknowledged_at = ?")
+        .run(injectId, slotId, ack?.acknowledgedBy ?? null, ack?.acknowledgedAt ?? null)
+      if (row.status !== "delivered" || !result.changes) {
+        throw new Error("Only a current acknowledgement on a delivered inject can be rescinded.")
+      }
+    }
+    return current()
+  }
   if (action === "deliver") {
-    getDb()
+    const res = getDb()
       .prepare(`UPDATE exercise_injects SET status = 'delivered', delivered_at = ?, delivered_by = ?,
                 acknowledged_by = NULL, acknowledged_at = NULL WHERE id = ? AND status != 'delivered'`)
       .run(now, by, injectId)
+    if (res.changes) getDb().prepare("DELETE FROM exercise_inject_acks WHERE inject_id = ?").run(injectId)
   } else if (action === "cancel") {
     getDb().prepare("UPDATE exercise_injects SET status = 'cancelled' WHERE id = ?").run(injectId)
   } else if (action === "acknowledge") {
@@ -1715,8 +2099,7 @@ export function updateExerciseInjectStatus(
       .run(injectId, ack.acknowledgedBy, ack.acknowledgedAt)
     if (!result.changes) throw new Error("Only a current acknowledgement on a delivered inject can be rescinded.")
   }
-  const updated = getDb().prepare("SELECT * FROM exercise_injects WHERE id = ?").get(injectId) as InjectRow
-  return asInject(updated)
+  return current()
 }
 
 // ── Separated Candidate Alerts (never feed red ground truth) ──────────────────
@@ -1866,8 +2249,8 @@ export function getExerciseRoeViolation(violationId: string): ExerciseRoeViolati
 /**
  * Raise a Blue off-limit action / ROE violation into White Cell's review queue.
  * When `dedupeWindowMs` is supplied (for automated LUX guard hooks), an existing
- * pending violation matching `(exerciseId, slotId, ruleId, actorUsername)` within
- * the window is returned instead of inserting duplicate noise.
+ * violation matching `(exerciseId, slotId, ruleId, actorUsername, targetHost)` is returned
+ * instead of inserting duplicate noise: a pending one at any age, a reviewed one within the window.
  */
 export function raiseExerciseRoeViolation(input: {
   exerciseId: string
@@ -1916,11 +2299,11 @@ export function raiseExerciseRoeViolation(input: {
            AND COALESCE(slot_id, '') = COALESCE(?, '')
            AND rule_id = ?
            AND COALESCE(actor_username, '') = COALESCE(?, '')
-           AND status = 'pending_review'
-           AND created_at >= ?
+           AND lower(COALESCE(target_host, '')) = lower(COALESCE(?, ''))
+           AND (status = 'pending_review' OR COALESCE(reviewed_at, created_at) >= ?)
          ORDER BY created_at DESC LIMIT 1`,
       )
-      .get(input.exerciseId, slotId, ruleId, actorUsername, cutoff) as RoeViolationRow | undefined
+      .get(input.exerciseId, slotId, ruleId, actorUsername, targetHost, cutoff) as RoeViolationRow | undefined
     if (existing) return asRoeViolation(existing)
   }
 

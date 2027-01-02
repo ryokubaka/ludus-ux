@@ -1,5 +1,6 @@
 import {
   normalizeExerciseUsername,
+  type ExerciseAccessPolicy,
   type ExerciseCell,
   type ExerciseEffectStatus,
   type ExerciseInject,
@@ -165,6 +166,16 @@ export function isBlueAccessPaused(
   return !isAdmin && cell === "blue" && exerciseStatus === "paused"
 }
 
+/** Whether the exercise keeps blue off its VMs before the start and after the end. */
+export function isBlueAccessClosed(
+  isAdmin: boolean,
+  cell: ExerciseCell | null,
+  exerciseStatus?: ExerciseStatus | null,
+  accessPolicy?: ExerciseAccessPolicy | null,
+): boolean {
+  return !isAdmin && cell === "blue" && accessPolicy === "running_only" && (exerciseStatus === "draft" || exerciseStatus === "ended")
+}
+
 export function decideExerciseVmAccess(input: {
   isAdmin: boolean
   cell: ExerciseCell | null
@@ -173,11 +184,13 @@ export function decideExerciseVmAccess(input: {
   memberSlotId?: string | null
   vmSlotId?: string | null
   exerciseStatus?: ExerciseStatus | null
+  accessPolicy?: ExerciseAccessPolicy | null
 }): ExerciseVmDecision {
   if (input.isAdmin) return { allowed: true, viewOnly: false }
   if (input.cell === null) return DENY
   if (input.vmCell === null) return DENY
   if (isBlueAccessPaused(input.isAdmin, input.cell, input.exerciseStatus)) return DENY
+  if (isBlueAccessClosed(input.isAdmin, input.cell, input.exerciseStatus, input.accessPolicy)) return DENY
 
   // Enforce slot isolation when both slot IDs are present, and always require slot match for blue.
   if (input.cell === "blue") {
@@ -228,11 +241,13 @@ export function canAccessExerciseRange(input: {
   memberSlotId?: string | null
   rangeSlotId?: string | null
   exerciseStatus?: ExerciseStatus | null
+  accessPolicy?: ExerciseAccessPolicy | null
 }): boolean {
   if (!input.rangeIsExercise) return true
   if (input.isAdmin) return true
   if (input.cell === null) return false
   if (isBlueAccessPaused(input.isAdmin, input.cell, input.exerciseStatus)) return false
+  if (isBlueAccessClosed(input.isAdmin, input.cell, input.exerciseStatus, input.accessPolicy)) return false
   if (input.cell === "blue") {
     if (!input.memberSlotId || !input.rangeSlotId) return false
     return input.memberSlotId === input.rangeSlotId

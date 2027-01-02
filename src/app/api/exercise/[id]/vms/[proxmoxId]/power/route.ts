@@ -2,9 +2,9 @@ import { NextRequest, NextResponse } from "next/server"
 import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { decideExerciseVmAccess, isBlueAccessPaused } from "@/lib/exercise/access"
-import { EXERCISE_PAUSED_BLUE_DENY_MESSAGE } from "@/lib/exercise/guard"
-import { getLiveExerciseVm } from "@/lib/exercise/range-presence"
+import { decideExerciseVmAccess, isBlueAccessClosed, isBlueAccessPaused } from "@/lib/exercise/access"
+import { EXERCISE_CLOSED_BLUE_DENY_MESSAGE, EXERCISE_PAUSED_BLUE_DENY_MESSAGE, EXERCISE_UNCONFIRMED_VM_MESSAGE } from "@/lib/exercise/guard"
+import { getLiveExerciseVm, isSlotConfirmedLive } from "@/lib/exercise/range-presence"
 import { brokerExerciseVmPower } from "@/lib/exercise/slot-lifecycle"
 import {
   getExerciseMember,
@@ -35,7 +35,12 @@ export async function POST(
   }
 
   const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
-  const exerciseStatus = getExerciseRecord(id)?.status ?? null
+  const exercise = getExerciseRecord(id)
+  const exerciseStatus = exercise?.status ?? null
+  const accessPolicy = exercise?.accessPolicy ?? null
+  if (isBlueAccessClosed(actor.isAdmin, member?.cell ?? null, exerciseStatus, accessPolicy)) {
+    return NextResponse.json({ error: EXERCISE_CLOSED_BLUE_DENY_MESSAGE }, { status: 403 })
+  }
   if (isBlueAccessPaused(actor.isAdmin, member?.cell ?? null, exerciseStatus)) {
     try {
       raiseExerciseRoeViolation({
@@ -62,9 +67,14 @@ export async function POST(
     memberSlotId: member?.slotId ?? null,
     vmSlotId: vm.slotId,
     exerciseStatus,
+    accessPolicy,
   })
   if (!decision.allowed) {
     return NextResponse.json({ error: "Your cell cannot change power on this VM." }, { status: 403 })
+  }
+
+  if (!actor.isAdmin && !isSlotConfirmedLive(vm.slotId)) {
+    return NextResponse.json({ error: EXERCISE_UNCONFIRMED_VM_MESSAGE }, { status: 503 })
   }
 
   const slot = getExerciseSlot(vm.slotId)

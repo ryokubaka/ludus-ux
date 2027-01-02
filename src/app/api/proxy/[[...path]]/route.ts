@@ -18,17 +18,11 @@ import { formatAnsibleHomeRepairLogLine } from "@/lib/ludus/ludus-ansible-prefli
 import { shouldRepairAnsibleHomeAfterProxyMutation } from "@/lib/ludus/ludus-proxy-ansible-repair"
 import { normalizeLudusProxyPath } from "@/lib/ludus/ludus-blueprint-proxy-path"
 import { getSettings } from "@/lib/settings/settings-store"
-import {
-  assertRouterTemplateReady,
-} from "@/lib/ludus/ludus-router-template-assert"
-import {
-  routerTemplateBlockMessage,
-} from "@/lib/ludus/ludus-router-template"
-import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patches"
+import { prepareRangeDeploy } from "@/lib/range/range-deploy"
 import { hotcloneGuardForLudusProxy } from "@/lib/hotclone/guard"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import {
-  exerciseGuardForLudusProxy,
+  exerciseGuardForLudusProxyRequest,
   filterExerciseAccessibleRanges,
   filterExerciseRangePayload,
 } from "@/lib/exercise/guard"
@@ -249,34 +243,16 @@ async function handler(
       return finish(NextResponse.json({ error: hotclone.error, code: hotclone.code }, { status: hotclone.status }))
     }
     const exerciseActor = await resolveExerciseActor(session, request)
-    const exerciseGate = exerciseGuardForLudusProxy(exerciseActor, request.method, basePath, request.nextUrl.searchParams, body)
+    const exerciseGate = await exerciseGuardForLudusProxyRequest(exerciseActor, effectiveApiKey, request.method, basePath, request.nextUrl.searchParams, body)
     if (!exerciseGate.allowed) {
       mark("preflight", preflightStart)
       return finish(NextResponse.json({ error: exerciseGate.error }, { status: exerciseGate.status }))
     }
     if (request.method === "POST" && basePath === "/range/deploy") {
-      const router = await assertRouterTemplateReady(effectiveApiKey, {
-        userOverride,
-      })
-      if (!router.ok) {
+      const prepared = await prepareRangeDeploy(effectiveApiKey, body, { userOverride })
+      if (!prepared.ok) {
         mark("preflight", preflightStart)
-        return finish(NextResponse.json(
-          {
-            error: routerTemplateBlockMessage(router),
-            code: "router_template_required",
-            template: router.template,
-            reason: router.reason,
-          },
-          { status: 409 },
-        ))
-      }
-      const patches = await ensureRangeDeployHostPatches(body, { configText: router.template })
-      if (!patches.ok) {
-        mark("preflight", preflightStart)
-        return finish(NextResponse.json(
-          { error: patches.error, code: "deploy_host_patch" },
-          { status: 503 },
-        ))
+        return finish(NextResponse.json(prepared.body, { status: prepared.status }))
       }
     }
     mark("preflight", preflightStart)

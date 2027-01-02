@@ -14,6 +14,7 @@ import {
   listExerciseEffects,
   listExerciseGrades,
   setExerciseMember,
+  updateExerciseLifecycle,
   updateExerciseSettings,
 } from "@/lib/exercise/store"
 
@@ -146,6 +147,12 @@ describe("Exercise API routes: 2-stage approve/send, rescind ack, shared control
     // Stage 2: Red sends the approved effect -> dispatches via shared Control Range Caldera!
     sessionState.username = "red1"
     sessionState.isAdmin = false
+    updateExerciseLifecycle(ex.id, "start")
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ id: "op-1", state: "running", group: "ex1-blue", chain: [{ id: "link-1", status: -1 }] }),
+    })
     fetchMock.mockResolvedValueOnce({
       ok: true,
       status: 200,
@@ -164,7 +171,7 @@ describe("Exercise API routes: 2-stage approve/send, rescind ack, shared control
     expect(redSendJson.effect.status).toBe("sent")
     expect(redSendJson.effect.sentBy).toBe("red1")
     expect(typeof redSendJson.effect.sentAt).toBe("number")
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
 
     // Admin can also approve a pending effect on behalf of White Cell without immediately sending
     const fx2 = chooseExerciseEffect({
@@ -280,7 +287,7 @@ describe("Exercise API routes: 2-stage approve/send, rescind ack, shared control
       ok: true,
       status: 200,
       text: async () =>
-        JSON.stringify([
+        JSON.stringify(
           {
             id: "op-99",
             name: "Manual",
@@ -288,7 +295,7 @@ describe("Exercise API routes: 2-stage approve/send, rescind ack, shared control
             group: "ex3-blue",
             chain: [{ id: "lk-99", paw: "p1", status: -1, ability: { ability_id: "ab-99", name: "Host Enum", tactic: "discovery", technique_id: "T1082" } }],
           },
-        ]),
+        ),
     })
     const imp1 = await postCaldera(
       jsonReq(`http://localhost/api/exercise/${ex.id}/slots/${slot.id}/caldera`, "POST", {
@@ -377,7 +384,7 @@ describe("Exercise API routes: 2-stage approve/send, rescind ack, shared control
     const killAll = await postCaldera(jsonReq(url, "POST", { action: "kill_all" }), params)
     expect(killAll.status).toBe(200)
     expect(await killAll.json()).toMatchObject({ killed: ["op-a"] })
-    expect(patched).toEqual(["/api/v2/operations/op-a"])
+    expect(patched).toEqual(["/api/v2/operations/op-a/links/lk-a", "/api/v2/operations/op-a"])
   })
 })
 
@@ -426,6 +433,9 @@ describe("Manual Red Cell objectives and Control Zone settings over the API", ()
     expect((await decide(effect.id, "approve")).status).toBe(200)
 
     sessionState.username = "red1"
+    // Approved attacks wait for the exercise to start.
+    expect((await decide(effect.id, "send")).status).toBe(409)
+    updateExerciseLifecycle(ex.id, "start")
     const before = Date.now()
     const sent = await decide(effect.id, "send")
     expect(sent.status).toBe(200)
@@ -475,8 +485,17 @@ describe("Manual Red Cell objectives and Control Zone settings over the API", ()
       }),
       { params: Promise.resolve({ id: ex.id }) },
     )
-    expect(proposed.status).toBe(200)
-    const { effect } = await proposed.json()
+    expect(proposed.status).toBe(400)
+    const effect = chooseExerciseEffect({
+      exerciseId: ex.id,
+      slotId: slot.id,
+      catalogId: "caldera:ab-1",
+      label: "Legacy Caldera ability",
+      chosenBy: "red1",
+      calderaAbilityId: "ab-1",
+      calderaAgentPaw: "paw-1",
+    })
+    updateExerciseLifecycle(ex.id, "start")
 
     sessionState.username = "white1"
     const approved = await postEffectDecision(
@@ -490,8 +509,7 @@ describe("Manual Red Cell objectives and Control Zone settings over the API", ()
       jsonReq(`http://localhost/api/exercise/${ex.id}/effects/${effect.id}`, "POST", { action: "send" }),
       { params: Promise.resolve({ id: ex.id, effectId: effect.id }) },
     )
-    expect(sent.status).toBe(200)
-    expect(await sent.json()).toMatchObject({ dispatchedViaCaldera: false })
+    expect(sent.status).toBe(409)
     expect(fetchMock).not.toHaveBeenCalled()
   })
 

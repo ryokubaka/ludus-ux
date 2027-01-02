@@ -24,7 +24,7 @@ export function proposalHistory(effects: readonly ProposalHistoryEffect[]): Prop
   const seen = new Set<string>()
   const out: ProposalTemplate[] = []
   for (const fx of [...effects].sort((a, b) => b.chosenAt - a.chosenAt)) {
-    if (fx.catalogId.startsWith("caldera:")) continue
+    if (fx.catalogId.startsWith("caldera:") || fx.catalogId.startsWith("delivery:")) continue
     const objectiveNote = fx.params?.objectiveNote ?? ""
     const key = JSON.stringify([fx.catalogId, fx.label, fx.mitreTactic, fx.mitreTechnique, objectiveNote])
     if (seen.has(key)) continue

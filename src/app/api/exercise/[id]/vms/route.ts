@@ -3,7 +3,8 @@ import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { parseJsonBody } from "@/lib/session/require-session"
 import { isExerciseVmCell, isExerciseVmOs, isExerciseVmZone } from "@/lib/exercise/types"
-import { getExerciseRecord, removeExerciseVm, upsertExerciseVm } from "@/lib/exercise/store"
+import { getExerciseRecord, getExerciseVmByProxmoxId, removeExerciseVm, upsertExerciseVm } from "@/lib/exercise/store"
+import { revokeExerciseVncSessions } from "@/lib/proxmox/vnc-token-store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function POST(
@@ -34,6 +35,7 @@ export async function POST(
     return finishAdminResponse(NextResponse.json({ error: "VM cell must be blue or red." }, { status: 400 }), admin)
   }
   try {
+    const before = getExerciseVmByProxmoxId(Number(body.proxmoxId))
     const vm = upsertExerciseVm({
       exerciseId: id,
       slotId: typeof body.slotId === "string" && body.slotId.trim() ? body.slotId.trim() : undefined,
@@ -44,9 +46,18 @@ export async function POST(
       vlan: body.vlan == null || body.vlan === "" ? null : Number(body.vlan),
       os: isExerciseVmOs(body.os) ? body.os : undefined,
       zone: isExerciseVmZone(body.zone) ? body.zone : undefined,
-      roleTag: typeof body.roleTag === "string" ? body.roleTag : null,
+      roleTag:
+        typeof body.roleTag === "string"
+          ? body.roleTag
+          : body.roleTag === null || before?.roleTag === "unassigned"
+            ? null
+            : undefined,
       cell: body.cell,
+      manualMapping: true,
     })
+    if (before && before.cell !== vm.cell) {
+      revokeExerciseVncSessions(id, (s) => s.vmid === String(vm.proxmoxId) && !!s.exerciseCell, "Access to this VM changed")
+    }
     logLuxRouteAction(request, admin.session, { detail: `exercise=${id} vm=${vm.proxmoxId} cell=${vm.cell}` })
     return finishAdminResponse(NextResponse.json({ vm }), admin)
   } catch (err) {
@@ -69,6 +80,7 @@ export async function DELETE(
     return finishAdminResponse(NextResponse.json({ error: "proxmoxId is required." }, { status: 400 }), admin)
   }
   removeExerciseVm(id, proxmoxId)
+  revokeExerciseVncSessions(id, (s) => s.vmid === String(proxmoxId) && !!s.exerciseCell, "This VM was removed from the exercise")
   logLuxRouteAction(request, admin.session, { detail: `exercise=${id} unmap_vm=${proxmoxId}` })
   return finishAdminResponse(NextResponse.json({ ok: true }), admin)
 }

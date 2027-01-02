@@ -7,6 +7,7 @@ import {
   calderaCreateManualOperation,
   calderaFetchSlotSnapshot,
   calderaGetLinkResult,
+  calderaGetSlotOperation,
   calderaKillAllOperations,
   calderaKillOperation,
   calderaListOperations,
@@ -15,25 +16,18 @@ import {
   resolveCalderaTargetForSlot,
 } from "@/lib/exercise/caldera-client"
 import {
-  chooseExerciseEffect,
+  importCalderaLink,
+  syncCalderaOutcomes,
+} from "@/lib/exercise/effect-actions"
+import {
   getExerciseMember,
+  getExerciseRecord,
   getExerciseSlot,
   killExerciseEffect,
+  listCalderaHolds,
   listExerciseEffects,
-  listExerciseVms,
 } from "@/lib/exercise/store"
-import type { ExerciseVm } from "@/lib/exercise/types"
-
-function matchVmProxmoxIdForCalderaHost(vms: readonly ExerciseVm[], host?: string | null): number | null {
-  const clean = (host || "").trim().toLowerCase()
-  if (!clean) return null
-  const shortHost = clean.split(".")[0] || clean
-  const exactMatches = vms.filter((v) => v.name.toLowerCase() === clean || v.name.toLowerCase() === shortHost)
-  if (exactMatches.length === 1) return exactMatches[0]!.proxmoxId
-  if (exactMatches.length > 1) return null
-  const suffixMatches = vms.filter((v) => v.name.toLowerCase().endsWith(`-${shortHost}`))
-  return suffixMatches.length === 1 ? suffixMatches[0]!.proxmoxId : null
-}
+import { effectProposalBlock, effectSendBlock } from "@/lib/exercise/types"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function GET(
@@ -72,6 +66,7 @@ export async function GET(
 
   const bypassCache = request.nextUrl.searchParams.get("fresh") === "1"
   const snapshot = await calderaFetchSlotSnapshot(slot, { bypassCache })
+  if (snapshot.reachable) syncCalderaOutcomes(slot, snapshot.operations)
 
   return NextResponse.json({
     configured: true,
@@ -123,6 +118,22 @@ export async function POST(
     targetPaws?: unknown
   }>(request)
   const action = typeof body.action === "string" ? body.action : ""
+  const exercise = getExerciseRecord(id)!
+  const blocked =
+    action === "start_manual_operation"
+      ? effectSendBlock(exercise)
+      : action === "import_link" || action === "sync_pending_links"
+        ? effectProposalBlock(exercise)
+        : null
+  if (blocked && canSeeEffects(actor.isAdmin, cell)) {
+    return NextResponse.json({ error: blocked }, { status: 409 })
+  }
+  // Steps already queued, including those held by a pause or archived by a reset.
+  const knownLinks = () =>
+    new Set([
+      ...listExerciseEffects(id, slotId, { includeArchived: true }).flatMap((fx) => (fx.calderaLinkId ? [fx.calderaLinkId] : [])),
+      ...listCalderaHolds(id).flatMap((h) => (h.linkId ? [h.linkId] : [])),
+    ])
 
   if (action === "link_result") {
     if (!canSeeEffects(actor.isAdmin, cell)) {
@@ -158,31 +169,19 @@ export async function POST(
     if (existing) {
       return NextResponse.json({ effect: existing, alreadyImported: true })
     }
-    const ops = await calderaListOperations(slot)
-    if (!ops.ok || !Array.isArray(ops.data)) {
-      return NextResponse.json({ error: ops.error || "Could not fetch Caldera operations." }, { status: 502 })
+    const read = await calderaGetSlotOperation(slot, operationId)
+    if (!read.ok && read.status !== 403 && read.status !== 404) {
+      return NextResponse.json({ error: read.error || "Could not fetch the Caldera operation." }, { status: 502 })
     }
-    const op = ops.data.find((o) => o.id === operationId)
+    const op = read.ok ? read.data : undefined
     const link = op?.chain?.find((l) => l.id === linkId)
     if (!op || !link) {
       return NextResponse.json({ error: "Caldera operation link not found." }, { status: 404 })
     }
-    const slotVms = listExerciseVms(id, slotId)
-    const targetProxmoxId = matchVmProxmoxIdForCalderaHost(slotVms, link.host)
-    const fx = chooseExerciseEffect({
-      exerciseId: id,
-      slotId,
-      catalogId: `caldera:${link.ability?.ability_id || link.id}`,
-      label: link.ability?.name || `Caldera link ${link.id.slice(0, 8)}`,
-      mitreTactic: link.ability?.tactic || null,
-      mitreTechnique: link.ability?.technique_id || null,
-      targetProxmoxId,
-      chosenBy: actor.username,
-      calderaOperationId: op.id,
-      calderaLinkId: link.id,
-      calderaAbilityId: link.ability?.ability_id || null,
-      calderaAgentPaw: link.paw || null,
-    })
+    if (link.status !== -1 || op.state !== "running" || knownLinks().has(link.id)) {
+      return NextResponse.json({ error: "That Caldera step is not waiting for approval." }, { status: 409 })
+    }
+    const fx = importCalderaLink(slot, op, link, actor.username)
     logLuxRouteAction(request, gate.session, { detail: `slot=${slotId} import_link=${link.id}` })
     return NextResponse.json({ effect: fx, alreadyImported: false })
   }
@@ -245,35 +244,14 @@ export async function POST(
     const targetPawSet = Array.isArray(body.targetPaws)
       ? new Set(body.targetPaws.filter((p): p is string => typeof p === "string" && p.trim().length > 0))
       : null
-    const slotVms = listExerciseVms(id, slotId)
     const imported = []
-    const opsAfter = await calderaListOperations(slot)
-    if (opsAfter.ok && Array.isArray(opsAfter.data)) {
-      const existingLinks = new Set(
-        listExerciseEffects(id, slotId)
-          .map((fx) => fx.calderaLinkId)
-          .filter((x): x is string => Boolean(x)),
-      )
-      const opRecord = opsAfter.data.find((o) => o.id === created.data!.id)
-      for (const link of opRecord?.chain || []) {
+    const opsAfter = await calderaGetSlotOperation(slot, created.data.id)
+    if (opsAfter.ok && opsAfter.data) {
+      const existingLinks = knownLinks()
+      for (const link of opsAfter.data.chain || []) {
         if (link.status !== -1 || existingLinks.has(link.id)) continue
         if (targetPawSet && targetPawSet.size > 0 && link.paw && !targetPawSet.has(link.paw)) continue
-        const targetProxmoxId = matchVmProxmoxIdForCalderaHost(slotVms, link.host)
-        const fx = chooseExerciseEffect({
-          exerciseId: id,
-          slotId,
-          catalogId: `caldera:${link.ability?.ability_id || link.id}`,
-          label: link.ability?.name || `Caldera link ${link.id.slice(0, 8)}`,
-          mitreTactic: link.ability?.tactic || null,
-          mitreTechnique: link.ability?.technique_id || null,
-          targetProxmoxId,
-          chosenBy: actor.username,
-          calderaOperationId: opRecord!.id,
-          calderaLinkId: link.id,
-          calderaAbilityId: link.ability?.ability_id || null,
-          calderaAgentPaw: link.paw || null,
-        })
-        imported.push(fx)
+        imported.push(importCalderaLink(slot, opsAfter.data, link, actor.username))
       }
     }
     invalidateCalderaSlotSnapshotCache(slotId)
@@ -289,34 +267,18 @@ export async function POST(
     if (!ops.ok || !Array.isArray(ops.data)) {
       return NextResponse.json({ error: ops.error || "Could not fetch Caldera operations." }, { status: 502 })
     }
-    const existingLinks = new Set(
-      listExerciseEffects(id, slotId)
-        .map((fx) => fx.calderaLinkId)
-        .filter((x): x is string => Boolean(x)),
-    )
-    const slotVms = listExerciseVms(id, slotId)
+    const existingLinks = knownLinks()
     const imported = []
     for (const op of ops.data) {
       if (op.state !== "running") continue
-      for (const link of op.chain || []) {
-        // Status -1 in Caldera = paused / waiting for manual approval!
+      // Status -1 in Caldera = paused / waiting for manual approval.
+      const fresh = (op.chain || []).filter((link) => link.status === -1 && !existingLinks.has(link.id))
+      if (fresh.length === 0) continue
+      // The list may carry shortened commands. Approval binds to the full one.
+      const full = await calderaGetSlotOperation(slot, op.id)
+      for (const link of full.data?.chain || []) {
         if (link.status !== -1 || existingLinks.has(link.id)) continue
-        const targetProxmoxId = matchVmProxmoxIdForCalderaHost(slotVms, link.host)
-        const fx = chooseExerciseEffect({
-          exerciseId: id,
-          slotId,
-          catalogId: `caldera:${link.ability?.ability_id || link.id}`,
-          label: link.ability?.name || `Caldera link ${link.id.slice(0, 8)}`,
-          mitreTactic: link.ability?.tactic || null,
-          mitreTechnique: link.ability?.technique_id || null,
-          targetProxmoxId,
-          chosenBy: actor.username,
-          calderaOperationId: op.id,
-          calderaLinkId: link.id,
-          calderaAbilityId: link.ability?.ability_id || null,
-          calderaAgentPaw: link.paw || null,
-        })
-        imported.push(fx)
+        imported.push(importCalderaLink(slot, full.data!, link, actor.username))
       }
     }
     return NextResponse.json({ imported })

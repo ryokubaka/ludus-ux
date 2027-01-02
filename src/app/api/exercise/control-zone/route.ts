@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server"
 import { bustAdminCache } from "@/lib/admin/admin-data"
+import { startRangeDeploy } from "@/lib/range/range-deploy"
 import { invalidateCalderaSlotSnapshotCache } from "@/lib/exercise/caldera-client"
 import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { invalidateExercisePresence } from "@/lib/exercise/range-presence"
@@ -139,15 +140,7 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const deploy = await ludusRequest(`/range/deploy?rangeID=${encodeURIComponent(rangeId)}`, {
-      method: "POST",
-      apiKey,
-      body: { tags: "all", force: false },
-      timeout: 60_000,
-    })
-    if (deploy.error) {
-      throw new Error(`Could not start deploy for ${rangeId}: ${deploy.error}`)
-    }
+    await startRangeDeploy(apiKey, rangeId)
 
     if (exerciseId) {
       // Null clears the previous Control Zone. A range that just started

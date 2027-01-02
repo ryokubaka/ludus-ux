@@ -3,6 +3,7 @@ import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { canControlExercise, memberCanActOnSlot } from "@/lib/exercise/access"
+import { canonicalExerciseUsername } from "@/lib/exercise/identity"
 import { isExerciseCell } from "@/lib/exercise/types"
 import {
   getExerciseMember,
@@ -10,6 +11,7 @@ import {
   removeExerciseMember,
   setExerciseMember,
 } from "@/lib/exercise/store"
+import { revokeExerciseVncSessions } from "@/lib/proxmox/vnc-token-store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function POST(
@@ -31,7 +33,7 @@ export async function POST(
   }
 
   const body = await parseJsonBody<{ username?: unknown; cell?: unknown; slotId?: unknown }>(request)
-  const username = typeof body.username === "string" ? body.username : ""
+  const username = typeof body.username === "string" ? canonicalExerciseUsername(body.username) : ""
   if (!isExerciseCell(body.cell)) {
     return NextResponse.json({ error: "Cell must be blue, red, white, or control." }, { status: 400 })
   }
@@ -45,6 +47,9 @@ export async function POST(
   }
   try {
     const member = setExerciseMember(id, username, body.cell, slotId)
+    if (existing && (existing.cell !== member.cell || existing.slotId !== member.slotId)) {
+      revokeExerciseVncSessions(id, (s) => s.exerciseUser === member.username, "Your exercise assignment changed")
+    }
     logLuxRouteAction(request, gate.session, {
       detail: `exercise=${id} member=${member.username} cell=${member.cell} slot=${member.slotId ?? "all"}`,
     })
@@ -75,6 +80,7 @@ export async function DELETE(
     return NextResponse.json({ error: "You can only remove members within your own slot." }, { status: 403 })
   }
   removeExerciseMember(id, username)
+  if (existing) revokeExerciseVncSessions(id, (s) => s.exerciseUser === existing.username, "You were removed from the exercise")
   logLuxRouteAction(request, gate.session, { detail: `exercise=${id} remove_member=${username}` })
   return NextResponse.json({ ok: true })
 }

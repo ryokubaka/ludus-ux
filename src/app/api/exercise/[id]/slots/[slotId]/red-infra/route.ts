@@ -6,7 +6,6 @@ import { canChooseEffect, canSeeEffects, memberCanActOnSlot } from "@/lib/exerci
 import {
   applyRedirector,
   createAdaptixListener,
-  deliverPayloadToTarget,
   downloadPayloadArtifact,
   generateReflectraPayload,
   inspectSlotRedInfra,
@@ -15,6 +14,7 @@ import {
   stopAdaptixListener,
   type RedInfraErrorCode,
 } from "@/lib/exercise/red-infra"
+import { proposeDelivery } from "@/lib/exercise/effect-actions"
 import { getExerciseMember, getExerciseRecord, getExerciseSlot } from "@/lib/exercise/store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
@@ -66,6 +66,9 @@ export async function GET(
 
   const params = request.nextUrl.searchParams
   if (params.get("download") === "1") {
+    if (!actor.isAdmin) {
+      return NextResponse.json({ error: "Only LUX admins can download payloads." }, { status: 403 })
+    }
     const artifactId = params.get("artifactId") ?? ""
     const fileName = params.get("file") ?? ""
     const downloaded = await downloadPayloadArtifact(slot, { artifactId, fileName })
@@ -127,7 +130,7 @@ export async function POST(
     | Awaited<ReturnType<typeof stopAdaptixListener>>
     | Awaited<ReturnType<typeof generateReflectraPayload>>
     | Awaited<ReturnType<typeof publishPayloadArtifact>>
-    | Awaited<ReturnType<typeof deliverPayloadToTarget>> = {
+    | Awaited<ReturnType<typeof proposeDelivery>> = {
     ok: false,
     code: "invalid",
     error:
@@ -178,12 +181,17 @@ export async function POST(
       detail += ` artifact=${safeLogToken(body.artifactId)} file=${safeLogToken(body.fileName)}`
       break
     case "deliver_payload":
-      result = await deliverPayloadToTarget(slot, {
-        targetProxmoxId: body.targetProxmoxId,
-        artifactId: body.artifactId,
-        fileName: body.fileName,
-        domain: body.domain,
-      })
+      // Delivery waits in the approval queue and runs when the approved effect is sent.
+      result = await proposeDelivery(
+        slot,
+        {
+          targetProxmoxId: body.targetProxmoxId,
+          artifactId: body.artifactId,
+          fileName: body.fileName,
+          domain: body.domain,
+        },
+        actor.username,
+      )
       detail += ` artifact=${safeLogToken(body.artifactId)} file=${safeLogToken(body.fileName)} target=${safeLogToken(String(body.targetProxmoxId ?? ""))}`
       break
     default:

@@ -32,7 +32,7 @@ export function effectChangeNotice(
       many: "to approve",
     },
     {
-      effects: viewer.canSend ? changed.filter((e) => e.status === "approved" && !byMe(e.decidedBy)) : [],
+      effects: viewer.canSend ? changed.filter((e) => e.status === "approved" && previous.get(e.id) !== "sending" && !byMe(e.decidedBy)) : [],
       one: "Approved, ready to run",
       many: "approved and ready to run",
     },

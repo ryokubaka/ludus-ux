@@ -20,12 +20,17 @@ export type ExerciseSlotStatus = (typeof EXERCISE_SLOT_STATUSES)[number]
 export const EXERCISE_CALDERA_TRANSPORTS = ["direct", "ssh_tunnel", "guest_agent"] as const
 export type ExerciseCalderaTransport = (typeof EXERCISE_CALDERA_TRANSPORTS)[number]
 
+/** When blue members may use their VMs. A pause always cuts them off. */
+export const EXERCISE_ACCESS_POLICIES = ["always", "running_only"] as const
+export type ExerciseAccessPolicy = (typeof EXERCISE_ACCESS_POLICIES)[number]
+
 export const EXERCISE_RED_OPS_MODES = ["caldera", "manual"] as const
 export type ExerciseRedOpsMode = (typeof EXERCISE_RED_OPS_MODES)[number]
 
 export const EXERCISE_EFFECT_STATUSES = [
   "pending",
   "approved",
+  "sending",
   "rejected",
   "sent",
   "killed",
@@ -33,7 +38,8 @@ export const EXERCISE_EFFECT_STATUSES = [
 ] as const
 export type ExerciseEffectStatus = (typeof EXERCISE_EFFECT_STATUSES)[number]
 
-export const EXERCISE_GRADE_STATUSES = ["in_effect", "blocked", "unknown"] as const
+/** `awaiting`: sent, but no check has seen the effect yet. It costs and earns nothing. */
+export const EXERCISE_GRADE_STATUSES = ["awaiting", "in_effect", "blocked", "unknown"] as const
 export type ExerciseGradeStatus = (typeof EXERCISE_GRADE_STATUSES)[number]
 
 export const EXERCISE_CHECK_RUN_STATUSES = ["in_effect", "blocked", "unknown", "error"] as const
@@ -84,6 +90,10 @@ export type ExerciseCheckSpec = {
   command?: string
   /** Exit code that indicates the red effect is still active (default 0). */
   inEffectExitCode?: number
+  /** Group whose membership is the effect. Leaving the group counts as contained. */
+  groupName?: string
+  /** `hardening`: a weakness seeded before play. If it is already fixed when sent, the team prevented it. */
+  objective?: "response" | "hardening"
 }
 
 export type ExerciseActor = {
@@ -107,6 +117,7 @@ export type ExerciseRecord = {
   clockStartedAt: number | null
   clockElapsedMs: number
   redOpsMode: ExerciseRedOpsMode
+  accessPolicy?: ExerciseAccessPolicy
   controlRangeId: string | null
   controlCalderaUrl: string | null
   controlCalderaHasApiKey: boolean
@@ -160,6 +171,8 @@ export type ExerciseSlot = {
   cleanSnapshotAt: number | null
   status: ExerciseSlotStatus
   lastError: string | null
+  /** Set while the deploy waits for the shared Control Zone. */
+  deployQueuedAt?: number | null
   createdAt: number
   updatedAt: number
 }
@@ -185,6 +198,8 @@ export type ExerciseVm = {
   zone: ExerciseVmZone
   roleTag: string | null
   cell: ExerciseVmCell
+  /** Guest hostname from the range config. */
+  hostname?: string | null
 }
 
 export type ExerciseEffect = {
@@ -215,6 +230,15 @@ export type ExerciseEffect = {
   killedBy: string | null
   killedAt: number | null
   errorMessage: string | null
+  /** What Caldera will run, read from Caldera when proposed. */
+  calderaCommand?: string | null
+  calderaHost?: string | null
+  calderaFacts?: Record<string, string> | null
+  /** Last Caldera link status seen after sending. */
+  calderaLinkStatus?: number | null
+  decisionNote?: string | null
+  /** Set when the team's range was reset. Archived effects no longer count. */
+  archivedAt?: number | null
 }
 
 export type ExerciseGrade = {
@@ -231,6 +255,9 @@ export type ExerciseGrade = {
   recordedBy: string
   recordedAt: number
   note: string | null
+  /** A person set this grade. Automatic checks leave it alone. */
+  override?: boolean
+  lastError?: string | null
 }
 
 export type ExerciseCheckRun = {
@@ -262,6 +289,8 @@ export type ExerciseScenarioRecord = {
   updatedAt: number
 }
 
+export type ExerciseInjectAck = { slotId: string; acknowledgedBy: string; acknowledgedAt: number }
+
 export type ExerciseInject = {
   id: string
   exerciseId: string
@@ -275,6 +304,8 @@ export type ExerciseInject = {
   deliveredBy: string | null
   acknowledgedBy: string | null
   acknowledgedAt: number | null
+  /** Per-team acknowledgements of an exercise-wide notification. */
+  acks?: ExerciseInjectAck[]
   createdBy: string
   createdAt: number
 }
@@ -342,12 +373,18 @@ export type ExerciseCatalogItem = {
   mitreTactic?: string
   mitreTechnique?: string
   targetRoles?: string[]
+  /** One host this effect is written for, such as `ws02`. */
+  targetHost?: string
   defaultParams?: Record<string, string>
   paramLabels?: Record<string, string>
   pointsPenalty: number
   pointsRecovery: number
   calderaAbilityId?: string
   calderaAdversaryId?: string
+  /** Host whose agent runs the ability when it differs from the checked host. */
+  calderaHost?: string
+  /** Caldera fact trait -> value. `{param}` inserts an effect parameter. */
+  calderaFacts?: Record<string, string>
   check?: ExerciseCheckSpec
 }
 
@@ -390,6 +427,7 @@ export type SlotScoreSummary = {
   effectsInEffectManual: number
   effectsBlocked: number
   effectsUnknown: number
+  effectsAwaiting?: number
   meanTimeToRemediateMs: number | null
   notificationsDelivered: number
   notificationsAcknowledged: number
@@ -444,12 +482,16 @@ export function isExerciseCalderaTransport(value: unknown): value is ExerciseCal
   return value === "direct" || value === "ssh_tunnel" || value === "guest_agent"
 }
 
+export function isExerciseAccessPolicy(value: unknown): value is ExerciseAccessPolicy {
+  return value === "always" || value === "running_only"
+}
+
 export function isExerciseRedOpsMode(value: unknown): value is ExerciseRedOpsMode {
   return value === "caldera" || value === "manual"
 }
 
 export function isExerciseGradeStatus(value: unknown): value is ExerciseGradeStatus {
-  return value === "in_effect" || value === "blocked" || value === "unknown"
+  return value === "awaiting" || value === "in_effect" || value === "blocked" || value === "unknown"
 }
 
 export function isExerciseScenarioStatus(value: unknown): value is ExerciseScenarioStatus {
@@ -472,9 +514,61 @@ export function normalizeExerciseUsername(username: string | null | undefined): 
   return (username || "").trim().toLowerCase()
 }
 
-export function notificationAckLatencyMs({ deliveredAt, acknowledgedAt }: ExerciseInject): number | null {
+export type ExercisePause = { pausedAt: number; resumedAt: number | null }
+
+/** Time between two moments, leaving out the time the exercise was paused. */
+export function activeDurationMs(from: number, to: number, pauses: readonly ExercisePause[] = []): number {
+  let total = Math.max(0, to - from)
+  for (const pause of pauses) {
+    const start = Math.max(from, pause.pausedAt)
+    const end = Math.min(to, pause.resumedAt ?? to)
+    if (end > start) total -= end - start
+  }
+  return Math.max(0, total)
+}
+
+/** An exercise-wide notification as one team sees it. */
+export function injectForTeam(inject: ExerciseInject, slotId: string | null): ExerciseInject {
+  if (!inject.acks) return inject
+  const ack = inject.acks.find((a) => a.slotId === slotId)
+  return { ...inject, acks: undefined, acknowledgedBy: ack?.acknowledgedBy ?? null, acknowledgedAt: ack?.acknowledgedAt ?? null }
+}
+
+/** Whether everyone a notification went to has read it. */
+export function isInjectAcknowledged(inject: Pick<ExerciseInject, "acknowledgedBy" | "acks">, teamCount: number): boolean {
+  if (inject.acks) return teamCount > 0 && inject.acks.length >= teamCount
+  return Boolean(inject.acknowledgedBy)
+}
+
+export function notificationAckLatencyMs(
+  { deliveredAt, acknowledgedAt }: Pick<ExerciseInject, "deliveredAt" | "acknowledgedAt">,
+  pauses: readonly ExercisePause[] = [],
+): number | null {
   if (deliveredAt == null || acknowledgedAt == null || acknowledgedAt < deliveredAt) return null
-  return acknowledgedAt - deliveredAt
+  return activeDurationMs(deliveredAt, acknowledgedAt, pauses)
+}
+
+/** Whether LUX runs this effect through Caldera when it is sent. */
+export function effectUsesCaldera(
+  effect: Pick<ExerciseEffect, "calderaAbilityId" | "calderaAdversaryId" | "calderaLinkId">,
+): boolean {
+  return Boolean(effect.calderaAbilityId || effect.calderaAdversaryId || effect.calderaLinkId)
+}
+
+export function effectHasAutoCheck(effect: Pick<ExerciseEffect, "checkSpec" | "targetProxmoxId">): boolean {
+  return effect.checkSpec != null && effect.targetProxmoxId != null
+}
+
+/** Plain words for a Caldera link status. */
+export function calderaLinkOutcome(status: number | null | undefined): { label: string; done: boolean; failed: boolean } {
+  if (status === 0) return { label: "Ran in Caldera", done: true, failed: false }
+  if (status === -2) return { label: "Discarded in Caldera", done: true, failed: true }
+  if (status === 124) return { label: "Timed out in Caldera", done: true, failed: true }
+  if (status === -4) return { label: "Agent not trusted", done: true, failed: true }
+  if (status === -5) return { label: "Skipped in Caldera", done: true, failed: true }
+  if (status != null && status > 0) return { label: "Failed in Caldera", done: true, failed: true }
+  if (status === -1) return { label: "Held in Caldera", done: false, failed: false }
+  return { label: "Queued in Caldera", done: false, failed: false }
 }
 
 export function computeExerciseElapsedMs(
@@ -485,4 +579,50 @@ export function computeExerciseElapsedMs(
     return Math.max(0, exercise.clockElapsedMs + Math.max(0, now - exercise.clockStartedAt))
   }
   return Math.max(0, exercise.clockElapsedMs)
+}
+
+/** Why an effect cannot be proposed or approved now. Proposals may be prepared before the start. */
+export function effectProposalBlock(exercise: Pick<ExerciseRecord, "status">): string | null {
+  return exercise.status === "ended" ? "This exercise has ended." : null
+}
+
+/** Why an effect cannot run now. */
+export function effectSendBlock(exercise: Pick<ExerciseRecord, "status">): string | null {
+  if (exercise.status === "running") return null
+  if (exercise.status === "ended") return "This exercise has ended."
+  return exercise.status === "paused" ? "The exercise is paused. Resume it first." : "Start the exercise first."
+}
+
+export function effectIsDelivery(effect: Pick<ExerciseEffect, "catalogId">): boolean {
+  return effect.catalogId.startsWith("delivery:")
+}
+
+/** Whether LUX carries the effect out. Otherwise red does it by hand and LUX only records it. */
+export function effectExecutes(effect: Pick<ExerciseEffect, "catalogId" | "calderaAbilityId" | "calderaAdversaryId" | "calderaLinkId">): boolean {
+  return effectUsesCaldera(effect) || effectIsDelivery(effect)
+}
+
+/** Whether stopping does anything: cancels an unsent effect or halts Caldera work still under way. */
+export function effectCanStop(
+  effect: Pick<ExerciseEffect, "status" | "killedAt" | "calderaOperationId" | "calderaLinkId" | "calderaLinkStatus">,
+): boolean {
+  if (effect.status === "approved" || effect.status === "sending") return true
+  if (effect.status !== "sent" || effect.killedAt || !effect.calderaOperationId) return false
+  return !effect.calderaLinkId || !calderaLinkOutcome(effect.calderaLinkStatus).done
+}
+
+/** One sentence on what an effect costs and returns. */
+export function effectScoringText(effect: {
+  pointsPenalty: number
+  pointsRecovery: number
+  autoChecked: boolean
+  hardening?: boolean
+}): string {
+  const cost = effect.autoChecked
+    ? `Blue loses ${effect.pointsPenalty} points once a check sees it`
+    : `Blue loses ${effect.pointsPenalty} points as soon as it is recorded`
+  const back = `and gets ${effect.pointsRecovery} back for recovering.`
+  return effect.hardening
+    ? `${cost}, ${back} If blue fixed it beforehand, blue earns ${effect.pointsRecovery} and loses nothing.`
+    : `${cost}, ${back}`
 }

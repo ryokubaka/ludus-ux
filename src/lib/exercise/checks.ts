@@ -57,6 +57,19 @@ export function buildGuestAgentCheckCommand(spec: ExerciseCheckSpec): {
     case "windows_local_user_exists": {
       const user = (spec.username || "").trim()
       if (!SAFE_USER_RE.test(user)) throw new Error("Invalid username for windows_local_user_exists check.")
+      const group = (spec.groupName || "").trim()
+      if (group) {
+        if (!SAFE_SERVICE_RE.test(group)) throw new Error("Invalid groupName for windows_local_user_exists check.")
+        const ps =
+          `$u = (& net.exe user ${psSingleQuote(user)} 2>&1 | Out-String); ` +
+          `if ($LASTEXITCODE -ne 0 -or $u -notmatch 'Account active\\s+Yes') { Write-Output 'BLOCKED'; exit 1 }; ` +
+          `$g = (& net.exe localgroup ${psSingleQuote(group)} 2>$null | Out-String); ` +
+          `if ($LASTEXITCODE -ne 0) { $g = (& net.exe group ${psSingleQuote(group)} 2>$null | Out-String); ` +
+          `if ($LASTEXITCODE -ne 0) { Write-Output 'ERROR:group not found'; exit 2 } }; ` +
+          `$members = @($g -split '\\s+' | ForEach-Object { ($_ -split '\\\\')[-1] }); ` +
+          `if ($members -contains ${psSingleQuote(user)}) { Write-Output 'ACTIVE:${user}'; exit 0 } else { Write-Output 'BLOCKED'; exit 1 }`
+        return { argv: buildPowerShellArgv(ps), inEffectExitCode }
+      }
       return {
         argv: [
           "cmd.exe",
@@ -77,12 +90,12 @@ export function buildGuestAgentCheckCommand(spec: ExerciseCheckSpec): {
             "cmd.exe",
             "/d",
             "/c",
-            `sc query ${svc} 2>nul | findstr /R STATE.*4.*RUNNING >nul && (echo RUNNING& exit /b 1) || (echo IMPAIRED& exit /b 0)`,
+            `sc query ${svc} >nul 2>nul & if errorlevel 1060 (echo ERROR:service not found& exit /b 2) else (sc query ${svc} 2>nul | findstr /R STATE.*4.*RUNNING >nul && (echo RUNNING& exit /b 1) || (echo IMPAIRED& exit /b 0))`,
           ],
           inEffectExitCode,
         }
       }
-      const ps = `$o = (& sc.exe query ${psSingleQuote(svc)} 2>&1 | Out-String); if ($LASTEXITCODE -eq 0 -and $o -match 'STATE\\s*:\\s*4\\s+RUNNING') { Write-Output 'RUNNING'; exit 1 } else { Write-Output 'IMPAIRED'; exit 0 }`
+      const ps = `$o = (& sc.exe query ${psSingleQuote(svc)} 2>&1 | Out-String); if ($LASTEXITCODE -eq 1060) { Write-Output 'ERROR:service not found'; exit 2 }; if ($LASTEXITCODE -eq 0 -and $o -match 'STATE\\s*:\\s*4\\s+RUNNING') { Write-Output 'RUNNING'; exit 1 } else { Write-Output 'IMPAIRED'; exit 0 }`
       return {
         argv: buildPowerShellArgv(ps),
         inEffectExitCode,
@@ -133,14 +146,35 @@ export function buildGuestAgentCheckCommand(spec: ExerciseCheckSpec): {
     case "linux_user_exists": {
       const user = (spec.username || "").trim()
       if (!SAFE_USER_RE.test(user)) throw new Error("Invalid username for linux_user_exists check.")
-      const sh = `if id -u ${shSingleQuote(user)} >/dev/null 2>&1; then echo "ACTIVE:${user}"; exit 0; else echo "BLOCKED"; exit 1; fi`
+      const group = (spec.groupName || "").trim()
+      if (group && !SAFE_USER_RE.test(group)) throw new Error("Invalid groupName for linux_user_exists check.")
+      // A locked, expired, or no-login account is contained, like a disabled Windows account.
+      const sh = [
+        `u=${shSingleQuote(user)}`,
+        `blocked() { echo "BLOCKED:$1"; exit 1; }`,
+        `id -u "$u" >/dev/null 2>&1 || blocked removed`,
+        `case "$(getent passwd "$u" | cut -d: -f7)" in */nologin|*/false) blocked nologin;; esac`,
+        `s=$(getent shadow "$u" 2>/dev/null)`,
+        `case "$(printf '%s' "$s" | cut -d: -f2)" in '!'?*) blocked locked;; esac`,
+        `e=$(printf '%s' "$s" | cut -d: -f8)`,
+        `if [ -n "$e" ] && [ "$e" -le $(( $(date +%s) / 86400 )) ]; then blocked expired; fi`,
+        ...(group
+          ? [
+              `g=${shSingleQuote(group)}`,
+              `getent group "$g" >/dev/null 2>&1 || { echo "ERROR:group not found"; exit 2; }`,
+              `id -nG "$u" | tr ' ' '\\n' | grep -qxF "$g" || blocked left-group`,
+            ]
+          : []),
+        `echo "ACTIVE:${user}"; exit 0`,
+      ].join("\n")
       return { argv: ["/bin/sh", "-c", sh], inEffectExitCode }
     }
 
     case "linux_service_stopped": {
       const svc = (spec.serviceName || "").trim()
       if (!SAFE_SERVICE_RE.test(svc)) throw new Error("Invalid serviceName for linux_service_stopped check.")
-      const sh = `if systemctl is-active --quiet ${shSingleQuote(svc)}; then echo "RUNNING"; exit 1; else echo "IMPAIRED"; exit 0; fi`
+      const q = shSingleQuote(svc)
+      const sh = `if [ "$(systemctl show -p LoadState --value ${q} 2>/dev/null)" = "not-found" ]; then echo "ERROR:service not found"; exit 2; fi; if systemctl is-active --quiet ${q}; then echo "RUNNING"; exit 1; else echo "IMPAIRED"; exit 0; fi`
       return { argv: ["/bin/sh", "-c", sh], inEffectExitCode }
     }
 
@@ -212,4 +246,68 @@ export function interpretGuestCheckResult(
     return { status: "blocked", snippet: output || `exit ${result.exitCode} (blocked)` }
   }
   return { status: "error", snippet: output || `exit ${result.exitCode} (check failed)` }
+}
+
+export type GuestCheckResult = { ok: boolean; exitCode: number | null; stdout: string; stderr: string; error?: string }
+
+const BATCH_MARK = "@@LUXCHECK"
+
+/** Whether a built check can share one guest command with others. Custom scripts run alone. */
+export function canBatchCheck(spec: ExerciseCheckSpec, argv: string[]): boolean {
+  if (spec.kind === "custom_sh" || spec.kind === "custom_powershell") return false
+  return spec.os === "windows" ? argv[0] === "cmd.exe" : argv[0] === "/bin/sh" || argv[0] === "/usr/bin/python3"
+}
+
+/** The same answer as the `cmd.exe` form, as a PowerShell expression of `code` and `text`. */
+function windowsBatchStep(spec: ExerciseCheckSpec): string {
+  const answer = (cond: string, yes: string, no: string) =>
+    `if (${cond}) { $r = ${yes} } else { $r = ${no} }`
+  switch (spec.kind) {
+    case "windows_local_user_exists": {
+      const user = spec.username!.trim()
+      return `$o = (& net.exe user ${psSingleQuote(user)} 2>$null | Out-String); ` +
+        answer("$o -match 'Account.active.*Yes'", `'0 ACTIVE:${user}'`, "'1 BLOCKED'")
+    }
+    case "windows_service_stopped": {
+      const svc = psSingleQuote(spec.serviceName!.trim())
+      return `$o = (& sc.exe query ${svc} 2>$null | Out-String); if ($LASTEXITCODE -eq 1060) { $r = '2 ERROR:service not found' } else { ` +
+        answer("$o -match 'STATE.*4.*RUNNING'", "'1 RUNNING'", "'0 IMPAIRED'") + " }"
+    }
+    case "windows_file_exists":
+      return answer(`Test-Path -LiteralPath ${psSingleQuote(spec.filePath!.trim())}`, "'0 PRESENT'", "'1 REMOVED'")
+    default: {
+      const task = spec.taskName!.trim()
+      return `$o = @(& schtasks.exe /Query /TN ${psSingleQuote(task)} /FO LIST 2>$null | Where-Object { $_ -match '^Status:' -and $_ -notmatch 'Disabled' }); ` +
+        answer("$o.Count -gt 0", `'0 ACTIVE:${task}'`, "'1 BLOCKED'")
+    }
+  }
+}
+
+/** Run several checks of one VM in a single guest command. Each prints `@@LUXCHECK <i> <code> <output>`. */
+export function buildBatchedCheckCommand(
+  os: "windows" | "linux",
+  checks: Array<{ spec: ExerciseCheckSpec; argv: string[] }>,
+): string[] {
+  if (os === "windows") {
+    const lines = checks.map((c, i) => `${windowsBatchStep(c.spec)}; Write-Output "${BATCH_MARK} ${i} $r"`)
+    return buildPowerShellArgv(`${lines.join("; ")}; exit 0`)
+  }
+  const lines = checks.map(
+    (c, i) =>
+      `o=$(${c.argv.map(shSingleQuote).join(" ")} 2>&1); c=$?; printf '${BATCH_MARK} ${i} %s %s\\n' "$c" "$(printf '%s' "$o" | tr '\\n' ' ' | cut -c1-300)"`,
+  )
+  return ["/bin/sh", "-c", `${lines.join("\n")}\nexit 0`]
+}
+
+/** Split a batched answer. Null when it cannot be read, so the caller runs the checks one by one. */
+export function parseBatchedCheckOutput(result: GuestCheckResult, count: number): GuestCheckResult[] | null {
+  if (!result.ok) return null
+  const out: GuestCheckResult[] = []
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const m = /^@@LUXCHECK (\d+) (-?\d+) ?(.*)$/.exec(line.trim())
+    if (!m) continue
+    out[Number(m[1])] = { ok: true, exitCode: Number(m[2]), stdout: m[3]!.trim(), stderr: "" }
+  }
+  for (let i = 0; i < count; i++) if (!out[i]) return null
+  return out
 }

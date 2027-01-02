@@ -50,6 +50,9 @@ vi.mock("@/lib/ludus/ludus-client", async (importOriginal) => ({
     return { status: 500, error: `unexpected ${method} ${rawPath}` }
   },
 }))
+const prep = vi.hoisted(() => ({ router: vi.fn(), patches: vi.fn() }))
+vi.mock("@/lib/ludus/ludus-router-template-assert", () => ({ assertRouterTemplateReady: prep.router }))
+vi.mock("@/lib/range/range-deploy-host-patches", () => ({ ensureRangeDeployHostPatches: prep.patches }))
 vi.mock("@/lib/session/require-admin", () => ({
   requireAdmin: async () => ({ ok: true, session: { username: "admin", isAdmin: true, apiKey: "ludus-test-key" } }),
   finishAdminResponse: (response: NextResponse) => response,
@@ -86,6 +89,8 @@ beforeEach(() => {
   ludus.vmsOnDeploy = []
   ludus.mutations = []
   guestExec.mockReset()
+  prep.router.mockReset().mockResolvedValue({ ok: true, template: "router" })
+  prep.patches.mockReset().mockResolvedValue({ ok: true, changed: false, skipped: null })
 })
 
 afterAll(() => {
@@ -151,6 +156,16 @@ describe("POST /api/exercise/control-zone", () => {
       deployStarted: true,
     })
     expect(ludus.ranges.get("CTRL5")).toMatchObject({ config: "control-zone-blueprint", deploys: 1 })
+    expect(prep.router).toHaveBeenCalledTimes(1)
+    expect(prep.patches).toHaveBeenCalledTimes(1)
+  })
+
+  it("does not deploy when the host preparation fails", async () => {
+    prep.patches.mockResolvedValue({ ok: false, error: "patch failed" })
+    const res = await deploy({ rangeId: "ctrl6", blueprintId: "src/training-control-zone" })
+    expect(res.status).toBe(500)
+    expect((await res.json()).error).toContain("patch failed")
+    expect(ludus.ranges.get("CTRL6")?.deploys).toBe(0)
   })
 
   it("drops the previous zone's Caldera connection when the new range has no Caldera VM yet", async () => {

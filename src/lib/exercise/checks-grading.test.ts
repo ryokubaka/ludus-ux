@@ -71,11 +71,10 @@ describe("Notification response times", () => {
       notificationsDelivered: 0, notificationsAcknowledged: 0, notificationsPending: 0, meanTimeToAckMs: null,
     })
     // Team A: 3 delivered (shared, specific, exerciseWide); 1 ack by Blue1 (specific).
-    // `shared` was already acked by another Blue team (blue2), so only `exerciseWide`
-    // (acked by white1, not Blue) remains pending for Team A.
+    // Another team's answer and a white cell answer leave the rest pending for Team A.
     expect(computeSlotScore(ex, a, [], [], injects, members)).toMatchObject({
       currentScore: ex.startingScore, timeline: [], notificationsDelivered: 3,
-      notificationsAcknowledged: 1, notificationsPending: 1, meanTimeToAckMs: 5000,
+      notificationsAcknowledged: 1, notificationsPending: 2, meanTimeToAckMs: 5000,
     })
     expect(computeSlotScore(ex, b, [], [], injects, members)).toMatchObject({
       notificationsDelivered: 2, notificationsAcknowledged: 1, notificationsPending: 1, meanTimeToAckMs: 0,
@@ -282,6 +281,11 @@ describe("Out-of-band QEMU guest-agent checks and scoring", () => {
       durationMs: 42,
     })
 
+    // Both accounts are seen once before Team 1 removes theirs.
+    await runExerciseCheckSweep(ex.id, {
+      source: "auto",
+      execOverride: (async () => ({ ok: true, exitCode: 0, stdout: "ACTIVE:svc_diag", stderr: "", durationMs: 5 })) as never,
+    })
     const sweep = await runExerciseCheckSweep(ex.id, {
       source: "auto",
       triggeredBy: "white1",
@@ -293,7 +297,8 @@ describe("Out-of-band QEMU guest-agent checks and scoring", () => {
     expect(sweep.inEffect).toBe(1)
     expect(sweep.skippedManual).toBe(1)
     expect(sweep.manualPendingReview).toBe(1)
-    expect(listExerciseCheckRuns(ex.id)).toHaveLength(2)
+    // Only changes are stored: two first sightings and one removal.
+    expect(listExerciseCheckRuns(ex.id)).toHaveLength(3)
 
     const grades = listExerciseGrades(ex.id)
     expect(grades.find((g) => g.effectId === fx1.id)?.status).toBe("blocked")

@@ -17,12 +17,14 @@ import {
 } from "@/lib/exercise/access"
 import { EXERCISE_EFFECT_CATALOG } from "@/lib/exercise/catalog"
 import { getExerciseScenario } from "@/lib/exercise/gateway-store"
+import { exerciseDisplayNames } from "@/lib/exercise/identity"
 import { getControlZoneStatus } from "@/lib/exercise/range-presence"
 import { computeExerciseScoreboard, ensureExerciseCheckScheduler } from "@/lib/exercise/grading-engine"
 import {
   getCatalogForExercise,
   getExerciseMember,
   getExerciseRecord,
+  getExerciseSlot,
   listExerciseCandidateAlerts,
   listExerciseCheckRuns,
   listExerciseEffects,
@@ -38,6 +40,7 @@ import {
 } from "@/lib/exercise/store"
 import {
   computeExerciseElapsedMs,
+  injectForTeam,
   type ExerciseActor,
   type ExerciseCell,
   type ExerciseRecord,
@@ -46,9 +49,11 @@ import {
 } from "@/lib/exercise/types"
 
 /** Blue learns neither the red infrastructure nor the plot, which the description often gives away. */
-function blueSafeExercise(exercise: ExerciseRecord): ExerciseRecord {
+function blueSafeExercise(exercise: ExerciseRecord, slotId: string | null): ExerciseRecord {
+  const own = slotId ? getExerciseSlot(slotId) : null
   return {
     ...exercise,
+    rangeId: own?.rangeId ?? "",
     description: "",
     controlRangeId: null,
     controlCalderaUrl: null,
@@ -60,10 +65,13 @@ function blueSafeExercise(exercise: ExerciseRecord): ExerciseRecord {
 export function exercisesForActor(actor: ExerciseActor): ExerciseRecord[] {
   ensureExerciseCheckScheduler()
   if (actor.isAdmin) return listExerciseRecords()
-  const cells = new Map(listExerciseMembershipsForUser(actor.username).map((row) => [row.exerciseId, row.cell]))
+  const members = new Map(listExerciseMembershipsForUser(actor.username).map((row) => [row.exerciseId, row]))
   return listExerciseRecords()
-    .filter((exercise) => cells.has(exercise.id))
-    .map((exercise) => (cells.get(exercise.id) === "blue" ? blueSafeExercise(exercise) : exercise))
+    .filter((exercise) => members.has(exercise.id))
+    .map((exercise) => {
+      const member = members.get(exercise.id)!
+      return member.cell === "blue" ? blueSafeExercise(exercise, member.slotId) : exercise
+    })
 }
 
 /**
@@ -101,6 +109,7 @@ export function listConsoleVmsForActor(actor: ExerciseActor): Array<
         memberSlotId: member?.slotId ?? null,
         vmSlotId: vm.slotId,
         exerciseStatus: ex.status,
+        accessPolicy: ex.accessPolicy,
       })
       if (!listDec.allowed) continue
       const consoleDec = decideExerciseVmAccess({
@@ -111,6 +120,7 @@ export function listConsoleVmsForActor(actor: ExerciseActor): Array<
         memberSlotId: member?.slotId ?? null,
         vmSlotId: vm.slotId,
         exerciseStatus: ex.status,
+        accessPolicy: ex.accessPolicy,
       })
       const powerDec = decideExerciseVmAccess({
         isAdmin: actor.isAdmin,
@@ -120,6 +130,7 @@ export function listConsoleVmsForActor(actor: ExerciseActor): Array<
         memberSlotId: member?.slotId ?? null,
         vmSlotId: vm.slotId,
         exerciseStatus: ex.status,
+        accessPolicy: ex.accessPolicy,
       })
       out.push({
         ...vm,
@@ -133,10 +144,10 @@ export function listConsoleVmsForActor(actor: ExerciseActor): Array<
   return out
 }
 
-export type ExerciseSlotSummary = Pick<ExerciseSlot, "id" | "exerciseId" | "name" | "rangeId" | "status">
+export type ExerciseSlotSummary = Pick<ExerciseSlot, "id" | "exerciseId" | "name" | "rangeId" | "status" | "deployQueuedAt">
 
 function summarizeSlot(slot: ExerciseSlot): ExerciseSlotSummary {
-  return { id: slot.id, exerciseId: slot.exerciseId, name: slot.name, rangeId: slot.rangeId, status: slot.status }
+  return { id: slot.id, exerciseId: slot.exerciseId, name: slot.name, rangeId: slot.rangeId, status: slot.status, deployQueuedAt: slot.deployQueuedAt }
 }
 
 export function exerciseView(actor: ExerciseActor, exerciseId: string) {
@@ -167,6 +178,7 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
           memberSlotId: member?.slotId ?? null,
           vmSlotId: vm.slotId,
           exerciseStatus: exercise.status,
+          accessPolicy: exercise.accessPolicy,
         }).allowed,
     )
     .map((vm) => ({
@@ -179,6 +191,7 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
         memberSlotId: member?.slotId ?? null,
         vmSlotId: vm.slotId,
         exerciseStatus: exercise.status,
+        accessPolicy: exercise.accessPolicy,
       }).viewOnly,
       canPower: decideExerciseVmAccess({
         isAdmin: actor.isAdmin,
@@ -188,6 +201,7 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
         memberSlotId: member?.slotId ?? null,
         vmSlotId: vm.slotId,
         exerciseStatus: exercise.status,
+        accessPolicy: exercise.accessPolicy,
       }).allowed,
     }))
 
@@ -202,11 +216,15 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
   const scenario = exercise.scenarioId ? getExerciseScenario(exercise.scenarioId) : null
   const activeCatalog = scenarioCatalog.length > 0 ? scenarioCatalog : EXERCISE_EFFECT_CATALOG
 
-  const visibleInjects = listExerciseInjects(exercise.id).filter((inj) =>
-    canSeeInject(actor.isAdmin, cell, member?.slotId ?? null, inj),
-  )
-
   const inScope = (row: { slotId: string | null }) => memberCanActOnSlot(actor.isAdmin, member, row.slotId)
+  const visibleInjects = listExerciseInjects(exercise.id)
+    .filter((inj) => canSeeInject(actor.isAdmin, cell, member?.slotId ?? null, inj))
+    .map((inj) => {
+      if (!inj.acks) return inj
+      if (!canManageClockAndInjects(actor.isAdmin, cell)) return injectForTeam(inj, member?.slotId ?? null)
+      return { ...inj, acks: inj.acks.filter(inScope) }
+    })
+
   // History keeps the names of VMs that were deleted since.
   const vmNames = showEffects
     ? new Map(listExerciseVmHistory(exercise.id).map((vm) => [vm.proxmoxId, vm.name]))
@@ -221,10 +239,22 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
     : []
 
   const isBlue = !actor.isAdmin && cell === "blue"
+  const allMembers = listExerciseMembers(exercise.id)
+  const grades = showGrading ? listExerciseGrades(exercise.id).filter(inScope) : []
+  const roeViolations = showGrading ? listExerciseRoeViolations(exercise.id, undefined, 150).filter(inScope) : []
+  const named = [
+    actor.username,
+    ...(isBlue ? [] : allMembers.map((m) => m.username)),
+    ...effects.flatMap((fx) => [fx.chosenBy, fx.decidedBy, fx.sentBy, fx.killedBy]),
+    ...visibleInjects.flatMap((inj) => [inj.deliveredBy, inj.acknowledgedBy, ...(inj.acks ?? []).map((a) => a.acknowledgedBy)]),
+    ...grades.map((g) => g.recordedBy),
+    ...roeViolations.flatMap((v) => [v.actorUsername, v.reviewedBy]),
+  ].filter((name): name is string => !!name)
+  const displayNames = exerciseDisplayNames(named)
 
   return {
     exercise: {
-      ...(isBlue ? blueSafeExercise(exercise) : exercise),
+      ...(isBlue ? blueSafeExercise(exercise, member?.slotId ?? null) : exercise),
       elapsedMs: computeExerciseElapsedMs(exercise),
     },
     activeScenario: scenario ? {
@@ -252,7 +282,10 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
     controlZone:
       seesSlotInfrastructure || cell === "red" ? getControlZoneStatus(exercise.id) : null,
     slots: seesSlotInfrastructure ? visibleSlots : visibleSlots.map(summarizeSlot),
-    members: showControl ? listExerciseMembers(exercise.id).filter(inScope) : [],
+    displayNames,
+    members: showControl
+      ? allMembers.filter(inScope).map((m) => (displayNames[m.username] ? { ...m, displayName: displayNames[m.username] } : m))
+      : [],
     vms,
     catalog: showChoose || showApprove ? activeCatalog : [],
     effectTargets:
@@ -265,14 +298,16 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
               name: vm.name,
               zone: vm.zone,
               roleTag: vm.roleTag,
+              os: vm.os,
+              hostname: vm.hostname ?? null,
             }))
         : [],
     effects,
-    grades: showGrading ? listExerciseGrades(exercise.id).filter(inScope) : [],
+    grades,
     scoreboard: showGrading ? computeExerciseScoreboard(exercise.id).filter(inScope) : [],
     checkRuns: showGrading ? listExerciseCheckRuns(exercise.id, 60).filter(inScope) : [],
     injects: visibleInjects,
     candidateAlerts: showGrading ? listExerciseCandidateAlerts(exercise.id, undefined, 50).filter(inScope) : [],
-    roeViolations: showGrading ? listExerciseRoeViolations(exercise.id, undefined, 150).filter(inScope) : [],
+    roeViolations,
   }
 }

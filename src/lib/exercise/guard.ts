@@ -1,22 +1,26 @@
 import "server-only"
 
 import { NextResponse } from "next/server"
+import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import type { NextRequest } from "next/server"
 import {
   canAccessExerciseRange,
   canMutateExerciseRange,
   decideExerciseVmAccess,
+  isBlueAccessClosed,
   isBlueAccessPaused,
   type ExerciseVmAction,
 } from "@/lib/exercise/access"
-import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { getLiveExerciseVm } from "@/lib/exercise/range-presence"
+import { resolveExerciseActor, resolveExerciseActorFromLayoutSession } from "@/lib/exercise/actor"
+import { getLiveExerciseVm, isSlotConfirmedLive } from "@/lib/exercise/range-presence"
+import { fetchLudusRangeSafely } from "@/lib/ludus/ludus-range-fetch"
 import { getSettings } from "@/lib/settings/settings-store"
 import {
+  getExerciseSlotByRangeIdIgnoringCase,
   getExerciseMember,
   getExerciseRecord,
-  getExerciseSlotByRangeId,
   getExerciseVmByProxmoxId,
+  listAllExerciseRangeIds,
   listExerciseMembershipsForUser,
   listExerciseVms,
   raiseExerciseRoeViolation,
@@ -69,12 +73,18 @@ function flagBlueOffLimit(input: {
 export const EXERCISE_PAUSED_BLUE_DENY_MESSAGE =
   "Exercise is paused (PAUSEX). Blue team VM access is suspended until the exercise resumes."
 
+export const EXERCISE_CLOSED_BLUE_DENY_MESSAGE = "Blue team VM access is open only while the exercise is running."
+
+export const EXERCISE_UNCONFIRMED_VM_MESSAGE = "LUX could not confirm this VM with Ludus. Try again in a moment."
+
 export function exerciseRangeGuard(actor: ExerciseActor, rangeId: string, mutate: boolean): ExerciseGuardResult {
-  const slot = getExerciseSlotByRangeId(rangeId)
+  const slot = getExerciseSlotByRangeIdIgnoringCase(rangeId)
   if (!slot) return ALLOWED
   if (actor.isAdmin) return ALLOWED
   const member = membershipFor(actor, slot.exerciseId)
-  const exerciseStatus = getExerciseRecord(slot.exerciseId)?.status ?? null
+  const exercise = getExerciseRecord(slot.exerciseId)
+  const exerciseStatus = exercise?.status ?? null
+  const accessPolicy = exercise?.accessPolicy ?? null
   if (isBlueAccessPaused(false, member?.cell ?? null, exerciseStatus)) {
     flagBlueOffLimit({
       exerciseId: slot.exerciseId,
@@ -86,6 +96,9 @@ export function exerciseRangeGuard(actor: ExerciseActor, rangeId: string, mutate
     })
     return deny(EXERCISE_PAUSED_BLUE_DENY_MESSAGE)
   }
+  if (isBlueAccessClosed(false, member?.cell ?? null, exerciseStatus, accessPolicy)) {
+    return deny(EXERCISE_CLOSED_BLUE_DENY_MESSAGE)
+  }
   if (
     !canAccessExerciseRange({
       isAdmin: false,
@@ -94,6 +107,7 @@ export function exerciseRangeGuard(actor: ExerciseActor, rangeId: string, mutate
       memberSlotId: member?.slotId ?? null,
       rangeSlotId: slot.id,
       exerciseStatus,
+      accessPolicy,
     })
   ) {
     if (member?.cell === "blue") {
@@ -125,7 +139,7 @@ export function exerciseRangeGuard(actor: ExerciseActor, rangeId: string, mutate
 }
 
 export function exerciseRangeWideReadGuard(actor: ExerciseActor, rangeId: string): ExerciseGuardResult {
-  const slot = getExerciseSlotByRangeId(rangeId)
+  const slot = getExerciseSlotByRangeIdIgnoringCase(rangeId)
   if (!slot) return ALLOWED
   if (actor.isAdmin) return ALLOWED
   return deny("Range-wide exercise data is limited to LUX admins.")
@@ -147,7 +161,9 @@ export function exerciseVmGuard(
   }
   const member = membershipFor(actor, vm.exerciseId)
   const cell = member?.cell ?? null
-  const exerciseStatus = getExerciseRecord(vm.exerciseId)?.status ?? null
+  const exercise = getExerciseRecord(vm.exerciseId)
+  const exerciseStatus = exercise?.status ?? null
+  const accessPolicy = exercise?.accessPolicy ?? null
   if (isBlueAccessPaused(false, cell, exerciseStatus)) {
     flagBlueOffLimit({
       exerciseId: vm.exerciseId,
@@ -159,6 +175,9 @@ export function exerciseVmGuard(
     })
     return { ...deny(EXERCISE_PAUSED_BLUE_DENY_MESSAGE), isExerciseVm: true, cell }
   }
+  if (isBlueAccessClosed(false, cell, exerciseStatus, accessPolicy)) {
+    return { ...deny(EXERCISE_CLOSED_BLUE_DENY_MESSAGE), isExerciseVm: true, cell }
+  }
   const decision = decideExerciseVmAccess({
     isAdmin: false,
     cell,
@@ -167,6 +186,7 @@ export function exerciseVmGuard(
     memberSlotId: member?.slotId ?? null,
     vmSlotId: vm.slotId,
     exerciseStatus,
+    accessPolicy,
   })
   if (!decision.allowed) {
     if (cell === "blue" && action !== "list") {
@@ -185,10 +205,12 @@ export function exerciseVmGuard(
 }
 
 export function filterExerciseRangePayload(actor: ExerciseActor, rangeId: string, data: unknown): unknown {
-  const slot = getExerciseSlotByRangeId(rangeId)
+  const slot = getExerciseSlotByRangeIdIgnoringCase(rangeId)
   if (!slot || actor.isAdmin) return data
   const member = membershipFor(actor, slot.exerciseId)
-  const exerciseStatus = getExerciseRecord(slot.exerciseId)?.status ?? null
+  const exercise = getExerciseRecord(slot.exerciseId)
+  const exerciseStatus = exercise?.status ?? null
+  const accessPolicy = exercise?.accessPolicy ?? null
   if (!data || typeof data !== "object") return data
   const range = data as { VMs?: unknown; rangeID?: unknown; numberOfVMs?: unknown }
   if (!Array.isArray(range.VMs)) return data
@@ -209,6 +231,7 @@ export function filterExerciseRangePayload(actor: ExerciseActor, rangeId: string
       memberSlotId: member?.slotId ?? null,
       vmSlotId: mappedVm?.slotId ?? slot.id,
       exerciseStatus,
+      accessPolicy,
     }).allowed
   })
   return { ...range, VMs: vms, numberOfVMs: vms.length }
@@ -219,10 +242,12 @@ export function filterExerciseAccessibleRanges(actor: ExerciseActor, data: unkno
   const memberships = listExerciseMembershipsForUser(actor.username)
   const membershipByExercise = new Map(memberships.map((row) => [row.exerciseId, row]))
   const keep = (rangeId: string) => {
-    const slot = getExerciseSlotByRangeId(rangeId)
+    const slot = getExerciseSlotByRangeIdIgnoringCase(rangeId)
     if (!slot) return true
     const member = membershipByExercise.get(slot.exerciseId)
-    const exerciseStatus = getExerciseRecord(slot.exerciseId)?.status ?? null
+    const exercise = getExerciseRecord(slot.exerciseId)
+    const exerciseStatus = exercise?.status ?? null
+    const accessPolicy = exercise?.accessPolicy ?? null
     return canAccessExerciseRange({
       isAdmin: false,
       cell: member?.cell ?? null,
@@ -230,6 +255,7 @@ export function filterExerciseAccessibleRanges(actor: ExerciseActor, data: unkno
       memberSlotId: member?.slotId ?? null,
       rangeSlotId: slot.id,
       exerciseStatus,
+      accessPolicy,
     })
   }
   if (Array.isArray(data)) {
@@ -253,14 +279,14 @@ export function filterExerciseAccessibleRanges(actor: ExerciseActor, data: unkno
   return data
 }
 
-function rangeIdFromProxy(query: URLSearchParams, body: unknown): string {
-  const fromQuery = query.get("rangeID")?.trim() || query.get("rangeId")?.trim() || ""
-  if (fromQuery) return fromQuery
+/** Every range a request names. Ludus reads `rangeID` from the query, so a decoy elsewhere must not hide it. */
+function rangeIdsFromProxy(query: URLSearchParams, body: unknown): string[] {
+  const ids = [...query.getAll("rangeID"), ...query.getAll("rangeId")]
   if (body && typeof body === "object" && !Array.isArray(body)) {
     const obj = body as { rangeID?: unknown; rangeId?: unknown }
-    return String(obj.rangeID ?? obj.rangeId ?? "").trim()
+    ids.push(String(obj.rangeID ?? ""), String(obj.rangeId ?? ""))
   }
-  return ""
+  return [...new Set(ids.map((id) => id.trim()).filter(Boolean))]
 }
 
 function snapshotVmIds(body: unknown): number[] {
@@ -291,11 +317,13 @@ export function exerciseGuardForLudusProxy(
   basePath: string,
   query: URLSearchParams,
   body: unknown,
+  defaultRangeId = "",
 ): ExerciseGuardResult {
   if (actor.isAdmin) return ALLOWED
   const upperMethod = method.toUpperCase()
   const path = `/${basePath.split("?")[0]!.replace(/^\/+/, "").replace(/\/+$/, "")}`
-  const rangeId = rangeIdFromProxy(query, body)
+  const named = rangeIdsFromProxy(query, body)
+  const rangeId = named.find((id) => getExerciseSlotByRangeIdIgnoringCase(id)) ?? (defaultRangeId || named[0] || "")
 
   if (upperMethod === "GET" && (path === "/ranges/accessible" || path === "/range/all")) {
     return ALLOWED
@@ -344,7 +372,7 @@ export function exerciseGuardForLudusProxy(
   }
 
   // If the target range belongs to an exercise slot, enforce strict allowlist.
-  const slot = rangeId ? getExerciseSlotByRangeId(rangeId) : null
+  const slot = rangeId ? getExerciseSlotByRangeIdIgnoringCase(rangeId) : null
   if (rangeId && slot) {
     if (upperMethod === "GET" && path === "/range") {
       return exerciseRangeGuard(actor, rangeId, false)
@@ -366,19 +394,84 @@ export function exerciseGuardForLudusProxy(
   return ALLOWED
 }
 
+const DEFAULT_RANGE_TTL_MS = 15_000
+const defaultRanges = new Map<string, { at: number; rangeId: string }>()
+
+/** The range Ludus uses when a request names none. Null when Ludus did not answer. */
+async function defaultRangeIdFor(apiKey: string): Promise<string | null> {
+  const hit = defaultRanges.get(apiKey)
+  if (hit && Date.now() - hit.at < DEFAULT_RANGE_TTL_MS) return hit.rangeId
+  const res = await fetchLudusRangeSafely("/range", { apiKey, timeout: 10_000 }).catch(() => null)
+  if (!res || res.status === 0 || res.status >= 500) return null
+  // A 4xx means the caller has no default range, so the request itself will fail too.
+  const rangeId = String((res.data as { rangeID?: unknown } | undefined)?.rangeID ?? "").trim()
+  if (defaultRanges.size > 500) defaultRanges.clear()
+  defaultRanges.set(apiKey, { at: Date.now(), rangeId })
+  return rangeId
+}
+
+const UNKNOWN_DEFAULT_RANGE = "LUX could not check which range this request targets. Try again in a moment."
+
+/** Ludus endpoints that act on the caller's default range when `rangeID` is left out. */
+function usesDefaultRange(method: string, path: string): boolean {
+  if (path === "/range/all" || path === "/range/tags") return false
+  if (/^\/(range|testing|snapshots|antisandbox)(\/|$)/.test(path)) return true
+  return method.toUpperCase() !== "GET" && /^\/blueprints\/.+\/apply$/.test(path)
+}
+
+/** `exerciseGuardForLudusProxy`, after finding the default range a request without `rangeID` acts on. */
+export async function exerciseGuardForLudusProxyRequest(
+  actor: ExerciseActor,
+  apiKey: string,
+  method: string,
+  basePath: string,
+  query: URLSearchParams,
+  body: unknown,
+): Promise<ExerciseGuardResult> {
+  const direct = exerciseGuardForLudusProxy(actor, method, basePath, query, body)
+  if (!direct.allowed || actor.isAdmin) return direct
+  if (query.get("rangeID")?.trim()) return direct
+  const path = `/${basePath.split("?")[0]!.replace(/^\/+/, "").replace(/\/+$/, "")}`
+  if (!usesDefaultRange(method, path) || listAllExerciseRangeIds().size === 0) return direct
+  const fallback = await defaultRangeIdFor(apiKey)
+  if (fallback === null) return deny(UNKNOWN_DEFAULT_RANGE)
+  return fallback ? exerciseGuardForLudusProxy(actor, method, basePath, query, body, fallback) : direct
+}
+
+/** An empty `rangeId` means the caller's default range. */
 export async function denyExerciseRangeIfNeeded(
   session: ResolvedSession,
   request: NextRequest,
   rangeId: string,
   mutate: boolean,
 ): Promise<NextResponse | null> {
-  const id = rangeId.trim()
-  if (!id) return null
-  if (!getExerciseSlotByRangeId(id)) return null
-  const actor = await resolveExerciseActor(session, request)
+  let id = rangeId.trim()
+  let actor: ExerciseActor | null = null
+  if (!id) {
+    if (listAllExerciseRangeIds().size === 0) return null
+    actor = await resolveExerciseActor(session, request)
+    if (actor.isAdmin) return null
+    const apiKey = (await resolveAdminImpersonationFromRequest(session, request)).apiKey || session.apiKey
+    const fallback = await defaultRangeIdFor(apiKey)
+    if (fallback === null) return NextResponse.json({ error: UNKNOWN_DEFAULT_RANGE }, { status: 403 })
+    id = fallback
+  }
+  if (!id || !getExerciseSlotByRangeIdIgnoringCase(id)) return null
+  actor ??= await resolveExerciseActor(session, request)
   const result = mutate ? exerciseRangeGuard(actor, id, true) : exerciseRangeWideReadGuard(actor, id)
   if (result.allowed) return null
   return NextResponse.json({ error: result.error }, { status: result.status })
+}
+
+/** Server-rendered pages skip prefetching an exercise range, so the browser asks through the guarded proxy. */
+export async function exerciseHidesPrefetch(session: ResolvedSession, rangeId: string): Promise<boolean> {
+  if (!getExerciseSlotByRangeIdIgnoringCase(rangeId)) return false
+  return !(await resolveExerciseActorFromLayoutSession(session)).isAdmin
+}
+
+export async function filterExercisePrefetchRanges<T extends { rangeID: string }>(session: ResolvedSession, ranges: T[]): Promise<T[]> {
+  if (!ranges.some((r) => getExerciseSlotByRangeIdIgnoringCase(r.rangeID))) return ranges
+  return filterExerciseAccessibleRanges(await resolveExerciseActorFromLayoutSession(session), ranges) as T[]
 }
 
 export async function denyExerciseConsoleIfNeeded(
@@ -392,6 +485,7 @@ export async function denyExerciseConsoleIfNeeded(
   isExerciseVm: boolean
   vm: ExerciseVm | null
   cell: ExerciseCell | null
+  username?: string
 }> {
   const actor = await resolveExerciseActor(session, request)
   const vm = await getLiveExerciseVm(proxmoxId, actor.isAdmin ? session.apiKey : undefined)
@@ -423,5 +517,21 @@ export async function denyExerciseConsoleIfNeeded(
       cell: decision.cell ?? null,
     }
   }
-  return { response: null, viewOnly: !!decision.viewOnly, isExerciseVm: decision.isExerciseVm, vm, cell: decision.cell ?? null }
+  if (vm && !actor.isAdmin && !isSlotConfirmedLive(vm.slotId)) {
+    return {
+      response: NextResponse.json({ error: EXERCISE_UNCONFIRMED_VM_MESSAGE }, { status: 503 }),
+      viewOnly: false,
+      isExerciseVm: true,
+      vm,
+      cell: decision.cell ?? null,
+    }
+  }
+  return {
+    response: null,
+    viewOnly: !!decision.viewOnly,
+    isExerciseVm: decision.isExerciseVm,
+    vm,
+    cell: decision.cell ?? null,
+    username: actor.username,
+  }
 }

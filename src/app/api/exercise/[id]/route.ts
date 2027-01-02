@@ -8,19 +8,21 @@ import {
   deleteExerciseRecord,
   getExerciseMember,
   getExerciseRecord,
+  getExerciseSlotByRangeIdIgnoringCase,
   updateExerciseLifecycle,
   updateExerciseSettings,
 } from "@/lib/exercise/store"
 import { discoverControlRangeCaldera } from "@/lib/exercise/slot-lifecycle"
 import { invalidateCalderaSlotSnapshotCache } from "@/lib/exercise/caldera-client"
+import { holdExerciseCaldera, releaseExerciseCaldera, stopExerciseCaldera } from "@/lib/exercise/effect-actions"
 import {
   checkProvisioningSlots,
   invalidateExercisePresence,
   refreshExercisePresenceWithin,
 } from "@/lib/exercise/range-presence"
-import { isExerciseCalderaTransport, isExerciseRedOpsMode } from "@/lib/exercise/types"
+import { isExerciseAccessPolicy, isExerciseCalderaTransport, isExerciseRedOpsMode } from "@/lib/exercise/types"
 import { exerciseView } from "@/lib/exercise/view"
-import { revokeExerciseCellVncSessions } from "@/lib/proxmox/vnc-token-store"
+import { revokeExerciseCellVncSessions, revokeExerciseVncSessions } from "@/lib/proxmox/vnc-token-store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function GET(
@@ -65,6 +67,7 @@ export async function PATCH(
     startingScore?: unknown
     checkIntervalSeconds?: unknown
     redOpsMode?: unknown
+    accessPolicy?: unknown
     controlRangeId?: unknown
     controlCalderaUrl?: unknown
     controlCalderaApiKey?: unknown
@@ -82,13 +85,15 @@ export async function PATCH(
       if (action !== "start" && action !== "pause" && action !== "resume" && action !== "end" && action !== "reset_clock") {
         return NextResponse.json({ error: "clockAction must be start, pause, resume, end, or reset_clock." }, { status: 400 })
       }
+      const before = getExerciseRecord(id)!
       const exercise = updateExerciseLifecycle(id, action)
       let disconnectedBlueConsoles = 0
-      if (action === "pause") {
+      const cutOff = exercise.status !== "running" && (action === "pause" || exercise.accessPolicy === "running_only")
+      if (cutOff) {
         const revoked = revokeExerciseCellVncSessions(
           id,
           "blue",
-          "Exercise paused (PAUSEX) — Blue team VM access suspended",
+          action === "pause" ? "Exercise paused (PAUSEX) — Blue team VM access suspended" : "The exercise is not running",
         )
         disconnectedBlueConsoles = revoked.closedConnections
         logLuxRouteAction(request, gate.session, {
@@ -97,7 +102,14 @@ export async function PATCH(
       } else {
         logLuxRouteAction(request, gate.session, { detail: `exercise=${id} clockAction=${action}` })
       }
-      return NextResponse.json({ exercise, disconnectedBlueConsoles })
+      let problems: string[] = []
+      if (exercise.redOpsMode === "caldera" && before.status !== exercise.status) {
+        const follow =
+          exercise.status === "paused" ? holdExerciseCaldera : exercise.status === "running" ? releaseExerciseCaldera : stopExerciseCaldera
+        problems = await follow(id).catch((err: unknown) => [err instanceof Error ? err.message : String(err)])
+      }
+      const warning = problems.length > 0 ? `Caldera did not follow the clock. ${problems.slice(0, 3).join("; ")}` : undefined
+      return NextResponse.json({ exercise, disconnectedBlueConsoles, warning })
     }
 
     if (!canControlExercise(actor.isAdmin, cell) || !exerciseWide) {
@@ -116,6 +128,10 @@ export async function PATCH(
         { error: "Only LUX admins can configure the shared Control Zone Caldera connection." },
         { status: 403 },
       )
+    }
+
+    if (typeof body.controlRangeId === "string" && getExerciseSlotByRangeIdIgnoringCase(body.controlRangeId)) {
+      return NextResponse.json({ error: "That range belongs to an exercise team and cannot be the Control Zone." }, { status: 400 })
     }
 
     let discovered: Awaited<ReturnType<typeof discoverControlRangeCaldera>> | null = null
@@ -148,6 +164,7 @@ export async function PATCH(
       startingScore: body.startingScore != null ? Number(body.startingScore) : undefined,
       checkIntervalSeconds: body.checkIntervalSeconds != null ? Number(body.checkIntervalSeconds) : undefined,
       redOpsMode: isExerciseRedOpsMode(body.redOpsMode) ? body.redOpsMode : undefined,
+      accessPolicy: isExerciseAccessPolicy(body.accessPolicy) ? body.accessPolicy : undefined,
       controlRangeId:
         body.controlRangeId === null
           ? null
@@ -182,6 +199,9 @@ export async function PATCH(
               ? Number(body.controlCalderaVmProxmoxId)
               : undefined,
     })
+    if (exercise.accessPolicy === "running_only" && exercise.status !== "running") {
+      revokeExerciseCellVncSessions(id, "blue", "The exercise is not running")
+    }
     if (touchesControlRange) {
       invalidateCalderaSlotSnapshotCache(id)
       invalidateExercisePresence(id)
@@ -203,10 +223,12 @@ export async function DELETE(
   const disabled = exerciseDisabledResponse()
   if (disabled) return finishAdminResponse(disabled, admin)
   const { id } = await context.params
+  await stopExerciseCaldera(id).catch(() => null)
   const deleted = deleteExerciseRecord(id)
   if (!deleted) {
     return finishAdminResponse(NextResponse.json({ error: "Exercise not found" }, { status: 404 }), admin)
   }
+  revokeExerciseVncSessions(id, () => true, "The exercise was deleted")
   invalidateExercisePresence(id)
   logLuxRouteAction(request, admin.session, { detail: `exercise=${id} deleted` })
   return finishAdminResponse(NextResponse.json({ ok: true }), admin)

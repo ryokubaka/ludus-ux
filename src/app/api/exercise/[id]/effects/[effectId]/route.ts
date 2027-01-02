@@ -10,22 +10,12 @@ import {
   memberCanActOnSlot,
 } from "@/lib/exercise/access"
 import {
-  calderaDecideLink,
-  calderaKillOperation,
-  dispatchApprovedEffectToCaldera,
-  invalidateCalderaSlotSnapshotCache,
-  resolveCalderaTargetForSlot,
-} from "@/lib/exercise/caldera-client"
-import {
-  decideExerciseEffect,
-  getExerciseEffect,
-  getExerciseMember,
-  getExerciseRecord,
-  getExerciseSlot,
-  killExerciseEffect,
-  markExerciseEffectFailed,
-  sendExerciseEffect,
-} from "@/lib/exercise/store"
+  discardRejectedLink,
+  sendApprovedExerciseEffect,
+  stopExerciseEffect,
+} from "@/lib/exercise/effect-actions"
+import { decideExerciseEffect, getExerciseEffect, getExerciseMember, getExerciseRecord } from "@/lib/exercise/store"
+import { effectProposalBlock } from "@/lib/exercise/types"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function POST(
@@ -47,36 +37,29 @@ export async function POST(
   if (!memberCanActOnSlot(actor.isAdmin, member, effect.slotId)) {
     return NextResponse.json({ error: "That effect is outside your exercise assignment." }, { status: 403 })
   }
-  const body = await parseJsonBody<{ action?: unknown }>(request)
+  const body = await parseJsonBody<{ action?: unknown; note?: unknown }>(request)
   const action = typeof body.action === "string" ? body.action : ""
+  const note = typeof body.note === "string" ? body.note : null
   const exercise = getExerciseRecord(id)
-  const isManualRed = exercise?.redOpsMode === "manual"
-  const slot = effect.slotId ? getExerciseSlot(effect.slotId) : null
+  if (!exercise) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
+  if (effect.archivedAt) {
+    return NextResponse.json({ error: "That effect was archived when the team range was reset." }, { status: 409 })
+  }
 
   if (action === "kill") {
     if (!canKillCaldera(actor.isAdmin, cell)) {
       return NextResponse.json({ error: "Only white cell, exercise control, or admins can kill an effect." }, { status: 403 })
     }
-    let warning: string | undefined
-    if (slot && effect.calderaOperationId && resolveCalderaTargetForSlot(slot)) {
-      const stopped = await calderaKillOperation(slot, effect.calderaOperationId).catch((err: unknown) => ({
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      }))
-      if (!stopped.ok) {
-        console.warn(`[exercise] Caldera did not stop ${effect.calderaOperationId}: ${stopped.error}`)
-        warning = `Caldera did not stop the operation: ${stopped.error || "no reason given"}`
-      }
-      invalidateCalderaSlotSnapshotCache(slot.id)
-      invalidateCalderaSlotSnapshotCache(id)
+    if (effect.status === "rejected" || effect.status === "killed" || effect.status === "failed") {
+      return NextResponse.json({ error: "That effect is already closed." }, { status: 409 })
     }
-    const killed = killExerciseEffect(
-      effectId,
+    const stopped = await stopExerciseEffect(
+      effect,
       actor.username,
-      isManualRed ? "Marked ended by white cell." : "Killed by white cell.",
+      exercise.redOpsMode === "manual" ? "Marked ended by white cell." : "Killed by white cell.",
     )
     logLuxRouteAction(request, gate.session, { detail: `exercise=${id} kill_effect=${effectId}` })
-    return NextResponse.json({ effect: killed, warning })
+    return NextResponse.json(stopped)
   }
 
   if (action === "send") {
@@ -89,36 +72,14 @@ export async function POST(
     if (!canSendEffect(effect.status)) {
       return NextResponse.json({ error: "An unapproved effect cannot be sent." }, { status: 409 })
     }
-    try {
-      const dispatch = isManualRed
-        ? { dispatchedViaCaldera: false, calderaOperationId: null, calderaLinkId: null, error: null }
-        : await dispatchApprovedEffectToCaldera(effect, slot)
-      if (dispatch.error) {
-        const failed = markExerciseEffectFailed(effectId, dispatch.error)
-        return NextResponse.json({ effect: failed, error: dispatch.error }, { status: 502 })
-      }
-      const sent = sendExerciseEffect(effectId, {
-        sentBy: actor.username,
-        calderaOperationId: dispatch.calderaOperationId,
-        calderaLinkId: dispatch.calderaLinkId,
-        note: isManualRed
-          ? "Manual Red Cell objective logged as executed."
-          : dispatch.dispatchedViaCaldera
-            ? "Approved effect dispatched to Caldera."
-            : "Approved effect recorded as sent.",
-      })
-      if (slot && dispatch.dispatchedViaCaldera) {
-        invalidateCalderaSlotSnapshotCache(slot.id)
-        invalidateCalderaSlotSnapshotCache(id)
-      }
-      logLuxRouteAction(request, gate.session, {
-        detail: `exercise=${id} send_effect=${effectId} caldera=${dispatch.dispatchedViaCaldera}`,
-      })
-      return NextResponse.json({ effect: sent, dispatchedViaCaldera: dispatch.dispatchedViaCaldera })
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Could not send that effect."
-      return NextResponse.json({ error: message }, { status: 409 })
+    const outcome = await sendApprovedExerciseEffect(effectId, actor.username)
+    if (!outcome.ok) {
+      return NextResponse.json({ effect: outcome.effect, error: outcome.error }, { status: outcome.status })
     }
+    logLuxRouteAction(request, gate.session, {
+      detail: `exercise=${id} send_effect=${effectId} caldera=${outcome.dispatchedViaCaldera}`,
+    })
+    return NextResponse.json({ effect: outcome.effect, dispatchedViaCaldera: outcome.dispatchedViaCaldera })
   }
 
   if (action !== "approve" && action !== "reject") {
@@ -127,27 +88,16 @@ export async function POST(
   if (!canApproveEffect(actor.isAdmin, cell)) {
     return NextResponse.json({ error: "Only white cell, exercise control, or admins can decide an effect." }, { status: 403 })
   }
+  const blocked = action === "approve" ? effectProposalBlock(exercise) : null
+  if (blocked) return NextResponse.json({ error: blocked }, { status: 409 })
 
   try {
-    if (action === "reject") {
-      if (slot && effect.calderaOperationId && effect.calderaLinkId && resolveCalderaTargetForSlot(slot)) {
-        const discarded = await calderaDecideLink(slot, effect.calderaOperationId, effect.calderaLinkId, "discard").catch(
-          (err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }),
-        )
-        if (!discarded.ok) console.warn(`[exercise] Caldera did not discard a rejected step: ${discarded.error}`)
-        invalidateCalderaSlotSnapshotCache(slot.id)
-        invalidateCalderaSlotSnapshotCache(id)
-      }
-      const rejected = decideExerciseEffect({ effectId, decidedBy: actor.username, decision: "reject" })
-      logLuxRouteAction(request, gate.session, { detail: `exercise=${id} reject_effect=${effectId}` })
-      return NextResponse.json({ effect: rejected })
-    }
-
     // Strict 2-stage workflow: approval ONLY transitions pending -> approved.
     // Red cell (or an admin) then explicitly sends/executes the approved effect.
-    const approved = decideExerciseEffect({ effectId, decidedBy: actor.username, decision: "approve" })
-    logLuxRouteAction(request, gate.session, { detail: `exercise=${id} approve_effect=${effectId}` })
-    return NextResponse.json({ effect: approved })
+    const decided = decideExerciseEffect({ effectId, decidedBy: actor.username, decision: action, note })
+    if (action === "reject") await discardRejectedLink(decided)
+    logLuxRouteAction(request, gate.session, { detail: `exercise=${id} ${action}_effect=${effectId}` })
+    return NextResponse.json({ effect: decided })
   } catch (err) {
     const message = err instanceof Error ? err.message : "Could not decide that effect."
     return NextResponse.json({ error: message }, { status: 409 })

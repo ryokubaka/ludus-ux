@@ -15,6 +15,7 @@ import {
   findFakeInternetVm,
   inspectFakeInternetVm,
 } from "@/lib/exercise/emulation"
+import { canReceiveDelivery } from "@/lib/exercise/effect-targets"
 import { execGuestPythonJson } from "@/lib/exercise/guest-exec-json"
 import {
   buildAdaptixAgentGenerateConfig,
@@ -725,7 +726,7 @@ export async function inspectSlotRedInfra(slot: ExerciseSlot): Promise<SlotRedIn
   }))
 
   const targets: RedInfraTarget[] = vms
-    .filter((vm) => vm.cell === "blue")
+    .filter(canReceiveDelivery)
     .map((vm) => ({
       proxmoxId: vm.proxmoxId,
       name: vm.name,
@@ -1515,27 +1516,14 @@ const LINUX_DELIVERY_SCRIPT = [
   "print(json.dumps({'ok': True, 'path': str(dest), 'size': total, 'sha256': digest, 'tlsVerified': tls_verified, 'durationMs': int((time.time() - started) * 1000)}))",
 ].join("\n")
 
-export async function deliverPayloadToTarget(
-  slot: ExerciseSlot,
-  input: {
-    targetProxmoxId?: unknown
-    artifactId?: unknown
-    fileName?: unknown
-    domain?: unknown
-  },
-): Promise<
-  RedInfraResult<{
-    target: { proxmoxId: number; name: string; os: ExerciseVmOs; zone: ExerciseVmZone }
-    url: string
-    fileName: string
-    publishName: string
-    path: string
-    size: number
-    sha256: string
-    tlsVerified: boolean
-    durationMs: number
-  }>
-> {
+type DeliveryInput = {
+  targetProxmoxId?: unknown
+  artifactId?: unknown
+  fileName?: unknown
+  domain?: unknown
+}
+
+async function resolveDelivery(slot: ExerciseSlot, input: DeliveryInput) {
   const targetId = Number(input.targetProxmoxId)
   if (!Number.isInteger(targetId) || targetId <= 0) {
     return failure("invalid", "Select a blue-team target VM for delivery.")
@@ -1549,6 +1537,9 @@ export async function deliverPayloadToTarget(
   const target = vms.find((vm) => vm.proxmoxId === targetId)
   if (!target || target.cell !== "blue") {
     return failure("not_found", "Target VM was not found among this slot's blue-team exercise boxes.")
+  }
+  if (!canReceiveDelivery(target)) {
+    return failure("invalid", `${target.name} is a defender host. Deliveries cannot target it.`)
   }
   const kali = findAdaptixKaliVm(vms)
   if (!kali) return failure("not_found", "No Kali/Adaptix VM is mapped in this slot.")
@@ -1596,11 +1587,44 @@ export async function deliverPayloadToTarget(
     domain = first.domain
   }
 
+  const dest = target.os === "windows" ? `C:\\Users\\Public\\Downloads\\${entry.name}` : `/tmp/${entry.name}`
+  return { ok: true as const, target, artifactId, entry, publishName, domain, dest }
+}
+
+/** Check a delivery and describe it, without touching the target. */
+export async function planPayloadDelivery(
+  slot: ExerciseSlot,
+  input: DeliveryInput,
+): Promise<RedInfraResult<{ target: ExerciseVm; artifactId: string; fileName: string; domain: string; path: string }>> {
+  const plan = await resolveDelivery(slot, input)
+  if (!plan.ok) return plan
+  return { ok: true, target: plan.target, artifactId: plan.artifactId, fileName: plan.entry.name, domain: plan.domain, path: plan.dest }
+}
+
+export async function deliverPayloadToTarget(
+  slot: ExerciseSlot,
+  input: DeliveryInput,
+): Promise<
+  RedInfraResult<{
+    target: { proxmoxId: number; name: string; os: ExerciseVmOs; zone: ExerciseVmZone }
+    url: string
+    fileName: string
+    publishName: string
+    path: string
+    size: number
+    sha256: string
+    tlsVerified: boolean
+    durationMs: number
+  }>
+> {
+  const plan = await resolveDelivery(slot, input)
+  if (!plan.ok) return plan
+  const { target, entry, publishName, domain, dest } = plan
+
   const url = `https://${domain}/_dl/${publishName}`
   const started = Date.now()
 
   if (target.os === "windows") {
-    const dest = `C:\\Users\\Public\\Downloads\\${entry.name}`
     const ps = WINDOWS_DELIVERY_TEMPLATE(url, dest, entry.sha256)
     const encoded = Buffer.from(ps, "utf16le").toString("base64")
     try {

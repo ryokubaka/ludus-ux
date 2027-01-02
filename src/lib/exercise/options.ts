@@ -12,6 +12,9 @@ import { ludusBlueprintPath } from "@/lib/blueprints/blueprint-api-path"
 import { estimateRangeConfigResources } from "@/lib/proxmox/host-capacity"
 import { getHostResourcesPayload } from "@/lib/proxmox/host-resources-cache"
 import { consolidateNodeResources } from "@/lib/proxmox/proxmox-node-metrics-parse"
+import { EXERCISE_HOTCLONE_BLOCKED_MESSAGE, EXERCISE_HOTCLONE_ENABLED } from "@/lib/exercise/hotclone-support"
+import { rememberExerciseIdentities } from "@/lib/exercise/identity"
+import { controlZoneMessage, holderMessage, knownRangeHolder } from "@/lib/exercise/range-attach"
 import { listExerciseScenarios } from "@/lib/exercise/gateway-store"
 import {
   EXERCISE_INJECT_TEMPLATES,
@@ -186,8 +189,8 @@ export async function loadExerciseSetupOptions(opts: {
             error: "unavailable",
           }))
         : Promise.resolve({ data: null, error: null }),
-      opts.isAdmin ? getPluginStatus().catch(() => null) : Promise.resolve(null),
-      opts.isAdmin
+      opts.isAdmin && EXERCISE_HOTCLONE_ENABLED ? getPluginStatus().catch(() => null) : Promise.resolve(null),
+      opts.isAdmin && EXERCISE_HOTCLONE_ENABLED
         ? getReadyCatalog({
             actorUsername: actorUser,
             ownerUsername: actorUser,
@@ -200,6 +203,7 @@ export async function loadExerciseSetupOptions(opts: {
     ])
 
     if (adminData) {
+      rememberExerciseIdentities(adminData.users)
       users = adminData.users
         .filter((u) => u.userID && !isInternalExerciseSystemUser(u.userID))
         .map((u) => {
@@ -247,7 +251,9 @@ export async function loadExerciseSetupOptions(opts: {
             })
             .filter((v) => Number.isInteger(v.proxmoxId) && v.proxmoxId > 0)
 
+          const holder = knownRangeHolder(adminData, r)
           existingRanges.push({
+            attachBlocked: holder ? holderMessage(rid, holder) : null,
             rangeId: rid,
             name: (r.name || rid).trim(),
             rangeNumber: r.rangeNumber ?? 0,
@@ -292,7 +298,9 @@ export async function loadExerciseSetupOptions(opts: {
       )
     }
 
-    if (opts.isAdmin) {
+    if (opts.isAdmin && !EXERCISE_HOTCLONE_ENABLED) {
+      hotclone = { pluginReady: false, pluginProblem: EXERCISE_HOTCLONE_BLOCKED_MESSAGE, recommendedSourceId: null, sources: [] }
+    } else if (opts.isAdmin) {
       const rankedSources = hcCatalog ? rankExerciseHotcloneSources(hcCatalog.items) : []
       const pluginReady = Boolean(hcPlugin?.ready ?? hcCatalog?.pluginReady)
       hotclone = {
@@ -327,6 +335,9 @@ export async function loadExerciseSetupOptions(opts: {
       existingRanges,
       existingExercises.map((ex) => ex.controlRangeId ?? ""),
     )
+  for (const range of existingRanges) {
+    if (detectedControlRanges.some((c) => c.rangeId === range.rangeId)) range.attachBlocked = controlZoneMessage(range.rangeId)
+  }
   const controlZoneBlueprint =
     blueprints.find((b) => /training-control-zone|control-zone/i.test(b.id) || /control zone/i.test(b.name)) ?? null
   const usedRangeIdList = [...usedRangeIds].sort()

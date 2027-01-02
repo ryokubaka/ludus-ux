@@ -2553,7 +2553,7 @@ paths:
         - sessionCookie: []
     patch:
       tags: [Range]
-      summary: Update the name, description, scoring, and red cell mode, the shared Control Zone Caldera connection, or the exercise clock
+      summary: Update the name, description, scoring, red cell mode, and blue access policy (`accessPolicy`), the shared Control Zone Caldera connection, or the exercise clock
       operationId: updateExerciseRecord
       security:
         - sessionCookie: []
@@ -2566,7 +2566,7 @@ paths:
   /api/exercise/{id}/slots:
     post:
       tags: [Range]
-      summary: Add a blue-team slot range (admin)
+      summary: Add a blue-team slot range (admin). Refuses Control Zones and ranges regular users can access
       operationId: createExerciseSlot
       security:
         - sessionCookie: []
@@ -2579,10 +2579,11 @@ paths:
         - sessionCookie: []
     post:
       tags: [Range]
-      summary: Run slot lifecycle action (sync_vms, provision, clean_snapshot, reset, enable_testing)
+      summary: Run slot lifecycle action (sync_vms, provision, cancel_queued, clean_snapshot, reset, enable_testing)
       description: >-
         `sync_vms` on a range that is not on Ludus succeeds with `missing: true`, removes the slot's
-        VMs, and sets its status to `not_deployed`.
+        VMs, and sets its status to `not_deployed`. `provision` answers `queued: true` while the
+        shared Control Zone is not ready. `reset` needs a recorded clean snapshot.
       operationId: runExerciseSlotAction
       security:
         - sessionCookie: []
@@ -2643,7 +2644,7 @@ paths:
         - sessionCookie: []
     post:
       tags: [Range]
-      summary: Deploy or remove a Hollownet redirector, start or stop an Adaptix BeaconHTTP listener, generate a Reflectra payload, or publish/deliver a payload artifact to an in-range target (red or admin, scoped to the member's slot)
+      summary: Deploy or remove a Hollownet redirector, start or stop an Adaptix BeaconHTTP listener, generate a Reflectra payload, publish a payload artifact, or propose delivering one to an in-range target (red or admin, scoped to the member's slot)
       operationId: runSlotRedInfraAction
       security:
         - sessionCookie: []
@@ -2689,14 +2690,14 @@ paths:
         - sessionCookie: []
     post:
       tags: [Range]
-      summary: Propose a pending red effect (red or admin)
+      summary: Propose a pending red effect (red or admin). Label, target, and command come from the scenario or Caldera
       operationId: chooseExerciseEffect
       security:
         - sessionCookie: []
   /api/exercise/{id}/effects/{effectId}:
     post:
       tags: [Range]
-      summary: Approve/reject (white, control, admin), send/execute an approved effect (red, admin), or kill (white, control, admin)
+      summary: Approve/reject (white, control, admin), send/execute an approved effect (red, admin), or kill (white, control, admin). Sending requires a running exercise; decisions take an optional `note`
       operationId: decideExerciseEffect
       security:
         - sessionCookie: []
@@ -2709,7 +2710,7 @@ paths:
         - sessionCookie: []
     post:
       tags: [Range]
-      summary: Record a manual grade or run out-of-band QEMU guest-agent checks
+      summary: Record a manual grade, clear an override (`clear_override`), or run out-of-band QEMU guest-agent checks
       operationId: recordOrRunExerciseGrades
       security:
         - sessionCookie: []
@@ -2728,7 +2729,7 @@ paths:
         - sessionCookie: []
     patch:
       tags: [Range]
-      summary: Manually deliver (on time or early), cancel, acknowledge, or rescind acknowledgement of a team notification
+      summary: Manually deliver (on time or early), cancel, acknowledge, or rescind acknowledgement of a team notification (per team with `slotId` for exercise-wide notifications)
       operationId: updateExerciseInject
       security:
         - sessionCookie: []

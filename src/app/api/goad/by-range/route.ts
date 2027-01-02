@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server"
 import { resolveSession } from "@/lib/session/session"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import { getInstanceIdForRange, setInstanceRangeLocal } from "@/lib/goad/goad-instance-range-store"
 import { fetchGoadInstancesForRequest } from "@/lib/goad/fetch-goad-instances-for-request"
 import { getSourceByRangeId, updateSource } from "@/lib/hotclone/store"
@@ -57,6 +58,8 @@ export async function GET(request: NextRequest) {
       },
     )
   }
+  const exerciseDenied = await denyExerciseRangeIfNeeded(session, request, rangeId, false)
+  if (exerciseDenied) return exerciseDenied
 
   const source = getSourceByRangeId(rangeId)
   // A Hot Clone source range is admin-only. Never return its workspace ID from

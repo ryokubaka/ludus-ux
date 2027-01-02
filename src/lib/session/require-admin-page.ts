@@ -3,7 +3,7 @@ import "server-only"
 import { redirect } from "next/navigation"
 import { markRouteDynamic } from "@/lib/core/mark-route-dynamic"
 import { resolveSessionFromCookies, type ResolvedSession } from "@/lib/session/session"
-import { resolveLudusIsAdmin } from "@/lib/session/session-admin-check"
+import { pageGateIsAdmin } from "@/lib/session/session-admin-check"
 
 /**
  * Server-side admin gate for App Router pages. Redirects unauthenticated users to
@@ -14,7 +14,7 @@ export async function requireAdminPage(): Promise<ResolvedSession> {
   const session = await resolveSessionFromCookies()
   if (!session) redirect("/login")
 
-  const ludusIsAdmin = await resolveLudusIsAdmin(session)
+  const ludusIsAdmin = await pageGateIsAdmin(session)
   if (!ludusIsAdmin) redirect("/")
 
   return ludusIsAdmin === session.isAdmin ? session : { ...session, isAdmin: ludusIsAdmin }

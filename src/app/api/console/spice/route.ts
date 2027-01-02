@@ -12,6 +12,9 @@ import {
 import { CONSOLE_PAM_PASSWORD_REQUIRED, resolveSessionProxmoxUser } from "@/lib/session/session-proxmox-user"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { isNumericId } from "@/lib/core/validate-id"
+import { denyExerciseConsoleIfNeeded } from "@/lib/exercise/guard"
+import { exerciseProxmoxAuth, exerciseProxmoxNode } from "@/lib/exercise/proxmox-scope"
+import { resolveExerciseProxmoxCredentials, type ExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 
 /** Strip CR, LF, NUL, and ASCII control characters to prevent INI line/section injection in `.vv` files. */
 function sanitizeVvValue(value: string): string {
@@ -109,19 +112,37 @@ export async function GET(request: NextRequest) {
 
   const vmName = sanitizeVvTitle(params.get("vmName") || "", `vm-${vmId}`)
 
-  const password = (session.sshPassword || "").trim()
-  if (!password) {
-    return NextResponse.json({ error: CONSOLE_PAM_PASSWORD_REQUIRED }, { status: 503 })
+  const spiceConsole = await denyExerciseConsoleIfNeeded(session, request, Number(vmId), "mutate")
+  if (spiceConsole.response) return spiceConsole.response
+  if (spiceConsole.viewOnly) {
+    return NextResponse.json({ error: "White cell consoles are strictly view-only." }, { status: 403 })
+  }
+  // A SPICE session connects straight to Proxmox, so LUX could not close it on a pause or removal.
+  if (spiceConsole.isExerciseVm && spiceConsole.cell) {
+    return NextResponse.json({ error: "Exercise participants use the browser console. SPICE is limited to LUX admins." }, { status: 403 })
   }
 
-  const { sshHost } = getSettings()
-
   try {
-    // Same PAM identity as in-browser noVNC. Host SSH is not used: pvesh via lux-host
-    // runs as root and would hand out a ticket for every VM that account can see.
-    const user = await resolveSessionProxmoxUser(session)
-    const auth = await proxmoxLogin(sshHost, user, password)
-    const node = await proxmoxGetNodeForVmid(sshHost, auth, vmId)
+    let sshHost: string
+    let user: string
+    let password: string
+    let creds: ExerciseProxmoxCredentials | null = null
+    if (spiceConsole.isExerciseVm) {
+      creds = resolveExerciseProxmoxCredentials()
+      sshHost = creds.host
+      user = creds.user
+      password = creds.password
+    } else {
+      password = (session.sshPassword || "").trim()
+      if (!password) {
+        return NextResponse.json({ error: CONSOLE_PAM_PASSWORD_REQUIRED }, { status: 503 })
+      }
+      sshHost = getSettings().sshHost
+      user = await resolveSessionProxmoxUser(session)
+    }
+
+    const auth = creds ? await exerciseProxmoxAuth(creds) : await proxmoxLogin(sshHost, user, password)
+    const node = creds ? await exerciseProxmoxNode(creds, auth, vmId) : await proxmoxGetNodeForVmid(sshHost, auth, vmId)
     if (!/^[a-zA-Z0-9._-]+$/.test(node)) throw new Error("Invalid Proxmox node name")
 
     const safeFileBase = vmName.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "") || `vm-${vmId}`

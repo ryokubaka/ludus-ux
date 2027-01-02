@@ -19,6 +19,11 @@ export async function register() {
     startDeployLogClockLoop()
     const { startRangeVnetLoop } = await import("@/lib/sdn/range-vnet-control")
     startRangeVnetLoop()
+    // Exercises follow deleted ranges and VMs, and grade on time, even when nobody has one open.
+    const { ensureExerciseCheckScheduler } = await import("@/lib/exercise/grading-engine")
+    ensureExerciseCheckScheduler()
+    const { startExercisePlatform } = await import("@/lib/exercise/platform/slot-jobs")
+    startExercisePlatform()
     // Hot Clone jobs outlive a restart: the host clone and the Ludus deploy keep running.
     // Both deploy handlers are registered before the runner resumes active jobs.
     const { registerDeployJobHandlers } = await import("@/lib/hotclone/deploy-service")

@@ -12,6 +12,10 @@ Local dev does **not** use Compose nginx; unset **`TRUST_PROXY_TLS`** / **`DISAB
 
 `npm run test:unit` gives every test file its own temporary `DATA_DIR`, so the suite never opens `./data`. In a container, still leave `./data`, `./ssh`, and `.env` out of the mount when LUX runs from the same checkout.
 
+Run the suite through **`bash scripts/ci/unit.sh`** (vitest + eslint + tsc, the same command CI runs). On a host with no Node on PATH, a Windows host, or a Windows `node_modules`, it re-execs in a **glibc** `node:24-trixie-slim` container (`scripts/ci/unit.Dockerfile`) with its own `node_modules` volume, so it does a fresh `npm ci` and never reuses a platform-mismatched install. Force it with `LUX_UNIT_DOCKER=1`, or keep it on this machine's Node with `LUX_UNIT_DOCKER=0`.
+
+Do **not** run vitest inside the Alpine **app** image (`ludus-ux*:latest`, musl) against a host-built `node_modules`: the host's `better-sqlite3` is a glibc binary, so any SQLite-touching test dies with `Error loading shared library ld-linux-x86-64.so.2`. Use `scripts/ci/unit.sh` (which picks a glibc image) or any glibc `node:24-*` image with `git`, `python3`, and `gnupg` present for the lux-host/ssh tests.
+
 ## E2E (Playwright)
 
 With the stack up and HTTPS (e.g. `docker compose up`, `https://localhost`), install browsers once: `npx playwright install` (Linux/WSL: `npx playwright install-deps chromium` if the runner errors on missing `.so` libraries).

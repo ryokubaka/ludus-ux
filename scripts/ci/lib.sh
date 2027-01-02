@@ -110,7 +110,14 @@ lux_unit_needs_docker() {
     1) return 0 ;;
   esac
   lux_windows_host && return 0
-  lux_windows_node_modules
+  lux_windows_node_modules && return 0
+  # A host with no Node on PATH runs the suite in the glibc Node container
+  # (unit.Dockerfile) instead of failing. This also keeps a Linux developer off
+  # the trap of running vitest inside the musl app image against a glibc-built
+  # node_modules, where better-sqlite3 cannot load ld-linux-x86-64.so.2. CI
+  # runners always have Node (actions/setup-node), so they are unaffected.
+  lux_have node || return 0
+  return 1
 }
 
 lux_unit_volume() {
@@ -126,7 +133,15 @@ lux_unit_volume() {
 # Re-exec unit.sh in Linux. The node_modules volume hides the Windows install.
 lux_unit_docker() {
   lux_have docker || {
-    echo "On Windows the unit suite runs in a Linux Node container. Start Docker Desktop, or set LUX_UNIT_DOCKER=0 to run it with this machine's Node." >&2
+    if lux_windows_host; then
+      echo "On Windows the unit suite runs in a Linux Node container. Start Docker Desktop, or set LUX_UNIT_DOCKER=0 to run it with this machine's Node." >&2
+    elif lux_windows_node_modules; then
+      echo "This checkout's node_modules has Windows native addons, so the unit suite runs in a Linux Node container. Install or start Docker, or rebuild node_modules for Linux." >&2
+    elif lux_have node; then
+      echo "LUX_UNIT_DOCKER=1 needs Docker, which is not on PATH. Install Docker, or unset LUX_UNIT_DOCKER to run the unit suite with this machine's Node." >&2
+    else
+      echo "The unit suite needs Node 24 or Docker, and neither is on PATH. Install one of them and run this again." >&2
+    fi
     exit 1
   }
   local root vol

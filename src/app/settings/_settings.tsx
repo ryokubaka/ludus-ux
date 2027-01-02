@@ -26,7 +26,10 @@ import {
   RefreshCw,
   Save,
   ShieldAlert,
+  SlidersHorizontal,
+  Blocks,
 } from "lucide-react"
+import { statusText } from "@/lib/ui/status-colors"
 import { useToast } from "@/hooks/use-toast"
 import { ludusApi } from "@/lib/ui/api"
 import { APP_VERSION, APP_VERSION_LABEL } from "@/lib/core/changelog"
@@ -56,6 +59,7 @@ interface Settings {
   ludusInstallPath: string
   goadEnabled: boolean
   ludushoundEnabled: boolean
+  exerciseEnabled: boolean
   ludusAnsibleVerbose: boolean
   ludusAnsibleSpeedups: boolean
   useLudusHostDns: boolean
@@ -222,6 +226,7 @@ function SettingsContent() {
     () => [
       { value: "general", label: "General" },
       { value: "ssh", label: "Auth" },
+      { value: "integrations", label: "Deploy & Integrations" },
       ...(session?.isAdmin ? [{ value: "host-tools", label: "Host Tools" }] : []),
       ...(session?.isAdmin ? [{ value: "branding", label: "Branding" }] : []),
       { value: "about", label: "About" },
@@ -476,7 +481,7 @@ function SettingsContent() {
         </TabsList>
 
         {/* ── General ─────────────────────────────────────────────────── */}
-        <TabsContent value="general" className="space-y-4 mt-0">
+        <TabsContent value="general" className="max-w-5xl space-y-4 mt-0">
           <Alert>
             <Info className="h-4 w-4" />
             <AlertDescription className="text-xs">
@@ -492,7 +497,7 @@ function SettingsContent() {
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Server className="h-4 w-4 text-primary" />
-                  <CardTitle className="text-base">Ludus Server</CardTitle>
+                  <CardTitle className="text-base font-semibold">Ludus Server</CardTitle>
                 </div>
                 <Button size="sm" variant="outline" onClick={handleTest} disabled={testing}>
                   {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
@@ -500,7 +505,7 @@ function SettingsContent() {
                 </Button>
               </div>
               <CardDescription>
-                REST API and admin endpoint configuration. &quot;Test Connection&quot; only checks the main Ludus API (port 8080).
+                REST API, admin endpoint, and server install path. &quot;Test Connection&quot; checks the main Ludus API (port 8080).
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -515,12 +520,21 @@ function SettingsContent() {
                   </div>
                 </Alert>
               )}
-              <div className="space-y-1.5">
-                <Label htmlFor="ludus-url">
-                  Ludus Server URL
-                  <span className="ml-2 text-xs text-muted-foreground font-normal">LUDUS_URL</span>
-                </Label>
-                <Input id="ludus-url" value={draft?.ludusUrl || ""} onChange={(e) => setDraft((d) => d ? { ...d, ludusUrl: e.target.value } : d)} disabled={!session?.isAdmin} className="font-mono text-xs" placeholder="https://192.168.1.1:8080" />
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="ludus-url">
+                    Ludus Server URL
+                    <span className="ml-2 text-xs text-muted-foreground font-normal">LUDUS_URL</span>
+                  </Label>
+                  <Input id="ludus-url" value={draft?.ludusUrl || ""} onChange={(e) => setDraft((d) => d ? { ...d, ludusUrl: e.target.value } : d)} disabled={!session?.isAdmin} className="font-mono text-xs" placeholder="https://192.168.1.1:8080" />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="ludus-install-path">
+                    Ludus Installation Path
+                    <span className="ml-2 text-xs text-muted-foreground font-normal">LUDUS_INSTALL_PATH</span>
+                  </Label>
+                  <Input id="ludus-install-path" value={draft?.ludusInstallPath || ""} onChange={(e) => setDraft((d) => d ? { ...d, ludusInstallPath: e.target.value } : d)} disabled={!session?.isAdmin} className="font-mono text-xs" placeholder="/opt/ludus" />
+                </div>
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="admin-url">
@@ -546,7 +560,7 @@ function SettingsContent() {
                 {draft?.rootApiKeyOverridesEnv ? (
                   <Alert variant="default" className="mt-2 border-status-warning/40 bg-status-warning/10">
                     <Info className="h-4 w-4 text-status-warning" />
-                    <AlertDescription className="text-xs text-amber-100/90">
+                    <AlertDescription className="text-xs text-foreground">
                       The key saved here is used instead of the different one in LUDUS_ROOT_API_KEY. If Ludus rejects it, enter the current key from the server.
                     </AlertDescription>
                   </Alert>
@@ -555,89 +569,203 @@ function SettingsContent() {
             </CardContent>
           </Card>
 
+          {renderSaveBar("confirm-ssh-password-general")}
+        </TabsContent>
+
+        {/* ── Deploy & Integrations ───────────────────────────────────── */}
+        <TabsContent value="integrations" className="max-w-5xl space-y-4 mt-0">
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">Integrations</CardTitle>
-              <CardDescription>Sidebar entries and deploy behavior</CardDescription>
+              <div className="flex items-center gap-2">
+                <Blocks className="h-4 w-4 text-primary" />
+                <CardTitle className="text-base font-semibold">Integrations</CardTitle>
+              </div>
+              <CardDescription>
+                Enable sidebar modules and configure where each integration is installed on the Ludus host.
+              </CardDescription>
             </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="flex items-center justify-between rounded-lg border border-border bg-muted/30 px-4 py-3">
-                <div>
-                  <p className="text-sm font-medium">GOAD Integration</p>
-                  <p className="text-xs text-muted-foreground">Show GOAD in the sidebar.</p>
+            <CardContent>
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="flex flex-col justify-between space-y-4 rounded-lg border border-border bg-muted/20 p-4">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="space-y-1">
+                      <Label htmlFor="toggle-goad" className="text-sm font-medium cursor-pointer">
+                        GOAD Integration
+                      </Label>
+                      <p className="text-xs text-muted-foreground">
+                        Show Game of Active Directory management in the sidebar.
+                      </p>
+                    </div>
+                    <Switch
+                      id="toggle-goad"
+                      checked={draft?.goadEnabled ?? true}
+                      onCheckedChange={(v) => setDraft((d) => d ? { ...d, goadEnabled: v } : d)}
+                      disabled={!session?.isAdmin}
+                    />
+                  </div>
+                  <div className="space-y-1.5 border-t border-border/60 pt-3">
+                    <Label htmlFor="goad-path" className="text-xs">
+                      Installation Path
+                      <span className="ml-2 text-muted-foreground font-normal">GOAD_PATH</span>
+                    </Label>
+                    <Input
+                      id="goad-path"
+                      value={draft?.goadPath || ""}
+                      onChange={(e) => setDraft((d) => d ? { ...d, goadPath: e.target.value } : d)}
+                      disabled={!session?.isAdmin}
+                      className="font-mono text-xs"
+                      placeholder="/opt/GOAD"
+                    />
+                  </div>
                 </div>
-                <Switch checked={draft?.goadEnabled ?? true} onCheckedChange={(v) => setDraft((d) => d ? { ...d, goadEnabled: v } : d)} disabled={!session?.isAdmin} />
-              </div>
-              <div className="flex items-center justify-between rounded-lg border border-border bg-muted/30 px-4 py-3">
-                <div>
-                  <p className="text-sm font-medium">LudusHound Integration</p>
-                  <p className="text-xs text-muted-foreground">Show LudusHound in the sidebar.</p>
+
+                <div className="flex flex-col justify-between space-y-4 rounded-lg border border-border bg-muted/20 p-4">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="space-y-1">
+                      <Label htmlFor="toggle-ludushound" className="text-sm font-medium cursor-pointer">
+                        LudusHound Integration
+                      </Label>
+                      <p className="text-xs text-muted-foreground">
+                        Show LudusHound in the sidebar. Clone{" "}
+                        <a href="https://github.com/bagelByt3s/LudusHound" target="_blank" rel="noreferrer" className="text-primary underline">
+                          bagelByt3s/LudusHound
+                        </a>{" "}
+                        at this path; LUX builds the binary and installs the Ansible collection.
+                      </p>
+                    </div>
+                    <Switch
+                      id="toggle-ludushound"
+                      checked={draft?.ludushoundEnabled ?? true}
+                      onCheckedChange={(v) => setDraft((d) => d ? { ...d, ludushoundEnabled: v } : d)}
+                      disabled={!session?.isAdmin}
+                    />
+                  </div>
+                  <div className="space-y-1.5 border-t border-border/60 pt-3">
+                    <Label htmlFor="ludushound-path" className="text-xs">
+                      Installation Path
+                      <span className="ml-2 text-muted-foreground font-normal">LUDUSHOUND_PATH</span>
+                    </Label>
+                    <Input
+                      id="ludushound-path"
+                      value={draft?.ludushoundPath || ""}
+                      onChange={(e) => setDraft((d) => d ? { ...d, ludushoundPath: e.target.value } : d)}
+                      disabled={!session?.isAdmin}
+                      className="font-mono text-xs"
+                      placeholder="/opt/LudusHound"
+                    />
+                  </div>
                 </div>
-                <Switch checked={draft?.ludushoundEnabled ?? true} onCheckedChange={(v) => setDraft((d) => d ? { ...d, ludushoundEnabled: v } : d)} disabled={!session?.isAdmin} />
-              </div>
-              <div className="flex items-center justify-between rounded-lg border border-border bg-muted/30 px-4 py-3">
-                <div>
-                  <p className="text-sm font-medium">Ludus Ansible verbose</p>
-                  <p className="text-xs text-muted-foreground">
-                    Verbose Ansible on deploy.
-                    {showVerboseForceQuirk && (
-                      <> Ludus ≤2.2.3 may ignore this when force is set{ludusVersion ? ` (${ludusVersion})` : ""}.</>
-                    )}
-                  </p>
+
+                <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-muted/20 p-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <Label htmlFor="toggle-exercise" className="text-sm font-medium cursor-pointer">
+                        Cyber Exercises
+                      </Label>
+                      <span className="text-xs text-muted-foreground font-normal">ENABLE_EXERCISE</span>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Show the Exercise and Grading tabs in the sidebar for multi-team red/blue/white exercises, per-slot Caldera orchestration, and out-of-band grading. Disabled by default.
+                    </p>
+                  </div>
+                  <Switch
+                    id="toggle-exercise"
+                    checked={draft?.exerciseEnabled ?? false}
+                    onCheckedChange={(v) => setDraft((d) => d ? { ...d, exerciseEnabled: v } : d)}
+                    disabled={!session?.isAdmin}
+                  />
                 </div>
-                <Switch
-                  checked={draft?.ludusAnsibleVerbose ?? true}
-                  onCheckedChange={(v) => setDraft((d) => d ? { ...d, ludusAnsibleVerbose: v } : d)}
-                  disabled={!session?.isAdmin}
-                />
-              </div>
-              <div className="flex items-center justify-between rounded-lg border border-border bg-muted/30 px-4 py-3">
-                <div>
-                  <p className="text-sm font-medium">Ansible speedups</p>
-                  <p className="text-xs text-muted-foreground">
-                    SSH pipelining and a higher fork count for Ludus and GOAD Ansible (env only, no
-                    playbook edits). Turn off if a guest&apos;s sudoers requires a TTY.
-                  </p>
-                </div>
-                <Switch
-                  checked={draft?.ludusAnsibleSpeedups ?? true}
-                  onCheckedChange={(v) => setDraft((d) => d ? { ...d, ludusAnsibleSpeedups: v } : d)}
-                  disabled={!session?.isAdmin}
-                />
-              </div>
-              <div className="flex items-center justify-between rounded-lg border border-border bg-muted/30 px-4 py-3">
-                <div>
-                  <p className="text-sm font-medium">Use Ludus host DNS</p>
-                  <p className="text-xs text-muted-foreground">
-                    Before a deploy, point the router AdGuard template at 192.0.2.254 instead of public DNS.
-                  </p>
-                </div>
-                <Switch
-                  checked={draft?.useLudusHostDns ?? false}
-                  onCheckedChange={(v) => setDraft((d) => d ? { ...d, useLudusHostDns: v } : d)}
-                  disabled={!session?.isAdmin}
-                />
-              </div>
-              <div className="flex items-center justify-between rounded-lg border border-border bg-muted/30 px-4 py-3">
-                <div>
-                  <p className="text-sm font-medium">Ignore Chocolatey checksums</p>
-                  <p className="text-xs text-muted-foreground">
-                    Additional-tools installs skip package checksums on every Ludus deploy, including
-                    the CLI. A vendor can replace an installer without publishing a new package, and
-                    that mismatch fails the whole install. Saving writes this on the Ludus host.
-                    Sysinternals already skips its checksum.
-                  </p>
-                </div>
-                <Switch
-                  checked={draft?.ignoreChocolateyChecksums ?? false}
-                  onCheckedChange={(v) => setDraft((d) => d ? { ...d, ignoreChocolateyChecksums: v } : d)}
-                  disabled={!session?.isAdmin}
-                />
               </div>
             </CardContent>
           </Card>
 
-          {renderSaveBar("confirm-ssh-password-general")}
+          <Card>
+            <CardHeader>
+              <div className="flex items-center gap-2">
+                <SlidersHorizontal className="h-4 w-4 text-primary" />
+                <CardTitle className="text-base font-semibold">Deployment &amp; Ansible Behavior</CardTitle>
+              </div>
+              <CardDescription>
+                Default Ansible, DNS, and package-install options applied to Ludus range deploys.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="grid gap-3 md:grid-cols-2">
+                <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-muted/20 p-4">
+                  <div className="space-y-1">
+                    <Label htmlFor="toggle-ansible-verbose" className="text-sm font-medium cursor-pointer">
+                      Verbose Ansible output
+                    </Label>
+                    <p className="text-xs text-muted-foreground">
+                      Pass verbose flags to Ansible on deploy.
+                      {showVerboseForceQuirk && (
+                        <> Ludus ≤2.2.3 may ignore this when force is set{ludusVersion ? ` (${ludusVersion})` : ""}.</>
+                      )}
+                    </p>
+                  </div>
+                  <Switch
+                    id="toggle-ansible-verbose"
+                    checked={draft?.ludusAnsibleVerbose ?? true}
+                    onCheckedChange={(v) => setDraft((d) => d ? { ...d, ludusAnsibleVerbose: v } : d)}
+                    disabled={!session?.isAdmin}
+                  />
+                </div>
+
+                <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-muted/20 p-4">
+                  <div className="space-y-1">
+                    <Label htmlFor="toggle-ansible-speedups" className="text-sm font-medium cursor-pointer">
+                      Ansible speedups
+                    </Label>
+                    <p className="text-xs text-muted-foreground">
+                      SSH pipelining and a higher fork count for Ludus and GOAD Ansible (env only, no playbook edits). Turn off if a guest&apos;s sudoers requires a TTY.
+                    </p>
+                  </div>
+                  <Switch
+                    id="toggle-ansible-speedups"
+                    checked={draft?.ludusAnsibleSpeedups ?? true}
+                    onCheckedChange={(v) => setDraft((d) => d ? { ...d, ludusAnsibleSpeedups: v } : d)}
+                    disabled={!session?.isAdmin}
+                  />
+                </div>
+
+                <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-muted/20 p-4">
+                  <div className="space-y-1">
+                    <Label htmlFor="toggle-host-dns" className="text-sm font-medium cursor-pointer">
+                      Use Ludus host DNS
+                    </Label>
+                    <p className="text-xs text-muted-foreground">
+                      Before a deploy, point the router AdGuard template at 192.0.2.254 instead of public DNS.
+                    </p>
+                  </div>
+                  <Switch
+                    id="toggle-host-dns"
+                    checked={draft?.useLudusHostDns ?? false}
+                    onCheckedChange={(v) => setDraft((d) => d ? { ...d, useLudusHostDns: v } : d)}
+                    disabled={!session?.isAdmin}
+                  />
+                </div>
+
+                <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-muted/20 p-4">
+                  <div className="space-y-1">
+                    <Label htmlFor="toggle-choco-checksums" className="text-sm font-medium cursor-pointer">
+                      Ignore Chocolatey checksums
+                    </Label>
+                    <p className="text-xs text-muted-foreground">
+                      Skip package checksums on additional-tools installs across Ludus deploys (including CLI). Saving writes this on the Ludus host. Sysinternals already skips its checksum.
+                    </p>
+                  </div>
+                  <Switch
+                    id="toggle-choco-checksums"
+                    checked={draft?.ignoreChocolateyChecksums ?? false}
+                    onCheckedChange={(v) => setDraft((d) => d ? { ...d, ignoreChocolateyChecksums: v } : d)}
+                    disabled={!session?.isAdmin}
+                  />
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          {renderSaveBar("confirm-ssh-password-integrations")}
         </TabsContent>
 
         {/* ── Host Tools ──────────────────────────────────────────────── */}
@@ -648,14 +776,14 @@ function SettingsContent() {
         )}
 
         {/* ── Auth ────────────────────────────────────────────────────── */}
-        <TabsContent value="ssh" className="space-y-4 mt-0">
+        <TabsContent value="ssh" className="max-w-5xl space-y-4 mt-0">
           <Card>
             <CardHeader>
               <div className="flex items-center gap-2">
                 <Terminal className="h-4 w-4 text-status-success" />
-                <CardTitle className="text-base">Authentication</CardTitle>
+                <CardTitle className="text-base font-semibold">Authentication &amp; Host SSH</CardTitle>
               </div>
-              <CardDescription>Host SSH account used for login, GOAD, and LudusHound</CardDescription>
+              <CardDescription>Host SSH endpoint, known host keys, and privileged account for LUX host operations</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="grid grid-cols-3 gap-4">
@@ -672,34 +800,6 @@ function SettingsContent() {
                 </div>
               </div>
               {session?.isAdmin ? <SshHostKeysPanel /> : null}
-              <div className="space-y-1.5">
-                <Label htmlFor="goad-path">
-                  GOAD Installation Path
-                  <span className="ml-2 text-xs text-muted-foreground font-normal">GOAD_PATH</span>
-                </Label>
-                <Input id="goad-path" value={draft?.goadPath || ""} onChange={(e) => setDraft((d) => d ? { ...d, goadPath: e.target.value } : d)} disabled={!session?.isAdmin} className="font-mono text-xs" placeholder="/opt/GOAD" />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="ludushound-path">
-                  LudusHound Installation Path
-                  <span className="ml-2 text-xs text-muted-foreground font-normal">LUDUSHOUND_PATH</span>
-                </Label>
-                <Input id="ludushound-path" value={draft?.ludushoundPath || ""} onChange={(e) => setDraft((d) => d ? { ...d, ludushoundPath: e.target.value } : d)} disabled={!session?.isAdmin} className="font-mono text-xs" placeholder="/opt/LudusHound" />
-                <p className="text-xs text-muted-foreground">
-                  Clone{" "}
-                  <a href="https://github.com/bagelByt3s/LudusHound" target="_blank" rel="noreferrer" className="text-primary underline">
-                    bagelByt3s/LudusHound
-                  </a>{" "}
-                  here; LUX builds the binary and installs the Ansible collection.
-                </p>
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="ludus-install-path">
-                  Ludus Installation Path
-                  <span className="ml-2 text-xs text-muted-foreground font-normal">LUDUS_INSTALL_PATH</span>
-                </Label>
-                <Input id="ludus-install-path" value={draft?.ludusInstallPath || ""} onChange={(e) => setDraft((d) => d ? { ...d, ludusInstallPath: e.target.value } : d)} disabled={!session?.isAdmin} className="font-mono text-xs" placeholder="/opt/ludus" />
-              </div>
 
               <div className="border-t border-border pt-4 space-y-3">
                 <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Host SSH Credentials</p>
@@ -765,7 +865,7 @@ function SettingsContent() {
                       <div className="space-y-2 rounded-lg border border-border bg-muted/20 p-3 text-xs">
                         <div className="flex items-start gap-2">
                           {credentialTestResult.rootSsh.ok
-                            ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500 mt-0.5" />
+                            ? <CheckCircle2 className={`h-4 w-4 shrink-0 ${statusText("success")} mt-0.5`} />
                             : <XCircle className="h-4 w-4 shrink-0 text-destructive mt-0.5" />}
                           <div>
                             <p className="font-semibold">Host SSH → {credentialTestResult.rootSsh.host}:{credentialTestResult.rootSsh.port} ({credentialTestResult.rootSsh.user})</p>
@@ -815,7 +915,7 @@ function SettingsContent() {
                         </div>
                         <div className="flex items-start gap-2 border-t border-border pt-2">
                           {credentialTestResult.adminApi.ok
-                            ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500 mt-0.5" />
+                            ? <CheckCircle2 className={`h-4 w-4 shrink-0 ${statusText("success")} mt-0.5`} />
                             : <XCircle className="h-4 w-4 shrink-0 text-destructive mt-0.5" />}
                           <div>
                             <p className="font-semibold">Admin API</p>
@@ -867,7 +967,7 @@ function SettingsContent() {
 
         {/* ── Branding ────────────────────────────────────────────────── */}
         {session?.isAdmin && (
-          <TabsContent value="branding" className="space-y-4 mt-0">
+          <TabsContent value="branding" className="max-w-5xl space-y-4 mt-0">
             <Card>
               <CardHeader>
                 <div className="flex items-center gap-2">

@@ -5,6 +5,7 @@ import { streamGoadCommand, isGoadConfigured, readGoadRangeId, listGoadInstances
 import { createTask, appendLine, completeTask, getTask } from "@/lib/goad/goad-task-store"
 import { goadLogShowsFailure } from "@/lib/goad/goad-task-outcome"
 import { resolveSession, type ResolvedSession } from "@/lib/session/session"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import { beginGoadRunRequest, isGoadRunRequestId, type GoadRunRequest } from "@/lib/goad/goad-run-requests"
 import { registerCleanup, deregisterCleanup, invokeCleanup } from "@/lib/core/task-cleanup-registry"
 import { refreshLudusWallClockFromSsh } from "@/lib/ludus/ludus-wall-clock"
@@ -105,6 +106,16 @@ async function startGoadRun(
     Array.isArray(rawDeployTags) && rawDeployTags.every((x) => typeof x === "string")
       ? filterLudusDeployTags(rawDeployTags as string[])
       : []
+
+  if (bodyRangeId && bodyRangeId.trim()) {
+    const exerciseDenied = await denyExerciseRangeIfNeeded(session, request, bodyRangeId, true)
+    if (exerciseDenied) {
+      return new Response("data: [ERROR] Exercise ranges cannot be modified via GOAD.\n\n", {
+        status: 403,
+        headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
+      })
+    }
+  }
 
   const ludusOnlyRoles =
     Array.isArray(rawOnlyRoles) && rawOnlyRoles.every((x) => typeof x === "string")

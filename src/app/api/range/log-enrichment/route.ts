@@ -6,6 +6,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { requireSession } from "@/lib/session/require-session"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import { pruneLuxRangeLogMarkers, listLuxTestingEvents, listLuxDeployTagRuns } from "@/lib/logs/range-log-markers-store"
 
 async function getEffective(
@@ -41,6 +42,8 @@ export async function GET(request: NextRequest) {
 
   const rangeId = request.nextUrl.searchParams.get("rangeId")
   if (!rangeId?.trim()) return NextResponse.json({ error: "rangeId required" }, { status: 400 })
+  const exerciseDenied = await denyExerciseRangeIfNeeded(session, request, rangeId, false)
+  if (exerciseDenied) return exerciseDenied
 
   const { effectiveUsername } = await getEffective(request, session)
 

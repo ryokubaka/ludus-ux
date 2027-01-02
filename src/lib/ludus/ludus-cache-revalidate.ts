@@ -1,6 +1,7 @@
 import "server-only"
 
 import { revalidateTag } from "next/cache"
+import { notifyInvalidation } from "@/lib/core/process-invalidation"
 import {
   ludusCacheTag,
   ludusGlobalCacheTag,
@@ -21,6 +22,9 @@ export function registerLudusSwrInvalidator(fn: LudusSwrInvalidator): () => void
 }
 
 function notifySwrInvalidators(resource: LudusCacheResource): void {
+  if (resource === "ranges" || resource === "users" || resource === "groups" || resource === "admin") {
+    notifyInvalidation("ludus-write", "*")
+  }
   for (const fn of swrInvalidators) {
     try {
       fn(resource)

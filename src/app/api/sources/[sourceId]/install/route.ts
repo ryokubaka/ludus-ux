@@ -138,9 +138,12 @@ export async function POST(
     }
 
     // Force re-sync defaults to noDeps so blueprint re-sync does not reinstall roles.
+    // Admin installs use `global: true` so shared blueprints' roles/collections are
+    // also available to `hotclone` and non-admin users.
     const { warnings, data } = await installFromSource(installApiKey, sourceId, selection, {
       force,
       noDeps: noDeps ?? (force ? true : undefined),
+      ...(isAdminInstall ? { global: true } : {}),
     })
 
     // Record catalog tip versions so future bumps show Update available without Ludus versions.

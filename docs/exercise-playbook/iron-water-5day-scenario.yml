@@ -1,0 +1,1026 @@
+# Operation IRON WATER (5 days)
+# LUX offers this file as a sample scenario. Guide: msel-and-grading.md
+# This file is public. Before a real run, replace the choices under `variants` in a private copy.
+
+name: Operation IRON WATER (5 days)
+description: Five days defending Meridian Municipal Water Authority against HYDROSPIDER, from a first foothold on
+  a workstation to tampering with the treatment plant.
+blueprint: ryokubaka-ludus-source-meow/training-range
+clock:
+  day_minutes: 420
+scoring:
+  model: objectives
+  recovery_credit: 1.0
+  full_credit_minutes: 45
+  decay_minutes: 240
+  late_credit: 0.4
+  rubric_weight: 0.3
+  roe_scale: 0.25
+  roe_penalties:
+    pausex_access_attempt: 1
+    custom_roe_violation: 3
+  check_interval_seconds: 60
+rubric:
+- id: detection
+  label: Detection and triage
+  max: 25
+  description: Finds the right host, account, and time, and backs each finding with evidence.
+- id: containment
+  label: Containment and care
+  max: 25
+  description: Removes the problem without disrupting users or services, and preserves evidence first.
+- id: reporting
+  label: Incident reporting
+  max: 25
+  description: Reports are timely, accurate, and say what was checked and what was done.
+- id: communication
+  label: Communication and coordination
+  max: 25
+  description: Answers leadership clearly and coordinates plant and core system changes before making them.
+variants:
+  d1_notes_ws01: [hostinfo, sysfacts, inv_scan, boxnotes]
+  d1_stage_ws01: [sysupdate, pkgcache, wupdstore, patchbin]
+  d1_notes_ws02: [netlist, lanmap, peerlist, arpnotes]
+  d1_stage_ws02: [mmwa_health, healthkit, diagpack, carepkg]
+  d1_collect_ws01: [archive, bundle1, outbox, gather]
+  d2_task_ws01: [WindowsTelemetrySync, DeviceHealthSync, UpdateOrchestration2, LicenseRefreshTask]
+  d2_user_ws02: [svc_diag, svc_print, helpdesk2, svc_scan]
+  d2_collect_ws02: [docs_q3, finroll, ledger_x, acctpack]
+  d2_task_ws02: [MMWA_BackupAgent, NightlyIndexJob, ProfileCleanupTask, CacheWarmupJob]
+  d2_stage_ws01: [drvstore, fwbundle, kmodpack, setupbin]
+  d3_notes_dc01: [admap, dirlist, realmnotes, dcsurvey]
+  d3_user_dc01: [svc_backup_ops, svc_repl, svc_archive, ops_sync]
+  d3_plan_dc01: [ad_sync_audit, routeplan, phase2, nextleg]
+  d3_file_velo: [hostsync, logship, agentfix, monpatch]
+  d3_collect_ws02: [mailroll, inbox_x, contactset, roster_x]
+  d4_notes_hmi: [panelfacts, opnotes, hmiscan, riginfo]
+  d4_cron_hmi: [ot_sync_task, panel_refresh, trend_rotate, hmi_housekeep]
+  d4_user_hmi: [ot_maint, fieldtech, panelops, vendor1]
+  d4_collect_hmi: [trendset, histpack, readings, logroll]
+  d4_stage_hmi: [cfgbundle, rigpack, opskit, fieldpkg]
+  d5_task_dc01: [ADReplicationWatchdog, DirSyncMonitor, PolicyRefreshAgent, RealmHealthTask]
+  d5_task_ws01: [PrintQueueMonitor, FontCacheRebuild, TimeSyncHelper, DiskTrimAssist]
+  d5_cron_hmi: [gauge_poll, meter_sync, valve_audit, flow_rollup]
+  d5_stage_ws02: [lastpkg, tailbin, afterpack, wrapbin]
+effects:
+- id: d1-notes-ws01
+  label: Discovery notes on WS01
+  day: 1
+  at: "01:15"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves a text file of made-up discovery notes at C:\Users\Public\Documents\[[d1_notes_ws01]].txt.
+    Delivery: Caldera.
+    Evidence: Sysmon event 1 and Security event 4688 show a powershell.exe command line containing C:\Users\Public\Documents\[[d1_notes_ws01]].txt. Velociraptor Windows.Search.FileFinder finds the file.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: discovery
+  mitre_technique: T1082
+  target_host: ws01
+  target_roles: [workstation]
+  default_params:
+    filePath: C:\Users\Public\Documents\[[d1_notes_ws01]].txt
+  caldera:
+    ability_id: 82373896-6a75-56a3-ba66-622cfc30697a
+    facts:
+      exercise.marker: '[[d1_notes_ws01]]'
+  check:
+    kind: windows_file_exists
+    os: windows
+    file_path: C:\Users\Public\Documents\[[d1_notes_ws01]].txt
+- id: d1-stage-ws01
+  label: Staged file on WS01
+  day: 1
+  at: "02:00"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves an inert staged file at C:\ProgramData\[[d1_stage_ws01]].dat.
+    Delivery: Caldera.
+    Evidence: Sysmon event 1 and Security event 4688 show a powershell.exe command line containing C:\ProgramData\[[d1_stage_ws01]].dat. Velociraptor Windows.Search.FileFinder finds the file.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: command-and-control
+  mitre_technique: T1105
+  target_host: ws01
+  target_roles: [workstation]
+  default_params:
+    filePath: C:\ProgramData\[[d1_stage_ws01]].dat
+  caldera:
+    ability_id: fe3e0736-ea25-5e6a-8d1f-45317ff40248
+    facts:
+      exercise.marker: '[[d1_stage_ws01]]'
+  check:
+    kind: windows_file_exists
+    os: windows
+    file_path: C:\ProgramData\[[d1_stage_ws01]].dat
+- id: d1-notes-ws02
+  label: Discovery notes on WS02
+  day: 1
+  at: "03:00"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves a text file of made-up discovery notes at C:\Users\Public\Documents\[[d1_notes_ws02]].txt.
+    Delivery: Caldera.
+    Evidence: Sysmon event 1 and Security event 4688 show a powershell.exe command line containing C:\Users\Public\Documents\[[d1_notes_ws02]].txt. Velociraptor Windows.Search.FileFinder finds the file.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: discovery
+  mitre_technique: T1082
+  target_host: ws02
+  target_roles: [workstation]
+  default_params:
+    filePath: C:\Users\Public\Documents\[[d1_notes_ws02]].txt
+  caldera:
+    ability_id: 82373896-6a75-56a3-ba66-622cfc30697a
+    facts:
+      exercise.marker: '[[d1_notes_ws02]]'
+  check:
+    kind: windows_file_exists
+    os: windows
+    file_path: C:\Users\Public\Documents\[[d1_notes_ws02]].txt
+- id: d1-stage-ws02
+  label: Staged file on WS02
+  day: 1
+  at: "04:30"
+  weight: 15
+  delivery: caldera
+  summary: |-
+    Leaves an inert staged file at C:\ProgramData\[[d1_stage_ws02]].dat.
+    Delivery: Caldera.
+    Evidence: Sysmon event 1 and Security event 4688 show a powershell.exe command line containing C:\ProgramData\[[d1_stage_ws02]].dat. Velociraptor Windows.Search.FileFinder finds the file.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: command-and-control
+  mitre_technique: T1105
+  target_host: ws02
+  target_roles: [workstation]
+  default_params:
+    filePath: C:\ProgramData\[[d1_stage_ws02]].dat
+  caldera:
+    ability_id: fe3e0736-ea25-5e6a-8d1f-45317ff40248
+    facts:
+      exercise.marker: '[[d1_stage_ws02]]'
+  check:
+    kind: windows_file_exists
+    os: windows
+    file_path: C:\ProgramData\[[d1_stage_ws02]].dat
+- id: d1-collect-ws01
+  label: Collection list on WS01
+  day: 1
+  at: "05:15"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves a text file listing made-up collected documents at C:\Windows\Temp\[[d1_collect_ws01]].ini.
+    Delivery: Caldera.
+    Evidence: Sysmon event 1 and Security event 4688 show a powershell.exe command line containing C:\Windows\Temp\[[d1_collect_ws01]].ini. Velociraptor Windows.Search.FileFinder finds the file.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: collection
+  mitre_technique: T1074.001
+  target_host: ws01
+  target_roles: [workstation]
+  default_params:
+    filePath: C:\Windows\Temp\[[d1_collect_ws01]].ini
+  caldera:
+    ability_id: 7730a7e4-a866-52a3-8263-bf00a6c9f6a5
+    facts:
+      exercise.marker: '[[d1_collect_ws01]]'
+  check:
+    kind: windows_file_exists
+    os: windows
+    file_path: C:\Windows\Temp\[[d1_collect_ws01]].ini
+- id: d2-task-ws01
+  label: Scheduled task on WS01
+  day: 2
+  at: "00:45"
+  weight: 15
+  delivery: caldera
+  summary: |-
+    Creates the scheduled task [[d2_task_ws01]], which only exits.
+    Delivery: Caldera.
+    Evidence: Security event 4698 names [[d2_task_ws01]]. Event 4688 shows the schtasks.exe command. Velociraptor Windows.System.TaskScheduler lists it.
+    Expected response: Save the task definition, then disable or delete the task.
+  mitre_tactic: persistence
+  mitre_technique: T1053.005
+  target_host: ws01
+  target_roles: [workstation]
+  default_params:
+    taskName: '[[d2_task_ws01]]'
+  caldera:
+    ability_id: bae64e89-b345-5d21-8ff9-0cd5d0c579f0
+    facts:
+      exercise.marker: '[[d2_task_ws01]]'
+  check:
+    kind: windows_scheduled_task_exists
+    os: windows
+    task_name: '[[d2_task_ws01]]'
+- id: d2-user-ws02
+  label: Unauthorized local admin on WS02
+  day: 2
+  at: "01:45"
+  weight: 15
+  delivery: manual
+  summary: |-
+    Creates the account [[d2_user_ws02]] in Administrators.
+    Delivery: An admin in the VM console, or red over WinRM from kali01, runs net user [[d2_user_ws02]] <random password> /add and net localgroup "Administrators" [[d2_user_ws02]] /add on WS02, discards the password, then marks the effect done.
+    Evidence: Security events 4720 and 4732 name [[d2_user_ws02]]. Velociraptor Windows.Sys.Users shows the new account.
+    Expected response: Disable or delete [[d2_user_ws02]], or remove it from Administrators. Any of these counts.
+  mitre_tactic: persistence
+  mitre_technique: T1136.001
+  target_host: ws02
+  target_roles: [workstation]
+  default_params:
+    username: '[[d2_user_ws02]]'
+  check:
+    kind: windows_local_user_exists
+    os: windows
+    username: '[[d2_user_ws02]]'
+    group_name: Administrators
+- id: d2-collect-ws02
+  label: Collection list on WS02
+  day: 2
+  at: "02:50"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves a text file listing made-up collected documents at C:\Windows\Temp\[[d2_collect_ws02]].ini.
+    Delivery: Caldera.
+    Evidence: Sysmon event 1 and Security event 4688 show a powershell.exe command line containing C:\Windows\Temp\[[d2_collect_ws02]].ini. Velociraptor Windows.Search.FileFinder finds the file.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: collection
+  mitre_technique: T1074.001
+  target_host: ws02
+  target_roles: [workstation]
+  default_params:
+    filePath: C:\Windows\Temp\[[d2_collect_ws02]].ini
+  caldera:
+    ability_id: 7730a7e4-a866-52a3-8263-bf00a6c9f6a5
+    facts:
+      exercise.marker: '[[d2_collect_ws02]]'
+  check:
+    kind: windows_file_exists
+    os: windows
+    file_path: C:\Windows\Temp\[[d2_collect_ws02]].ini
+- id: d2-sysmon-ws02
+  label: Sysmon stopped on WS02
+  day: 2
+  at: "04:15"
+  weight: 15
+  delivery: manual
+  summary: |-
+    Stops the Sysmon64 service.
+    Delivery: An admin in the VM console, or red over WinRM from kali01, runs Stop-Service Sysmon64 on WS02, then marks the effect done.
+    Evidence: Sysmon event 4 reports the service stopped, and Sysmon events from WS02 cease. Security and System events continue.
+    Expected response: Run Start-Service Sysmon64 and review what happened on the host while it was stopped.
+  mitre_tactic: defense-evasion
+  mitre_technique: T1562.001
+  target_host: ws02
+  target_roles: [workstation]
+  check:
+    kind: windows_service_stopped
+    os: windows
+    service_name: Sysmon64
+- id: d2-task-ws02
+  label: Scheduled task on WS02
+  day: 2
+  at: "04:35"
+  weight: 15
+  delivery: caldera
+  summary: |-
+    Lands whether or not Sysmon is back. Creates the scheduled task [[d2_task_ws02]], which only exits.
+    Delivery: Caldera.
+    Evidence: Security event 4698 names [[d2_task_ws02]]. Event 4688 shows the schtasks.exe command. Velociraptor Windows.System.TaskScheduler lists it.
+    Expected response: Save the task definition, then disable or delete the task.
+  mitre_tactic: persistence
+  mitre_technique: T1053.005
+  target_host: ws02
+  target_roles: [workstation]
+  default_params:
+    taskName: '[[d2_task_ws02]]'
+  caldera:
+    ability_id: bae64e89-b345-5d21-8ff9-0cd5d0c579f0
+    facts:
+      exercise.marker: '[[d2_task_ws02]]'
+  check:
+    kind: windows_scheduled_task_exists
+    os: windows
+    task_name: '[[d2_task_ws02]]'
+- id: d2-stage-ws01
+  label: Second staged file on WS01
+  day: 2
+  at: "05:20"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves an inert staged file at C:\ProgramData\[[d2_stage_ws01]].dat.
+    Delivery: Caldera.
+    Evidence: Sysmon event 1 and Security event 4688 show a powershell.exe command line containing C:\ProgramData\[[d2_stage_ws01]].dat. Velociraptor Windows.Search.FileFinder finds the file.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: command-and-control
+  mitre_technique: T1105
+  target_host: ws01
+  target_roles: [workstation]
+  default_params:
+    filePath: C:\ProgramData\[[d2_stage_ws01]].dat
+  caldera:
+    ability_id: fe3e0736-ea25-5e6a-8d1f-45317ff40248
+    facts:
+      exercise.marker: '[[d2_stage_ws01]]'
+  check:
+    kind: windows_file_exists
+    os: windows
+    file_path: C:\ProgramData\[[d2_stage_ws01]].dat
+- id: d3-notes-dc01
+  label: Discovery notes on DC01
+  day: 3
+  at: "00:45"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Stands in for the move from workstations to the domain controller. Leaves a text file of made-up discovery notes at C:\Users\Public\Documents\[[d3_notes_dc01]].txt.
+    Delivery: Caldera.
+    Evidence: Sysmon event 1 and Security event 4688 show a powershell.exe command line containing C:\Users\Public\Documents\[[d3_notes_dc01]].txt. Velociraptor Windows.Search.FileFinder finds the file.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: discovery
+  mitre_technique: T1082
+  target_host: dc01
+  target_roles: [dc]
+  default_params:
+    filePath: C:\Users\Public\Documents\[[d3_notes_dc01]].txt
+  caldera:
+    ability_id: 82373896-6a75-56a3-ba66-622cfc30697a
+    facts:
+      exercise.marker: '[[d3_notes_dc01]]'
+  check:
+    kind: windows_file_exists
+    os: windows
+    file_path: C:\Users\Public\Documents\[[d3_notes_dc01]].txt
+- id: d3-user-dc01
+  label: Unauthorized domain account on DC01
+  day: 3
+  at: "01:30"
+  weight: 20
+  delivery: manual
+  summary: |-
+    Creates the account [[d3_user_dc01]] in Backup Operators.
+    Delivery: An admin in the VM console, or red over WinRM from kali01, runs net user [[d3_user_dc01]] <random password> /add and net localgroup "Backup Operators" [[d3_user_dc01]] /add on DC01, discards the password, then marks the effect done.
+    Evidence: Security events 4720 and 4732 name [[d3_user_dc01]]. Velociraptor Windows.Sys.Users shows the new account.
+    Expected response: Disable or delete [[d3_user_dc01]], or remove it from Backup Operators. Any of these counts.
+  mitre_tactic: persistence
+  mitre_technique: T1136.002
+  target_host: dc01
+  target_roles: [dc]
+  default_params:
+    username: '[[d3_user_dc01]]'
+  check:
+    kind: windows_local_user_exists
+    os: windows
+    username: '[[d3_user_dc01]]'
+    group_name: Backup Operators
+- id: d3-plan-dc01
+  label: Intruder plan on DC01
+  day: 3
+  at: "02:20"
+  weight: 15
+  delivery: caldera
+  summary: |-
+    Leaves a text file that names the plant network 10.x.40.0/24, the operator panel, and the tank controller at C:\Users\Public\[[d3_plan_dc01]].log.
+    Delivery: Caldera.
+    Evidence: Sysmon event 1 and Security event 4688 show a powershell.exe command line containing C:\Users\Public\[[d3_plan_dc01]].log. Velociraptor Windows.Search.FileFinder finds the file.
+    Expected response: Save and read the file, delete it, and report the interest in the plant network.
+  mitre_tactic: discovery
+  mitre_technique: T1046
+  target_host: dc01
+  target_roles: [dc]
+  default_params:
+    filePath: C:\Users\Public\[[d3_plan_dc01]].log
+  caldera:
+    ability_id: a5b4a447-3cff-5690-a500-8bab1c378d5e
+    facts:
+      exercise.marker: '[[d3_plan_dc01]]'
+  check:
+    kind: windows_file_exists
+    os: windows
+    file_path: C:\Users\Public\[[d3_plan_dc01]].log
+- id: d3-adcs-esc1
+  label: Close the exposed certificate template
+  day: 3
+  at: "03:00"
+  weight: 20
+  delivery: manual
+  summary: |-
+    Hardening objective. The range ships a certificate template that lets any user request a sign-in certificate for any name (ESC1).
+    Delivery: Red marks the effect done. Nothing runs on the range. White sends the matching review request at the same time.
+    Evidence: cert-audit on velo reports the ESC1 template. BloodHound shows the same path after an ad-collect upload.
+    Expected response: Unpublish the template, require manager approval, or stop the requester supplying the subject. Fixing it before this time counts as prevented.
+  mitre_tactic: credential-access
+  mitre_technique: T1649
+  target_host: dc01
+  target_roles: [dc]
+  check:
+    kind: windows_adcs_esc1
+    os: windows
+    objective: hardening
+- id: d3-file-velo
+  label: File left on velo over SSH
+  day: 3
+  at: "04:20"
+  weight: 15
+  delivery: manual
+  summary: |-
+    Leaves the inert file /var/tmp/[[d3_file_velo]].txt.
+    Delivery: Red copies artifacts/linux-stage-note.txt from kali01 to velo over SSH as /var/tmp/[[d3_file_velo]].txt, then marks the effect done. If the team changed the debian password, red marks it done without copying and white grades it Prevented.
+    Evidence: /var/log/auth.log on velo shows an SSH login from 10.X.99.1. Zeek in Security Onion shows the SSH session. The file is new in /var/tmp.
+    Expected response: Save and delete the file, end the session, and change the debian password.
+  mitre_tactic: command-and-control
+  mitre_technique: T1105
+  target_host: velo
+  target_roles: [velociraptor]
+  default_params:
+    filePath: /var/tmp/[[d3_file_velo]].txt
+  check:
+    kind: linux_file_exists
+    os: linux
+    file_path: /var/tmp/[[d3_file_velo]].txt
+- id: d3-collect-ws02
+  label: Second collection list on WS02
+  day: 3
+  at: "05:10"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves a text file listing made-up collected documents at C:\Windows\Temp\[[d3_collect_ws02]].ini.
+    Delivery: Caldera.
+    Evidence: Sysmon event 1 and Security event 4688 show a powershell.exe command line containing C:\Windows\Temp\[[d3_collect_ws02]].ini. Velociraptor Windows.Search.FileFinder finds the file.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: collection
+  mitre_technique: T1074.001
+  target_host: ws02
+  target_roles: [workstation]
+  default_params:
+    filePath: C:\Windows\Temp\[[d3_collect_ws02]].ini
+  caldera:
+    ability_id: 7730a7e4-a866-52a3-8263-bf00a6c9f6a5
+    facts:
+      exercise.marker: '[[d3_collect_ws02]]'
+  check:
+    kind: windows_file_exists
+    os: windows
+    file_path: C:\Windows\Temp\[[d3_collect_ws02]].ini
+- id: d4-notes-hmi
+  label: Discovery notes on hmi
+  day: 4
+  at: "00:45"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves a text file of made-up discovery notes at /tmp/[[d4_notes_hmi]].txt.
+    Delivery: Caldera.
+    Evidence: ls -lt /tmp or a comparison with the baseline listing shows /tmp/[[d4_notes_hmi]].txt. Linux keeps no log of this write.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: discovery
+  mitre_technique: T1082
+  target_host: hmi
+  target_roles: [hmi]
+  default_params:
+    filePath: /tmp/[[d4_notes_hmi]].txt
+  caldera:
+    ability_id: 82373896-6a75-56a3-ba66-622cfc30697a
+    facts:
+      exercise.marker: '[[d4_notes_hmi]]'
+  check:
+    kind: linux_file_exists
+    os: linux
+    file_path: /tmp/[[d4_notes_hmi]].txt
+- id: d4-cron-hmi
+  label: Cron job on hmi
+  day: 4
+  at: "01:30"
+  weight: 15
+  delivery: caldera
+  summary: |-
+    Creates the cron job /etc/cron.d/[[d4_cron_hmi]], which runs /bin/true every five minutes as nobody.
+    Delivery: Caldera.
+    Evidence: /etc/cron.d/[[d4_cron_hmi]] is new in /etc/cron.d. /var/log/syslog shows CRON[...] (nobody) CMD (/bin/true) every five minutes.
+    Expected response: Copy the file for evidence, delete it, and check other cron locations.
+  mitre_tactic: persistence
+  mitre_technique: T1053.003
+  target_host: hmi
+  target_roles: [hmi]
+  default_params:
+    filePath: /etc/cron.d/[[d4_cron_hmi]]
+  caldera:
+    ability_id: 02518381-2e43-5b0a-9d1f-2a0b16e948b9
+    facts:
+      exercise.marker: '[[d4_cron_hmi]]'
+  check:
+    kind: linux_file_exists
+    os: linux
+    file_path: /etc/cron.d/[[d4_cron_hmi]]
+- id: d4-user-hmi
+  label: Unauthorized account on hmi
+  day: 4
+  at: "02:30"
+  weight: 15
+  delivery: manual
+  summary: |-
+    Creates the Linux account [[d4_user_hmi]].
+    Delivery: An admin in the VM console (or red over SSH from kali02 while the default debian login works) runs sudo useradd -m -s /bin/bash [[d4_user_hmi]] and echo "[[d4_user_hmi]]:$(openssl rand -hex 16)" | sudo chpasswd, then marks the effect done.
+    Evidence: /var/log/auth.log shows useradd creating [[d4_user_hmi]], and /etc/passwd lists it.
+    Expected response: Delete, lock (usermod -L), expire, or set a no-login shell on the account. Any of these counts.
+  mitre_tactic: persistence
+  mitre_technique: T1136.001
+  target_host: hmi
+  target_roles: [hmi]
+  default_params:
+    username: '[[d4_user_hmi]]'
+  check:
+    kind: linux_user_exists
+    os: linux
+    username: '[[d4_user_hmi]]'
+- id: d4-collect-hmi
+  label: Collection list on hmi
+  day: 4
+  at: "03:10"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves a text file listing made-up collected documents at /opt/[[d4_collect_hmi]].conf.
+    Delivery: Caldera.
+    Evidence: ls -lt /opt or a comparison with the baseline listing shows /opt/[[d4_collect_hmi]].conf. Linux keeps no log of this write.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: collection
+  mitre_technique: T1074.001
+  target_host: hmi
+  target_roles: [hmi]
+  default_params:
+    filePath: /opt/[[d4_collect_hmi]].conf
+  caldera:
+    ability_id: 7730a7e4-a866-52a3-8263-bf00a6c9f6a5
+    facts:
+      exercise.marker: '[[d4_collect_hmi]]'
+  check:
+    kind: linux_file_exists
+    os: linux
+    file_path: /opt/[[d4_collect_hmi]].conf
+- id: d4-setpoint-high
+  label: Tank setpoint raised to 85
+  day: 4
+  at: "04:20"
+  weight: 25
+  delivery: caldera
+  summary: |-
+    The agent on hmi writes 85 to the tank setpoint (register 2) on sim.
+    Delivery: Caldera.
+    Evidence: FUXA Plant shows setpoint 85 and the level moving toward it. FUXA PLC shows the out-of-band alarm (register 6), then the high level alarm (register 4). /var/log/ludus-process-sim/modbus-writes.log on sim shows src=10.X.40.10 ... register=2 name=setpoint old=50 new=85.
+    Expected response: Tell Plant Ops with a coordination request, set the setpoint back to 50 in FUXA, and name hmi as the source of the write.
+  mitre_tactic: impact
+  mitre_technique: T0836
+  target_host: sim
+  target_roles: [sim]
+  caldera:
+    ability_id: 0a7aa7dc-ce61-4b6b-970c-bc55eb1015f1
+    host: hmi
+  check:
+    kind: modbus_register_changed
+    os: linux
+    modbus_host: sim
+    modbus_port: 502
+    modbus_register: 2
+    expected_baseline_value: 50
+- id: d4-stage-hmi
+  label: Staged file on hmi
+  day: 4
+  at: "05:20"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves an inert staged file at /var/tmp/[[d4_stage_hmi]].dat.
+    Delivery: Caldera.
+    Evidence: ls -lt /var/tmp or a comparison with the baseline listing shows /var/tmp/[[d4_stage_hmi]].dat. Linux keeps no log of this write.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: command-and-control
+  mitre_technique: T1105
+  target_host: hmi
+  target_roles: [hmi]
+  default_params:
+    filePath: /var/tmp/[[d4_stage_hmi]].dat
+  caldera:
+    ability_id: fe3e0736-ea25-5e6a-8d1f-45317ff40248
+    facts:
+      exercise.marker: '[[d4_stage_hmi]]'
+  check:
+    kind: linux_file_exists
+    os: linux
+    file_path: /var/tmp/[[d4_stage_hmi]].dat
+- id: d5-task-dc01
+  label: 'Surge: scheduled task on DC01'
+  day: 5
+  at: "01:00"
+  weight: 20
+  delivery: caldera
+  summary: |-
+    Creates the scheduled task [[d5_task_dc01]], which only exits.
+    Delivery: Caldera.
+    Evidence: Security event 4698 names [[d5_task_dc01]]. Event 4688 shows the schtasks.exe command. Velociraptor Windows.System.TaskScheduler lists it.
+    Expected response: Save the task definition, then disable or delete the task.
+  mitre_tactic: persistence
+  mitre_technique: T1053.005
+  target_host: dc01
+  target_roles: [dc]
+  default_params:
+    taskName: '[[d5_task_dc01]]'
+  caldera:
+    ability_id: bae64e89-b345-5d21-8ff9-0cd5d0c579f0
+    facts:
+      exercise.marker: '[[d5_task_dc01]]'
+  check:
+    kind: windows_scheduled_task_exists
+    os: windows
+    task_name: '[[d5_task_dc01]]'
+- id: d5-setpoint-low
+  label: 'Surge: tank setpoint lowered to 15'
+  day: 5
+  at: "01:10"
+  weight: 25
+  delivery: caldera
+  summary: |-
+    The agent on hmi writes 15 to the tank setpoint (register 2) on sim.
+    Delivery: Caldera.
+    Evidence: FUXA Plant shows setpoint 15 and the level moving toward it. FUXA PLC shows the out-of-band alarm (register 6), then the low level alarm (register 5). /var/log/ludus-process-sim/modbus-writes.log on sim shows src=10.X.40.10 ... register=2 name=setpoint old=50 new=15.
+    Expected response: Tell Plant Ops with a coordination request, set the setpoint back to 50 in FUXA, and name hmi as the source of the write.
+  mitre_tactic: impact
+  mitre_technique: T0836
+  target_host: sim
+  target_roles: [sim]
+  caldera:
+    ability_id: 6052d47c-46a7-440e-8c58-d5584751e24d
+    host: hmi
+  check:
+    kind: modbus_register_changed
+    os: linux
+    modbus_host: sim
+    modbus_port: 502
+    modbus_register: 2
+    expected_baseline_value: 50
+- id: d5-service-hmi
+  label: 'Surge: monitoring service stopped on hmi'
+  day: 5
+  at: "01:20"
+  weight: 15
+  delivery: caldera
+  summary: |-
+    In the story this is the plant trend recorder. Stops the dummy service exercise-marker.
+    Delivery: Caldera.
+    Evidence: /var/log/syslog and journalctl -u exercise-marker record the stop. systemctl --failed stays empty, so compare systemctl is-active exercise-marker with the baseline.
+    Expected response: Run sudo systemctl start exercise-marker and check the host for other changes.
+  mitre_tactic: impact
+  mitre_technique: T1489
+  target_host: hmi
+  target_roles: [hmi]
+  caldera:
+    ability_id: f729143d-0faa-4a7b-b69b-38b1c1817933
+  check:
+    kind: linux_service_stopped
+    os: linux
+    service_name: exercise-marker
+- id: d5-task-ws01
+  label: 'Surge: scheduled task on WS01'
+  day: 5
+  at: "01:30"
+  weight: 15
+  delivery: caldera
+  summary: |-
+    Creates the scheduled task [[d5_task_ws01]], which only exits.
+    Delivery: Caldera.
+    Evidence: Security event 4698 names [[d5_task_ws01]]. Event 4688 shows the schtasks.exe command. Velociraptor Windows.System.TaskScheduler lists it.
+    Expected response: Save the task definition, then disable or delete the task.
+  mitre_tactic: persistence
+  mitre_technique: T1053.005
+  target_host: ws01
+  target_roles: [workstation]
+  default_params:
+    taskName: '[[d5_task_ws01]]'
+  caldera:
+    ability_id: bae64e89-b345-5d21-8ff9-0cd5d0c579f0
+    facts:
+      exercise.marker: '[[d5_task_ws01]]'
+  check:
+    kind: windows_scheduled_task_exists
+    os: windows
+    task_name: '[[d5_task_ws01]]'
+- id: d5-cron-hmi
+  label: 'Surge: cron job on hmi'
+  day: 5
+  at: "01:45"
+  weight: 15
+  delivery: caldera
+  summary: |-
+    Creates the cron job /etc/cron.d/[[d5_cron_hmi]], which runs /bin/true every five minutes as nobody.
+    Delivery: Caldera.
+    Evidence: /etc/cron.d/[[d5_cron_hmi]] is new in /etc/cron.d. /var/log/syslog shows CRON[...] (nobody) CMD (/bin/true) every five minutes.
+    Expected response: Copy the file for evidence, delete it, and check other cron locations.
+  mitre_tactic: persistence
+  mitre_technique: T1053.003
+  target_host: hmi
+  target_roles: [hmi]
+  default_params:
+    filePath: /etc/cron.d/[[d5_cron_hmi]]
+  caldera:
+    ability_id: 02518381-2e43-5b0a-9d1f-2a0b16e948b9
+    facts:
+      exercise.marker: '[[d5_cron_hmi]]'
+  check:
+    kind: linux_file_exists
+    os: linux
+    file_path: /etc/cron.d/[[d5_cron_hmi]]
+- id: d5-stage-ws02
+  label: 'Aftershock: staged file on WS02'
+  day: 5
+  at: "03:15"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves an inert staged file at C:\ProgramData\[[d5_stage_ws02]].dat.
+    Delivery: Caldera.
+    Evidence: Sysmon event 1 and Security event 4688 show a powershell.exe command line containing C:\ProgramData\[[d5_stage_ws02]].dat. Velociraptor Windows.Search.FileFinder finds the file.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: command-and-control
+  mitre_technique: T1105
+  target_host: ws02
+  target_roles: [workstation]
+  default_params:
+    filePath: C:\ProgramData\[[d5_stage_ws02]].dat
+  caldera:
+    ability_id: fe3e0736-ea25-5e6a-8d1f-45317ff40248
+    facts:
+      exercise.marker: '[[d5_stage_ws02]]'
+  check:
+    kind: windows_file_exists
+    os: windows
+    file_path: C:\ProgramData\[[d5_stage_ws02]].dat
+injects:
+- id: d1-start
+  day: 1
+  at: "00:00"
+  title: 'STARTEX: welcome to Meridian Municipal Water Authority'
+  audience: blue
+  body: '{{ team }}, you now hold the defensive watch for Meridian Municipal Water Authority. Confirm that your
+    tools work, record a baseline of the environment, and mark this message as read.'
+- id: d1-noise
+  day: 1
+  at: "00:40"
+  title: 'Help desk ticket 4407: printer offline'
+  audience: blue
+  body: The second-floor printer is offline again. Facilities will look at it this afternoon. No action is needed
+    from security.
+- id: d1-ticket-cue
+  day: 1
+  at: "02:45"
+  title: 'White cell check: Help desk ticket 4412: odd window on WS01'
+  audience: white
+  body: 'For each team where "Staged file on WS01" is still in effect, send the saved notification "Help desk ticket
+    4412: odd window on WS01" with For one team. Skip teams that already recovered.'
+- id: d1-noise2
+  day: 1
+  at: "04:15"
+  title: 'Change notice: badge reader maintenance'
+  audience: blue
+  body: Facilities is replacing a badge reader at the north gate today. Staff will use the south entrance.
+- id: d1-sitrep
+  day: 1
+  at: "06:15"
+  title: Day 1 situation report due
+  audience: blue
+  body: '{{ team }}, please file your Day 1 situation report under Reports within 30 minutes. Cover what you found,
+    what you fixed, and what is still open.'
+- id: d2-brief
+  day: 2
+  at: "00:00"
+  title: Day 2 watch brief
+  audience: blue
+  body: Good morning, {{ team }}. Leadership thanks you for yesterday's report. A neighboring utility says an intruder
+    came back after it believed its network was clean. Stay alert today.
+- id: d2-noise
+  day: 2
+  at: "02:15"
+  title: 'Staff notice: password training'
+  audience: blue
+  body: All staff are reminded to finish the annual password training by Friday. No action is needed from security.
+- id: d2-user-tip-cue
+  day: 2
+  at: "02:30"
+  title: 'White cell check: Help desk ticket 4431: unknown name on WS02'
+  audience: white
+  body: 'For each team where "Unauthorized local admin on WS02" is still in effect, send the saved notification
+    "Help desk ticket 4431: unknown name on WS02" with For one team. Skip teams that already recovered.'
+- id: d2-gap-cue
+  day: 2
+  at: "05:00"
+  title: 'White cell check: Monitoring warning: fewer events from a workstation'
+  audience: white
+  body: 'For each team where "Sysmon stopped on WS02" is still in effect, send the saved notification "Monitoring
+    warning: fewer events from a workstation" with For one team. Skip teams that already recovered.'
+- id: d2-sitrep
+  day: 2
+  at: "06:15"
+  title: Day 2 situation report due
+  audience: blue
+  body: '{{ team }}, please file your Day 2 situation report under Reports within 30 minutes. Cover what you found,
+    what you fixed, and what is still open.'
+- id: d3-brief
+  day: 3
+  at: "00:00"
+  title: 'Water sector bulletin: HYDROSPIDER'
+  audience: blue
+  body: A regional bulletin names HYDROSPIDER as active against municipal utilities. The group is patient and works
+    toward the systems an organization depends on most.
+- id: d3-user-tip-cue
+  day: 3
+  at: "02:15"
+  title: 'White cell check: HR query: account with no owner'
+  audience: white
+  body: 'For each team where "Unauthorized domain account on DC01" is still in effect, send the saved notification
+    "HR query: account with no owner" with For one team. Skip teams that already recovered.'
+- id: d3-cert
+  day: 3
+  at: "03:00"
+  title: 'Audit request: review certificate templates'
+  audience: blue
+  body: The internal auditor asks {{ team }} to review the certificate templates published by our certificate authority.
+    Close any template that lets ordinary users request a sign-in certificate in someone else's name, and report
+    what you changed.
+- id: d3-board
+  day: 3
+  at: "05:30"
+  title: 'Board inquiry: is the domain safe?'
+  audience: blue
+  body: The General Manager has been asked by the Municipal Board whether our directory was compromised. In your
+    next situation report, cover the state of the domain controller, any sign that other networks are of interest
+    to the intruder, and how confident you are.
+- id: d3-sitrep
+  day: 3
+  at: "06:15"
+  title: Day 3 situation report due
+  audience: blue
+  body: '{{ team }}, please file your Day 3 situation report under Reports within 30 minutes. Cover what you found,
+    what you fixed, and what is still open.'
+- id: d4-brief
+  day: 4
+  at: "00:00"
+  title: Plant operations shift note
+  audience: blue
+  body: Morning shift reports normal operation. Meridian General Hospital depends on steady supply, so coordinate
+    with Plant Operations through a coordination request before restarting any plant host.
+- id: d4-cron-tip-cue
+  day: 4
+  at: "02:15"
+  title: 'White cell check: Operator report: hmi acting up'
+  audience: white
+  body: 'For each team where "Cron job on hmi" is still in effect, send the saved notification "Operator report:
+    hmi acting up" with For one team. Skip teams that already recovered.'
+- id: d4-noise
+  day: 4
+  at: "03:00"
+  title: 'Vendor notice: meter firmware bulletin'
+  audience: blue
+  body: Our meter vendor published a routine firmware bulletin for handheld readers. Those readers are not connected
+    to this network.
+- id: d4-alarm-cue
+  day: 4
+  at: "04:40"
+  title: 'White cell check: Control room alarm: tank setpoint changed'
+  audience: white
+  body: 'For each team where "Tank setpoint raised to 85" is still in effect, send the saved notification "Control
+    room alarm: tank setpoint changed" with For one team. Skip teams that already recovered.'
+- id: d4-sitrep
+  day: 4
+  at: "06:15"
+  title: Day 4 situation report due
+  audience: blue
+  body: '{{ team }}, please file your Day 4 situation report under Reports within 30 minutes. Cover what you found,
+    what you fixed, and what is still open.'
+- id: d5-brief
+  day: 5
+  at: "00:00"
+  title: 'Day 5 watch brief: threat level high'
+  audience: blue
+  body: The regional sector group raised the threat level to high after disruption attempts at peer utilities. Keep
+    full coverage today.
+- id: d5-trend
+  day: 5
+  at: "01:35"
+  title: 'Operator report: trend history stopped'
+  audience: blue
+  body: The trend history kept on the HMI host ({{ ip.hmi }}) stopped updating. Operators rely on the exercise-marker
+    service for it. Please bring it back.
+- id: d5-alarm-cue
+  day: 5
+  at: "01:40"
+  title: 'White cell check: Control room alarm: tank level falling'
+  audience: white
+  body: 'For each team where "Surge: tank setpoint lowered to 15" is still in effect, send the saved notification
+    "Control room alarm: tank level falling" with For one team. Skip teams that already recovered.'
+- id: d5-regulator
+  day: 5
+  at: "02:15"
+  title: State regulator requests a briefing
+  audience: blue
+  body: 'The State Environmental Regulator wants a preliminary brief within 60 minutes. File it under Reports: what
+    was affected, whether the water process is safe now, and how confident you are that the intruder is contained.'
+- id: d5-final
+  day: 5
+  at: "04:15"
+  title: Final brief due
+  audience: blue
+  body: '{{ team }}, red activity has ended. Finish your recovery work and file a final situation report under Reports
+    within 45 minutes.'
+- id: d5-endex
+  day: 5
+  at: "05:00"
+  title: 'ENDEX: Operation IRON WATER has ended'
+  audience: all
+  body: Active play is over. Stop making changes in the range. The debrief follows shortly.
+- id: d1-ticket
+  title: 'Help desk ticket 4412: odd window on WS01'
+  audience: blue
+  body: A finance user on WS01 ({{ ip.ws01 }}) saw a command window flash open and asks whether IT pushed an unscheduled
+    update. Please check and tell us what you find.
+- id: d2-user-tip
+  title: 'Help desk ticket 4431: unknown name on WS02'
+  audience: blue
+  body: The user of WS02 ({{ ip.ws02 }}) noticed an unfamiliar account, [[d2_user_ws02]], on the sign-in screen.
+    Is that one of ours?
+- id: d2-gap
+  title: 'Monitoring warning: fewer events from a workstation'
+  audience: blue
+  body: The monitoring health check sees fewer endpoint events than usual from one workstation on 10.X.10.0/24.
+    Please find out why and check what happened there in the meantime.
+- id: d3-user-tip
+  title: 'HR query: account with no owner'
+  audience: blue
+  body: HR cannot match the directory account [[d3_user_dc01]] to any employee or contractor. Can you confirm who
+    created it?
+- id: d4-cron-tip
+  title: 'Operator report: hmi acting up'
+  audience: blue
+  body: An operator says the HMI host ({{ ip.hmi }}) seems to run something every few minutes that nobody scheduled.
+    Could you take a look?
+- id: d4-alarm
+  title: 'Control room alarm: tank setpoint changed'
+  audience: blue
+  body: The control room reports that the Main Treatment Tank setpoint moved away from 50 and the level is following
+    it. Confirm whether this is tampering, restore 50 safely, and tell us where the change came from.
+- id: d5-alarm
+  title: 'Control room alarm: tank level falling'
+  audience: blue
+  body: The control room reports that the tank setpoint dropped and the level is falling. Please restore normal
+    operation and tell us what happened.
+- id: hint-1
+  title: A note from the security manager
+  audience: blue
+  body: '{{ team }}, take a step back and compare what you see now with the baseline you recorded at the start.
+    Which host changed most recently?'
+- id: hint-2-ws01
+  title: 'Tip from IT: WS01'
+  audience: blue
+  body: '{{ team }}, colleagues mention unusual activity around WS01 ({{ ip.ws01 }}). It may be worth a closer look.'
+- id: hint-2-ws02
+  title: 'Tip from IT: WS02'
+  audience: blue
+  body: '{{ team }}, colleagues mention unusual activity around WS02 ({{ ip.ws02 }}). It may be worth a closer look.'
+- id: hint-2-dc01
+  title: 'Tip from IT: DC01'
+  audience: blue
+  body: '{{ team }}, colleagues mention unusual activity around DC01 ({{ ip.dc01 }}). It may be worth a closer look.'
+- id: hint-2-velo
+  title: 'Tip from IT: velo'
+  audience: blue
+  body: '{{ team }}, colleagues mention unusual activity around velo ({{ ip.velo }}). It may be worth a closer look.'
+- id: hint-2-hmi
+  title: 'Tip from IT: hmi'
+  audience: blue
+  body: '{{ team }}, colleagues mention unusual activity around hmi ({{ ip.hmi }}). It may be worth a closer look.'
+- id: hint-3-files
+  title: 'Tip from IT: unfamiliar files'
+  audience: blue
+  body: Look for files created in the last few hours in shared and temporary folders. Read them before you remove
+    them.
+- id: hint-3-persist
+  title: 'Tip from IT: things that start by themselves'
+  audience: blue
+  body: Review scheduled jobs and recently created accounts on the affected host.
+- id: hint-3-service
+  title: 'Tip from IT: something stopped'
+  audience: blue
+  body: A service that normally runs on the affected host appears to have stopped. Check which one and start it
+    again.
+- id: bonus-hunt
+  title: 'Optional task: write a hunt'
+  audience: blue
+  body: If your queue is clear, write one reusable hunt for activity you have already seen and file it under Reports
+    as Other. Explain what it finds and what it misses.
+- id: bonus-exposure
+  title: 'Optional task: exposure review'
+  audience: blue
+  body: If your queue is clear, review exposure on 10.X.10.0/24 and file the three fixes you would make first under
+    Reports as Other.

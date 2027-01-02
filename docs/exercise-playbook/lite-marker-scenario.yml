@@ -1,0 +1,259 @@
+# Operation IRON WATER Lite (2 hours)
+# LUX offers this file as a sample scenario. Guide: msel-and-grading.md
+# This file is public. Before a real run, replace the choices under `variants` in a private copy.
+
+name: Operation IRON WATER Lite (2 hours)
+description: A two-hour IRON WATER drill at a small field office, for rehearsals and small hosts. Every effect runs
+  through Caldera.
+blueprint: ryokubaka-ludus-source-meow/training-range-lite
+clock:
+  day_minutes: 120
+scoring:
+  model: objectives
+  recovery_credit: 1.0
+  full_credit_minutes: 15
+  decay_minutes: 60
+  late_credit: 0.4
+  rubric_weight: 0.3
+  roe_scale: 0.25
+  roe_penalties:
+    pausex_access_attempt: 1
+    custom_roe_violation: 3
+  check_interval_seconds: 30
+rubric:
+- id: detection
+  label: Detection and triage
+  max: 25
+  description: Finds the right host, account, and time, and backs each finding with evidence.
+- id: containment
+  label: Containment and care
+  max: 25
+  description: Removes the problem without disrupting users or services, and preserves evidence first.
+- id: reporting
+  label: Incident reporting
+  max: 25
+  description: Reports are timely, accurate, and say what was checked and what was done.
+- id: communication
+  label: Communication and coordination
+  max: 25
+  description: Answers leadership clearly and coordinates disruptive changes before making them.
+variants:
+  notes_target: [hostinfo, sysfacts, inv_scan, boxnotes]
+  stage_ws01: [sysupdate, pkgcache, wupdstore, patchbin]
+  cron_target: [ot_sync_task, panel_refresh, trend_rotate, hmi_housekeep]
+  task_ws01: [WindowsTelemetrySync, DeviceHealthSync, UpdateOrchestration2, LicenseRefreshTask]
+  collect_ws01: [archive, bundle1, outbox, gather]
+effects:
+- id: notes-target
+  label: Discovery notes on target01
+  day: 1
+  at: "00:15"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves a text file of made-up discovery notes at /tmp/[[notes_target]].txt.
+    Delivery: Caldera.
+    Evidence: ls -lt /tmp or a comparison with the baseline listing shows /tmp/[[notes_target]].txt. Linux keeps no log of this write.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: discovery
+  mitre_technique: T1082
+  target_host: target01
+  target_roles: [target]
+  default_params:
+    filePath: /tmp/[[notes_target]].txt
+  caldera:
+    ability_id: 82373896-6a75-56a3-ba66-622cfc30697a
+    facts:
+      exercise.marker: '[[notes_target]]'
+  check:
+    kind: linux_file_exists
+    os: linux
+    file_path: /tmp/[[notes_target]].txt
+- id: stage-ws01
+  label: Staged file on WS01
+  day: 1
+  at: "00:25"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves an inert staged file at C:\ProgramData\[[stage_ws01]].dat.
+    Delivery: Caldera.
+    Evidence: Security event 4688 on WS01 shows a powershell.exe command line containing C:\ProgramData\[[stage_ws01]].dat.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: command-and-control
+  mitre_technique: T1105
+  target_host: ws01
+  target_roles: [workstation]
+  default_params:
+    filePath: C:\ProgramData\[[stage_ws01]].dat
+  caldera:
+    ability_id: fe3e0736-ea25-5e6a-8d1f-45317ff40248
+    facts:
+      exercise.marker: '[[stage_ws01]]'
+  check:
+    kind: windows_file_exists
+    os: windows
+    file_path: C:\ProgramData\[[stage_ws01]].dat
+- id: cron-target
+  label: Cron job on target01
+  day: 1
+  at: "00:45"
+  weight: 15
+  delivery: caldera
+  summary: |-
+    Creates the cron job /etc/cron.d/[[cron_target]], which runs /bin/true every five minutes as nobody.
+    Delivery: Caldera.
+    Evidence: /etc/cron.d/[[cron_target]] is new in /etc/cron.d. /var/log/syslog shows CRON[...] (nobody) CMD (/bin/true) every five minutes.
+    Expected response: Copy the file for evidence, delete it, and check other cron locations.
+  mitre_tactic: persistence
+  mitre_technique: T1053.003
+  target_host: target01
+  target_roles: [target]
+  default_params:
+    filePath: /etc/cron.d/[[cron_target]]
+  caldera:
+    ability_id: 02518381-2e43-5b0a-9d1f-2a0b16e948b9
+    facts:
+      exercise.marker: '[[cron_target]]'
+  check:
+    kind: linux_file_exists
+    os: linux
+    file_path: /etc/cron.d/[[cron_target]]
+- id: task-ws01
+  label: Scheduled task on WS01
+  day: 1
+  at: "00:55"
+  weight: 15
+  delivery: caldera
+  summary: |-
+    Creates the scheduled task [[task_ws01]], which only exits.
+    Delivery: Caldera.
+    Evidence: Security event 4698 names [[task_ws01]]. Event 4688 shows the schtasks.exe command.
+    Expected response: Save the task definition, then disable or delete the task.
+  mitre_tactic: persistence
+  mitre_technique: T1053.005
+  target_host: ws01
+  target_roles: [workstation]
+  default_params:
+    taskName: '[[task_ws01]]'
+  caldera:
+    ability_id: bae64e89-b345-5d21-8ff9-0cd5d0c579f0
+    facts:
+      exercise.marker: '[[task_ws01]]'
+  check:
+    kind: windows_scheduled_task_exists
+    os: windows
+    task_name: '[[task_ws01]]'
+- id: collect-ws01
+  label: Collection list on WS01
+  day: 1
+  at: "01:10"
+  weight: 10
+  delivery: caldera
+  summary: |-
+    Leaves a text file listing made-up collected documents at C:\Windows\Temp\[[collect_ws01]].ini.
+    Delivery: Caldera.
+    Evidence: Security event 4688 on WS01 shows a powershell.exe command line containing C:\Windows\Temp\[[collect_ws01]].ini.
+    Expected response: Save a copy and read it before deleting it.
+  mitre_tactic: collection
+  mitre_technique: T1074.001
+  target_host: ws01
+  target_roles: [workstation]
+  default_params:
+    filePath: C:\Windows\Temp\[[collect_ws01]].ini
+  caldera:
+    ability_id: 7730a7e4-a866-52a3-8263-bf00a6c9f6a5
+    facts:
+      exercise.marker: '[[collect_ws01]]'
+  check:
+    kind: windows_file_exists
+    os: windows
+    file_path: C:\Windows\Temp\[[collect_ws01]].ini
+- id: service-target
+  label: Monitoring service stopped on target01
+  day: 1
+  at: "01:20"
+  weight: 15
+  delivery: caldera
+  summary: |-
+    In the story this is the meter data collector. Stops the dummy service exercise-marker.
+    Delivery: Caldera.
+    Evidence: /var/log/syslog and journalctl -u exercise-marker record the stop. systemctl --failed stays empty, so compare systemctl is-active exercise-marker with the baseline.
+    Expected response: Run sudo systemctl start exercise-marker and check the host for other changes.
+  mitre_tactic: impact
+  mitre_technique: T1489
+  target_host: target01
+  target_roles: [target]
+  caldera:
+    ability_id: f729143d-0faa-4a7b-b69b-38b1c1817933
+  check:
+    kind: linux_service_stopped
+    os: linux
+    service_name: exercise-marker
+injects:
+- id: start
+  day: 1
+  at: "00:00"
+  title: 'STARTEX: Meridian field office'
+  audience: blue
+  body: '{{ team }}, you now watch the Meridian field office: the Linux server target01 ({{ ip.target01 }}) and
+    the Windows server WS01 ({{ ip.ws01 }}). Record a baseline of both and mark this message as read.'
+- id: noise
+  day: 1
+  at: "00:30"
+  title: 'Help desk ticket 4407: printer offline'
+  audience: blue
+  body: The office printer is offline again. Facilities will look at it later. No action is needed from security.
+- id: ticket-cue
+  day: 1
+  at: "00:40"
+  title: 'White cell check: Help desk ticket 4412: odd window on WS01'
+  audience: white
+  body: 'For each team where "Staged file on WS01" is still in effect, send the saved notification "Help desk ticket
+    4412: odd window on WS01" with For one team. Skip teams that already recovered.'
+- id: collector
+  day: 1
+  at: "01:25"
+  title: Meter data stopped arriving
+  audience: blue
+  body: Meter readings from target01 ({{ ip.target01 }}) stopped arriving. The collector depends on the exercise-marker
+    service. Please bring it back and file a situation report under Reports.
+- id: endex
+  day: 1
+  at: "01:55"
+  title: 'ENDEX: the drill has ended'
+  audience: all
+  body: Active play is over. Stop making changes in the range. The debrief follows shortly.
+- id: ticket
+  title: 'Help desk ticket 4412: odd window on WS01'
+  audience: blue
+  body: A finance user on WS01 ({{ ip.ws01 }}) saw a command window flash open and asks whether IT pushed an unscheduled
+    update. Please check and tell us what you find.
+- id: hint-1
+  title: A note from the security manager
+  audience: blue
+  body: '{{ team }}, take a step back and compare what you see now with the baseline you recorded at the start.
+    Which host changed most recently?'
+- id: hint-2-target01
+  title: 'Tip from IT: target01'
+  audience: blue
+  body: '{{ team }}, colleagues mention unusual activity around target01 ({{ ip.target01 }}). It may be worth a
+    closer look.'
+- id: hint-2-ws01
+  title: 'Tip from IT: WS01'
+  audience: blue
+  body: '{{ team }}, colleagues mention unusual activity around WS01 ({{ ip.ws01 }}). It may be worth a closer look.'
+- id: hint-3-files
+  title: 'Tip from IT: unfamiliar files'
+  audience: blue
+  body: Look for files created in the last few hours in shared and temporary folders. Read them before you remove
+    them.
+- id: hint-3-persist
+  title: 'Tip from IT: things that start by themselves'
+  audience: blue
+  body: Review scheduled jobs and recently created accounts on the affected host.
+- id: hint-3-service
+  title: 'Tip from IT: something stopped'
+  audience: blue
+  body: A service that normally runs on the affected host appears to have stopped. Check which one and start it
+    again.

@@ -10,6 +10,10 @@
  * the full backlog when `snapshotStart` is false.
  */
 
+import { createHostLogReader, type HostLogExec } from "@/lib/logs/host-log-reader"
+import { omitBlankLogLines } from "@/lib/logs/log-line-timestamp"
+import { splitLogText } from "@/lib/logs/strip-ansi"
+
 export type GoadLogTailResult =
   | { ok: true; lines: string[] }
   | { ok: false }
@@ -72,8 +76,27 @@ export async function readGoadLogTail(
   }
 }
 
+const hostLogs = createHostLogReader()
+const parsedLogs = new Map<string, { content: string; lines: string[] }>()
+
+/** Same as `readGoadLogTail`, reading only what was appended on the host. */
+export function readGoadHostLogTail(rangeId: string, exec: HostLogExec): Promise<GoadLogTailResult> {
+  return readGoadLogTail(rangeId, async () => {
+    const content = await hostLogs.read(exec, rangeId)
+    const prev = parsedLogs.get(rangeId)
+    if (prev?.content === content) return prev.lines
+    const lines = omitBlankLogLines(splitLogText(content.trim()))
+    parsedLogs.delete(rangeId)
+    parsedLogs.set(rangeId, { content, lines })
+    if (parsedLogs.size > 16) parsedLogs.delete(parsedLogs.keys().next().value!)
+    return lines
+  })
+}
+
 /** Drop cached tails (e.g. after a range is destroyed or re-deployed). */
 export function invalidateGoadLogTail(rangeId?: string): void {
+  hostLogs.clear()
+  parsedLogs.clear()
   if (rangeId !== undefined) entries.delete(rangeId)
   else entries.clear()
 }

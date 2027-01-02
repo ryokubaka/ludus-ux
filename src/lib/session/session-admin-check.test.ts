@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { NextResponse } from "next/server"
+import { notifyInvalidation } from "@/lib/core/process-invalidation"
 
 const m = vi.hoisted(() => ({
   ludusRequest: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock("@/lib/range/selected-range-cookie", () => ({
 import {
   clearLiveAdminCache,
   liveSessionIsAdmin,
+  pageGateIsAdmin,
   refreshRevokedAdminCookie,
   resolveLudusIsAdmin,
 } from "@/lib/session/session-admin-check"
@@ -135,5 +137,36 @@ describe("liveSessionIsAdmin and refreshRevokedAdminCookie", () => {
   it.each([408, 429, 503])("keeps the flag on a transient HTTP %i", async (status) => {
     m.ludusRequest.mockResolvedValue({ status, error: "try again" })
     expect(await resolveLudusIsAdmin(makeSession({ isAdmin: true }))).toBe(true)
+  })
+})
+
+describe("pageGateIsAdmin", () => {
+  const profile = (isAdmin: boolean) => ({ status: 200, data: [{ userID: "admin", name: "admin", isAdmin }] })
+
+  it("shares one lookup across page gates and API checks", async () => {
+    m.ludusRequest.mockResolvedValue(profile(true))
+    const s = makeSession()
+    for (let i = 0; i < 5; i++) expect(await pageGateIsAdmin(s)).toBe(true)
+    expect(await liveSessionIsAdmin(s)).toBe(true)
+    expect(m.ludusRequest).toHaveBeenCalledTimes(1)
+  })
+
+  it("sees a demotion right after a user write", async () => {
+    m.ludusRequest.mockResolvedValue(profile(true))
+    expect(await pageGateIsAdmin(makeSession())).toBe(true)
+    m.ludusRequest.mockResolvedValue(profile(false))
+    notifyInvalidation("ludus-write", "/user/admin")
+    expect(await pageGateIsAdmin(makeSession())).toBe(false)
+  })
+
+  it("still honors a promotion the cookie does not know about", async () => {
+    m.ludusRequest.mockResolvedValue(profile(true))
+    expect(await pageGateIsAdmin(makeSession({ isAdmin: false }))).toBe(true)
+  })
+
+  it("does not reuse another session's answer", async () => {
+    m.ludusRequest.mockResolvedValueOnce(profile(true)).mockResolvedValueOnce(profile(false))
+    expect(await pageGateIsAdmin(makeSession())).toBe(true)
+    expect(await pageGateIsAdmin(makeSession({ sessionId: "sess-2" }))).toBe(false)
   })
 })

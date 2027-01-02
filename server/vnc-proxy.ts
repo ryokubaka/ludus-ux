@@ -3,7 +3,9 @@ import type http from "http"
 import type { Duplex } from "stream"
 import { WebSocketServer, WebSocket } from "ws"
 import { requestOriginAllowed } from "@/lib/core/request-origin"
-import { consumeVncSession, type VncSession } from "@/lib/proxmox/vnc-token-store"
+import { consumeVncSession, registerActiveVncConsole, type VncSession } from "@/lib/proxmox/vnc-token-store"
+import { RfbViewOnlyFilter } from "@/lib/proxmox/rfb-view-only-filter"
+import { proxmoxAuthHeaders, proxmoxTokenAuth } from "@/lib/proxmox/proxmox-auth"
 import { proxmoxCreateVncProxy, proxmoxLogin } from "@/lib/proxmox/proxmox-http"
 import { isLudusTlsInsecure } from "@/lib/settings/tls-insecure-env"
 
@@ -88,11 +90,12 @@ function shouldRetryUpstream(code: number): boolean {
 }
 
 async function refreshUpstreamSession(session: VncSession) {
-  if (!session.pveUser || !session.pvePassword || !session.node || !session.vmid) {
-    return null
-  }
+  if (!session.node || !session.vmid) return null
+  if (!session.pveApiToken && (!session.pveUser || !session.pvePassword)) return null
 
-  const auth = await proxmoxLogin(session.pveHost, session.pveUser, session.pvePassword)
+  const auth = session.pveApiToken
+    ? proxmoxTokenAuth(session.pveApiToken)
+    : await proxmoxLogin(session.pveHost, session.pveUser!, session.pvePassword!)
   const vnc = await proxmoxCreateVncProxy(session.pveHost, auth, session.node, session.vmid)
   return {
     ...session,
@@ -135,22 +138,45 @@ export function handleVncProxy(clientWs: WebSocket, token: string): void {
     return
   }
 
-  const { pveHost, node, vmid } = session
-  console.log(`[VNC proxy] new session — host=${pveHost} node=${node ?? "?"} vmid=${vmid ?? "?"} canRefresh=${!!(session.pveUser && session.pvePassword && node && vmid)}`)
+  const { pveHost, node, vmid, viewOnly } = session
+  console.log(`[VNC proxy] new session — host=${pveHost} node=${node ?? "?"} vmid=${vmid ?? "?"} viewOnly=${!!viewOnly} canRefresh=${!!((session.pveApiToken || (session.pveUser && session.pvePassword)) && node && vmid)}`)
 
   let currentSession = session
   let upstreamWs: WebSocket | null = null
   let retryCount = 0
-  // A client that leaves during a backoff or a ticket refresh must not get a
-  // fresh upstream that nothing would ever close.
-  const clientGone = () => clientWs.readyState !== WebSocket.OPEN
+  let revoked = false
+  const rfbFilter = viewOnly ? new RfbViewOnlyFilter() : null
+  // A client that leaves (or is revoked by PAUSEX) during a backoff or ticket
+  // refresh must not get a fresh upstream that nothing would ever close.
+  const clientGone = () => revoked || clientWs.readyState !== WebSocket.OPEN
+
+  const unregisterConsole = registerActiveVncConsole({
+    username: session.username,
+    vmid: session.vmid,
+    exerciseId: session.exerciseId,
+    exerciseCell: session.exerciseCell,
+    exerciseUser: session.exerciseUser,
+    participantSession: session.participantSession,
+    close: (code, reason) => {
+      revoked = true
+      console.log(`[VNC proxy] revoking active console — user=${session.username} vmid=${vmid ?? "?"} reason=${reason}`)
+      if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+        clientWs.close(safeCloseCode(code), reason)
+      }
+      if (upstreamWs && upstreamWs.readyState < 2) {
+        upstreamWs.close()
+      }
+    },
+  })
 
   const connectUpstream = (targetSession: typeof currentSession) => {
     const upstreamUrl =
       `wss://${targetSession.pveHost}:8006${targetSession.wsPath}?port=${targetSession.port}&vncticket=${encodeURIComponent(targetSession.vncticket)}`
     console.log(`[VNC upstream] connecting → ${targetSession.pveHost}:8006${targetSession.wsPath} (attempt ${retryCount + 1}/${MAX_UPSTREAM_RETRIES + 1})`)
     const ws = new WebSocket(upstreamUrl, {
-      headers: { Cookie: `PVEAuthCookie=${targetSession.pveAuthCookie}` },
+      headers: targetSession.pveApiToken
+        ? proxmoxAuthHeaders(proxmoxTokenAuth(targetSession.pveApiToken))
+        : { Cookie: `PVEAuthCookie=${targetSession.pveAuthCookie}` },
       rejectUnauthorized: !isLudusTlsInsecure(),
       maxPayload: UPSTREAM_MAX_PAYLOAD,
       handshakeTimeout: UPSTREAM_HANDSHAKE_TIMEOUT_MS,
@@ -208,14 +234,35 @@ export function handleVncProxy(clientWs: WebSocket, token: string): void {
   }
 
   clientWs.on("message", (data, isBinary) => {
-    if (upstreamWs?.readyState === WebSocket.OPEN) {
+    if (upstreamWs?.readyState !== WebSocket.OPEN) return
+    if (!rfbFilter) {
       upstreamWs.send(data, { binary: isBinary })
+      return
+    }
+    const buf = Buffer.isBuffer(data)
+      ? data
+      : Array.isArray(data)
+        ? Buffer.concat(data)
+        : Buffer.from(data as ArrayBuffer)
+    const filtered = rfbFilter.push(buf)
+    for (const chunk of filtered.forward) {
+      if (upstreamWs.readyState === WebSocket.OPEN) {
+        upstreamWs.send(chunk, { binary: true })
+      }
+    }
+    if (filtered.fatalError) {
+      console.warn(`[VNC proxy] view-only RFB filter closed session vmid=${vmid ?? "?"}: ${filtered.fatalError}`)
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.close(4003, "View-only console rejected interactive/unsupported RFB message")
+      }
+      if (upstreamWs.readyState < 2) upstreamWs.close()
     }
   })
 
   connectUpstream(currentSession)
 
   clientWs.on("close", (code) => {
+    unregisterConsole()
     console.log(`[VNC proxy] client disconnected (code ${code}) — host=${pveHost} node=${node ?? "?"} vmid=${vmid ?? "?"}`)
     if (upstreamWs && upstreamWs.readyState < 2) upstreamWs.close()
   })

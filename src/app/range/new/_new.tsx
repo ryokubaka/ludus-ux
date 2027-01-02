@@ -47,6 +47,8 @@ import {
   requiredRouterTemplateName,
 } from "@/lib/ludus/ludus-router-template"
 import { BlueprintDependenciesPanel } from "@/components/blueprints/blueprint-dependencies-panel"
+import { HostCapacityBanner } from "@/components/host-resources/host-capacity-banner"
+import { estimateRangeConfigResources } from "@/lib/proxmox/host-capacity"
 import { checkBlueprintDependencies } from "@/lib/blueprints/blueprint-dependency-service"
 import { applyBlueprintToRange } from "@/lib/blueprints/blueprint-apply"
 import { substituteRangeIdInConfig } from "@/lib/templates/range-config-templates"
@@ -864,6 +866,16 @@ function NewRangePage({ goadWizardOpenRef }: { goadWizardOpenRef: { current: boo
     )
     return entry?.blueprint ?? blueprints.find((bp) => (bp.id || bp.blueprintID) === selectedBlueprintId)
   }, [consolidatedBlueprints, blueprints, selectedBlueprintId])
+
+  const deployConfigYaml =
+    configMethod === "yaml"
+      ? yamlConfig
+      : configMethod === "wizard"
+        ? reviewConfigYaml || wizardYaml
+        : configMethod === "blueprint"
+          ? reviewBlueprintYaml || blueprintPreviewYaml
+          : ""
+  const deployResources = deployConfigYaml.trim() ? estimateRangeConfigResources(deployConfigYaml) : null
 
   // ── Render ───────────────────────────────────────────────────────────────────
 
@@ -1755,6 +1767,15 @@ function NewRangePage({ goadWizardOpenRef }: { goadWizardOpenRef: { current: boo
                       <strong>{effectiveRangeId || "default"}</strong>.</>}
             </AlertDescription>
           </Alert>
+
+          {deployResources && deployResources.vmCount > 0 ? (
+            <HostCapacityBanner
+              requiredRamGb={deployResources.ramGb}
+              requiredCpus={deployResources.cpus}
+              vmCount={deployResources.vmCount}
+              label="This range"
+            />
+          ) : null}
 
           <div className="flex justify-between items-center">
             <Button variant="ghost" onClick={() => setStep(reviewBackStep)} disabled={deploying}>

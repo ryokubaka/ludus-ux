@@ -18,15 +18,16 @@ import { formatAnsibleHomeRepairLogLine } from "@/lib/ludus/ludus-ansible-prefli
 import { shouldRepairAnsibleHomeAfterProxyMutation } from "@/lib/ludus/ludus-proxy-ansible-repair"
 import { normalizeLudusProxyPath } from "@/lib/ludus/ludus-blueprint-proxy-path"
 import { getSettings } from "@/lib/settings/settings-store"
-import {
-  assertRouterTemplateReady,
-} from "@/lib/ludus/ludus-router-template-assert"
-import {
-  routerTemplateBlockMessage,
-} from "@/lib/ludus/ludus-router-template"
-import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patches"
+import { prepareRangeDeploy } from "@/lib/range/range-deploy"
 import { hotcloneGuardForLudusProxy } from "@/lib/hotclone/guard"
+import { resolveExerciseActor } from "@/lib/exercise/actor"
+import {
+  exerciseGuardForLudusProxyRequest,
+  filterExerciseAccessibleRanges,
+  filterExerciseRangePayload,
+} from "@/lib/exercise/guard"
 import { serverTimingHeader } from "@/lib/lux/server-timing"
+import { fetchLudusRangeSafely } from "@/lib/ludus/ludus-range-fetch"
 import {
   ensureHubModeForPowerOn,
   lookupRangeNumber,
@@ -241,29 +242,17 @@ async function handler(
       mark("preflight", preflightStart)
       return finish(NextResponse.json({ error: hotclone.error, code: hotclone.code }, { status: hotclone.status }))
     }
+    const exerciseActor = await resolveExerciseActor(session, request)
+    const exerciseGate = await exerciseGuardForLudusProxyRequest(exerciseActor, effectiveApiKey, request.method, basePath, request.nextUrl.searchParams, body)
+    if (!exerciseGate.allowed) {
+      mark("preflight", preflightStart)
+      return finish(NextResponse.json({ error: exerciseGate.error }, { status: exerciseGate.status }))
+    }
     if (request.method === "POST" && basePath === "/range/deploy") {
-      const router = await assertRouterTemplateReady(effectiveApiKey, {
-        userOverride,
-      })
-      if (!router.ok) {
+      const prepared = await prepareRangeDeploy(effectiveApiKey, body, { userOverride })
+      if (!prepared.ok) {
         mark("preflight", preflightStart)
-        return finish(NextResponse.json(
-          {
-            error: routerTemplateBlockMessage(router),
-            code: "router_template_required",
-            template: router.template,
-            reason: router.reason,
-          },
-          { status: 409 },
-        ))
-      }
-      const patches = await ensureRangeDeployHostPatches(body, { configText: router.template })
-      if (!patches.ok) {
-        mark("preflight", preflightStart)
-        return finish(NextResponse.json(
-          { error: patches.error, code: "deploy_host_patch" },
-          { status: 503 },
-        ))
+        return finish(NextResponse.json(prepared.body, { status: prepared.status }))
       }
     }
     mark("preflight", preflightStart)
@@ -277,14 +266,23 @@ async function handler(
     }
 
     const upstreamStart = performance.now()
-    const result = await ludusRequest(fullPath, {
-      method: request.method,
-      body,
-      apiKey: effectiveApiKey,
-      useAdminEndpoint: useAdmin,
-      userOverride,
-      timeout: getProxyLudusTimeoutMs(path, request.method),
-    })
+    const isSingleRangeGet =
+      request.method === "GET" && (basePath === "/range" || basePath.startsWith("/range?"))
+    const result = isSingleRangeGet
+      ? await fetchLudusRangeSafely(fullPath, {
+          apiKey: effectiveApiKey,
+          useAdminEndpoint: useAdmin,
+          userOverride,
+          timeout: getProxyLudusTimeoutMs(path, request.method),
+        })
+      : await ludusRequest(fullPath, {
+          method: request.method,
+          body,
+          apiKey: effectiveApiKey,
+          useAdminEndpoint: useAdmin,
+          userOverride,
+          timeout: getProxyLudusTimeoutMs(path, request.method),
+        })
     mark("upstream", upstreamStart)
 
     if (result.error) {
@@ -345,7 +343,12 @@ async function handler(
         console.info(formatAnsibleHomeRepairLogLine(linuxUser))
       }
       const poweredRangeID = request.nextUrl.searchParams.get("rangeID")?.trim() ?? ""
-      if (poweredRangeID && request.method === "PUT" && basePath === "/range/poweron" && effectiveApiKey) {
+      if (
+        poweredRangeID &&
+        ((request.method === "PUT" && basePath === "/range/poweron") ||
+          (request.method === "POST" && basePath === "/range/deploy")) &&
+        effectiveApiKey
+      ) {
         void ensureHubModeForPowerOn(poweredRangeID, effectiveApiKey).catch((err) => {
           console.error("[range-vnet] hub:", err instanceof Error ? err.message : String(err))
         })
@@ -358,7 +361,17 @@ async function handler(
       }
     }
 
-    return finish(NextResponse.json(result.data, { status: result.status || 200 }))
+    let payload = result.data
+    if (isSingleRangeGet) {
+      const rangeId =
+        request.nextUrl.searchParams.get("rangeID")?.trim() ||
+        (payload && typeof payload === "object" ? String((payload as { rangeID?: unknown }).rangeID || "") : "")
+      if (rangeId) payload = filterExerciseRangePayload(exerciseActor, rangeId, payload)
+    }
+    if (request.method === "GET" && basePath === "/ranges/accessible") {
+      payload = filterExerciseAccessibleRanges(exerciseActor, payload)
+    }
+    return finish(NextResponse.json(payload, { status: result.status || 200 }))
   } catch (err) {
     // Log full details server-side only; don't leak exception messages to the client.
     console.error("[proxy] Unexpected error:", err instanceof Error ? err.message : String(err))

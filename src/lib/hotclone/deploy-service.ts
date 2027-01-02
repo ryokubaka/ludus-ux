@@ -143,6 +143,7 @@ const ENTRY_POINTS: ReadonlySet<HotcloneEntryPoint> = new Set([
   "range-builder",
   "admin",
   "hotclone-ready",
+  "exercise",
 ])
 const EXISTING_RANGE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const IN_FLIGHT = new Set(["DEPLOYING", "WAITING"])
@@ -1106,6 +1107,33 @@ async function runDeploySteps(ctx: HotcloneJobContext): Promise<void> {
         })
       } catch (err) {
         ctx.log(`Range ${tgt} is ready, but extra extensions could not be started automatically: ${errorText(err)}`)
+      }
+    }
+    if (payload.request.entry === "exercise") {
+      try {
+        const [{ getExerciseSlotByRangeId }, { ensureExerciseSlotTestingMode }] = await Promise.all([
+          import("@/lib/exercise/store"),
+          import("@/lib/exercise/slot-lifecycle"),
+        ])
+        const exSlot = getExerciseSlotByRangeId(tgt)
+        const { postCloneOutstanding } = await import("@/lib/exercise/platform/slot-plans")
+        if (exSlot && postCloneOutstanding(exSlot.id)) {
+          ctx.log(`Testing mode on ${tgt} starts after the exercise post-clone setup.`)
+        } else if (exSlot) {
+          ctx.log(`Enabling Ludus testing mode (blocking external Internet) on exercise range ${tgt}…`)
+          const tRes = await ensureExerciseSlotTestingMode(exSlot, apiKey)
+          if (tRes.ok) {
+            ctx.log(
+              tRes.alreadyEnabled
+                ? `Testing mode is already active on ${tgt}.`
+                : `Testing mode enabled on ${tgt} (external Internet blocked).`,
+            )
+          } else {
+            ctx.log(`Warning: range ${tgt} deployed, but testing mode could not start automatically: ${tRes.error || "unknown error"}`)
+          }
+        }
+      } catch (err) {
+        ctx.log(`Warning: automatic testing mode check failed for ${tgt}: ${errorText(err)}`)
       }
     }
     ctx.log(`Range ${tgt} is ready.`)

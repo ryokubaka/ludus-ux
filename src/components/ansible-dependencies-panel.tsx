@@ -17,6 +17,10 @@ export interface DependencyCheckResult {
   required: BlueprintRequirement[]
   missing: BlueprintRequirement[]
   ready: boolean
+  /** Optional: names missing for target account that are installed only on the signed-in admin's account. */
+  adminOnlyNames?: string[]
+  /** Optional: true when every required Packer template is built on the host. */
+  templatesReady?: boolean
 }
 
 export interface DependencyInstallResult {
@@ -34,11 +38,15 @@ export interface AnsibleDependenciesPanelProps {
   onInstall: (missing: BlueprintRequirement[]) => Promise<DependencyInstallResult>
   onRefresh: () => Promise<DependencyCheckResult>
   onReadyChange?: (ready: boolean) => void
+  /** Called when Packer template readiness changes (true when no required templates are missing/unbuilt). */
+  onTemplatesReadyChange?: (templatesReady: boolean) => void
   compact?: boolean
   /** Text describing what references the dependencies (e.g. "blueprint" or "GOAD configuration"). */
   subjectLabel?: string
   /** Text describing what will fail without them (e.g. "applying the config" or "deploying"). */
   failureAction?: string
+  /** Optional Ludus account name being checked (e.g. "hotclone") instead of the signed-in user. */
+  targetAccountLabel?: string
   /** Extra content rendered after the missing list when dependencies are not all installed. */
   extraMissingInfo?: React.ReactNode
   /** When true, hide the ready state if no items are required. */
@@ -50,9 +58,11 @@ export function AnsibleDependenciesPanel({
   onInstall,
   onRefresh,
   onReadyChange,
+  onTemplatesReadyChange,
   compact = false,
   subjectLabel = "blueprint",
   failureAction = "applying the config",
+  targetAccountLabel,
   extraMissingInfo,
   hideReadyWhenEmpty = false,
 }: AnsibleDependenciesPanelProps) {
@@ -67,28 +77,38 @@ export function AnsibleDependenciesPanel({
   const checkGeneration = useRef(0)
   const onCheckRef = useRef(onCheck)
   const onReadyRef = useRef(onReadyChange)
+  const onTemplatesReadyRef = useRef(onTemplatesReadyChange)
   onReadyRef.current = onReadyChange
+  onTemplatesReadyRef.current = onTemplatesReadyChange
   if (onCheckRef.current !== onCheck) {
     onCheckRef.current = onCheck
     checkGeneration.current += 1
+  }
+
+  const reportReadiness = (result: DependencyCheckResult | null) => {
+    onReadyRef.current?.(Boolean(result?.ready))
+    const templatesReady = result
+      ? (result.templatesReady ?? !result.missing.some((m) => m.kind === "template"))
+      : false
+    onTemplatesReadyRef.current?.(templatesReady)
   }
 
   const runCheck = useCallback(async (): Promise<DependencyCheckResult | null> => {
     const generation = ++checkGeneration.current
     setLoading(true)
     setError(null)
-    onReadyRef.current?.(false)
+    reportReadiness(null)
     try {
       const result = await onCheckRef.current()
       if (generation !== checkGeneration.current) return null
       setCheck(result)
-      onReadyRef.current?.(result.ready)
+      reportReadiness(result)
       return result
     } catch (err) {
       if (generation !== checkGeneration.current) return null
       const msg = err instanceof Error ? err.message : String(err)
       setError(msg)
-      onReadyRef.current?.(false)
+      reportReadiness(null)
       return null
     } finally {
       if (generation === checkGeneration.current) setLoading(false)
@@ -123,7 +143,7 @@ export function AnsibleDependenciesPanel({
       if (!refreshed) return
       if (generation === checkGeneration.current) {
         setCheck(refreshed)
-        onReadyRef.current?.(refreshed.ready)
+        reportReadiness(refreshed)
       }
 
       if (refreshed.ready) {
@@ -216,6 +236,7 @@ export function AnsibleDependenciesPanel({
 
   const ansibleMissing = check.missing.filter((m) => m.kind !== "template")
   const hasAnsibleMissing = ansibleMissing.length > 0
+  const adminOnlySet = new Set((check.adminOnlyNames ?? []).map((n) => n.toLowerCase()))
 
   if (check.ready) {
     if (hideReadyWhenEmpty && check.required.length === 0) return null
@@ -223,10 +244,13 @@ export function AnsibleDependenciesPanel({
       <div className={`flex items-start gap-2 rounded-md border border-status-success/30 bg-status-success/5 ${compact ? "p-2" : "p-3"}`}>
         <Check className="h-4 w-4 text-status-success shrink-0 mt-0.5" />
         <div className="space-y-0.5">
-          <p className="text-sm font-medium text-status-success">Dependencies ready</p>
+          <p className="text-sm font-medium text-status-success">
+            {targetAccountLabel ? `Dependencies ready for ${targetAccountLabel}` : "Dependencies ready"}
+          </p>
           {!compact && check.required.length > 0 && (
             <p className="text-xs text-muted-foreground">
-              {check.required.length} required item{check.required.length !== 1 ? "s" : ""} satisfied on this Ludus account.
+              {check.required.length} required item{check.required.length !== 1 ? "s" : ""} satisfied{" "}
+              {targetAccountLabel ? `for ${targetAccountLabel}` : "on this Ludus account"}.
             </p>
           )}
         </div>
@@ -237,16 +261,27 @@ export function AnsibleDependenciesPanel({
   return (
     <Alert className="text-sm border-amber-500/40 bg-amber-500/5">
       <AlertTriangle className="h-4 w-4 text-amber-600" />
-      <AlertTitle>Missing dependencies</AlertTitle>
+      <AlertTitle>
+        {targetAccountLabel ? `Missing dependencies for ${targetAccountLabel}` : "Missing dependencies"}
+      </AlertTitle>
       <AlertDescription className="space-y-3">
         <p>
-          This {subjectLabel} references roles, collections, or Packer templates that are not ready on your Ludus server.
-          Resolve them before {failureAction} or deployment will fail.
+          {targetAccountLabel
+            ? `This ${subjectLabel} references roles, collections, or Packer templates that are not ready for the ${targetAccountLabel} service account.`
+            : `This ${subjectLabel} references roles, collections, or Packer templates that are not ready on your Ludus server. Resolve them before ${failureAction} or deployment will fail.`}
         </p>
+        {targetAccountLabel && adminOnlySet.size > 0 && (
+          <p className="text-xs text-muted-foreground">
+            {adminOnlySet.size} item{adminOnlySet.size !== 1 ? "s are" : " is"} installed on your account only (not
+            globally or for <span className="font-mono">{targetAccountLabel}</span>). Install them below, or start the
+            source build to install them automatically.
+          </p>
+        )}
         <ul className="space-y-1.5">
           {check.missing.map((req) => {
             const rowKey = `${req.kind}:${req.name}`
             const rowBusy = installing && (installingKey == null || installingKey === rowKey)
+            const isAdminOnly = req.kind !== "template" && adminOnlySet.has(req.name.toLowerCase())
             return (
               <li key={rowKey} className="flex flex-wrap items-center gap-2 text-xs">
                 <Badge variant="outline" className="font-mono shrink-0">
@@ -254,6 +289,9 @@ export function AnsibleDependenciesPanel({
                 </Badge>
                 <span className="font-mono break-all">{req.name}</span>
                 {req.version && <span className="text-muted-foreground shrink-0">{req.version}</span>}
+                {isAdminOnly && (
+                  <span className="text-muted-foreground shrink-0">your account only</span>
+                )}
                 {req.kind === "template" && req.templateStatus && (
                   <span className="text-muted-foreground shrink-0">
                     {req.templateStatus === "unbuilt" ? "added, not built" : "not on this host"}

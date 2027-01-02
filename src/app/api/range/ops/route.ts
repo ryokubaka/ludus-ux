@@ -16,6 +16,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { resolveSession } from "@/lib/session/session"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { fetchPbRangeStatus } from "@/lib/core/pocketbase-client"
 import {
@@ -195,6 +196,8 @@ export async function GET(request: NextRequest) {
 
   const rangeId = request.nextUrl.searchParams.get("rangeId")
   if (!rangeId) return NextResponse.json({ error: "rangeId required" }, { status: 400 })
+  const exerciseDenied = await denyExerciseRangeIfNeeded(session, request, rangeId, false)
+  if (exerciseDenied) return exerciseDenied
 
   const ctx = await getEffective(request, session)
 
@@ -216,6 +219,8 @@ export async function POST(request: NextRequest) {
 
   const { rangeId, opType, dismissStuckOp } = body
   if (!rangeId) return NextResponse.json({ error: "rangeId required" }, { status: 400 })
+  const exerciseDenied = await denyExerciseRangeIfNeeded(session, request, rangeId, true)
+  if (exerciseDenied) return exerciseDenied
 
   const ctx = await getEffective(request, session)
 

@@ -9,13 +9,9 @@
  */
 
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
+import { proxmoxAuthHeaders, type ProxmoxAuth } from "@/lib/proxmox/proxmox-auth"
 
-export interface ProxmoxAuth {
-  /** PVEAuthCookie value (must be sent as Cookie header on subsequent calls) */
-  cookie: string
-  /** CSRFPreventionToken header value */
-  csrf: string
-}
+export type { ProxmoxAuth }
 
 export async function proxmoxLogin(
   host: string,
@@ -50,8 +46,7 @@ export async function proxmoxLogin(
 export async function proxmoxGetFirstNode(host: string, auth: ProxmoxAuth): Promise<string> {
   const res = await ludusFetch(`https://${host}:8006/api2/json/nodes`, {
     headers: {
-      Cookie: `PVEAuthCookie=${auth.cookie}`,
-      CSRFPreventionToken: auth.csrf,
+      ...proxmoxAuthHeaders(auth),
     },
   })
   if (!res.ok) throw new Error(`Failed to list Proxmox nodes (HTTP ${res.status})`)
@@ -68,8 +63,7 @@ export async function proxmoxGetNodeForVmid(
 ): Promise<string> {
   const res = await ludusFetch(`https://${host}:8006/api2/json/cluster/resources?type=vm`, {
     headers: {
-      Cookie: `PVEAuthCookie=${auth.cookie}`,
-      CSRFPreventionToken: auth.csrf,
+      ...proxmoxAuthHeaders(auth),
     },
   })
   if (!res.ok) {
@@ -119,8 +113,7 @@ export async function proxmoxCreateSpiceProxy(
     {
       method: "POST",
       headers: {
-        Cookie: `PVEAuthCookie=${auth.cookie}`,
-        CSRFPreventionToken: auth.csrf,
+        ...proxmoxAuthHeaders(auth),
         "Content-Type": "application/x-www-form-urlencoded",
       },
       body: `proxy=${host}`,
@@ -147,8 +140,7 @@ export async function proxmoxCreateVncProxy(
     {
       method: "POST",
       headers: {
-        Cookie: `PVEAuthCookie=${auth.cookie}`,
-        CSRFPreventionToken: auth.csrf,
+        ...proxmoxAuthHeaders(auth),
         "Content-Type": "application/x-www-form-urlencoded",
       },
       body: websocket ? "websocket=1" : "",

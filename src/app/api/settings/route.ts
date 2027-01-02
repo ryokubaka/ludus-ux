@@ -58,6 +58,7 @@ export async function POST(request: NextRequest) {
   if (typeof record.ludusInstallPath === "string") patch.ludusInstallPath = record.ludusInstallPath.trim()
   if (typeof record.goadEnabled === "boolean") patch.goadEnabled = record.goadEnabled
   if (typeof record.ludushoundEnabled === "boolean") patch.ludushoundEnabled = record.ludushoundEnabled
+  if (typeof record.exerciseEnabled === "boolean") patch.exerciseEnabled = record.exerciseEnabled
   if (typeof record.ludusAnsibleVerbose === "boolean") patch.ludusAnsibleVerbose = record.ludusAnsibleVerbose
   if (typeof record.ludusAnsibleSpeedups === "boolean") patch.ludusAnsibleSpeedups = record.ludusAnsibleSpeedups
   if (typeof record.useLudusHostDns === "boolean") patch.useLudusHostDns = record.useLudusHostDns

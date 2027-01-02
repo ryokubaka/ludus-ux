@@ -6,6 +6,7 @@ import { getSettings } from "@/lib/settings/settings-store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
 import { sanitizeNetworkRulesYaml } from "@/lib/range/network-rules"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import { hotcloneRangeGuard } from "@/lib/hotclone/guard"
 import { listActiveJobs, listSources } from "@/lib/hotclone/store"
 
@@ -37,6 +38,8 @@ export async function GET(request: NextRequest) {
   }
 
   const rangeId = request.nextUrl.searchParams.get("rangeID")
+  const denied = await denyExerciseRangeIfNeeded(session, request, rangeId ?? "", false)
+  if (denied) return denied
   const ludusPath = rangeId ? `/range/config?rangeID=${encodeURIComponent(rangeId)}` : "/range/config"
 
   const { apiKey: impersonateApiKey } = await resolveAdminImpersonationFromRequest(session, request)
@@ -85,6 +88,8 @@ export async function PUT(request: NextRequest) {
     bodyRangeID?.trim() ||
     request.nextUrl.searchParams.get("rangeID")?.trim() ||
     undefined
+  const denied = await denyExerciseRangeIfNeeded(session, request, rangeId ?? "", true)
+  if (denied) return denied
 
   const impersonateApiKey = (await resolveAdminImpersonationFromRequest(session, request)).apiKey
   const effectiveApiKey = impersonateApiKey || session.apiKey

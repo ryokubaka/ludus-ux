@@ -5,6 +5,7 @@
 
 import { randomBytes } from "crypto"
 import { getDb } from "@/lib/core/db"
+import { throttlePrune } from "@/lib/core/prune-throttle"
 import type { LuxRangeDeployTagRun, LuxRangeTestingEvent, LuxTestingOpType } from "@/lib/logs/range-log-marker-types"
 
 export type { LuxRangeDeployTagRun, LuxRangeTestingEvent, LuxTestingOpType } from "@/lib/logs/range-log-marker-types"
@@ -48,12 +49,16 @@ function ensureLuxMarkerTables() {
   _tablesReady = true
 }
 
-export function pruneLuxRangeLogMarkers() {
-  ensureLuxMarkerTables()
+const sweepMarkers = throttlePrune(60 * 60_000, (db) => {
   const cutoff = Date.now() - PRUNE_MS
-  const db = getDb()
   db.prepare(`DELETE FROM lux_range_testing_events WHERE completed_at < ?`).run(cutoff)
   db.prepare(`DELETE FROM lux_range_deploy_tag_runs WHERE requested_at < ?`).run(cutoff)
+})
+
+/** Drops markers past retention, at most once an hour. */
+export function pruneLuxRangeLogMarkers() {
+  ensureLuxMarkerTables()
+  sweepMarkers(getDb())
 }
 
 export function insertLuxTestingEvent(row: {

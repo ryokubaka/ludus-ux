@@ -14,6 +14,7 @@ RUN apt-get update \
     python3-yaml \
     sudo \
     git \
+    gnupg \
     ca-certificates \
     openssh-client \
   && rm -rf /var/lib/apt/lists/* \

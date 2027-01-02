@@ -1,8 +1,8 @@
-import { describe, expect, it, beforeEach, afterEach } from "vitest"
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest"
 import fs from "fs"
 import os from "os"
 import path from "path"
-import { resetDbForTests } from "@/lib/core/db"
+import { getDb, resetDbForTests } from "@/lib/core/db"
 import {
   createSessionCredentials,
   deleteSessionCredentials,
@@ -47,6 +47,29 @@ describe("session-credential-store", () => {
     createSessionCredentials("sess-2", "admin", { apiKey: "admin-key" }, 60_000)
     expect(updateSessionCredentials("sess-2", { impersonationApiKey: "user-key" })).toBe(true)
     expect(getSessionCredentials("sess-2")?.impersonationApiKey).toBe("user-key")
+  })
+
+  it("sweeps expired rows every few minutes but never serves one", () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      createSessionCredentials("live", "alice", { apiKey: "k" }, 60 * 60_000)
+      createSessionCredentials("short", "bob", { apiKey: "k" }, 1_000)
+      createSessionCredentials("other", "carol", { apiKey: "k" }, 1_000)
+      const spy = vi.spyOn(getDb(), "prepare")
+      const sweeps = () => spy.mock.calls.filter(([sql]) => sql.includes("expires_at < ?")).length
+      const rows = () => (getDb().prepare("SELECT COUNT(*) AS n FROM lux_session_credentials").get() as { n: number }).n
+      for (let i = 0; i < 100; i++) getSessionCredentials("live")
+      expect(sweeps()).toBe(1)
+      vi.advanceTimersByTime(2_000)
+      expect(getSessionCredentials("short")).toBeNull()
+      expect(rows()).toBe(2)
+      vi.advanceTimersByTime(5 * 60_000)
+      getSessionCredentials("live")
+      expect(sweeps()).toBe(2)
+      expect(rows()).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("deletes credentials", () => {

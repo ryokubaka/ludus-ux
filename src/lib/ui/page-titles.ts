@@ -17,6 +17,8 @@ export const pageTitles: Record<string, { title: string; description: string }> 
   "/admin/hotclones": { title: "Hot Clones", description: "Running sources that ranges are cloned from (admin only)" },
   "/logs": { title: "Range Logs", description: "Live and historical range deployment logs" },
   "/console": { title: "Consoles", description: "VM console access" },
+  "/exercise": { title: "Exercise", description: "Run red and blue team exercises on Ludus ranges" },
+  "/exercise/grading": { title: "Grading", description: "Scores, and which attacks each team has blocked" },
   "/goad": { title: "GOAD Management", description: "Manage Game of Active Directory lab instances" },
   "/ludushound": { title: "LudusHound", description: "Deploy AD replicas from BloodHound data via LudusHound" },
   "/ludushound/new": { title: "Deploy LudusHound", description: "Generate and deploy a LudusHound range" },

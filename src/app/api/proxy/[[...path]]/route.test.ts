@@ -75,4 +75,36 @@ describe("/api/proxy path guard", () => {
     expect(res.status).toBe(409)
     expect(mocks.ludusRequest).not.toHaveBeenCalled()
   })
+
+  it("retries GET /range once when VMs are missing relative to numberOfVMs and merges them", async () => {
+    mocks.ludusRequest
+      .mockResolvedValueOnce({
+        status: 200,
+        data: {
+          rangeID: "EX1",
+          rangeNumber: 9,
+          rangeState: "SUCCESS",
+          numberOfVMs: 3,
+          VMs: [{ ID: 126, proxmoxID: 126, name: "EX1-target01", ip: "10.9.10.10", poweredOn: true }],
+        },
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        data: {
+          rangeID: "EX1",
+          rangeNumber: 9,
+          rangeState: "SUCCESS",
+          numberOfVMs: 3,
+          VMs: [
+            { ID: 125, proxmoxID: 125, name: "EX1-caldera", ip: "10.9.99.10", poweredOn: true },
+            { ID: 127, proxmoxID: 127, name: "EX1-kali", ip: "10.9.99.11", poweredOn: true },
+          ],
+        },
+      })
+    const res = await call(GET, "GET", "range?rangeID=EX1", ["range"])
+    expect(res.status).toBe(200)
+    expect(mocks.ludusRequest).toHaveBeenCalledTimes(2)
+    const body = (await res.json()) as { VMs: Array<{ proxmoxID: number }> }
+    expect(body.VMs.map((v) => v.proxmoxID).sort((a, b) => a - b)).toEqual([125, 126, 127])
+  })
 })

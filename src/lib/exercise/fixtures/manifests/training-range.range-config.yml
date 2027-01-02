@@ -1,0 +1,534 @@
+# yaml-language-server: $schema=https://docs.ludus.cloud/schemas/range-config.json
+# Cyber training exercise range — one Ludus range per blue-team slot.
+# VLAN 10 IT, 20 SOC, 40 OT, 50 Fake Internet (Hollownet), 99 Red (Kali + Adaptix).
+# Caldera lives in a separate shared `training-control-zone` range; replace CTRL in
+# `ludus_caldera_server_url` with that Control Zone range number (e.g. http://10.1.99.10:8888).
+# Left as is, agents are installed but stay stopped until the address is set and the role reruns.
+
+network:
+  inter_vlan_default: DROP
+  rules:
+    - name: Allow red to IT
+      vlan_src: 99
+      vlan_dst: 10
+      protocol: all
+      ports: all
+      action: ACCEPT
+    - name: Allow IT Sandcat beacon to shared Control Zone Caldera
+      vlan_src: 10
+      ip_last_octet_src: "10-12"
+      vlan_dst: public
+      protocol: tcp
+      ports: "8888"
+      action: ACCEPT
+    - name: Allow OT Sandcat beacon to shared Control Zone Caldera
+      vlan_src: 40
+      ip_last_octet_src: 10
+      vlan_dst: public
+      protocol: tcp
+      ports: "8888"
+      action: ACCEPT
+    - name: Allow red to OT
+      vlan_src: 99
+      vlan_dst: 40
+      protocol: all
+      ports: all
+      action: ACCEPT
+    - name: Allow OT to red
+      vlan_src: 40
+      vlan_dst: 99
+      protocol: all
+      ports: all
+      action: ACCEPT
+    - name: Allow IT to OT
+      vlan_src: 10
+      vlan_dst: 40
+      protocol: all
+      ports: all
+      action: ACCEPT
+    - name: Allow IT to SO SOC HTTPS
+      vlan_src: 10
+      vlan_dst: 20
+      protocol: tcp
+      ports: 443
+      action: ACCEPT
+    - name: Allow IT to SO Fleet
+      vlan_src: 10
+      vlan_dst: 20
+      protocol: tcp
+      ports: "8220,5055,8443"
+      action: ACCEPT
+    - name: Allow IT DNS to Fake Internet
+      vlan_src: 10
+      vlan_dst: 50
+      protocol: udp
+      ports: 53
+      action: ACCEPT
+    - name: Allow IT DNS TCP to Fake Internet
+      vlan_src: 10
+      vlan_dst: 50
+      protocol: tcp
+      ports: 53
+      action: ACCEPT
+    - name: Allow IT Web to Fake Internet
+      vlan_src: 10
+      vlan_dst: 50
+      protocol: tcp
+      ports: "80,443"
+      action: ACCEPT
+    - name: Allow Red to Fake Internet
+      vlan_src: 99
+      vlan_dst: 50
+      protocol: tcp
+      ports: "53,80,443"
+      action: ACCEPT
+    - name: Allow Fake Internet Redirector to Adaptix Listeners
+      vlan_src: 50
+      vlan_dst: 99
+      protocol: tcp
+      ports: "8080:8099"
+      action: ACCEPT
+    - name: Allow WireGuard to Fake Internet
+      vlan_src: wireguard
+      vlan_dst: 50
+      protocol: tcp
+      ports: "80,443"
+      action: ACCEPT
+    - name: Allow WireGuard to Fake Internet Redirector SSH
+      vlan_src: wireguard
+      vlan_dst: 50
+      protocol: tcp
+      ports: 22
+      action: ACCEPT
+    - name: Allow WireGuard to SO SOC HTTPS
+      vlan_src: wireguard
+      vlan_dst: 20
+      protocol: tcp
+      ports: 443
+      action: ACCEPT
+    - name: Allow WireGuard to SO SSH
+      vlan_src: wireguard
+      vlan_dst: 20
+      protocol: tcp
+      ports: 22
+      action: ACCEPT
+    - name: Allow WireGuard to Adaptix C2
+      vlan_src: wireguard
+      vlan_dst: 99
+      protocol: tcp
+      ports: "4321"
+      action: ACCEPT
+    - name: Allow WireGuard to Velociraptor GUI
+      vlan_src: wireguard
+      vlan_dst: 10
+      protocol: tcp
+      ports: 8889
+      action: ACCEPT
+    - name: Allow WireGuard to OpenVAS HTTPS
+      vlan_src: wireguard
+      vlan_dst: 10
+      protocol: tcp
+      ports: 443
+      action: ACCEPT
+    - name: Allow WireGuard to FUXA HMI
+      vlan_src: wireguard
+      vlan_dst: 40
+      protocol: tcp
+      ports: 1881
+      action: ACCEPT
+    - name: Allow WireGuard to OpenPLC
+      vlan_src: wireguard
+      vlan_dst: 40
+      protocol: tcp
+      ports: 8443
+      action: ACCEPT
+
+ludus:
+  - vm_name: "{{ range_id }}-inet"
+    hostname: "inet"
+    template: debian-13-x64-server-template
+    vlan: 50
+    ip_last_octet: 10
+    ram_gb: 2
+    cpus: 2
+    linux: true
+    ansible_groups:
+      - exercise_cell_control
+      - exercise_zone_inet
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_fake_internet
+
+  - vm_name: "{{ range_id }}-cdn01"
+    hostname: "cdn-edge"
+    template: debian-13-x64-server-template
+    vlan: 50
+    ip_last_octet: 20
+    ram_gb: 1
+    cpus: 1
+    linux: true
+    ansible_groups:
+      - exercise_cell_red
+      - exercise_zone_inet
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_redirector
+
+  - vm_name: "{{ range_id }}-so"
+    hostname: "so35"
+    template: securityonion-3.5-x64-template
+    vlan: 20
+    ip_last_octet: 20
+    ram_min_gb: 20
+    ram_gb: 20
+    cpus: 8
+    linux: true
+    ansible_groups:
+      - rhel
+      - exercise_cell_blue
+      - exercise_zone_soc
+    testing:
+      snapshot: false
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_securityonion
+      - name: ryokubaka.ludus_so_elastic_security
+    role_vars:
+      ludus_so_install_type: standalone
+      ludus_so_expect_version: "3.5"
+      ludus_so_allow_cidr: "0.0.0.0/0"
+      # Deliberate: the sensor covers IT only. OT is watched from its own hosts.
+      ludus_so_sniff_tag: 10
+      ludus_so_web_user: "onion@ludus.local"
+
+  - vm_name: "{{ range_id }}-dc01"
+    hostname: "DC01"
+    template: win2019-server-x64-template
+    vlan: 10
+    ip_last_octet: 10
+    ram_gb: 4
+    cpus: 2
+    windows:
+      sysprep: false
+    domain:
+      fqdn: meow.local
+      role: primary-dc
+    ansible_groups:
+      - exercise_cell_blue
+      - exercise_zone_it
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_deploy_dns
+      - name: ryokubaka.ludus_sysmon
+      - name: ryokubaka.ludus_ad_badblood
+      - name: badsectorlabs.ludus_adcs
+      - name: ryokubaka.ludus_exercise_telemetry
+      - name: ryokubaka.ludus_so_elastic_agent
+        depends_on:
+          - vm_name: "{{ range_id }}-so"
+            role: ryokubaka.ludus_securityonion
+      - name: ryokubaka.ludus_velociraptor_client
+        depends_on:
+          - vm_name: "{{ range_id }}-velo"
+            role: ryokubaka.ludus_velociraptor_server
+      - name: ryokubaka.ludus_caldera_agent
+      # Last, so earlier roles keep real DNS during the deploy.
+      - name: ryokubaka.ludus_fake_internet_client
+        depends_on:
+          - vm_name: "{{ range_id }}-inet"
+            role: ryokubaka.ludus_fake_internet
+    role_vars:
+      # Placeholder: replace CTRL with the training-control-zone range number.
+      ludus_caldera_server_url: "http://10.CTRL.99.10:8888"
+      ludus_caldera_agent_group: "{{ range_id }}-blue"
+      ludus_badblood_user_count: 350
+      ludus_badblood_random_gpo_count: 12
+      ludus_adcs_esc1: true
+      ludus_adcs_esc2: false
+      ludus_adcs_esc3: false
+      ludus_adcs_esc3_cra: false
+      ludus_adcs_esc4: true
+      ludus_adcs_esc5: false
+      ludus_adcs_esc6: false
+      ludus_adcs_esc7: false
+      ludus_adcs_esc8: true
+      ludus_adcs_esc9: false
+      ludus_adcs_esc10: false
+      ludus_adcs_esc11: false
+      ludus_adcs_esc13: false
+      ludus_adcs_esc14: false
+      ludus_adcs_esc15: false
+      ludus_adcs_esc16: false
+
+  - vm_name: "{{ range_id }}-ws01"
+    hostname: "WS01"
+    template: win11-25h2-x64-enterprise-template
+    vlan: 10
+    ip_last_octet: 11
+    ram_gb: 4
+    cpus: 2
+    windows:
+      sysprep: true
+    domain:
+      fqdn: meow.local
+      role: member
+    ansible_groups:
+      - exercise_cell_blue
+      - exercise_zone_it
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_exercise_telemetry
+      - name: ryokubaka.ludus_sysmon
+      - name: ryokubaka.ludus_fake_internet_client
+        depends_on:
+          - vm_name: "{{ range_id }}-inet"
+            role: ryokubaka.ludus_fake_internet
+      - name: ryokubaka.ludus_ghosts_client
+        depends_on:
+          - vm_name: "{{ range_id }}-dc01"
+            role: ryokubaka.ludus_ad_badblood
+          - vm_name: "{{ range_id }}-inet"
+            role: ryokubaka.ludus_fake_internet
+      - name: ryokubaka.ludus_so_elastic_agent
+        depends_on:
+          - vm_name: "{{ range_id }}-so"
+            role: ryokubaka.ludus_securityonion
+      - name: ryokubaka.ludus_velociraptor_client
+        depends_on:
+          - vm_name: "{{ range_id }}-velo"
+            role: ryokubaka.ludus_velociraptor_server
+      - name: ryokubaka.ludus_caldera_agent
+    role_vars:
+      ludus_caldera_server_url: "http://10.CTRL.99.10:8888"
+      ludus_caldera_agent_group: "{{ range_id }}-blue"
+      ludus_ghosts_profile: "office_worker"
+      ludus_ghosts_domain_name: "MEOW"
+      ludus_ghosts_domain_user: "jsmith"
+
+  - vm_name: "{{ range_id }}-ws02"
+    hostname: "WS02"
+    template: win11-25h2-x64-enterprise-template
+    vlan: 10
+    ip_last_octet: 12
+    ram_gb: 4
+    cpus: 2
+    windows:
+      sysprep: true
+    domain:
+      fqdn: meow.local
+      role: member
+    ansible_groups:
+      - exercise_cell_blue
+      - exercise_zone_it
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_exercise_telemetry
+      - name: ryokubaka.ludus_sysmon
+      - name: ryokubaka.ludus_fake_internet_client
+        depends_on:
+          - vm_name: "{{ range_id }}-inet"
+            role: ryokubaka.ludus_fake_internet
+      - name: ryokubaka.ludus_ghosts_client
+        depends_on:
+          - vm_name: "{{ range_id }}-dc01"
+            role: ryokubaka.ludus_ad_badblood
+          - vm_name: "{{ range_id }}-inet"
+            role: ryokubaka.ludus_fake_internet
+      - name: ryokubaka.ludus_so_elastic_agent
+        depends_on:
+          - vm_name: "{{ range_id }}-so"
+            role: ryokubaka.ludus_securityonion
+      - name: ryokubaka.ludus_velociraptor_client
+        depends_on:
+          - vm_name: "{{ range_id }}-velo"
+            role: ryokubaka.ludus_velociraptor_server
+      - name: ryokubaka.ludus_caldera_agent
+    role_vars:
+      ludus_caldera_server_url: "http://10.CTRL.99.10:8888"
+      ludus_caldera_agent_group: "{{ range_id }}-blue"
+      ludus_ghosts_profile: "executive"
+      ludus_ghosts_domain_name: "MEOW"
+      ludus_ghosts_domain_user: "mgarcia"
+
+  - vm_name: "{{ range_id }}-analyst01"
+    hostname: "ANALYST01"
+    template: win11-25h2-x64-enterprise-template
+    vlan: 10
+    ip_last_octet: 13
+    ram_gb: 4
+    cpus: 2
+    windows:
+      sysprep: true
+    domain:
+      fqdn: meow.local
+      role: member
+    ansible_groups:
+      - exercise_cell_blue
+      - exercise_zone_it
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_exercise_telemetry
+      - name: ryokubaka.ludus_sysmon
+      - name: ryokubaka.ludus_fake_internet_client
+        depends_on:
+          - vm_name: "{{ range_id }}-inet"
+            role: ryokubaka.ludus_fake_internet
+      - name: ryokubaka.ludus_so_elastic_agent
+        depends_on:
+          - vm_name: "{{ range_id }}-so"
+            role: ryokubaka.ludus_securityonion
+      - name: ryokubaka.ludus_velociraptor_client
+        depends_on:
+          - vm_name: "{{ range_id }}-velo"
+            role: ryokubaka.ludus_velociraptor_server
+      - name: ryokubaka.ludus_analyst_desktop
+
+  - vm_name: "{{ range_id }}-velo"
+    hostname: "velo"
+    template: debian-13-x64-server-template
+    vlan: 10
+    ip_last_octet: 20
+    ram_gb: 6
+    cpus: 2
+    linux: true
+    ansible_groups:
+      - exercise_cell_blue
+      - exercise_zone_it
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_exercise_telemetry
+      - name: ryokubaka.ludus_velociraptor_server
+      - name: ryokubaka.ludus_ad_audit_tools
+    role_vars:
+      ludus_velociraptor_server_name: velo.home.arpa
+
+  - vm_name: "{{ range_id }}-openvas"
+    hostname: "openvas"
+    template: debian-13-x64-server-template
+    vlan: 10
+    ip_last_octet: 21
+    ram_gb: 8
+    cpus: 4
+    linux: true
+    ansible_groups:
+      - exercise_cell_blue
+      - exercise_zone_it
+    testing:
+      snapshot: false
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_exercise_telemetry
+      - name: ryokubaka.ludus_openvas
+
+  - vm_name: "{{ range_id }}-hmi"
+    hostname: "hmi"
+    template: debian-13-x64-server-template
+    vlan: 40
+    ip_last_octet: 10
+    ram_gb: 2
+    cpus: 2
+    linux: true
+    ansible_groups:
+      - exercise_cell_blue
+      - exercise_zone_ot
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_exercise_telemetry
+      - name: ryokubaka.ludus_fuxa_hmi
+      - name: ryokubaka.ludus_caldera_agent
+    role_vars:
+      ludus_caldera_server_url: "http://10.CTRL.99.10:8888"
+      ludus_caldera_agent_group: "{{ range_id }}-blue"
+
+  - vm_name: "{{ range_id }}-plc"
+    hostname: "plc"
+    template: debian-13-x64-server-template
+    vlan: 40
+    ip_last_octet: 20
+    ram_gb: 2
+    cpus: 2
+    linux: true
+    ansible_groups:
+      - exercise_cell_blue
+      - exercise_zone_ot
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_exercise_telemetry
+      - name: ryokubaka.ludus_openplc
+
+  - vm_name: "{{ range_id }}-sim"
+    hostname: "sim"
+    template: debian-13-x64-server-template
+    vlan: 40
+    ip_last_octet: 30
+    ram_gb: 2
+    cpus: 1
+    linux: true
+    ansible_groups:
+      - exercise_cell_blue
+      - exercise_zone_ot
+    testing:
+      snapshot: true
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_exercise_telemetry
+      - name: ryokubaka.ludus_process_sim
+
+  - vm_name: "{{ range_id }}-kali01"
+    hostname: "kali01"
+    template: kali-x64-desktop-template
+    vlan: 99
+    ip_last_octet: 1
+    ram_gb: 4
+    cpus: 2
+    linux: true
+    ansible_groups:
+      - exercise_cell_red
+      - exercise_zone_red
+    testing:
+      snapshot: false
+      block_internet: true
+    roles:
+      - name: ryokubaka.ludus_adaptix_deps
+      - name: badsectorlabs.ludus_adaptix_c2
+      - name: ryokubaka.ludus_adaptix_c2_fix
+      - name: ryokubaka.ludus_reflectra_loader
+    role_vars:
+      ludus_adaptix_c2_install_server: false
+      ludus_adaptix_c2_install_client: true
+      ludus_adaptix_c2_version: v1.2
+      # Adaptix v1.2 go.mod requires 1.25.4; role default 1.24.3 cannot build the server.
+      ludus_adaptix_c2_go_version: "1.25.4"
+
+  - vm_name: "{{ range_id }}-kali02"
+    hostname: "kali02"
+    template: kali-x64-desktop-template
+    vlan: 99
+    ip_last_octet: 2
+    ram_gb: 4
+    cpus: 2
+    linux: true
+    ansible_groups:
+      - exercise_cell_red
+      - exercise_zone_red
+    testing:
+      snapshot: false
+      block_internet: true

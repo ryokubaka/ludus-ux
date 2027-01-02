@@ -12,7 +12,9 @@
  * volume-mounted SQLite database at $DATA_DIR/ludus-ux.db.
  */
 
+import type BetterSqlite3 from "better-sqlite3"
 import { getDb } from "@/lib/core/db"
+import { notifyInvalidation } from "@/lib/core/process-invalidation"
 import { normalizeLudusApiKeyInput } from "@/lib/users/resolve-root-api-key"
 import {
   decryptSettingsValueAtRest,
@@ -40,6 +42,8 @@ export interface RuntimeSettings {
   goadEnabled: boolean
   /** Whether the LudusHound integration is shown in the UI. Defaults to true. */
   ludushoundEnabled: boolean
+  /** Whether the Cyber Exercises module is shown in the UI. Defaults to false. */
+  exerciseEnabled: boolean
   /**
    * Pass Ludus `--verbose-ansible` / API `verbose` on range deploy.
    * Default true. Stock Ludus ≤2.2.3 may ignore this and treat `force` as verbose.
@@ -91,9 +95,9 @@ export type EffectiveSettings = RuntimeSettings & {
 // may inline those values at build time (before the container env is set).
 // `getSettings()` merges lazily-read env via `defaults()` on each call.
 //
-// SQLite overrides are read on every `getSettings()` — no in-process cache.
+// Decoded SQLite overrides are reused only while the database is unchanged.
 // Next can run multiple workers; a save on one worker must be visible to others
-// (cached module state caused stale ludusUrl / admin URL until restart).
+// (an unchecked module cache caused stale ludusUrl / admin URL until restart).
 
 /** Keys whose SQLite `value` column stores `enc:v1:` ciphertext (decrypted only server-side). */
 const SETTINGS_SECRET_KEYS: Array<keyof RuntimeSettings> = [
@@ -117,6 +121,7 @@ function defaults(): RuntimeSettings {
     ludusInstallPath: ludusInstallPathFromEnv(),
     goadEnabled: process.env.ENABLE_GOAD !== "false",
     ludushoundEnabled: process.env.ENABLE_LUDUSHOUND !== "false",
+    exerciseEnabled: process.env.ENABLE_EXERCISE === "true",
     ludusAnsibleVerbose: process.env.LUDUS_ANSIBLE_VERBOSE !== "false",
     ludusAnsibleSpeedups: process.env.LUX_ANSIBLE_SPEEDUPS !== "false",
     useLudusHostDns: process.env.LUX_USE_LUDUS_HOST_DNS === "true",
@@ -144,6 +149,7 @@ const SETTINGS_KEYS: Array<keyof RuntimeSettings> = [
   "ludusInstallPath",
   "goadEnabled",
   "ludushoundEnabled",
+  "exerciseEnabled",
   "ludusAnsibleVerbose",
   "ludusAnsibleSpeedups",
   "useLudusHostDns",
@@ -187,44 +193,89 @@ function decodeSettingFromDb(key: string, value: string): { value: string | null
   }
 }
 
+type SettingsRow = { key: string; value: string }
+
+interface OverridesCache {
+  db: BetterSqlite3.Database
+  version: BetterSqlite3.Statement<[], { v: string }>
+  select: BetterSqlite3.Statement<[], SettingsRow>
+  seen?: string
+  secret?: string
+  rows?: SettingsRow[]
+  overrides?: Partial<RuntimeSettings>
+}
+
+let overridesCache: OverridesCache | null = null
+
+function cacheFor(db: BetterSqlite3.Database): OverridesCache {
+  if (overridesCache?.db !== db) {
+    overridesCache = {
+      db,
+      // data_version moves on writes from other connections, total_changes on this one's.
+      version: db.prepare("SELECT data_version || ':' || total_changes() AS v FROM pragma_data_version"),
+      select: db.prepare("SELECT key, value FROM settings"),
+    }
+  }
+  return overridesCache
+}
+
+function sameRows(a: SettingsRow[], b: SettingsRow[]): boolean {
+  return a.length === b.length && a.every((row, i) => row.key === b[i].key && row.value === b[i].value)
+}
+
 function loadOverridesFromDb(): Partial<RuntimeSettings> {
   try {
     const db = getDb()
-    const rows = db
-      .prepare("SELECT key, value FROM settings")
-      .all() as Array<{ key: string; value: string }>
+    const cache = cacheFor(db)
+    const secret = appSecretForSettingsAtRest()
+    // Read the version before the rows, so a write in between forces another read.
+    const seen = cache.version.get()?.v
+    const reusable = cache.overrides && cache.rows && cache.secret === secret && !db.inTransaction
+    if (reusable && cache.seen === seen) return { ...cache.overrides }
 
-    const result: Partial<RuntimeSettings> = {}
-    for (const { key, value } of rows) {
-      if (!SETTINGS_KEYS.includes(key as keyof RuntimeSettings)) continue
-      const k = key as keyof RuntimeSettings
-      const decoded = decodeSettingFromDb(key, value)
-      if (decoded.value === null) {
-        if (k === "proxmoxSshPassword") result.proxmoxSshPassword = ""
-        continue
-      }
-      // Coerce stored strings back to the right type
-      if (k === "goadEnabled" || k === "ludushoundEnabled" || k === "ludusAnsibleVerbose" || k === "ludusAnsibleSpeedups" || k === "useLudusHostDns" || k === "ignoreChocolateyChecksums") {
-        (result as Record<string, unknown>)[k] = decoded.value === "true"
-      } else if (k === "sshPort") {
-        const n = parseInt(decoded.value, 10)
-        if (!isNaN(n)) (result as Record<string, unknown>)[k] = n
-      } else {
-        (result as Record<string, unknown>)[k] = decoded.value
-      }
-      if (decoded.needsRewrite) {
-        db.prepare("UPDATE settings SET value = ?, updated_at = ? WHERE key = ?").run(
-          encryptSettingsValueAtRest(decoded.value, appSecretForSettingsAtRest()),
-          Date.now(),
-          key
-        )
-      }
+    const rows = cache.select.all()
+    if (reusable && sameRows(cache.rows!, rows)) {
+      cache.seen = seen
+      return { ...cache.overrides }
     }
-    return result
+    const result = decodeOverrides(db, rows)
+    if (!db.inTransaction) Object.assign(cache, { seen, secret, rows, overrides: result })
+    return { ...result }
   } catch {
     // DB not ready yet or settings table missing — return empty (env vars will be used)
+    overridesCache = null
     return {}
   }
+}
+
+function decodeOverrides(db: BetterSqlite3.Database, rows: SettingsRow[]): Partial<RuntimeSettings> {
+  const result: Partial<RuntimeSettings> = {}
+  for (const { key, value } of rows) {
+    if (!SETTINGS_KEYS.includes(key as keyof RuntimeSettings)) continue
+    const k = key as keyof RuntimeSettings
+    const decoded = decodeSettingFromDb(key, value)
+    if (decoded.value === null) {
+      if (k === "proxmoxSshPassword") result.proxmoxSshPassword = ""
+      continue
+    }
+    // Coerce stored strings back to the right type
+    if (k === "goadEnabled" || k === "ludushoundEnabled" || k === "exerciseEnabled" || k === "ludusAnsibleVerbose" || k === "ludusAnsibleSpeedups" || k === "useLudusHostDns" || k === "ignoreChocolateyChecksums") {
+      (result as Record<string, unknown>)[k] = decoded.value === "true"
+    } else if (k === "sshPort") {
+      const n = parseInt(decoded.value, 10)
+      if (!isNaN(n)) (result as Record<string, unknown>)[k] = n
+    } else {
+      (result as Record<string, unknown>)[k] = decoded.value
+    }
+    if (decoded.needsRewrite) {
+      db.prepare("UPDATE settings SET value = ?, updated_at = ? WHERE key = ?").run(
+        encryptSettingsValueAtRest(decoded.value, appSecretForSettingsAtRest()),
+        Date.now(),
+        key
+      )
+    }
+  }
+  return result
 }
 
 function saveOverridesToDb(patch: Partial<RuntimeSettings>): void {
@@ -306,9 +357,20 @@ export function getSettings(): EffectiveSettings {
   return effective
 }
 
+function sshIdentity(s: EffectiveSettings): string {
+  return JSON.stringify([s.sshHost, s.sshPort, s.proxmoxSshUser, s.proxmoxSshPassword, s.proxmoxSshKeyPath, s.legacySsh])
+}
+
 export function updateSettings(patch: Partial<RuntimeSettings>): EffectiveSettings {
+  const before = getSettings()
   saveOverridesToDb(patch)
-  return getSettings()
+  overridesCache = null
+  const after = getSettings()
+  if (sshIdentity(before) !== sshIdentity(after)) notifyInvalidation("ssh-credentials")
+  if (before.ludusUrl !== after.ludusUrl || before.ludusAdminUrl !== after.ludusAdminUrl) {
+    notifyInvalidation("ludus-write", "*")
+  }
+  return after
 }
 
 const LUX_HOST_UPDATE_KEY_SETTING = "luxHostUpdateKey"

@@ -12,6 +12,8 @@ import { ensureRangeDeployHostPatches } from "@/lib/range/range-deploy-host-patc
 import { isLudushoundCollectionInstalled } from "@/lib/ludushound/ludushound-ansible-requirements"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { getSettings } from "@/lib/settings/settings-store"
+import { resolveSession } from "@/lib/session/session"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { filterLudusDeployTags } from "@/lib/ludus/ludus-deploy-tags"
 import { ensureUserDefinedRolesTag } from "@/lib/ludus/ludus-deploy-only-roles"
@@ -48,6 +50,11 @@ export async function POST(request: NextRequest) {
   const yaml = body.yaml?.trim()
   if (!rangeId || !yaml) {
     return NextResponse.json({ error: "rangeId and yaml are required" }, { status: 400 })
+  }
+  const session = await resolveSession(request)
+  if (session) {
+    const exerciseDenied = await denyExerciseRangeIfNeeded(session, request, rangeId, true)
+    if (exerciseDenied) return exerciseDenied
   }
 
   let safeWorkspaceId: string | undefined

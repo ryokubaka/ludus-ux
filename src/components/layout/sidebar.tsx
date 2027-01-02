@@ -3,6 +3,7 @@
 import { usePathname } from "next/navigation"
 import { useEffect, useRef, useState, useMemo } from "react"
 import { useQuery } from "@tanstack/react-query"
+import { setExerciseOnlyNav, showFullNav, useExerciseOnlyNav } from "@/lib/exercise/participant-nav-client"
 import { cn } from "@/lib/core/utils"
 import { fetchSharedSession } from "@/lib/session/session-fetch"
 import {
@@ -33,6 +34,8 @@ import {
   ExternalLink,
   X,
   Flame,
+  Flag,
+  ClipboardCheck,
 } from "lucide-react"
 import { Separator } from "@/components/ui/separator"
 import { Badge } from "@/components/ui/badge"
@@ -64,6 +67,8 @@ interface NavItem {
   ludushoundOnly?: boolean
   /** Ludus 2.2.0+ Sources API — hidden on older servers */
   ludusSources?: boolean
+  exerciseOnly?: boolean
+  exerciseGrading?: boolean
 }
 
 interface NavGroup {
@@ -76,6 +81,8 @@ const navGroups: NavGroup[] = [
     label: "Overview",
     items: [
       { href: "/", label: "Dashboard", icon: LayoutDashboard },
+      { href: "/exercise", label: "Exercise", icon: Flag, exerciseOnly: true },
+      { href: "/exercise/grading", label: "Grading", icon: ClipboardCheck, exerciseGrading: true },
     ],
   },
   {
@@ -139,11 +146,15 @@ function resolveActiveNavHref(pathname: string, items: NavItem[]): string | null
   return best
 }
 
+/** What an exercise member with no range of their own needs. */
+const EXERCISE_ONLY_NAV = new Set(["/exercise", "/exercise/grading", "/console"])
+
 const ADMIN_CACHE_KEY = "ludus-sidebar-is-admin"
 const GOAD_CACHE_KEY = "ludus-sidebar-goad-enabled"
 /** Window focus re-reads the nav flags at most this often. */
 const NAV_FLAGS_MIN_INTERVAL_MS = 60_000
 const LUDUSHOUND_CACHE_KEY = "ludus-sidebar-ludushound-enabled"
+const EXERCISE_ENABLED_CACHE_KEY = "ludus-sidebar-exercise-enabled"
 
 function navItemVisible(
   item: NavItem,
@@ -151,13 +162,20 @@ function navItemVisible(
     isAdmin: boolean
     goadEnabled: boolean
     ludushoundEnabled: boolean
+    exerciseEnabled: boolean
     sourcesSupported: boolean
+    exerciseVisible: boolean
+    exerciseGrading: boolean
+    exerciseOnly: boolean
   },
 ): boolean {
+  if (ctx.exerciseOnly && !EXERCISE_ONLY_NAV.has(item.href)) return false
   if (item.adminOnly && !ctx.isAdmin) return false
   if (item.goadOnly && !ctx.goadEnabled) return false
   if (item.ludushoundOnly && !ctx.ludushoundEnabled) return false
   if (item.ludusSources && !ctx.sourcesSupported) return false
+  if (item.exerciseOnly && (!ctx.exerciseEnabled || !ctx.exerciseVisible)) return false
+  if (item.exerciseGrading && (!ctx.exerciseEnabled || !ctx.exerciseGrading)) return false
   return true
 }
 
@@ -190,6 +208,10 @@ export function Sidebar() {
   const [isAdmin, setIsAdmin] = useState(() => !!shell?.isAdmin)
   const [goadEnabled, setGoadEnabled] = useState(true)
   const [ludushoundEnabled, setLudushoundEnabled] = useState(true)
+  const [exerciseEnabled, setExerciseEnabled] = useState(false)
+  const [exerciseVisible, setExerciseVisible] = useState(false)
+  const [exerciseGrading, setExerciseGrading] = useState(false)
+  const exerciseOnly = useExerciseOnlyNav()
   const [logoKey, setLogoKey] = useState(0)
   const { ranges, selectedRangeId, selectRange, loading: rangesLoading, rangeSelectionLocked } = useRange()
   const [rangeDropdownOpen, setRangeDropdownOpen] = useState(false)
@@ -265,8 +287,8 @@ export function Sidebar() {
   const ludusVersion = versionData ? (versionData.result || versionData.version || "") : ""
   const sourcesSupported = ludusVersion !== "" && ludusSupportsSources(ludusVersion)
   const navCtx = useMemo(
-    () => ({ isAdmin, goadEnabled, ludushoundEnabled, sourcesSupported }),
-    [isAdmin, goadEnabled, ludushoundEnabled, sourcesSupported],
+    () => ({ isAdmin, goadEnabled, ludushoundEnabled, exerciseEnabled, sourcesSupported, exerciseVisible, exerciseGrading, exerciseOnly }),
+    [isAdmin, goadEnabled, ludushoundEnabled, exerciseEnabled, sourcesSupported, exerciseVisible, exerciseGrading, exerciseOnly],
   )
 
   useEffect(() => {
@@ -290,10 +312,39 @@ export function Sidebar() {
   }, [shell?.username])
 
   useEffect(() => {
+    let cancelled = false
+    const refreshExerciseAccess = () => {
+      fetch("/api/exercise/me")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (cancelled || !data) return
+          if (typeof data.enabled === "boolean") {
+            setExerciseEnabled(data.enabled)
+            try {
+              sessionStorage.setItem(EXERCISE_ENABLED_CACHE_KEY, String(data.enabled))
+            } catch { /* ignore */ }
+          }
+          setExerciseVisible(!!data.visible)
+          setExerciseGrading(!!data.canSeeGrading)
+          setExerciseOnlyNav(!!data.exerciseOnly)
+        })
+        .catch(() => {})
+    }
+    refreshExerciseAccess()
+    window.addEventListener("lux-settings-updated", refreshExerciseAccess)
+    return () => {
+      cancelled = true
+      window.removeEventListener("lux-settings-updated", refreshExerciseAccess)
+    }
+  }, [shell?.username])
+
+  useEffect(() => {
     const cachedGoad = sessionStorage.getItem(GOAD_CACHE_KEY)
     if (cachedGoad !== null) setGoadEnabled(cachedGoad !== "false")
     const cachedLh = sessionStorage.getItem(LUDUSHOUND_CACHE_KEY)
     if (cachedLh !== null) setLudushoundEnabled(cachedLh !== "false")
+    const cachedExercise = sessionStorage.getItem(EXERCISE_ENABLED_CACHE_KEY)
+    if (cachedExercise !== null) setExerciseEnabled(cachedExercise === "true")
 
     let lastRefresh = 0
     const refreshNavFlags = () => {
@@ -308,6 +359,10 @@ export function Sidebar() {
           if (data && typeof data.ludushoundEnabled === "boolean") {
             setLudushoundEnabled(data.ludushoundEnabled)
             sessionStorage.setItem(LUDUSHOUND_CACHE_KEY, String(data.ludushoundEnabled))
+          }
+          if (data && typeof data.exerciseEnabled === "boolean") {
+            setExerciseEnabled(data.exerciseEnabled)
+            sessionStorage.setItem(EXERCISE_ENABLED_CACHE_KEY, String(data.exerciseEnabled))
           }
         })
         .catch(() => {})
@@ -369,7 +424,7 @@ export function Sidebar() {
           <Tooltip>
             <TooltipTrigger asChild>
               <AppNavLink
-                href="/"
+                href={exerciseOnly ? "/exercise" : "/"}
                 className={cn(
                   "flex items-center gap-3 hover:opacity-80 transition-opacity flex-shrink-0",
                   collapsed ? "px-3 py-5 justify-center" : "px-6 py-5",
@@ -408,7 +463,7 @@ export function Sidebar() {
         <Separator className="bg-sidebar-border" />
 
         {/* Range selector */}
-        {!rangesLoading && ranges.length > 0 && (
+        {!rangesLoading && ranges.length > 0 && !exerciseOnly && (
           <div className={cn("py-2", collapsed ? "px-2" : "px-3")}>
             {!collapsed && (
               <p className="px-3 mb-1 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
@@ -619,6 +674,11 @@ export function Sidebar() {
               </div>
             )
           })}
+          {exerciseOnly && !collapsed && (
+            <button type="button" onClick={showFullNav} className="px-3 text-xs text-muted-foreground hover:text-foreground hover:underline">
+              Show all range tools
+            </button>
+          )}
         </nav>
 
         {/* Footer / Collapse toggle */}

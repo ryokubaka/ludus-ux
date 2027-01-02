@@ -138,6 +138,7 @@
     <span id="badge-label">Connected</span>
   </div>
 
+  <script src="/exercise-inbox.js" defer></script>
   <script type="module">
     const params  = new URLSearchParams(window.location.search)
     const vmId    = params.get('vmId')
@@ -204,7 +205,9 @@
       )
       if (!res.ok) {
         const d = await res.json().catch(() => ({}))
-        throw new Error(d.error || `HTTP ${res.status}`)
+        const error = new Error(d.error || `HTTP ${res.status}`)
+        if (res.status === 401 || res.status === 403) error.noRetry = true
+        throw error
       }
       return res.json()
     }
@@ -224,13 +227,13 @@
       try {
         info = await fetchVncInfo()
       } catch (e) {
-        if (autoReconnectCount < MAX_AUTO_RECONNECTS) {
+        if (!e.noRetry && autoReconnectCount < MAX_AUTO_RECONNECTS) {
           autoReconnectCount++
           showReconnecting(autoReconnectCount)
           await delay(2000)
           return connectVnc()
         }
-        showError(`Failed to get VNC ticket: ${e.message}`, null)
+        showError(e.noRetry ? e.message : `Failed to get VNC ticket: ${e.message}`, null)
         return
       }
 
@@ -251,15 +254,24 @@
 
       activeRfb = rfb
       rfb.scaleViewport = true
-      rfb.resizeSession = true
+      rfb.resizeSession = !info.viewOnly
+      if (info.viewOnly) {
+        rfb.viewOnly = true
+        const cadBtn = document.getElementById('btn-cad')
+        if (cadBtn) cadBtn.style.display = 'none'
+      }
 
       rfb.addEventListener('connect', () => {
         if (rfb !== activeRfb) return  // stale instance
         autoReconnectCount = 0  // reset counter on a successful connection
         overlay.classList.add('hidden')
         badge.style.display = 'flex'
-        document.getElementById('badge-label').textContent = `${vmName} · Connected`
-        setTimeout(() => { badge.style.opacity = '0' }, 5000)
+        document.getElementById('badge-label').textContent = info.viewOnly
+          ? `${vmName} · View-only`
+          : `${vmName} · Connected`
+        if (!info.viewOnly) {
+          setTimeout(() => { badge.style.opacity = '0' }, 5000)
+        }
       })
 
       rfb.addEventListener('disconnect', async (e) => {
@@ -334,8 +346,10 @@
     })
 
     document.getElementById('btn-cad').addEventListener('click', () => {
-      if (activeRfb) activeRfb.sendCtrlAltDel()
-      flashToast('Ctrl+Alt+Del sent')
+      if (activeRfb && !activeRfb.viewOnly) {
+        activeRfb.sendCtrlAltDel()
+        flashToast('Ctrl+Alt+Del sent')
+      }
     })
 
     document.getElementById('btn-fullscreen').addEventListener('click', () => {

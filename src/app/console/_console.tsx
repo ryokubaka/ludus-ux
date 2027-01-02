@@ -34,11 +34,14 @@ import { useToast } from "@/hooks/use-toast"
 import { useConfirm } from "@/hooks/use-confirm"
 import { ConfirmBar } from "@/components/ui/confirm-bar"
 
-interface FlatVM extends VMObject {
+interface FlatVM extends Omit<VMObject, "poweredOn"> {
+  poweredOn?: boolean
   rangeID: string
+  exerciseId?: string
+  canPower?: boolean
 }
 
-function vmDisplayName(vm: VMObject) {
+function vmDisplayName(vm: Pick<VMObject, "name" | "vmName" | "ID">) {
   return vm.name || vm.vmName || `vm-${vm.ID}`
 }
 
@@ -62,6 +65,7 @@ function ConsolePageInner() {
   // All VMs keyed by rangeID — fetched once per range on selection
   const [allVms, setAllVms] = useState<FlatVM[]>([])
   const [loading, setLoading] = useState(false)
+  const [consoleViewOnly, setConsoleViewOnly] = useState(false)
 
   // Range picker dropdown
   const [rangePickerOpen, setRangePickerOpen] = useState(false)
@@ -86,9 +90,13 @@ function ConsolePageInner() {
   const { toast } = useToast()
   const { pendingAction: pendingConfirm, confirm, cancelConfirm, commitConfirm } = useConfirm()
 
-  // VMs visible in the picker — filtered to the selected range, deduplicated by proxmoxID
+  // VMs visible in the picker — filtered to the selected range, deduplicated by proxmoxID.
+  // Brokered exercise VMs are always kept visible when the user has no personal range selected
+  // or when the selected range matches their exercise slot.
   const vms = useMemo<FlatVM[]>(() => {
-    const list = selectedRangeId ? allVms.filter((v) => v.rangeID === selectedRangeId) : allVms
+    const list = selectedRangeId
+      ? allVms.filter((v) => v.rangeID === selectedRangeId || v.rangeID.startsWith("exercise:"))
+      : allVms
     const seen = new Set<number | string>()
     const deduped = list.filter((v) => {
       const key = v.proxmoxID ?? v.ID
@@ -115,7 +123,7 @@ function ConsolePageInner() {
             const rid = range.rangeID || range.name || "range"
             const rawVMs = range.VMs || (range as RangeObject & { vms?: VMObject[] }).vms || []
             const newVMs = dedupeVMs(rawVMs)
-            const prevVMs = prev.filter((v) => v.rangeID === rid)
+            const prevVMs = prev.filter((v): v is FlatVM & VMObject => v.rangeID === rid && v.poweredOn !== undefined)
             const stateUpper = (range.rangeState || "").toString().toUpperCase()
             const vmList = resolveVmListForRangeQuery({
               data: range as RangeObject,
@@ -162,6 +170,46 @@ function ConsolePageInner() {
     fetchVms(selectedRangeId)
   }, [fetchVms, selectedRangeId])
 
+  // Also load brokered exercise VMs visible to the signed-in cell so cell users
+  // who have no direct Ludus range permissions can still open consoles from /console.
+  useEffect(() => {
+    let cancelled = false
+    fetch("/api/exercise/console")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: {
+        vms?: Array<{
+          proxmoxId: number
+          name: string
+          ip?: string | null
+          rangeId: string
+          slotName: string
+          exerciseId: string
+          canPower: boolean
+        }>
+      } | null) => {
+        if (cancelled || !data?.vms?.length) return
+        const exerciseFlat: FlatVM[] = data.vms.map((vm) => ({
+          ID: vm.proxmoxId,
+          proxmoxID: vm.proxmoxId,
+          rangeNumber: 0,
+          name: `${vm.name} (${vm.slotName})`,
+          ip: vm.ip || "",
+          rangeID: `exercise:${vm.rangeId}`,
+          exerciseId: vm.exerciseId,
+          canPower: vm.canPower,
+        }))
+        setAllVms((prev) => {
+          const existingIds = new Set(prev.map((v) => v.proxmoxID))
+          const added = exerciseFlat.filter((v) => !existingIds.has(v.proxmoxID))
+          return added.length > 0 ? [...prev, ...added] : prev
+        })
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [scopeTag])
+
   // A URL-opened console can start from a stub VM. Replace it once the range list has power state.
   useEffect(() => {
     setActiveVm((current) => {
@@ -198,6 +246,10 @@ function ConsolePageInner() {
     const name = encodeURIComponent(vm.name)
     setIframeSrc(`/novnc-console.html?vmId=${vmid}&vmName=${name}`)
     setPickerOpen(false)
+    void fetch(`/api/exercise/console?vmId=${encodeURIComponent(vmid)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { viewOnly?: boolean } | null) => setConsoleViewOnly(!!data?.viewOnly))
+      .catch(() => setConsoleViewOnly(false))
   }
 
   async function downloadVv() {
@@ -238,6 +290,7 @@ function ConsolePageInner() {
   }
 
   const vmRunning = activeVm ? vmIsRunning(activeVm) : false
+  const powerKnown = activeVm ? activeVm.poweredOn !== undefined || activeVm.powerState !== undefined : false
 
   function rememberPower(proxmoxID: number, on: boolean) {
     const powerState = on ? "running" : "stopped"
@@ -250,6 +303,33 @@ function ConsolePageInner() {
     const name = powerVmName(activeVm)
     const rangeId = activeVm.rangeID || selectedRangeId || undefined
     const proxmoxID = activeVm.proxmoxID
+    if (activeVm.exerciseId) {
+      setPowerPending(action)
+      try {
+        const res = await fetch(
+          `/api/exercise/${encodeURIComponent(activeVm.exerciseId)}/vms/${proxmoxID}/power`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: action === "on" ? "start" : action === "off" ? "stop" : "reset" }),
+          },
+        )
+        const data = (await res.json().catch(() => ({}))) as { error?: string }
+        if (!res.ok) {
+          toast({ variant: "destructive", title: "Power action failed", description: data.error || name })
+          return
+        }
+        rememberPower(proxmoxID, action !== "off")
+        toast({
+          title: action === "on" ? "Powered on" : action === "off" ? "Powered off" : "Restarted",
+          description: name,
+        })
+        if (action !== "off") reloadConsole()
+      } finally {
+        setPowerPending(null)
+      }
+      return
+    }
     if (!rangeId) {
       toast({ variant: "destructive", title: "No range", description: "Select a range before changing power." })
       return
@@ -409,7 +489,7 @@ function ConsolePageInner() {
             {activeVm ? (
               <>
                 <Circle
-                  className={`h-2 w-2 shrink-0 ${activeVm.poweredOn ? "fill-status-success text-status-success" : "fill-zinc-500 text-zinc-500"}`}
+                  className={`h-2 w-2 shrink-0 ${activeVm.poweredOn === undefined ? "text-zinc-500" : activeVm.poweredOn ? "fill-status-success text-status-success" : "fill-zinc-500 text-zinc-500"}`}
                 />
                 <span className="max-w-[220px] truncate">{activeVm.name}</span>
               </>
@@ -440,7 +520,7 @@ function ConsolePageInner() {
                       className="flex-1 flex items-center gap-2.5 px-4 py-2 text-left"
                     >
                       <Circle
-                        className={`h-2 w-2 shrink-0 ${vm.poweredOn ? "fill-status-success text-status-success" : "fill-zinc-600 text-zinc-600"}`}
+                        className={`h-2 w-2 shrink-0 ${vm.poweredOn === undefined ? "text-zinc-600" : vm.poweredOn ? "fill-status-success text-status-success" : "fill-zinc-600 text-zinc-600"}`}
                       />
                       <div className="flex-1">
                         <div className="text-xs text-zinc-200 whitespace-nowrap">{vm.name}</div>
@@ -499,7 +579,7 @@ function ConsolePageInner() {
         )}
 
         {/* Download .vv + virt-viewer hint */}
-        {activeVm && (
+        {activeVm && !consoleViewOnly && (
           <>
             <div className="h-4 w-px bg-zinc-700 mx-1" />
             <button
@@ -526,13 +606,13 @@ function ConsolePageInner() {
 
         <div className="flex-1" />
 
-        {activeVm && (
+        {activeVm && !consoleViewOnly && activeVm.canPower !== false && (
           <div className="flex items-center gap-1.5" role="group" aria-label="Power">
             <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Power</span>
             <button
               type="button"
               onClick={() => askPower("on")}
-              disabled={!!powerPending || !!pendingConfirm || vmRunning}
+              disabled={!!powerPending || !!pendingConfirm || (powerKnown && vmRunning)}
               title="Power on this VM"
               className="flex items-center gap-1 rounded-md border border-status-success/40 bg-zinc-900 px-2 py-1 text-xs text-status-success hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -544,7 +624,7 @@ function ConsolePageInner() {
             <button
               type="button"
               onClick={() => askPower("restart")}
-              disabled={!!powerPending || !!pendingConfirm || !vmRunning}
+              disabled={!!powerPending || !!pendingConfirm || (powerKnown && !vmRunning)}
               title="Restart this VM. It powers off, then back on."
               className="flex items-center gap-1 rounded-md border border-status-info/40 bg-zinc-900 px-2 py-1 text-xs text-status-info hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -556,7 +636,7 @@ function ConsolePageInner() {
             <button
               type="button"
               onClick={() => askPower("off")}
-              disabled={!!powerPending || !!pendingConfirm || !vmRunning}
+              disabled={!!powerPending || !!pendingConfirm || (powerKnown && !vmRunning)}
               title="Power off this VM"
               className="flex items-center gap-1 rounded-md border border-status-error/40 bg-status-error/15 px-2 py-1 text-xs text-status-error hover:bg-status-error/25 disabled:cursor-not-allowed disabled:opacity-40"
             >

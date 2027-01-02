@@ -87,6 +87,30 @@ describe("installMissingAnsibleRequirementsServer", () => {
       expect.anything(),
     )
   })
+
+  it("passes global:true to Ludus role and collection install", async () => {
+    vi.mocked(ludusPost).mockResolvedValue({ status: 201, data: { result: "ok" } })
+
+    await installMissingAnsibleRequirementsServer(
+      "ADMIN.key",
+      [
+        { kind: "role", name: "geerlingguy.docker" },
+        { kind: "collection", name: "ansible.windows" },
+      ],
+      { global: true },
+    )
+
+    expect(ludusPost).toHaveBeenCalledWith(
+      "/ansible/role",
+      expect.objectContaining({ role: "geerlingguy.docker", action: "install", global: true }),
+      expect.objectContaining({ apiKey: "ADMIN.key" }),
+    )
+    expect(ludusPost).toHaveBeenCalledWith(
+      "/ansible/collection",
+      expect.objectContaining({ collection: "ansible.windows", action: "install", global: true }),
+      expect.objectContaining({ apiKey: "ADMIN.key" }),
+    )
+  })
 })
 
 describe("fetchInstalledAnsibleServer", () => {

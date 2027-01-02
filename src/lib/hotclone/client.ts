@@ -4,6 +4,7 @@
  * Every call sends the impersonation header the other pages send. A non-2xx
  * answer throws `HotcloneClientError`.
  */
+import type { BlueprintRequirement } from "@/lib/blueprints/blueprint-dependencies"
 import { readImpersonationHeadersFromSessionStorage } from "@/lib/session/impersonation-headers"
 import type { HotcloneErrorCode } from "@/lib/hotclone/errors"
 import type {
@@ -144,6 +145,42 @@ export function listConversionCandidates(opts: {
   const params = new URLSearchParams({ kind: opts.kind ?? "all" })
   if (opts.lab?.trim()) params.set("lab", opts.lab.trim())
   return request("GET", `/sources/candidates?${params.toString()}`)
+}
+
+export interface HotcloneBlueprintDependencyCheckResponse {
+  blueprintId: string
+  targetUser: string
+  required: BlueprintRequirement[]
+  missing: BlueprintRequirement[]
+  adminOnlyNames: string[]
+  ready: boolean
+  templatesReady: boolean
+  requirementsYaml?: string
+  detailAvailable: boolean
+}
+
+export interface HotcloneBlueprintDependencyInstallResponse {
+  ok: boolean
+  installed: string[]
+  failed: Array<{ name: string; error: string }>
+  check: HotcloneBlueprintDependencyCheckResponse
+}
+
+export function checkHotcloneBlueprintDependencies(
+  blueprintId: string,
+): Promise<HotcloneBlueprintDependencyCheckResponse> {
+  const params = new URLSearchParams({ blueprintId: blueprintId.trim() })
+  return request("GET", `/sources/dependencies?${params.toString()}`)
+}
+
+export function installHotcloneBlueprintDependencies(
+  blueprintId: string,
+  missing?: BlueprintRequirement[],
+): Promise<HotcloneBlueprintDependencyInstallResponse> {
+  return request("POST", "/sources/dependencies", {
+    blueprintId: blueprintId.trim(),
+    ...(missing && missing.length > 0 ? { missing } : {}),
+  })
 }
 
 export function preflightSourceConversion(opts: {

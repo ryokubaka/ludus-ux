@@ -13,16 +13,30 @@
 import "server-only"
 
 import type { HostResourceNode, HostResourcesPayload, HostResourcesSnapshot } from "@/lib/proxmox/host-resources"
-import { parseClusterResourceNodes } from "@/lib/proxmox/proxmox-node-metrics-parse"
+import {
+  parseClusterResourceNodes,
+  parseClusterResourceSummary,
+  type ClusterResourceSummary,
+} from "@/lib/proxmox/proxmox-node-metrics-parse"
+import { ludusStorageProbeVmids, mostCommon, vmDiskStorages } from "@/lib/proxmox/ludus-storage"
 import { requireProxmoxSsh } from "@/lib/ssh/root-ssh-auth"
 import { sshExec } from "@/lib/ssh/proxmox-ssh"
 import { recordCacheAccess } from "@/lib/core/cache-metrics"
+
+export type HostResourcesReadResult = {
+  nodes: HostResourceNode[]
+  summary?: ClusterResourceSummary | null
+}
 
 /** Re-read the host when the snapshot is older than this. */
 const REFRESH_MS = 15_000
 
 /** Do not start another SSH read sooner than this after a failure. */
 const RETRY_MS = 10_000
+
+/** The Ludus storage setting rarely changes; a miss is retried sooner. */
+const STORAGE_TTL_MS = 10 * 60_000
+const STORAGE_MISS_TTL_MS = 60_000
 
 export interface HostResourcesCache {
   /**
@@ -48,7 +62,7 @@ export interface HostResourcesRead {
 }
 
 export function createHostResourcesCache(options: {
-  read: () => Promise<HostResourceNode[]>
+  read: () => Promise<HostResourceNode[] | HostResourcesReadResult>
   now?: () => number
   refreshMs?: number
   retryMs?: number
@@ -67,6 +81,7 @@ export function createHostResourcesCache(options: {
     return {
       capturedAt: snapshot.capturedAt,
       nodes: snapshot.nodes,
+      ...(snapshot.summary ? { summary: snapshot.summary } : {}),
       refreshing: inflight !== null,
       ...(lastError ? { error: lastError } : {}),
     }
@@ -81,8 +96,10 @@ export function createHostResourcesCache(options: {
     lastAttemptAt = at
     inflight = options
       .read()
-      .then((nodes) => {
-        snapshot = { capturedAt: now(), nodes }
+      .then((result) => {
+        const nodes = Array.isArray(result) ? result : result.nodes
+        const summary = Array.isArray(result) ? null : (result.summary ?? null)
+        snapshot = { capturedAt: now(), nodes, ...(summary ? { summary } : {}) }
         lastError = null
       })
       .catch((err) => {
@@ -137,7 +154,31 @@ export function createHostResourcesCache(options: {
   }
 }
 
-async function readHostResourcesFromHost(): Promise<HostResourceNode[]> {
+/**
+ * The storage Ludus puts VM disks on, read from a few of its VMs and remembered.
+ * `readConfig` returns `qm config` output. A VM on another node cannot be read
+ * from this one, so a failed read is skipped.
+ */
+export function createLudusStorageLookup(now: () => number = () => Date.now()) {
+  let known: { storage: string | null; until: number } | null = null
+  return async (
+    clusterResourcesJson: string,
+    readConfig: (vmid: number) => Promise<string>,
+  ): Promise<string | null> => {
+    if (known && now() < known.until) return known.storage
+    const names: string[] = []
+    for (const vmid of ludusStorageProbeVmids(clusterResourcesJson)) {
+      names.push(...vmDiskStorages(await readConfig(vmid).catch(() => "")))
+    }
+    const storage = mostCommon(names)
+    known = { storage, until: now() + (storage ? STORAGE_TTL_MS : STORAGE_MISS_TTL_MS) }
+    return storage
+  }
+}
+
+const ludusStorageLookup = createLudusStorageLookup()
+
+async function readHostResourcesFromHost(): Promise<HostResourcesReadResult> {
   const ssh = requireProxmoxSsh()
   if (!ssh.ok) throw new Error(ssh.error)
   const { sshHost, sshPort, sshUser, sshPass } = ssh.creds
@@ -154,7 +195,10 @@ async function readHostResourcesFromHost(): Promise<HostResourceNode[]> {
     .map(([name, sample]) => ({ name, ...sample }))
     .sort((a, b) => a.name.localeCompare(b.name))
   if (!nodes.length) throw new Error("No Proxmox nodes returned from pvesh")
-  return nodes
+  const storage = await ludusStorageLookup(resourcesJson, (vmid) =>
+    sshExec(sshHost, sshPort, sshUser, sshPass, ["qm-config", String(vmid)]),
+  )
+  return { nodes, summary: parseClusterResourceSummary(resourcesJson, storage) }
 }
 
 const hostResourcesCache = createHostResourcesCache({ read: readHostResourcesFromHost })

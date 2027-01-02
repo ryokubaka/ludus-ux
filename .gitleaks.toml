@@ -44,4 +44,6 @@ regexes = [
   '''\bSECRETKEY-0123456789\b''',
   '''\bludus-api-key-ABCDEFGH12345\b''',
   '''\bABCDEFGH12345\b''',
+  '''\b0123456789abcdef0123456789abcdef\b''',
+  '''\b0123456789abcdef\b''',
 ]

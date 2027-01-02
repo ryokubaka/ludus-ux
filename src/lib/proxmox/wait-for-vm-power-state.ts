@@ -3,7 +3,7 @@ import type { VMObject } from "@/lib/core/types"
 
 export type PowerAction = "on" | "off"
 
-export function vmDisplayName(vm: VMObject): string {
+export function vmDisplayName(vm: Pick<VMObject, "name" | "vmName" | "ID">): string {
   return vm.name || vm.vmName || `vm-${vm.ID}`
 }
 

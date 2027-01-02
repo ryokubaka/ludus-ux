@@ -8,6 +8,7 @@ import http from "http"
 import https from "https"
 import { isLudusTlsInsecure } from "@/lib/settings/tls-insecure-env"
 import { sanitizeLogArgument } from "@/lib/logs/log-safe"
+import { notifyInvalidation } from "@/lib/core/process-invalidation"
 
 function requestError(err: unknown): Error {
   const source = err instanceof Error ? err : new Error(String(err))
@@ -173,5 +174,12 @@ async function fetchSameHost(
 
 /** Fetch Ludus, PocketBase, or Proxmox. Certificate checks follow LUDUS_TLS_INSECURE. */
 export function ludusFetch(input: string | URL, init?: RequestInit): Promise<Response> {
-  return fetchSameHost(assertLudusFetchUrl(input), init, isLudusTlsInsecure())
+  const url = assertLudusFetchUrl(input)
+  const pending = fetchSameHost(url, init, isLudusTlsInsecure())
+  const method = (init?.method ?? "GET").toUpperCase()
+  const api = url.pathname.indexOf("/api/v2/")
+  if (method === "GET" || method === "HEAD" || api < 0) return pending
+  // Every Ludus API write passes here. A failed or timed-out write may still have applied.
+  const path = url.pathname.slice(api + "/api/v2".length)
+  return pending.finally(() => notifyInvalidation("ludus-write", path))
 }

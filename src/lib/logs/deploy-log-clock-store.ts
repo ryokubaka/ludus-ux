@@ -5,6 +5,7 @@
 
 import { randomBytes } from "crypto"
 import { getDb } from "@/lib/core/db"
+import { throttlePrune } from "@/lib/core/prune-throttle"
 import type { DeployLogClockEntry } from "@/lib/logs/log-line-timestamp"
 
 const PRUNE_MS = 60 * 24 * 60 * 60 * 1000
@@ -82,7 +83,12 @@ export function newDeployLogClockId(): string {
   return randomBytes(8).toString("hex")
 }
 
+const sweepClocks = throttlePrune(60 * 60_000, (db) => {
+  db.prepare(`DELETE FROM deploy_log_clock WHERE updated_at < ?`).run(Date.now() - PRUNE_MS)
+})
+
+/** Drops clocks past retention, at most once an hour. */
 export function pruneDeployLogClocks(): void {
   ensureTables()
-  getDb().prepare(`DELETE FROM deploy_log_clock WHERE updated_at < ?`).run(Date.now() - PRUNE_MS)
+  sweepClocks(getDb())
 }

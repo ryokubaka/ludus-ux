@@ -17,6 +17,7 @@
 
 import { NextRequest, NextResponse } from "next/server"
 import { requireSession } from "@/lib/session/require-session"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import { effectiveImpersonatedOperatorUsername } from "@/lib/admin/admin-impersonation-request"
 import {
   getPendingAllowsWithTimestamps,
@@ -55,6 +56,8 @@ export async function GET(request: NextRequest) {
 
   const rangeId = request.nextUrl.searchParams.get("rangeId")
   if (!rangeId) return NextResponse.json({ error: "rangeId required" }, { status: 400 })
+  const exerciseDenied = await denyExerciseRangeIfNeeded(session, request, rangeId, false)
+  if (exerciseDenied) return exerciseDenied
 
   const { effectiveUsername } = await getEffective(request, session)
   const pendingTs = getPendingAllowsWithTimestamps(rangeId, effectiveUsername)
@@ -105,6 +108,8 @@ export async function POST(request: NextRequest) {
   if (!rangeId || !entry) {
     return NextResponse.json({ error: "rangeId and entry required" }, { status: 400 })
   }
+  const exerciseDenied = await denyExerciseRangeIfNeeded(session, request, rangeId, true)
+  if (exerciseDenied) return exerciseDenied
   if (opType !== "add" && opType !== "remove") {
     return NextResponse.json({ error: "opType must be 'add' or 'remove'" }, { status: 400 })
   }
@@ -130,6 +135,8 @@ export async function DELETE(request: NextRequest) {
   if (!rangeId || !entries || !Array.isArray(entries)) {
     return NextResponse.json({ error: "rangeId and entries[] required" }, { status: 400 })
   }
+  const exerciseDenied = await denyExerciseRangeIfNeeded(session, request, rangeId, true)
+  if (exerciseDenied) return exerciseDenied
   if (opType !== "add" && opType !== "remove") {
     return NextResponse.json({ error: "opType must be 'add' or 'remove'" }, { status: 400 })
   }

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { requireSession } from "@/lib/session/require-session"
 import { requireAdmin } from "@/lib/session/require-admin"
+import { denyExerciseRangeIfNeeded } from "@/lib/exercise/guard"
 import { insertVmOperation, listVmOperations } from "@/lib/logs/vm-operation-log"
 import { effectiveImpersonatedOperatorUsername } from "@/lib/admin/admin-impersonation-request"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
@@ -27,6 +28,10 @@ export async function GET(request: NextRequest) {
 
   const url = new URL(request.url)
   const rangeId = url.searchParams.get("rangeId")?.trim() || null
+  if (rangeId) {
+    const exerciseDenied = await denyExerciseRangeIfNeeded(session, request, rangeId, false)
+    if (exerciseDenied) return exerciseDenied
+  }
   const instanceId = url.searchParams.get("instanceId")?.trim() || null
   const limitRaw = url.searchParams.get("limit")
   const limit = limitRaw ? parseInt(limitRaw, 10) : undefined

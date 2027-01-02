@@ -96,8 +96,9 @@ export async function ludusRequest<T = unknown>(
   const apiPath = cleanPath.startsWith("/api/v2") ? cleanPath : `/api/v2${cleanPath}`
   const url = `${cleanBase}${apiPath}`
 
+  const isFormData = typeof FormData !== "undefined" && body instanceof FormData
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
+    ...(isFormData ? {} : { "Content-Type": "application/json" }),
     "X-API-KEY": apiKey,
   }
 
@@ -117,7 +118,7 @@ export async function ludusRequest<T = unknown>(
     }
 
     if (body !== undefined) {
-      fetchOptions.body = typeof body === "string" ? body : JSON.stringify(body)
+      fetchOptions.body = isFormData ? body : typeof body === "string" ? body : JSON.stringify(body)
     }
 
     const response = await ludusFetch(url, fetchOptions)

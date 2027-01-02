@@ -5,6 +5,7 @@ import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { getLuxHostUpdateKey, getSettings, setLuxHostUpdateKey, sshPasswordForUser, type RuntimeSettings } from "@/lib/settings/settings-store"
 import { secretsMatch } from "@/lib/settings/settings-public"
 import { sshExec } from "@/lib/ssh/proxmox-ssh"
+import { notifyInvalidation } from "@/lib/core/process-invalidation"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import {
   LUX_HOST_VERIFY_CMD,
@@ -105,9 +106,9 @@ export async function POST(request: NextRequest) {
   const port = settings.sshPort || 22
   const updateKey = getLuxHostUpdateKey() || randomBytes(32).toString("hex")
   const runAsUser = (command: string, stdin?: string) =>
-    sshExec(host, port, user, password, command, { elevate: false, stdin })
+    sshExec(host, port, user, password, command, { elevate: false, stdin, fresh: true })
   const runAsRoot = (command: string, stdin?: string) =>
-    sshExec(host, port, "root", rootPassword, command, { elevate: false, stdin })
+    sshExec(host, port, "root", rootPassword, command, { elevate: false, stdin, fresh: true })
 
   try {
     const payload = loadLuxHostInstallPayload(user)
@@ -127,6 +128,7 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    notifyInvalidation("ssh-credentials")
     setLuxHostUpdateKey(updateKey)
     resetLuxHostSyncState()
     invalidatePluginStatus()

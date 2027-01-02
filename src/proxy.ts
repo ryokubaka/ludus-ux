@@ -1,5 +1,13 @@
 import { NextRequest, NextResponse } from "next/server"
 import { getSessionFromRequest } from "@/lib/session/session-edge"
+import {
+  PARTICIPANT_COOKIE,
+  PARTICIPANT_LOGIN_API,
+  PARTICIPANT_LOGOUT_API,
+  PARTICIPANT_SESSION_API,
+  participantMayCallApi,
+  participantMayOpenPage,
+} from "@/lib/exercise/platform/access-policy"
 import { publicRedirectUrl, requestOriginAllowed } from "@/lib/core/request-origin"
 
 // Paths that are always public
@@ -7,9 +15,13 @@ const PUBLIC_PREFIXES = [
   "/login",
   "/api/auth/login",
   "/api/auth/logout",
+  PARTICIPANT_LOGIN_API,
+  PARTICIPANT_LOGOUT_API,
+  PARTICIPANT_SESSION_API,
   "/api/health",
   "/api/metrics",
   "/api/logo",
+  "/api/exercise/gateway/",
   "/_next",
   "/favicon",
 ]
@@ -99,6 +111,21 @@ export async function proxy(request: NextRequest) {
   }
 
   const session = await getSessionFromRequest(request)
+
+  if (!session && request.cookies.get(PARTICIPANT_COOKIE)?.value) {
+    // The route or page checks the exercise session itself. This only confines it.
+    const api = pathname.startsWith("/api/")
+    let response: NextResponse
+    if (api ? participantMayCallApi(pathname, request.method) : participantMayOpenPage(pathname)) {
+      response = NextResponse.next()
+    } else if (api) {
+      response = NextResponse.json({ error: "Exercise accounts can only use their exercise." }, { status: 403 })
+    } else {
+      response = NextResponse.redirect(publicRedirectUrl(request, "/exercise"))
+    }
+    applySecurityHeaders(response)
+    return response
+  }
 
   if (!session) {
     if (pathname.startsWith("/api/")) {

@@ -1,0 +1,4 @@
+Exercise marker. This file is harmless text. Delete it to remediate.
+
+Server reached with the default login.
+Next: look for stored credentials and scheduled jobs on this host.

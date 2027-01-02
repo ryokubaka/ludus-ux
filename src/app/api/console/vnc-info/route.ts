@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
-import { resolveSession } from "@/lib/session/session"
+import { requireSession } from "@/lib/session/require-session"
 import { getSettings } from "@/lib/settings/settings-store"
 import { proxmoxLogin, proxmoxGetNodeForVmid, proxmoxCreateVncProxy } from "@/lib/proxmox/proxmox-http"
 import { CONSOLE_PAM_PASSWORD_REQUIRED, resolveSessionProxmoxUser } from "@/lib/session/session-proxmox-user"
@@ -7,51 +7,78 @@ import { storeVncSession } from "@/lib/proxmox/vnc-token-store"
 import { logAndSafeError } from "@/lib/ui/safe-client-error"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 import { isNumericId } from "@/lib/core/validate-id"
+import { participantSessionId } from "@/lib/exercise/platform/access-policy"
+import { denyExerciseConsoleIfNeeded } from "@/lib/exercise/guard"
+import { exerciseProxmoxAuth, exerciseProxmoxNode } from "@/lib/exercise/proxmox-scope"
+import { resolveExerciseProxmoxCredentials, type ExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 
 export async function GET(request: NextRequest) {
-  const session = await resolveSession(request)
-  if (!session) return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
+  const gate = await requireSession(request)
+  if (!gate.ok) return gate.response
+  const { session } = gate
 
   const vmId = request.nextUrl.searchParams.get("vmId")
   const vmName = request.nextUrl.searchParams.get("vmName") || `vm-${vmId}`
-  if (!vmId || !isNumericId(vmId)) return NextResponse.json({ error: "vmId must be a numeric VM identifier" }, { status: 400 })
-
-  const settings = getSettings()
-  const password = (session.sshPassword || "").trim()
-  if (!password) {
-    return NextResponse.json({ error: CONSOLE_PAM_PASSWORD_REQUIRED }, { status: 503 })
+  if (!vmId || !isNumericId(vmId)) {
+    return NextResponse.json({ error: "vmId must be a numeric VM identifier" }, { status: 400 })
   }
 
-  const { sshHost } = settings
+  const exerciseConsole = await denyExerciseConsoleIfNeeded(session, request, Number(vmId), "console")
+  if (exerciseConsole.response) return exerciseConsole.response
 
   try {
-    const user = await resolveSessionProxmoxUser(session)
+    let pveHost: string
+    let pveUser: string
+    let pvePassword: string
+    let creds: ExerciseProxmoxCredentials | null = null
 
-    // Authenticate to Proxmox API as the logged-in user's PAM account.
-    // The PVEAuthCookie is needed so the WebSocket proxy can authenticate the
-    // upstream connection on the browser's behalf — the browser never sees it.
-    const auth = await proxmoxLogin(sshHost, user, password)
-    const node = await proxmoxGetNodeForVmid(sshHost, auth, vmId)
-    const vnc = await proxmoxCreateVncProxy(sshHost, auth, node, vmId)
+    if (exerciseConsole.isExerciseVm) {
+      // Broker exercise VMs using LUX's service Proxmox credential so cell users
+      // never need direct Proxmox or Ludus permissions on exercise ranges.
+      creds = resolveExerciseProxmoxCredentials()
+      pveHost = creds.host
+      pveUser = creds.user
+      pvePassword = creds.password
+    } else {
+      const settings = getSettings()
+      const password = (session.sshPassword || "").trim()
+      if (!password) {
+        return NextResponse.json({ error: CONSOLE_PAM_PASSWORD_REQUIRED }, { status: 503 })
+      }
+      pveHost = settings.sshHost
+      pveUser = await resolveSessionProxmoxUser(session)
+      pvePassword = password
+    }
 
-    // Store all connection data under a short-lived token.
-    // The browser gets the token + the vncticket (needed as VNC password inside
-    // the RFB protocol). The PVEAuthCookie stays server-side only.
+    const auth = creds ? await exerciseProxmoxAuth(creds) : await proxmoxLogin(pveHost, pveUser, pvePassword)
+    const node = creds ? await exerciseProxmoxNode(creds, auth, vmId) : await proxmoxGetNodeForVmid(pveHost, auth, vmId)
+    const vnc = await proxmoxCreateVncProxy(pveHost, auth, node, vmId)
+
+    // Store connection data under a short-lived one-time token.
+    // `viewOnly` is enforced server-side in server/ws-server.ts via RfbViewOnlyFilter.
     const token = storeVncSession({
       username: session.username,
-      pveHost: sshHost,
+      pveHost,
       wsPath: vnc.wsPath,
       port: vnc.port,
       vncticket: vnc.ticket,
       pveAuthCookie: auth.cookie,
-      pveUser: user,
-      pvePassword: password,
+      pveApiToken: auth.apiToken,
+      pveUser,
+      pvePassword,
       node,
       vmid: vmId,
+      viewOnly: exerciseConsole.viewOnly,
+      exerciseId: exerciseConsole.vm?.exerciseId,
+      exerciseCell: exerciseConsole.cell ?? undefined,
+      exerciseUser: exerciseConsole.username,
+      participantSession: participantSessionId(session),
     })
 
-    logLuxRouteAction(request, session, { detail: `vmId=${vmId} vmName=${vmName}` })
-    return NextResponse.json({ token, ticket: vnc.ticket, vmName })
+    logLuxRouteAction(request, session, {
+      detail: `vmId=${vmId} vmName=${vmName}${exerciseConsole.isExerciseVm ? ` exercise=1 viewOnly=${exerciseConsole.viewOnly}` : ""}`,
+    })
+    return NextResponse.json({ token, ticket: vnc.ticket, vmName, viewOnly: exerciseConsole.viewOnly })
   } catch (err) {
     logLuxRouteAction(request, session, { outcome: "failure", detail: "Console connection failed" })
     return NextResponse.json({ error: logAndSafeError("vnc-info", err, "Console connection failed") }, { status: 500 })

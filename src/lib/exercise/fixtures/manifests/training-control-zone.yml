@@ -1,0 +1,179 @@
+# Exercise contract for LUX. Schema: docs/exercise-manifest.md
+# Checked by scripts/check-exercise-manifests.py
+schema_version: 1
+blueprint: training-control-zone
+blueprint_version: 0.2.0
+kind: control_zone
+resources:
+  vms: 1
+  ram_gb: 3
+  cpus: 2
+vms:
+- name: caldera
+  hostname: caldera
+  vlan: 99
+  ip_last_octet: 10
+  os: linux
+  cell: red
+  zone: control
+  role: caldera
+  targetable: false
+  caldera_agent: false
+  services:
+  - name: caldera
+    protocol: http
+    port: 8888
+caldera:
+  vm: caldera
+  port: 8888
+  config_path: /opt/caldera/conf/local.yml
+  api_key_field: api_key_red
+  credentials_path: /etc/caldera/credentials.json
+  service: caldera
+  admin_sources:
+  - 127.0.0.0/8
+  - 192.0.2.254/32
+  - 198.51.100.0/24
+  agent_endpoints:
+  - /beacon
+  - /file/download
+  - /file/upload
+  inbound_rule_comment: Allow other ranges to Caldera 8888
+  inbound_source: 10.0.0.0/8
+markers:
+- key: named-notes
+  ability_id: 82373896-6a75-56a3-ba66-622cfc30697a
+  name: 'Exercise marker: leave named discovery notes'
+  technique: T1082
+  name_fact: exercise.marker
+  default_name: hostinfo
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\Users\Public\Documents\hostinfo.txt
+  - os: linux
+    kind: linux_file_exists
+    file_path: /tmp/hostinfo.txt
+- key: named-stage
+  ability_id: fe3e0736-ea25-5e6a-8d1f-45317ff40248
+  name: 'Exercise marker: stage named file'
+  technique: T1105
+  name_fact: exercise.marker
+  default_name: sysupdate
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\ProgramData\sysupdate.dat
+  - os: linux
+    kind: linux_file_exists
+    file_path: /var/tmp/sysupdate.dat
+- key: named-config
+  ability_id: 7730a7e4-a866-52a3-8263-bf00a6c9f6a5
+  name: 'Exercise marker: leave named collection list'
+  technique: T1074.001
+  name_fact: exercise.marker
+  default_name: archive
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\Windows\Temp\archive.ini
+  - os: linux
+    kind: linux_file_exists
+    file_path: /opt/archive.conf
+- key: named-plan
+  ability_id: a5b4a447-3cff-5690-a500-8bab1c378d5e
+  name: 'Exercise marker: leave named plan for the plant network'
+  technique: T1046
+  name_fact: exercise.marker
+  default_name: netplan
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\Users\Public\netplan.log
+  - os: linux
+    kind: linux_file_exists
+    file_path: /srv/netplan.log
+- key: named-task
+  ability_id: bae64e89-b345-5d21-8ff9-0cd5d0c579f0
+  name: 'Exercise marker: create named no-op scheduled task'
+  technique: T1053.005
+  name_fact: exercise.marker
+  default_name: ExerciseSync
+  checks:
+  - os: windows
+    kind: windows_scheduled_task_exists
+    task_name: ExerciseSync
+- key: named-cron
+  ability_id: 02518381-2e43-5b0a-9d1f-2a0b16e948b9
+  name: 'Exercise marker: create named no-op cron job'
+  technique: T1053.003
+  name_fact: exercise.marker
+  default_name: exercise_sync
+  checks:
+  - os: linux
+    kind: linux_file_exists
+    file_path: /etc/cron.d/exercise_sync
+- key: marker-file-a
+  ability_id: d4c3f9a7-a195-4cc3-a2c6-6e135fc64b45
+  name: 'Exercise marker: create file A'
+  technique: T1105
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\ProgramData\exercise-marker-a.txt
+  - os: linux
+    kind: linux_file_exists
+    file_path: /var/tmp/exercise-marker-a.txt
+- key: marker-file-b
+  ability_id: 5b3fcab9-5c85-44db-905c-5cdbe12014ba
+  name: 'Exercise marker: create file B'
+  technique: T1105
+  checks:
+  - os: windows
+    kind: windows_file_exists
+    file_path: C:\ProgramData\exercise-marker-b.txt
+  - os: linux
+    kind: linux_file_exists
+    file_path: /var/tmp/exercise-marker-b.txt
+- key: marker-task
+  ability_id: 716001ca-fd41-4a4e-b9aa-667c0a49ad59
+  name: 'Exercise marker: create no-op scheduled task'
+  technique: T1053.005
+  checks:
+  - os: windows
+    kind: windows_scheduled_task_exists
+    task_name: ExerciseMarkerTask
+- key: marker-service-stop
+  ability_id: f729143d-0faa-4a7b-b69b-38b1c1817933
+  name: 'Exercise marker: stop dummy service'
+  technique: T1489
+  checks:
+  - os: linux
+    kind: linux_service_stopped
+    service_name: exercise-marker
+- key: marker-setpoint-high
+  ability_id: 0a7aa7dc-ce61-4b6b-970c-bc55eb1015f1
+  name: 'Exercise marker: set simulator setpoint to 85'
+  technique: T0836
+  checks:
+  - os: linux
+    kind: modbus_register_changed
+    modbus_host: sim
+    modbus_port: 502
+    modbus_register: 2
+    expected_baseline_value: 50
+  requires: process_sim
+  value: 85
+- key: marker-setpoint-low
+  ability_id: 6052d47c-46a7-440e-8c58-d5584751e24d
+  name: 'Exercise marker: set simulator setpoint to 15'
+  technique: T0836
+  checks:
+  - os: linux
+    kind: modbus_register_changed
+    modbus_host: sim
+    modbus_port: 502
+    modbus_register: 2
+    expected_baseline_value: 50
+  requires: process_sim
+  value: 15

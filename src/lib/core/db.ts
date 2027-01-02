@@ -27,9 +27,11 @@
  * so it never creates a phantom duplicate row even on repeated startups.
  */
 
+import { createExercisePlatformTables } from "@/lib/exercise/platform/schema"
 import fs from "fs"
 import path from "path"
 import type BetterSqlite3 from "better-sqlite3"
+import { migrateExerciseFlow } from "@/lib/exercise/flow-schema"
 import { encryptGoadTaskSecret, isGoadTaskSecretEncrypted } from "@/lib/goad/goad-task-secret-at-rest"
 
 export const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "data")
@@ -777,6 +779,460 @@ function runMigrations(db: BetterSqlite3.Database): void {
     (db) => {
       db.exec(`ALTER TABLE hotclone_sources ADD COLUMN imported INTEGER NOT NULL DEFAULT 0`)
     },
+
+    // v26 — Cyber training exercise: multi-team slots, versioned YAML scenarios,
+    // per-slot Caldera, out-of-band check runs and scoring, session clock,
+    // white-cell injects, gateway inbox, and separated blue candidate alerts.
+    (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS exercise_scenarios (
+          id           TEXT    PRIMARY KEY,
+          slug         TEXT    NOT NULL,
+          name         TEXT    NOT NULL,
+          version      INTEGER NOT NULL DEFAULT 1,
+          status       TEXT    NOT NULL DEFAULT 'draft',
+          description  TEXT    NOT NULL DEFAULT '',
+          yaml_content TEXT    NOT NULL,
+          created_by   TEXT    NOT NULL,
+          reviewed_by  TEXT,
+          reviewed_at  INTEGER,
+          created_at   INTEGER NOT NULL,
+          updated_at   INTEGER NOT NULL,
+          UNIQUE(slug, version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_scenarios_slug
+          ON exercise_scenarios(slug, version DESC);
+
+        CREATE TABLE IF NOT EXISTS exercises (
+          id               TEXT    PRIMARY KEY,
+          name             TEXT    NOT NULL,
+          description      TEXT    NOT NULL DEFAULT '',
+          range_id         TEXT,
+          status           TEXT    NOT NULL DEFAULT 'draft',
+          scenario_id      TEXT,
+          starting_score   INTEGER NOT NULL DEFAULT 100,
+          check_interval_s INTEGER NOT NULL DEFAULT 60,
+          clock_running    INTEGER NOT NULL DEFAULT 0,
+          clock_started_at INTEGER,
+          clock_elapsed_ms INTEGER NOT NULL DEFAULT 0,
+          created_by       TEXT    NOT NULL,
+          created_at       INTEGER NOT NULL,
+          updated_at       INTEGER NOT NULL,
+          FOREIGN KEY (scenario_id) REFERENCES exercise_scenarios(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS exercise_slots (
+          id                    TEXT    PRIMARY KEY,
+          exercise_id           TEXT    NOT NULL,
+          name                  TEXT    NOT NULL,
+          range_id              TEXT    NOT NULL UNIQUE,
+          range_number          INTEGER,
+          blueprint_id          TEXT    NOT NULL DEFAULT 'ryokubaka-ludus-source-meow/training-range',
+          clean_snapshot_name   TEXT    NOT NULL DEFAULT 'exercise_clean_snapshot',
+          caldera_url           TEXT,
+          caldera_api_key_enc   TEXT,
+          caldera_transport     TEXT    NOT NULL DEFAULT 'direct',
+          caldera_vm_proxmox_id INTEGER,
+          status                TEXT    NOT NULL DEFAULT 'ready',
+          last_error            TEXT,
+          created_at            INTEGER NOT NULL,
+          updated_at            INTEGER NOT NULL,
+          UNIQUE(exercise_id, name),
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_slots_exercise
+          ON exercise_slots(exercise_id);
+
+        CREATE TABLE IF NOT EXISTS exercise_members (
+          exercise_id TEXT NOT NULL,
+          username    TEXT NOT NULL,
+          cell        TEXT NOT NULL,
+          slot_id     TEXT,
+          PRIMARY KEY (exercise_id, username),
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+          FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_members_user
+          ON exercise_members(username);
+        CREATE INDEX IF NOT EXISTS idx_exercise_members_slot
+          ON exercise_members(slot_id);
+
+        CREATE TABLE IF NOT EXISTS exercise_vms (
+          exercise_id TEXT    NOT NULL,
+          slot_id     TEXT    NOT NULL,
+          range_id    TEXT    NOT NULL,
+          proxmox_id  INTEGER NOT NULL UNIQUE,
+          ludus_id    INTEGER,
+          name        TEXT    NOT NULL,
+          ip          TEXT,
+          vlan        INTEGER,
+          os          TEXT    NOT NULL DEFAULT 'unknown',
+          zone        TEXT    NOT NULL DEFAULT 'it',
+          role_tag    TEXT,
+          cell        TEXT    NOT NULL,
+          PRIMARY KEY (slot_id, proxmox_id),
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+          FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_exercise_vms_proxmox
+          ON exercise_vms(proxmox_id);
+        CREATE INDEX IF NOT EXISTS idx_exercise_vms_range_name
+          ON exercise_vms(range_id, name);
+        CREATE INDEX IF NOT EXISTS idx_exercise_vms_exercise
+          ON exercise_vms(exercise_id);
+
+        CREATE TABLE IF NOT EXISTS exercise_effects (
+          id                   TEXT    PRIMARY KEY,
+          exercise_id          TEXT    NOT NULL,
+          slot_id              TEXT,
+          catalog_id           TEXT    NOT NULL,
+          label                TEXT    NOT NULL,
+          mitre_tactic         TEXT,
+          mitre_technique      TEXT,
+          target_proxmox_id    INTEGER,
+          params_json          TEXT,
+          check_spec_json      TEXT,
+          caldera_operation_id TEXT,
+          caldera_link_id      TEXT,
+          caldera_adversary_id TEXT,
+          caldera_ability_id   TEXT,
+          caldera_agent_paw    TEXT,
+          points_penalty       INTEGER NOT NULL DEFAULT 10,
+          points_recovery      INTEGER NOT NULL DEFAULT 5,
+          chosen_by            TEXT    NOT NULL,
+          chosen_at            INTEGER NOT NULL,
+          status               TEXT    NOT NULL,
+          decided_by           TEXT,
+          decided_at           INTEGER,
+          sent_at              INTEGER,
+          error_message        TEXT,
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+          FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_effects_exercise
+          ON exercise_effects(exercise_id, chosen_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_exercise_effects_slot
+          ON exercise_effects(slot_id, chosen_at DESC);
+
+        CREATE TABLE IF NOT EXISTS exercise_grades (
+          id                 TEXT    PRIMARY KEY,
+          exercise_id        TEXT    NOT NULL,
+          slot_id            TEXT,
+          effect_id          TEXT    NOT NULL UNIQUE,
+          status             TEXT    NOT NULL,
+          first_in_effect_at INTEGER,
+          blocked_at         INTEGER,
+          last_checked_at    INTEGER,
+          last_check_source  TEXT    NOT NULL DEFAULT 'manual',
+          last_output        TEXT,
+          recorded_by        TEXT    NOT NULL,
+          recorded_at        INTEGER NOT NULL,
+          note               TEXT,
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+          FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE,
+          FOREIGN KEY (effect_id) REFERENCES exercise_effects(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_grades_slot
+          ON exercise_grades(slot_id);
+
+        CREATE TABLE IF NOT EXISTS exercise_check_runs (
+          id                TEXT    PRIMARY KEY,
+          exercise_id       TEXT    NOT NULL,
+          slot_id           TEXT    NOT NULL,
+          effect_id         TEXT    NOT NULL,
+          target_proxmox_id INTEGER,
+          checked_at        INTEGER NOT NULL,
+          status            TEXT    NOT NULL,
+          exit_code         INTEGER,
+          output_snippet    TEXT,
+          duration_ms       INTEGER NOT NULL DEFAULT 0,
+          source            TEXT    NOT NULL DEFAULT 'auto',
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+          FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE,
+          FOREIGN KEY (effect_id) REFERENCES exercise_effects(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_check_runs_effect
+          ON exercise_check_runs(effect_id, checked_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_exercise_check_runs_exercise
+          ON exercise_check_runs(exercise_id, checked_at DESC);
+
+        CREATE TABLE IF NOT EXISTS exercise_injects (
+          id              TEXT    PRIMARY KEY,
+          exercise_id     TEXT    NOT NULL,
+          slot_id         TEXT,
+          title           TEXT    NOT NULL,
+          body            TEXT    NOT NULL,
+          audience        TEXT    NOT NULL DEFAULT 'blue',
+          offset_minutes  INTEGER,
+          status          TEXT    NOT NULL DEFAULT 'scheduled',
+          delivered_at    INTEGER,
+          delivered_by    TEXT,
+          acknowledged_by TEXT,
+          acknowledged_at INTEGER,
+          created_by      TEXT    NOT NULL,
+          created_at      INTEGER NOT NULL,
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+          FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_injects_exercise
+          ON exercise_injects(exercise_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS exercise_gateways (
+          id                     TEXT    PRIMARY KEY,
+          name                   TEXT    NOT NULL UNIQUE,
+          token_hash             TEXT    NOT NULL UNIQUE,
+          status                 TEXT    NOT NULL DEFAULT 'active',
+          max_proposals_per_hour INTEGER NOT NULL DEFAULT 30,
+          max_payload_bytes      INTEGER NOT NULL DEFAULT 262144,
+          allowed_kinds          TEXT    NOT NULL DEFAULT 'scenario,inject,ability',
+          last_seen_at           INTEGER,
+          created_by             TEXT    NOT NULL,
+          created_at             INTEGER NOT NULL,
+          unplugged_at           INTEGER,
+          unplugged_by           TEXT
+        );
+        CREATE TABLE IF NOT EXISTS exercise_gateway_work (
+          id           TEXT    PRIMARY KEY,
+          gateway_id   TEXT    NOT NULL,
+          exercise_id  TEXT,
+          kind         TEXT    NOT NULL,
+          title        TEXT    NOT NULL,
+          payload_json TEXT    NOT NULL DEFAULT '{}',
+          status       TEXT    NOT NULL DEFAULT 'queued',
+          created_by   TEXT    NOT NULL,
+          created_at   INTEGER NOT NULL,
+          pulled_at    INTEGER,
+          completed_at INTEGER,
+          FOREIGN KEY (gateway_id) REFERENCES exercise_gateways(id) ON DELETE CASCADE,
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_gateway_work_gw
+          ON exercise_gateway_work(gateway_id, status, created_at ASC);
+        CREATE TABLE IF NOT EXISTS exercise_gateway_proposals (
+          id            TEXT    PRIMARY KEY,
+          gateway_id    TEXT    NOT NULL,
+          exercise_id   TEXT,
+          kind          TEXT    NOT NULL,
+          title         TEXT    NOT NULL,
+          summary       TEXT    NOT NULL DEFAULT '',
+          payload_text  TEXT    NOT NULL,
+          status        TEXT    NOT NULL DEFAULT 'pending',
+          submitted_at  INTEGER NOT NULL,
+          decided_by    TEXT,
+          decided_at    INTEGER,
+          decision_note TEXT,
+          FOREIGN KEY (gateway_id) REFERENCES exercise_gateways(id) ON DELETE CASCADE,
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_gateway_proposals_status
+          ON exercise_gateway_proposals(status, submitted_at DESC);
+
+        CREATE TABLE IF NOT EXISTS exercise_candidate_alerts (
+          id           TEXT    PRIMARY KEY,
+          exercise_id  TEXT    NOT NULL,
+          slot_id      TEXT    NOT NULL,
+          source       TEXT    NOT NULL,
+          severity     TEXT    NOT NULL DEFAULT 'medium',
+          title        TEXT    NOT NULL,
+          host         TEXT,
+          details_json TEXT,
+          observed_at  INTEGER NOT NULL,
+          created_at   INTEGER NOT NULL,
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+          FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_candidate_alerts_slot
+          ON exercise_candidate_alerts(slot_id, observed_at DESC);
+      `)
+    },
+
+    // v27 — Exercise slots: optional Hot Clone source + active Hot Clone job tracking.
+    (db) => {
+      const cols = db.prepare("PRAGMA table_info(exercise_slots)").all() as Array<{ name: string }>
+      if (!cols.some((c) => c.name === "hotclone_source_id")) {
+        db.exec(`ALTER TABLE exercise_slots ADD COLUMN hotclone_source_id TEXT`)
+      }
+      if (!cols.some((c) => c.name === "hotclone_job_id")) {
+        db.exec(`ALTER TABLE exercise_slots ADD COLUMN hotclone_job_id TEXT`)
+      }
+    },
+
+    // v28 — Exercise-level shared Control Range Caldera + effect sent_by / killed_by / killed_at audit fields.
+    (db) => {
+      const exCols = db.prepare("PRAGMA table_info(exercises)").all() as Array<{ name: string }>
+      if (!exCols.some((c) => c.name === "control_range_id")) {
+        db.exec(`ALTER TABLE exercises ADD COLUMN control_range_id TEXT`)
+      }
+      if (!exCols.some((c) => c.name === "control_caldera_url")) {
+        db.exec(`ALTER TABLE exercises ADD COLUMN control_caldera_url TEXT`)
+      }
+      if (!exCols.some((c) => c.name === "control_caldera_api_key_enc")) {
+        db.exec(`ALTER TABLE exercises ADD COLUMN control_caldera_api_key_enc TEXT`)
+      }
+      if (!exCols.some((c) => c.name === "control_caldera_transport")) {
+        db.exec(`ALTER TABLE exercises ADD COLUMN control_caldera_transport TEXT NOT NULL DEFAULT 'guest_agent'`)
+      }
+      if (!exCols.some((c) => c.name === "control_caldera_vm_proxmox_id")) {
+        db.exec(`ALTER TABLE exercises ADD COLUMN control_caldera_vm_proxmox_id INTEGER`)
+      }
+
+      const fxCols = db.prepare("PRAGMA table_info(exercise_effects)").all() as Array<{ name: string }>
+      if (!fxCols.some((c) => c.name === "sent_by")) {
+        db.exec(`ALTER TABLE exercise_effects ADD COLUMN sent_by TEXT`)
+      }
+      if (!fxCols.some((c) => c.name === "killed_by")) {
+        db.exec(`ALTER TABLE exercise_effects ADD COLUMN killed_by TEXT`)
+      }
+      if (!fxCols.some((c) => c.name === "killed_at")) {
+        db.exec(`ALTER TABLE exercise_effects ADD COLUMN killed_at INTEGER`)
+      }
+    },
+
+    // v29 — Blue off-limit actions / ROE violation review queue with penalties & playbook branching.
+    (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS exercise_roe_violations (
+          id                      TEXT    PRIMARY KEY,
+          exercise_id             TEXT    NOT NULL,
+          slot_id                 TEXT,
+          rule_id                 TEXT    NOT NULL,
+          label                   TEXT    NOT NULL,
+          severity                TEXT    NOT NULL DEFAULT 'high',
+          source                  TEXT    NOT NULL DEFAULT 'manual',
+          actor_username          TEXT,
+          target_host             TEXT,
+          details                 TEXT    NOT NULL DEFAULT '',
+          points_penalty          INTEGER NOT NULL DEFAULT 15,
+          status                  TEXT    NOT NULL DEFAULT 'pending_review',
+          playbook_branch_id      TEXT,
+          playbook_branch_applied INTEGER NOT NULL DEFAULT 0,
+          branch_inject_id        TEXT,
+          created_by              TEXT    NOT NULL,
+          created_at              INTEGER NOT NULL,
+          reviewed_by             TEXT,
+          reviewed_at             INTEGER,
+          review_note             TEXT,
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+          FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_roe_violations_exercise
+          ON exercise_roe_violations(exercise_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_exercise_roe_violations_slot
+          ON exercise_roe_violations(slot_id, status);
+      `)
+    },
+
+    // v30 — Track Ludus testing mode (internet isolation) status per exercise slot.
+    (db) => {
+      const slotCols = db.prepare("PRAGMA table_info(exercise_slots)").all() as Array<{ name: string }>
+      if (!slotCols.some((c) => c.name === "testing_enabled")) {
+        db.exec(`ALTER TABLE exercise_slots ADD COLUMN testing_enabled INTEGER NOT NULL DEFAULT 0`)
+      }
+      if (!slotCols.some((c) => c.name === "testing_checked_at")) {
+        db.exec(`ALTER TABLE exercise_slots ADD COLUMN testing_checked_at INTEGER`)
+      }
+    },
+
+    // v31 — Red operations mode ('caldera' | 'manual') per exercise.
+    (db) => {
+      const exCols = db.prepare("PRAGMA table_info(exercises)").all() as Array<{ name: string }>
+      if (!exCols.some((c) => c.name === "red_ops_mode")) {
+        db.exec(`ALTER TABLE exercises ADD COLUMN red_ops_mode TEXT NOT NULL DEFAULT 'caldera'`)
+      }
+    },
+
+    // v32 — Follow deleted ranges: a VM that left Ludus keeps its row (for reports) but is
+    // marked removed, and a slot remembers when its clean snapshot was taken.
+    (db) => {
+      const vmCols = db.prepare("PRAGMA table_info(exercise_vms)").all() as Array<{ name: string }>
+      if (!vmCols.some((c) => c.name === "removed_at")) {
+        db.exec(`ALTER TABLE exercise_vms ADD COLUMN removed_at INTEGER`)
+      }
+      if (!vmCols.some((c) => c.name === "removed_reason")) {
+        db.exec(`ALTER TABLE exercise_vms ADD COLUMN removed_reason TEXT`)
+      }
+      const slotCols = db.prepare("PRAGMA table_info(exercise_slots)").all() as Array<{ name: string }>
+      if (!slotCols.some((c) => c.name === "clean_snapshot_at")) {
+        db.exec(`ALTER TABLE exercise_slots ADD COLUMN clean_snapshot_at INTEGER`)
+      }
+    },
+    // v33 — Grades are listed per exercise on every view
+    (db) => {
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_exercise_grades_exercise ON exercise_grades(exercise_id)`)
+    },
+    // v34 — Confirmed grading, sticky overrides, per-team acknowledgements, clock pauses,
+    // stable member identity, queued deploys, and bound Caldera actions.
+    (db) => {
+      const add = (table: string, column: string, type: string) => {
+        const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+        if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`)
+      }
+      add("exercises", "access_policy", "TEXT NOT NULL DEFAULT 'always'")
+      add("exercise_effects", "caldera_command", "TEXT")
+      add("exercise_effects", "caldera_host", "TEXT")
+      add("exercise_effects", "caldera_facts_json", "TEXT")
+      add("exercise_effects", "caldera_link_status", "INTEGER")
+      add("exercise_effects", "decision_note", "TEXT")
+      add("exercise_effects", "archived_at", "INTEGER")
+      add("exercise_effects", "sending_at", "INTEGER")
+      add("exercise_grades", "override", "INTEGER NOT NULL DEFAULT 0")
+      add("exercise_grades", "last_error", "TEXT")
+      add("exercise_injects", "from_scenario", "INTEGER NOT NULL DEFAULT 0")
+      add("exercise_vms", "hostname", "TEXT")
+      add("exercise_vms", "manual_mapping", "INTEGER NOT NULL DEFAULT 0")
+      add("exercise_slots", "deploy_queued_at", "INTEGER")
+      add("exercise_slots", "testing_attempts", "INTEGER NOT NULL DEFAULT 0")
+      add("exercise_slots", "testing_retry_at", "INTEGER")
+      db.exec(`
+        UPDATE exercise_grades SET note = NULL WHERE note IN (
+          'Recorded when the approved effect was sent.', 'Manual Red Cell objective logged as executed.',
+          'Approved effect dispatched to Caldera.', 'Approved effect recorded as sent.');
+        UPDATE exercise_injects SET from_scenario = 1
+        WHERE created_at = (SELECT e.created_at FROM exercises e WHERE e.id = exercise_injects.exercise_id);
+        CREATE TABLE IF NOT EXISTS exercise_inject_acks (
+          inject_id       TEXT    NOT NULL,
+          slot_id         TEXT    NOT NULL,
+          acknowledged_by TEXT    NOT NULL,
+          acknowledged_at INTEGER NOT NULL,
+          PRIMARY KEY (inject_id, slot_id),
+          FOREIGN KEY (inject_id) REFERENCES exercise_injects(id) ON DELETE CASCADE,
+          FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+        );
+        INSERT OR IGNORE INTO exercise_inject_acks (inject_id, slot_id, acknowledged_by, acknowledged_at)
+          SELECT i.id, m.slot_id, i.acknowledged_by, i.acknowledged_at
+          FROM exercise_injects i
+          JOIN exercise_members m ON m.exercise_id = i.exercise_id AND m.username = lower(i.acknowledged_by)
+          WHERE i.slot_id IS NULL AND i.acknowledged_at IS NOT NULL AND m.cell = 'blue' AND m.slot_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS exercise_pauses (
+          exercise_id TEXT    NOT NULL,
+          paused_at   INTEGER NOT NULL,
+          resumed_at  INTEGER,
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_pauses_exercise ON exercise_pauses(exercise_id, paused_at);
+        CREATE TABLE IF NOT EXISTS exercise_identities (
+          user_id      TEXT PRIMARY KEY,
+          login        TEXT,
+          display_name TEXT,
+          updated_at   INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_identities_login ON exercise_identities(login);
+        CREATE TABLE IF NOT EXISTS exercise_caldera_holds (
+          exercise_id  TEXT NOT NULL,
+          slot_id      TEXT NOT NULL,
+          operation_id TEXT NOT NULL,
+          link_id      TEXT NOT NULL DEFAULT '',
+          kind         TEXT NOT NULL,
+          PRIMARY KEY (slot_id, operation_id, link_id),
+          FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE,
+          FOREIGN KEY (slot_id) REFERENCES exercise_slots(id) ON DELETE CASCADE
+        );
+      `)
+    },
+    // v35 — Exercise holds, scheduled runs, effect history, and blue submissions.
+    migrateExerciseFlow,
+    // v36 — Exercise-only accounts, background jobs, and closed exercises.
+    createExercisePlatformTables,
   ]
 
   for (let v = current; v < migrations.length; v++) {

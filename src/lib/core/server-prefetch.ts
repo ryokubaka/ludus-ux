@@ -94,6 +94,7 @@ import { peekHostResourcesPayload } from "@/lib/proxmox/host-resources-cache"
 import type { HostResourcesPayload } from "@/lib/proxmox/host-resources"
 import { registerLudusSwrInvalidator } from "@/lib/ludus/ludus-cache-revalidate"
 import type { LudusCacheResource } from "@/lib/ludus/ludus-cache-tags"
+import { exerciseHidesPrefetch, filterExercisePrefetchRanges } from "@/lib/exercise/guard"
 
 // ── L1 SWR caches (non-blocking peek; fetchers populate L2 via cached-ludus-fetch) ──
 
@@ -202,7 +203,9 @@ export async function prefetchGlobal(session: ResolvedSession | null) {
 
 
 
-    if (ranges) queryClient.setQueryData(queryKeys.accessibleRangesList(scopeTag), ranges)
+    if (ranges) {
+      queryClient.setQueryData(queryKeys.accessibleRangesList(scopeTag), await filterExercisePrefetchRanges(session, ranges))
+    }
 
     if (version) queryClient.setQueryData(queryKeys.version(scopeTag), version)
 
@@ -409,7 +412,7 @@ export async function prefetchRangePageData(
 
     const rangeId = await resolvePrefetchRangeId(session)
 
-    if (!rangeId) return dehydrate(queryClient)
+    if (!rangeId || (await exerciseHidesPrefetch(session, rangeId))) return dehydrate(queryClient)
 
 
 

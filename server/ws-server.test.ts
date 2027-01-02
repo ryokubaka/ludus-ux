@@ -21,7 +21,7 @@ vi.mock("@/lib/ssh/root-ssh-auth", async (importOriginal) => ({
   readPrivateKey: () => null,
 }))
 
-import { storeVncSession } from "@/lib/proxmox/vnc-token-store"
+import { revokeExerciseCellVncSessions, storeVncSession } from "@/lib/proxmox/vnc-token-store"
 import { acceptsTcp, bridgeAdminSocket, defaultAdminUrl, meansTunnel, openAdminTunnel, recheckAdminUrl, startAdminTunnel } from "./admin-tunnel"
 import { resetDbForTests } from "@/lib/core/db"
 import { getSettings, updateSettings } from "@/lib/settings/settings-store"
@@ -134,6 +134,75 @@ describe("console WebSocket upgrade", () => {
     const connects = log.mock.calls.filter(([line]) => String(line).startsWith("[VNC upstream] connecting"))
     expect(connects).toHaveLength(1)
     log.mockRestore()
+  })
+
+  it("cuts off active blue consoles and revokes pending blue tokens on PAUSEX without closing white consoles", async () => {
+    const releaseFns: Array<(value: unknown) => void> = []
+    proxmox.login.mockImplementation(() => new Promise((r) => { releaseFns.push(r) }))
+
+    const blueActiveToken = storeVncSession({
+      username: "blue1",
+      pveHost: "127.0.0.9",
+      wsPath: "/x",
+      port: "5900",
+      vncticket: "t-blue",
+      pveAuthCookie: "c",
+      pveUser: "svc@pam",
+      pvePassword: "p",
+      node: "pve",
+      vmid: "128",
+      exerciseId: "ex-pause",
+      exerciseCell: "blue",
+    })
+    const bluePendingToken = storeVncSession({
+      username: "blue2",
+      pveHost: "127.0.0.9",
+      wsPath: "/x",
+      port: "5900",
+      vncticket: "t-blue-pending",
+      pveAuthCookie: "c",
+      node: "pve",
+      vmid: "128",
+      exerciseId: "ex-pause",
+      exerciseCell: "blue",
+    })
+    const whiteActiveToken = storeVncSession({
+      username: "white1",
+      pveHost: "127.0.0.9",
+      wsPath: "/x",
+      port: "5900",
+      vncticket: "t-white",
+      pveAuthCookie: "c",
+      pveUser: "svc@pam",
+      pvePassword: "p",
+      node: "pve",
+      vmid: "128",
+      viewOnly: true,
+      exerciseId: "ex-pause",
+      exerciseCell: "white",
+    })
+
+    const origin = `http://127.0.0.1:${port}`
+    const blueWs = open(`/api/vnc-ws?token=${blueActiveToken}`, origin)
+    const whiteWs = open(`/api/vnc-ws?token=${whiteActiveToken}`, origin)
+    await Promise.all([
+      new Promise<void>((res) => blueWs.once("open", res)),
+      new Promise<void>((res) => whiteWs.once("open", res)),
+    ])
+
+    const blueClosed = closed(blueWs)
+    const revoked = revokeExerciseCellVncSessions("ex-pause", "blue", "PAUSEX")
+    expect(revoked).toEqual({ revokedTokens: 1, closedConnections: 1 })
+    expect(await blueClosed).toBe(4008)
+    // Pending unconsumed blue token is now rejected with 4001
+    expect(await closed(open(`/api/vnc-ws?token=${bluePendingToken}`, origin))).toBe(4001)
+    // White cell console stays connected!
+    expect(whiteWs.readyState).toBe(WebSocket.OPEN)
+
+    const whiteClosed = closed(whiteWs)
+    whiteWs.close()
+    await whiteClosed
+    for (const r of releaseFns) r({ cookie: "c" })
   })
 })
 

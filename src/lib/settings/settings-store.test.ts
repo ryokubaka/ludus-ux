@@ -1,3 +1,5 @@
+import Database from "better-sqlite3"
+import { onInvalidation } from "@/lib/core/process-invalidation"
 import { mkdtempSync, rmSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -153,5 +155,41 @@ describe("test runs", () => {
     vi.unstubAllEnvs()
     expect(path.resolve(process.env.DATA_DIR!).startsWith(path.join(process.cwd(), "data"))).toBe(false)
     expect(process.env.DATA_DIR).toContain("lux-test-data-")
+  })
+})
+
+describe("settings cache", () => {
+  it("reads the table once while nothing changes", () => {
+    updateSettings({ goadPath: "/opt/a" })
+    const spy = vi.spyOn(getDb(), "prepare")
+    for (let i = 0; i < 100; i++) expect(getSettings().goadPath).toBe("/opt/a")
+    expect(spy).not.toHaveBeenCalled()
+    spy.mockRestore()
+  })
+
+  it("sees writes from this connection and from another process", () => {
+    updateSettings({ goadPath: "/opt/a" })
+    getDb().prepare("UPDATE settings SET value = '/opt/b' WHERE key = 'goadPath'").run()
+    expect(getSettings().goadPath).toBe("/opt/b")
+    const other = new Database(path.join(dir, "ludus-ux.db"))
+    other.prepare("UPDATE settings SET value = '/opt/c' WHERE key = 'goadPath'").run()
+    other.close()
+    expect(getSettings().goadPath).toBe("/opt/c")
+  })
+
+  it("returns an independent copy", () => {
+    updateSettings({ goadPath: "/opt/a" })
+    getSettings().goadPath = "/mutated"
+    expect(getSettings().goadPath).toBe("/opt/a")
+  })
+
+  it("announces SSH and Ludus endpoint changes", () => {
+    const seen: string[] = []
+    onInvalidation("ssh-credentials", "test", () => seen.push("ssh"))
+    onInvalidation("ludus-write", "test", () => seen.push("ludus"))
+    updateSettings({ goadPath: "/opt/a" })
+    updateSettings({ proxmoxSshPassword: "rotated" })
+    updateSettings({ ludusUrl: "https://other:8080" })
+    expect(seen).toEqual(["ssh", "ludus"])
   })
 })

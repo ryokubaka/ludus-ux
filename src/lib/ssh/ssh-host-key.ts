@@ -1,6 +1,7 @@
 import { createHash } from "crypto"
 import type { ConnectConfig } from "ssh2"
 import { getDb } from "@/lib/core/db"
+import { notifyInvalidation } from "@/lib/core/process-invalidation"
 
 export function sshHostKeyFingerprint(key: Buffer): string {
   return `SHA256:${createHash("sha256").update(key).digest("base64")}`
@@ -135,6 +136,7 @@ export function listStoredSshHostKeys(): StoredSshHostKey[] {
 /** Drop the remembered key so the next connection to host:port pins again. */
 export function forgetSshHostKey(host: string, port: number, store: HostKeyStore = sqliteStore()): boolean {
   rejections.delete(`${host}:${port}`)
+  notifyInvalidation("ssh-credentials")
   return store.remove(host, port)
 }
 

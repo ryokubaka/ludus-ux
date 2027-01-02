@@ -6,6 +6,7 @@
  */
 
 import yaml from "js-yaml"
+import { formatByteSize } from "@/lib/proxmox/ludus-storage"
 import type { HostResourcesPayload } from "@/lib/proxmox/host-resources"
 import { consolidateNodeResources } from "@/lib/proxmox/proxmox-node-metrics-parse"
 
@@ -145,7 +146,7 @@ export function evaluateHostCapacity(
   const have = `${formatGb(availableRamGb)} GiB free of ${formatGb(totalRamGb)} GiB`
   const disk =
     freeDiskGb != null && totalDiskGb != null
-      ? ` ${formatGb(freeDiskGb)} GiB disk free of ${formatGb(totalDiskGb)} GiB.`
+      ? ` ${formatByteSize(freeDiskGb * GIB)} disk free of ${formatByteSize(totalDiskGb * GIB)}.`
       : ""
 
   let headline: string

@@ -127,7 +127,22 @@ describe("parseClusterResourceSummary", () => {
       diskBytes: 80e9,
       maxDiskBytes: 200e9,
       diskPct: 40,
+      storages: ["local-lvm"],
     })
+  })
+
+  it("counts only the Ludus storage when a larger share also accepts VM images", () => {
+    const store = (storage: string, disk: number, maxdisk: number) => ({
+      type: "storage", storage, node: "pve1", status: "available", content: "images", disk, maxdisk,
+    })
+    const raw = JSON.stringify([store("ludus-cifs", 17e12, 40e12), store("local-lvm", 0.5e12, 2e12)])
+    expect(parseClusterResourceSummary(raw, "local-lvm")).toMatchObject({
+      diskBytes: 0.5e12,
+      maxDiskBytes: 2e12,
+      diskPct: 25,
+      storages: ["local-lvm"],
+    })
+    expect(parseClusterResourceSummary(raw, "gone").storages).toEqual(["local-lvm", "ludus-cifs"])
   })
 
   it("falls back to node disk totals when no VM-image storage is present", () => {

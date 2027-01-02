@@ -3,6 +3,7 @@
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useHostResources } from "@/hooks/use-host-resources"
 import { cn } from "@/lib/core/utils"
+import { formatByteSize } from "@/lib/proxmox/ludus-storage"
 import { consolidateNodeResources } from "@/lib/proxmox/proxmox-node-metrics-parse"
 import { statusText } from "@/lib/ui/status-colors"
 
@@ -84,8 +85,8 @@ export function HostResourcesPill() {
         ) : null}
         {diskBytes != null && maxDiskBytes != null ? (
           <p>
-            Storage: {formatGiB(diskBytes)} used · {formatGiB(Math.max(0, maxDiskBytes - diskBytes))} free ·{" "}
-            {formatGiB(maxDiskBytes)} GiB total
+            Storage{summary?.storages ? ` (${summary.storages.join(", ")})` : ""}: {formatByteSize(diskBytes)} used ·{" "}
+            {formatByteSize(maxDiskBytes - diskBytes)} free · {formatByteSize(maxDiskBytes)} total
             {diskPct != null ? ` (${diskPct.toFixed(0)}%)` : ""}
           </p>
         ) : (

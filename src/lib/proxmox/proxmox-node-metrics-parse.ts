@@ -81,6 +81,8 @@ export type ClusterResourceSummary = {
   diskBytes: number | null
   maxDiskBytes: number | null
   diskPct: number | null
+  /** Storage names the disk totals add up. Absent when they are node root disks. */
+  storages?: string[]
 }
 
 /** CPU/mem from pvestatd via cluster/resources — reliable unlike /nodes/{node}/status cpu. */
@@ -165,9 +167,11 @@ function diskPctOf(used: number | null, max: number | null): number | null {
 
 /**
  * VM counts, allocated guest RAM/CPU, and VM-image storage from the same
- * `pvesh get /cluster/resources` JSON used for node CPU and memory.
+ * `pvesh get /cluster/resources` JSON used for node CPU and memory. With
+ * `ludusStorage`, the disk totals are that storage only; without it, or when no
+ * row has that name, every VM-image storage is added up.
  */
-export function parseClusterResourceSummary(raw: string): ClusterResourceSummary {
+export function parseClusterResourceSummary(raw: string, ludusStorage?: string | null): ClusterResourceSummary {
   const empty: ClusterResourceSummary = {
     runningVms: 0,
     totalVms: 0,
@@ -194,7 +198,7 @@ export function parseClusterResourceSummary(raw: string): ClusterResourceSummary
   let nodeMaxDiskBytes = 0
   let nodeDiskCount = 0
 
-  const storageByKey = new Map<string, { diskBytes: number; maxDiskBytes: number }>()
+  const storageByKey = new Map<string, { storage: string; diskBytes: number; maxDiskBytes: number }>()
 
   for (const row of arr) {
     if (!row || typeof row !== "object") continue
@@ -236,15 +240,20 @@ export function parseClusterResourceSummary(raw: string): ClusterResourceSummary
     const key = shared ? storage : `${node}/${storage}`
     const existing = storageByKey.get(key)
     if (existing && existing.maxDiskBytes === maxDiskBytes && existing.diskBytes === diskBytes) continue
-    storageByKey.set(key, { diskBytes, maxDiskBytes })
+    storageByKey.set(key, { storage, diskBytes, maxDiskBytes })
   }
 
   let diskBytes: number | null = null
   let maxDiskBytes: number | null = null
+  let storages: string[] | undefined
   if (storageByKey.size > 0) {
+    const all = [...storageByKey.values()]
+    const ludus = all.filter((s) => s.storage === ludusStorage)
+    const counted = ludus.length > 0 ? ludus : all
+    storages = [...new Set(counted.map((s) => s.storage))].sort()
     diskBytes = 0
     maxDiskBytes = 0
-    for (const sample of storageByKey.values()) {
+    for (const sample of counted) {
       diskBytes += sample.diskBytes
       maxDiskBytes += sample.maxDiskBytes
     }
@@ -261,6 +270,7 @@ export function parseClusterResourceSummary(raw: string): ClusterResourceSummary
     diskBytes,
     maxDiskBytes,
     diskPct: diskPctOf(diskBytes, maxDiskBytes),
+    ...(storages ? { storages } : {}),
   }
 }
 

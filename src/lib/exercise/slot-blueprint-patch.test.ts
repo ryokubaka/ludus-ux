@@ -73,4 +73,11 @@ describe("slot-blueprint-patch", () => {
       "http://10.11.99.10:8888",
     )
   })
+
+  it("resolves a placeholder Control Caldera URL the same way on repeated calls", () => {
+    const opts = { controlCalderaUrl: "http://10.CTRL.99.10:8888", controlRangeNumber: 12 }
+    expect(resolveControlCalderaUrl({ controlCalderaUrl: opts.controlCalderaUrl })).toBeNull()
+    expect(resolveControlCalderaUrl(opts)).toBe("http://10.12.99.10:8888")
+    expect(resolveControlCalderaUrl(opts)).toBe("http://10.12.99.10:8888")
+  })
 })

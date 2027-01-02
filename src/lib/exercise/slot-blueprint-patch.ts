@@ -32,7 +32,7 @@ export function resolveControlCalderaUrl(opts: {
   controlRangeNumber?: number | null
 }): string | null {
   const explicit = (opts.controlCalderaUrl || "").trim().replace(/\/+$/, "")
-  if (explicit && !CTRL_HOST_PLACEHOLDER_RE.test(explicit)) return explicit
+  if (explicit && !hasControlZonePlaceholder(explicit)) return explicit
   if (
     typeof opts.controlRangeNumber === "number" &&
     Number.isInteger(opts.controlRangeNumber) &&

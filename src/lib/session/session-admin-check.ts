@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server"
+import { onInvalidation } from "@/lib/core/process-invalidation"
 import { ludusRequest } from "@/lib/ludus/ludus-client"
 import { ludusCallerFromGetUser } from "@/lib/ludus/ludus-user-from-profile"
 import { clearSelectedRangeCookie } from "@/lib/range/selected-range-cookie"
@@ -14,7 +15,11 @@ type LiveAdminSession = Pick<ResolvedSession, "isAdmin" | "username"> & {
   apiKey?: string
 }
 
-const adminCache = new Map<string, { at: number; isAdmin: boolean }>()
+type AdminCacheState = { generation: number; entries: Map<string, { at: number; isAdmin: boolean }> }
+// Pages and route handlers can load separate copies of this module.
+const g = globalThis as typeof globalThis & { __luxLiveAdminCache?: AdminCacheState }
+const adminState = (g.__luxLiveAdminCache ??= { generation: 0, entries: new Map() })
+const adminCache = adminState.entries
 
 function adminCacheKey(session: Pick<LiveAdminSession, "sessionId" | "username">): string {
   return `${session.sessionId ?? ""}\0${session.username}`
@@ -73,13 +78,29 @@ export async function resolveLudusIsAdmin(
  */
 export async function liveSessionIsAdmin(session: LiveAdminSession): Promise<boolean> {
   if (!session.isAdmin) return false
+  return cachedLiveAdmin(session)
+}
+
+async function cachedLiveAdmin(session: LiveAdminSession): Promise<boolean> {
   const key = adminCacheKey(session)
   const now = Date.now()
   const hit = adminCache.get(key)
   if (hit && now - hit.at < LIVE_ADMIN_CACHE_MS) return hit.isAdmin
+  const generation = adminState.generation
   const isAdmin = await resolveLudusIsAdmin({ ...session, apiKey: session.apiKey ?? "" })
-  setAdminCacheEntry(key, isAdmin, now)
+  if (generation === adminState.generation) setAdminCacheEntry(key, isAdmin, now)
   return isAdmin
+}
+
+/**
+ * Admin check for page gates. Shares the cache with `liveSessionIsAdmin`, but a
+ * cookie without the admin flag still asks Ludus so a promotion is honored.
+ */
+export async function pageGateIsAdmin(session: LiveAdminSession): Promise<boolean> {
+  if (!session.isAdmin || !session.sessionId || !session.apiKey?.trim()) {
+    return resolveLudusIsAdmin({ ...session, apiKey: session.apiKey ?? "" })
+  }
+  return cachedLiveAdmin(session)
 }
 
 /** Synchronous peek at the process-local live admin cache (undefined if absent or expired). */
@@ -91,10 +112,15 @@ export function getCachedLiveSessionIsAdmin(
   return hit.isAdmin
 }
 
-/** Test hook. The cache is process-local and must not leak between cases. */
+/** Forget cached admin answers, e.g. after a role change. */
 export function clearLiveAdminCache(): void {
+  adminState.generation++
   adminCache.clear()
 }
+
+onInvalidation("ludus-write", "live-admin", (path) => {
+  if (path === "*" || path.startsWith("/user")) clearLiveAdminCache()
+})
 
 /** True when the session still carries any impersonation metadata or vault key. */
 export function sessionHasImpersonation(

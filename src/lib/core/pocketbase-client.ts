@@ -21,6 +21,7 @@
 
 import { getSettings } from "@/lib/settings/settings-store"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
+import { notifyInvalidation } from "@/lib/core/process-invalidation"
 import type { RangeObject, UserObject, RangeState } from "@/lib/core/types"
 import {
   explainPocketBaseAuthFailure,
@@ -31,7 +32,9 @@ import {
 const PB_EMAIL = "root@ludus.internal"
 
 function ludusHttpsFetch(input: string | URL, init?: RequestInit): Promise<Response> {
-  return ludusFetch(input, init)
+  const pending = ludusFetch(input, init)
+  // PATCH edits a user role, range owner, or range state directly.
+  return init?.method === "PATCH" ? pending.finally(() => notifyInvalidation("ludus-write", "*")) : pending
 }
 
 /**

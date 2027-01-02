@@ -4,6 +4,7 @@
  */
 
 import { getDb } from "@/lib/core/db"
+import { throttlePrune } from "@/lib/core/prune-throttle"
 import {
   decryptSettingsValueAtRest,
   encryptSettingsValueAtRest,
@@ -47,10 +48,14 @@ function decryptPayload(stored: string): SessionCredentialPayload | null {
   }
 }
 
+// Reads check each row's expiry, so the sweep only reclaims space.
+const sweepExpired = throttlePrune(5 * 60_000, (db) => {
+  db.prepare(`DELETE FROM lux_session_credentials WHERE expires_at < ?`).run(Date.now())
+})
+
 export function purgeExpiredSessionCredentials(): void {
   try {
-    const db = getDb()
-    db.prepare(`DELETE FROM lux_session_credentials WHERE expires_at < ?`).run(Date.now())
+    sweepExpired(getDb())
   } catch (err) {
     console.error("[session-credential-store] purge failed:", err)
   }

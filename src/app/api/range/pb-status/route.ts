@@ -23,9 +23,8 @@ import {
   fetchPbRangeStatuses,
   fetchPbUserRanges,
 } from "@/lib/core/pocketbase-client"
-import type { RangeAccessEntry, RangeObject } from "@/lib/core/types"
-import { extractArray } from "@/lib/core/utils"
-import { ludusRequest } from "@/lib/ludus/ludus-client"
+import type { RangeObject } from "@/lib/core/types"
+import { cachedAccessibleRangeIds } from "@/lib/session/range-access-cache"
 import { fetchLudusRangeSafely } from "@/lib/ludus/ludus-range-fetch"
 
 
@@ -69,22 +68,6 @@ async function getEffectiveKeys(
   }
 }
 
-/**
- * Range ids the effective API key may see, including group shares.
- * Null means the access check itself failed — callers must not fall back to
- * root-token PocketBase rows.
- */
-async function accessibleRangeIds(apiKey: string): Promise<Set<string> | null> {
-  const result = await ludusRequest<unknown>("/ranges/accessible", { apiKey })
-  if (result.error || result.data == null) return null
-  const ids = new Set<string>()
-  for (const entry of extractArray<RangeAccessEntry>(result.data)) {
-    const id = entry.rangeID?.trim()
-    if (id) ids.add(id)
-  }
-  return ids
-}
-
 function rangeAccessDenied() {
   return NextResponse.json(
     { error: "Could not verify range access" },
@@ -120,7 +103,11 @@ export async function GET(request: NextRequest) {
     if (exerciseDenied) return exerciseDenied
   }
   const { effectiveApiKey, effectiveUserId } = await getEffectiveKeys(request, session)
-  const allowedIds = await accessibleRangeIds(effectiveApiKey)
+  // Null means the access check failed. Never fall back to root-token PocketBase rows then.
+  const allowedIds = await cachedAccessibleRangeIds(
+    effectiveApiKey,
+    rangeId ? [rangeId] : (request.nextUrl.searchParams.get("rangeIds") ?? "").split(",").map((id) => id.trim()).filter(Boolean),
+  )
   if (!allowedIds) return rangeAccessDenied()
 
   // ── Bulk status for selector dots ───────────────────────────────────────────

@@ -35,12 +35,14 @@ vi.mock("@/lib/ludus/ludus-client", () => ({
 
 import { GET } from "./route"
 import { clearLudusRangeFetchCache } from "@/lib/ludus/ludus-range-fetch"
+import { clearRangeAccessCache } from "@/lib/session/range-access-cache"
 import { NextResponse } from "next/server"
 
 describe("GET /api/range/pb-status?rangeIds=...", () => {
   beforeEach(() => {
     vi.clearAllMocks()
     clearLudusRangeFetchCache()
+    clearRangeAccessCache()
     mockDenyExerciseRange.mockResolvedValue(null)
     mockResolveSession.mockResolvedValue({
       apiKey: "test-key",
@@ -127,5 +129,19 @@ describe("GET /api/range/pb-status?rangeIds=...", () => {
     const singleBody = (await singleRes.json()) as { rangeID: string; testingEnabled: boolean }
     expect(singleBody.rangeID).toBe("EMUL1")
     expect(singleBody.testingEnabled).toBe(true)
+  })
+
+  it("reuses the access list per key across polls", async () => {
+    mockFetchPbRangeStatus.mockResolvedValue({ rangeID: "R1", rangeState: "SUCCESS" })
+    mockLudusRequest.mockImplementation(async (_path: string, opts: { apiKey: string }) => ({
+      data: opts.apiKey === "test-key" ? [{ rangeID: "R1" }] : [],
+      status: 200,
+    }))
+    const poll = () => GET(new NextRequest("https://localhost/api/range/pb-status?rangeId=R1"))
+    for (let i = 0; i < 10; i++) expect((await poll()).status).toBe(200)
+    expect(mockLudusRequest).toHaveBeenCalledTimes(1)
+
+    mockResolveImpersonation.mockResolvedValue({ apiKey: "other-key", ludusUserId: "BOB" })
+    expect((await poll()).status).toBe(404)
   })
 })

@@ -38,6 +38,38 @@ function assertNoControlChars(value: string, field: string): string {
   return trimmed
 }
 
+/** Exit 0 while a published certificate template lets ordinary users request a login certificate for any name. */
+const ADCS_ESC1_CHECK = `$ErrorActionPreference = 'Stop'
+try {
+  $cfg = ([ADSI]'LDAP://RootDSE').configurationNamingContext
+  $pks = "CN=Public Key Services,CN=Services,$cfg"
+  $cas = @(([ADSI]"LDAP://CN=Enrollment Services,$pks").Children)
+  if ($cas.Count -eq 0) { Write-Output 'ERROR:no enterprise CA'; exit 2 }
+  $authEku = '1.3.6.1.5.5.7.3.2', '1.3.6.1.4.1.311.20.2.2', '1.3.6.1.5.2.3.4', '2.5.29.37.0'
+  $enroll = [guid]'0e10c968-78fb-11d2-90d4-00c04f79dc55'
+  foreach ($name in @($cas | ForEach-Object { $_.Properties['certificateTemplates'] })) {
+    $t = [ADSI]"LDAP://CN=$name,CN=Certificate Templates,$pks"
+    if (-not ([int]$t.Properties['msPKI-Certificate-Name-Flag'].Value -band 1)) { continue }
+    if ([int]$t.Properties['msPKI-Enrollment-Flag'].Value -band 2) { continue }
+    if ([int]$t.Properties['msPKI-RA-Signature'].Value -gt 0) { continue }
+    $ekus = @($t.Properties['pKIExtendedKeyUsage'])
+    if ($ekus.Count -gt 0 -and -not ($ekus | Where-Object { $authEku -contains $_ })) { continue }
+    foreach ($r in $t.ObjectSecurity.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+      if ($r.AccessControlType -ne 'Allow') { continue }
+      if ($r.IdentityReference.Value -notmatch '^(S-1-1-0|S-1-5-11|S-1-5-21-.+-(513|515))$') { continue }
+      $all = $r.ActiveDirectoryRights.HasFlag([DirectoryServices.ActiveDirectoryRights]::GenericAll)
+      $ext = $r.ActiveDirectoryRights.HasFlag([DirectoryServices.ActiveDirectoryRights]::ExtendedRight)
+      if ($all -or ($ext -and ($r.ObjectType -eq $enroll -or $r.ObjectType -eq [guid]::Empty))) {
+        Write-Output "VULNERABLE:$name"; exit 0
+      }
+    }
+  }
+  Write-Output 'REMEDIATED'; exit 1
+} catch {
+  Write-Output "ERROR:$($_.Exception.Message)"; exit 2
+}
+`
+
 /**
  * Translate a typed `ExerciseCheckSpec` into an argv command array suitable for
  * Proxmox QEMU Guest Agent `agent/exec`.
@@ -209,6 +241,9 @@ export function buildGuestAgentCheckCommand(spec: ExerciseCheckSpec): {
       ].join("\n")
       return { argv: ["/usr/bin/python3", "-c", py], inEffectExitCode }
     }
+
+    case "windows_adcs_esc1":
+      return { argv: buildPowerShellArgv(ADCS_ESC1_CHECK), inEffectExitCode }
 
     case "custom_powershell": {
       const cmd = (spec.command || "").trim()

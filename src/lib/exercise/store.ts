@@ -8,7 +8,8 @@ import { buildGuestAgentCheckCommand } from "@/lib/exercise/checks"
 import { editableEffectParams, effectTargetProblem, resolveCheckForTarget } from "@/lib/exercise/effect-targets"
 import { canonicalExerciseUsername } from "@/lib/exercise/identity"
 import { getExerciseRoeRule } from "@/lib/exercise/roe"
-import { parseScenarioYaml } from "@/lib/exercise/scenario"
+import { parseScenarioYaml, type ParsedScenarioDocument } from "@/lib/exercise/scenario"
+import { DEFAULT_SCORING, isAdhocEffect } from "@/lib/exercise/scoring-model"
 import {
   decryptSettingsValueAtRest,
   encryptSettingsValueAtRest,
@@ -45,6 +46,7 @@ import {
   type ExerciseInjectStatus,
   type ExerciseMember,
   type ExercisePause,
+  type ExercisePlan,
   type ExerciseRecord,
   type ExerciseRedOpsMode,
   type ExerciseRoeViolation,
@@ -76,6 +78,9 @@ type ExerciseRow = {
   clock_elapsed_ms: number
   red_ops_mode?: string | null
   access_policy: string | null
+  pause_reason: string | null
+  pause_resume_at: number | null
+  red_frozen_at: number | null
   control_range_id: string | null
   control_caldera_url: string | null
   control_caldera_api_key_enc: string | null
@@ -108,6 +113,8 @@ type SlotRow = {
   deploy_queued_at: number | null
   testing_attempts: number
   testing_retry_at: number | null
+  held_at: number | null
+  hold_reason: string | null
   created_at: number
   updated_at: number
 }
@@ -173,6 +180,11 @@ type EffectRow = {
   decision_note: string | null
   archived_at: number | null
   sending_at: number | null
+  scheduled_at_ms: number | null
+  scheduled_by: string | null
+  wave_id: string | null
+  prevented: number
+  detected_at: number | null
 }
 
 type GradeRow = {
@@ -262,6 +274,9 @@ function asExercise(row: ExerciseRow): ExerciseRecord {
     clockElapsedMs: row.clock_elapsed_ms ?? 0,
     redOpsMode: isExerciseRedOpsMode(row.red_ops_mode) ? row.red_ops_mode : "caldera",
     accessPolicy: isExerciseAccessPolicy(row.access_policy) ? row.access_policy : "always",
+    pauseReason: status === "paused" ? (row.pause_reason ?? null) : null,
+    pauseResumeAt: status === "paused" ? (row.pause_resume_at ?? null) : null,
+    redFrozenAt: row.red_frozen_at ?? null,
     controlRangeId: row.control_range_id ?? null,
     controlCalderaUrl: row.control_caldera_url ?? null,
     controlCalderaHasApiKey: !!row.control_caldera_api_key_enc,
@@ -296,6 +311,8 @@ function asSlot(row: SlotRow): ExerciseSlot {
     status: isExerciseSlotStatus(row.status) ? row.status : "not_deployed",
     lastError: row.last_error,
     deployQueuedAt: row.deploy_queued_at ?? null,
+    heldAt: row.held_at ?? null,
+    holdReason: row.hold_reason ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
@@ -336,6 +353,8 @@ function asEffect(row: EffectRow): ExerciseEffect | null {
     status !== "pending" &&
     status !== "approved" &&
     status !== "sending" &&
+    status !== "withdrawn" &&
+    status !== "voided" &&
     status !== "rejected" &&
     status !== "sent" &&
     status !== "killed" &&
@@ -377,6 +396,11 @@ function asEffect(row: EffectRow): ExerciseEffect | null {
     calderaLinkStatus: row.caldera_link_status ?? null,
     decisionNote: row.decision_note ?? null,
     archivedAt: row.archived_at ?? null,
+    scheduledAtMs: row.scheduled_at_ms ?? null,
+    scheduledBy: row.scheduled_by ?? null,
+    waveId: row.wave_id ?? null,
+    prevented: row.prevented === 1,
+    detectedAt: row.detected_at ?? null,
   }
 }
 
@@ -686,9 +710,18 @@ export function updateExerciseLifecycle(
        SET status = ?, clock_running = ?, clock_started_at = ?, clock_elapsed_ms = ?, updated_at = ?
        WHERE id = ?`,
     ).run(status, clockRunning ? 1 : 0, clockStartedAt, clockElapsedMs, now, id)
+    if (status !== "paused" || current.status !== "paused") {
+      db.prepare("UPDATE exercises SET pause_reason = NULL, pause_resume_at = NULL WHERE id = ?").run(id)
+    }
+    if (status === "ended" || status === "draft") {
+      db.prepare("UPDATE exercises SET red_frozen_at = NULL WHERE id = ?").run(id)
+      db.prepare("UPDATE exercise_slots SET held_at = NULL, hold_reason = NULL WHERE exercise_id = ?").run(id)
+      db.prepare("UPDATE exercise_pauses SET resumed_at = ? WHERE exercise_id = ? AND slot_id IS NOT NULL AND resumed_at IS NULL").run(now, id)
+      db.prepare("UPDATE exercise_effects SET scheduled_at_ms = NULL, scheduled_by = NULL WHERE exercise_id = ? AND scheduled_at_ms IS NOT NULL").run(id)
+    }
     // Time off the clock does not count toward remediation or acknowledgement times.
     if (clockRunning) {
-      db.prepare("UPDATE exercise_pauses SET resumed_at = ? WHERE exercise_id = ? AND resumed_at IS NULL").run(now, id)
+      db.prepare("UPDATE exercise_pauses SET resumed_at = ? WHERE exercise_id = ? AND slot_id IS NULL AND resumed_at IS NULL").run(now, id)
     } else if (current.clockRunning) {
       db.prepare("INSERT INTO exercise_pauses (exercise_id, paused_at) VALUES (?, ?)").run(id, now)
     }
@@ -696,11 +729,12 @@ export function updateExerciseLifecycle(
   return getExerciseRecord(id)!
 }
 
+/** Exercise pauses and team holds. A hold carries its `slotId`. */
 export function listExercisePauses(exerciseId: string): ExercisePause[] {
   const rows = getDb()
-    .prepare("SELECT paused_at, resumed_at FROM exercise_pauses WHERE exercise_id = ? ORDER BY paused_at")
-    .all(exerciseId) as Array<{ paused_at: number; resumed_at: number | null }>
-  return rows.map((r) => ({ pausedAt: r.paused_at, resumedAt: r.resumed_at }))
+    .prepare("SELECT paused_at, resumed_at, slot_id FROM exercise_pauses WHERE exercise_id = ? ORDER BY paused_at")
+    .all(exerciseId) as Array<{ paused_at: number; resumed_at: number | null; slot_id: string | null }>
+  return rows.map((r) => ({ pausedAt: r.paused_at, resumedAt: r.resumed_at, ...(r.slot_id ? { slotId: r.slot_id } : {}) }))
 }
 
 export function getExerciseControlCalderaApiKey(exerciseId: string): string | null {
@@ -1112,6 +1146,9 @@ export function setExerciseMember(
 
 export function removeExerciseMember(exerciseId: string, username: string): void {
   getDb()
+    .prepare("UPDATE exercise_effects SET scheduled_at_ms = NULL, scheduled_by = NULL, error_message = 'The person who scheduled this left the exercise.' WHERE exercise_id = ? AND scheduled_by = ?")
+    .run(exerciseId, normalizeExerciseUsername(username))
+  getDb()
     .prepare("DELETE FROM exercise_members WHERE exercise_id = ? AND username = ?")
     .run(exerciseId, normalizeExerciseUsername(username))
 }
@@ -1311,21 +1348,35 @@ export function removeExerciseVm(
 // ── Effects ───────────────────────────────────────────────────────────────────
 
 export function getCatalogForExercise(exerciseId: string): readonly ExerciseCatalogItem[] {
-  const exercise = getExerciseRecord(exerciseId)
-  if (exercise?.scenarioId) {
-    const row = getDb()
-      .prepare("SELECT yaml_content FROM exercise_scenarios WHERE id = ? AND status != 'archived'")
-      .get(exercise.scenarioId) as { yaml_content: string } | undefined
-    if (row) {
-      try {
-        const parsed = parseScenarioYaml(row.yaml_content)
-        if (parsed.effects.length > 0) return parsed.effects
-      } catch {
-        // fall back to built-in catalog
-      }
-    }
+  return getExerciseScenarioDoc(exerciseId)?.effects ?? []
+}
+
+const parsedScenarios = new Map<string, ParsedScenarioDocument>()
+
+/** The attached scenario, parsed once per content. */
+export function getExerciseScenarioDoc(exerciseId: string): ParsedScenarioDocument | null {
+  const row = getDb()
+    .prepare(
+      `SELECT s.yaml_content FROM exercises e JOIN exercise_scenarios s ON s.id = e.scenario_id
+       WHERE e.id = ? AND s.status != 'archived'`,
+    )
+    .get(exerciseId) as { yaml_content: string } | undefined
+  if (!row) return null
+  const hit = parsedScenarios.get(row.yaml_content)
+  if (hit) return hit
+  try {
+    const doc = parseScenarioYaml(row.yaml_content)
+    if (parsedScenarios.size > 50) parsedScenarios.clear()
+    parsedScenarios.set(row.yaml_content, doc)
+    return doc
+  } catch {
+    return null
   }
-  return []
+}
+
+export function getExercisePlan(exerciseId: string): ExercisePlan {
+  const doc = getExerciseScenarioDoc(exerciseId)
+  return { scoring: doc?.scoring ?? DEFAULT_SCORING, dayMinutes: doc?.dayMinutes ?? null }
 }
 
 function mergeCheckParams(
@@ -1414,6 +1465,9 @@ export function chooseExerciseEffect(input: {
   calderaHost?: string | null
   pointsPenalty?: number
   pointsRecovery?: number
+  /** Red carries out a scenario effect by hand. */
+  byHand?: boolean
+  waveId?: string | null
 }): ExerciseEffect {
   const exercise = getExerciseRecord(input.exerciseId)
   if (!exercise) throw new Error("Exercise not found.")
@@ -1445,7 +1499,7 @@ export function chooseExerciseEffect(input: {
     if (!slot || slot.exerciseId !== input.exerciseId) throw new Error("Slot not found in this exercise.")
   }
 
-  const usesCaldera = exercise.redOpsMode === "caldera"
+  const usesCaldera = exercise.redOpsMode === "caldera" && !input.byHand && item?.delivery !== "manual"
   const calderaAbilityId = input.calderaAbilityId ?? (usesCaldera ? item?.calderaAbilityId : null) ?? null
   const calderaAdversaryId = input.calderaAdversaryId ?? (usesCaldera ? item?.calderaAdversaryId : null) ?? null
   const given = input.params ?? {}
@@ -1475,6 +1529,11 @@ export function chooseExerciseEffect(input: {
   if (checkSpec) buildGuestAgentCheckCommand(checkSpec)
   const calderaFacts = usesCaldera ? resolveCalderaFacts(item, mergedParams, checkSpec) : null
 
+  const { scoring } = getExercisePlan(input.exerciseId)
+  const fallback = isAdhocEffect(input.catalogId) && scoring.adhocPoints
+    ? scoring.adhocPoints
+    : { penalty: 10, recovery: 5 }
+
   const effect: ExerciseEffect = {
     id: `exfx_${randomUUID()}`,
     exerciseId: input.exerciseId,
@@ -1491,8 +1550,9 @@ export function chooseExerciseEffect(input: {
     calderaAdversaryId,
     calderaAbilityId,
     calderaAgentPaw: input.calderaAgentPaw ?? null,
-    pointsPenalty: input.pointsPenalty ?? item?.pointsPenalty ?? 10,
-    pointsRecovery: input.pointsRecovery ?? item?.pointsRecovery ?? 5,
+    pointsPenalty: input.pointsPenalty ?? item?.pointsPenalty ?? fallback.penalty,
+    pointsRecovery: input.pointsRecovery ?? item?.pointsRecovery ?? fallback.recovery,
+    waveId: input.waveId ?? null,
     chosenBy: normalizeExerciseUsername(input.chosenBy),
     chosenAt: Date.now(),
     status: "pending",
@@ -1518,8 +1578,8 @@ export function chooseExerciseEffect(input: {
          target_proxmox_id, params_json, check_spec_json,
          caldera_operation_id, caldera_link_id, caldera_adversary_id, caldera_ability_id, caldera_agent_paw,
          points_penalty, points_recovery, chosen_by, chosen_at, status,
-         caldera_command, caldera_host, caldera_facts_json
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         caldera_command, caldera_host, caldera_facts_json, wave_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       effect.id,
@@ -1545,6 +1605,7 @@ export function chooseExerciseEffect(input: {
       effect.calderaCommand,
       effect.calderaHost,
       calderaFacts ? JSON.stringify(calderaFacts) : null,
+      input.waveId ?? null,
     )
   return effect
 }
@@ -1574,7 +1635,7 @@ export function decideExerciseEffect(input: {
 export function claimExerciseEffectForSend(effectId: string, sentBy: string): ExerciseEffect {
   const res = getDb()
     .prepare(
-      "UPDATE exercise_effects SET status = 'sending', sending_at = ?, sent_by = ?, error_message = NULL WHERE id = ? AND status = 'approved' AND archived_at IS NULL",
+      "UPDATE exercise_effects SET status = 'sending', sending_at = ?, sent_by = ?, error_message = NULL, scheduled_at_ms = NULL, scheduled_by = NULL WHERE id = ? AND status = 'approved' AND archived_at IS NULL",
     )
     .run(Date.now(), normalizeExerciseUsername(sentBy), effectId)
   if (!res.changes) throw new Error("That effect is already being sent or is no longer approved.")
@@ -1812,7 +1873,12 @@ export function recordExerciseGrade(input: {
   const override = input.override ? 1 : 0
   const unconfirmed = !existing || (existing.status === "awaiting" || (existing.firstInEffectAt == null && existing.status !== "in_effect"))
   let firstInEffectAt = existing?.firstInEffectAt ?? null
-  if (firstInEffectAt == null) {
+  if (effect.prevented && input.status !== "blocked") {
+    getDb().prepare("UPDATE exercise_effects SET prevented = 0 WHERE id = ?").run(effect.id)
+  }
+  if (effect.prevented && input.status === "blocked") {
+    firstInEffectAt = null
+  } else if (firstInEffectAt == null) {
     if (input.status === "in_effect") firstInEffectAt = now
     // A hardening objective fixed before it was ever seen has no start: it was prevented.
     else if (input.status !== "awaiting" && !(unconfirmed && effect.checkSpec?.objective === "hardening")) {
@@ -1893,6 +1959,7 @@ export function clearExerciseGradeOverride(effectId: string): ExerciseGrade {
   if (!effect || !grade) throw new Error("Grade not found.")
   if (!effectHasAutoCheck(effect)) throw new Error("This effect has no automatic check.")
   const status = grade.firstInEffectAt == null ? "awaiting" : grade.status
+  getDb().prepare("UPDATE exercise_effects SET prevented = 0 WHERE id = ?").run(effectId)
   getDb()
     .prepare(
       `UPDATE exercise_grades SET override = 0, note = NULL, status = ?, last_checked_at = NULL,

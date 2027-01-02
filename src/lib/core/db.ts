@@ -30,6 +30,7 @@
 import fs from "fs"
 import path from "path"
 import type BetterSqlite3 from "better-sqlite3"
+import { migrateExerciseFlow } from "@/lib/exercise/flow-schema"
 import { encryptGoadTaskSecret, isGoadTaskSecretEncrypted } from "@/lib/goad/goad-task-secret-at-rest"
 
 export const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "data")
@@ -1227,6 +1228,8 @@ function runMigrations(db: BetterSqlite3.Database): void {
         );
       `)
     },
+    // v35 — Exercise holds, scheduled runs, effect history, and blue submissions.
+    migrateExerciseFlow,
   ]
 
   for (let v = current; v < migrations.length; v++) {

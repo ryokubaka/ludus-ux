@@ -1,0 +1,72 @@
+# A short exercise for the lite range. Every effect is a harmless marker that Caldera places.
+
+name: "Marker drill (lite range)"
+description: "A short drill on the lite range. Caldera places harmless marker files and a no-op scheduled task, and blue finds and removes them."
+blueprint: "ryokubaka-ludus-source-meow/training-range-lite"
+
+scoring:
+  model: objectives
+  starting_score: 100
+  check_interval_seconds: 60
+  recovery_credit: 0.8
+  full_credit_minutes: 15
+  decay_minutes: 60
+  late_credit: 0.4
+
+effects:
+  - id: linux-marker
+    label: "Place a marker file on target01"
+    summary: "Caldera creates /var/tmp/exercise-marker-a.txt on target01."
+    mitre_tactic: execution
+    mitre_technique: T1105
+    target_host: target01
+    offset_minutes: 10
+    weight: 10
+    delivery: caldera
+    caldera:
+      ability_id: d4c3f9a7-a195-4cc3-a2c6-6e135fc64b45
+    check:
+      kind: linux_file_exists
+      file_path: /var/tmp/exercise-marker-a.txt
+
+  - id: windows-marker
+    label: "Place a marker file on WS01"
+    summary: "Caldera creates C:\\ProgramData\\exercise-marker-b.txt on WS01."
+    mitre_tactic: execution
+    mitre_technique: T1105
+    target_host: ws01
+    offset_minutes: 25
+    weight: 10
+    delivery: caldera
+    caldera:
+      ability_id: 5b3fcab9-5c85-44db-905c-5cdbe12014ba
+    check:
+      kind: windows_file_exists
+      file_path: 'C:\ProgramData\exercise-marker-b.txt'
+
+  - id: windows-task
+    label: "Create a no-op scheduled task on WS01"
+    summary: "Caldera creates the scheduled task ExerciseMarkerTask on WS01. The task does nothing."
+    mitre_tactic: persistence
+    mitre_technique: T1053.005
+    target_host: ws01
+    offset_minutes: 40
+    weight: 15
+    delivery: caldera
+    caldera:
+      ability_id: 716001ca-fd41-4a4e-b9aa-667c0a49ad59
+    check:
+      kind: windows_scheduled_task_exists
+      task_name: ExerciseMarkerTask
+
+injects:
+  - id: start
+    offset_minutes: 0
+    title: "Drill start"
+    audience: blue
+    body: "{{ team }} is defending target01 ({{ ip.target01 }}) and WS01 ({{ ip.ws01 }}). Look over both hosts and report anything unexpected."
+  - id: check-in
+    offset_minutes: 50
+    title: "Status check"
+    audience: blue
+    body: "Send a short situation report on what you found and what you removed."

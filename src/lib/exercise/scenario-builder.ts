@@ -1,5 +1,7 @@
 import yaml from "js-yaml"
 import { buildGuestAgentCheckCommand } from "@/lib/exercise/checks"
+import { offsetToYaml } from "@/lib/exercise/clock-format"
+import { scoringToYaml, type ScenarioScoring } from "@/lib/exercise/scoring-model"
 import { parseScenarioYaml } from "@/lib/exercise/scenario"
 import type {
   ExerciseCatalogItem,
@@ -70,6 +72,9 @@ export interface ScenarioEffectDraft {
   calderaFacts?: Record<string, string>
   checkGroupName?: string
   checkObjective?: ExerciseCheckSpec["objective"]
+  offsetMinutes?: number | null
+  weight?: number | null
+  delivery?: ExerciseCatalogItem["delivery"]
 }
 
 export interface ScenarioNotificationDraft {
@@ -89,6 +94,8 @@ export interface ScenarioDraft {
   checkIntervalSeconds: number
   effects: ScenarioEffectDraft[]
   notifications: ScenarioNotificationDraft[]
+  scoring?: ScenarioScoring
+  dayMinutes?: number | null
 }
 
 export interface ScenarioCheckKindInfo {
@@ -105,6 +112,7 @@ export const SCENARIO_CHECK_KINDS: readonly ScenarioCheckKindInfo[] = [
   { kind: "windows_service_stopped", label: "Windows: service is stopped", os: "windows", paramKey: "serviceName", paramLabel: "Service name", placeholder: "Sysmon64" },
   { kind: "windows_file_exists", label: "Windows: file exists", os: "windows", paramKey: "filePath", paramLabel: "File path", placeholder: "C:\\ProgramData\\sysupdate.ps1" },
   { kind: "windows_scheduled_task_exists", label: "Windows: scheduled task exists", os: "windows", paramKey: "taskName", paramLabel: "Scheduled task name", placeholder: "WindowsTelemetrySync" },
+  { kind: "windows_adcs_esc1", label: "Windows: vulnerable AD CS template (ESC1)", os: "windows", paramKey: "", paramLabel: "", placeholder: "" },
   { kind: "linux_user_exists", label: "Linux: local account exists", os: "linux", paramKey: "username", paramLabel: "Username", placeholder: "svc_diag" },
   { kind: "linux_service_stopped", label: "Linux: service is stopped", os: "linux", paramKey: "serviceName", paramLabel: "Service name", placeholder: "cron" },
   { kind: "linux_file_exists", label: "Linux: file exists", os: "linux", paramKey: "filePath", paramLabel: "File path", placeholder: "/tmp/sysupdate.sh" },
@@ -211,6 +219,9 @@ function itemToEffectDraft(item: ExerciseCatalogItem, id: string): ScenarioEffec
     ...(item.calderaFacts ? { calderaFacts: { ...item.calderaFacts } } : {}),
     ...(check?.groupName ? { checkGroupName: check.groupName } : {}),
     ...(check?.objective ? { checkObjective: check.objective } : {}),
+    ...(item.offsetMinutes != null ? { offsetMinutes: item.offsetMinutes } : {}),
+    ...(item.weight != null ? { weight: item.weight } : {}),
+    ...(item.delivery ? { delivery: item.delivery } : {}),
   }
 }
 
@@ -286,7 +297,7 @@ function effectDefaultParams(effect: ScenarioEffectDraft): Record<string, string
   return params
 }
 
-function effectToYamlObject(effect: ScenarioEffectDraft): Record<string, unknown> {
+function effectToYamlObject(effect: ScenarioEffectDraft, dayMinutes?: number | null): Record<string, unknown> {
   const out: Record<string, unknown> = { id: effect.id, label: effect.label.trim() }
   if (effect.mitreTactic.trim()) out.mitre_tactic = effect.mitreTactic.trim()
   if (effect.mitreTechnique.trim()) out.mitre_technique = effect.mitreTechnique.trim()
@@ -297,6 +308,9 @@ function effectToYamlObject(effect: ScenarioEffectDraft): Record<string, unknown
   if (Object.keys(params).length > 0) out.default_params = params
   out.points_penalty = effect.pointsPenalty
   out.points_recovery = effect.pointsRecovery
+  if (effect.weight != null) out.weight = effect.weight
+  if (effect.offsetMinutes != null) Object.assign(out, offsetToYaml(effect.offsetMinutes, dayMinutes))
+  if (effect.delivery) out.delivery = effect.delivery
   const caldera: Record<string, unknown> = {}
   if (effect.calderaAdversaryId.trim()) caldera.adversary_id = effect.calderaAdversaryId.trim()
   if (effect.calderaAbilityId.trim()) caldera.ability_id = effect.calderaAbilityId.trim()
@@ -310,10 +324,10 @@ function effectToYamlObject(effect: ScenarioEffectDraft): Record<string, unknown
   return out
 }
 
-function notificationToYamlObject(item: ScenarioNotificationDraft): Record<string, unknown> {
+function notificationToYamlObject(item: ScenarioNotificationDraft, dayMinutes?: number | null): Record<string, unknown> {
   return {
     id: item.id,
-    ...(item.offsetMinutes !== null ? { offset_minutes: item.offsetMinutes } : {}),
+    ...(item.offsetMinutes !== null ? offsetToYaml(item.offsetMinutes, dayMinutes) : {}),
     title: item.title.trim(),
     audience: item.audience,
     body: item.body.trim(),
@@ -332,10 +346,13 @@ export function scenarioDraftToYaml(draft: ScenarioDraft): string {
       scoring: {
         starting_score: draft.startingScore,
         check_interval_seconds: draft.checkIntervalSeconds,
+        ...scoringToYaml(draft.scoring).scoring,
       },
+      ...(draft.dayMinutes ? { clock: { day_minutes: draft.dayMinutes } } : {}),
+      ...(scoringToYaml(draft.scoring).rubric ? { rubric: scoringToYaml(draft.scoring).rubric } : {}),
     }),
-    dump({ effects: draft.effects.map(effectToYamlObject) }),
-    dump({ injects: draft.notifications.map(notificationToYamlObject) }),
+    dump({ effects: draft.effects.map((e) => effectToYamlObject(e, draft.dayMinutes)) }),
+    dump({ injects: draft.notifications.map((n) => notificationToYamlObject(n, draft.dayMinutes)) }),
   ].join("\n")
 }
 
@@ -353,6 +370,8 @@ export function yamlToScenarioDraft(
         blueprint: parsed.blueprint,
         startingScore: parsed.startingScore,
         checkIntervalSeconds: parsed.checkIntervalSeconds,
+        scoring: parsed.scoring,
+        dayMinutes: parsed.dayMinutes,
         // The parser already rejects bad or repeated effect ids. Keep them as written.
         effects: parsed.effects.map((item) => itemToEffectDraft(item, item.id)),
         notifications: parsed.injects.map((item) => {

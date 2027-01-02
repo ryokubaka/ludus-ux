@@ -3,7 +3,7 @@ import "server-only"
 import type { NextRequest } from "next/server"
 import { resolveAdminImpersonationFromRequest } from "@/lib/admin/admin-impersonation-request"
 import { canonicalExerciseUsername, exerciseUserIdForKey, hasExerciseMembers } from "@/lib/exercise/identity"
-import { liveSessionIsAdmin, resolveLudusIsAdmin } from "@/lib/session/session-admin-check"
+import { liveSessionIsAdmin, pageGateIsAdmin } from "@/lib/session/session-admin-check"
 import type { ResolvedSession } from "@/lib/session/session"
 import type { ExerciseActor } from "@/lib/exercise/types"
 import { normalizeExerciseUsername } from "@/lib/exercise/types"
@@ -47,7 +47,7 @@ export async function resolveExerciseActor(
 export async function resolveExerciseActorFromLayoutSession(
   session: ResolvedSession,
 ): Promise<ExerciseActor> {
-  const liveAdmin = await resolveLudusIsAdmin(session)
+  const liveAdmin = await pageGateIsAdmin(session)
   if (session.impersonationApiKey) {
     const login = session.impersonationSshLogin || session.impersonationUserId || session.username
     return {

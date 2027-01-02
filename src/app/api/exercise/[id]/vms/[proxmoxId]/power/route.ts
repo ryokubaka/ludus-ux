@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
-import { decideExerciseVmAccess, isBlueAccessClosed, isBlueAccessPaused } from "@/lib/exercise/access"
+import { decideExerciseVmAccess, isBlueAccessClosed, isBlueAccessPaused, teamAccessStatus } from "@/lib/exercise/access"
 import { EXERCISE_CLOSED_BLUE_DENY_MESSAGE, EXERCISE_PAUSED_BLUE_DENY_MESSAGE, EXERCISE_UNCONFIRMED_VM_MESSAGE } from "@/lib/exercise/guard"
 import { getLiveExerciseVm, isSlotConfirmedLive } from "@/lib/exercise/range-presence"
 import { brokerExerciseVmPower } from "@/lib/exercise/slot-lifecycle"
@@ -36,7 +36,7 @@ export async function POST(
 
   const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
   const exercise = getExerciseRecord(id)
-  const exerciseStatus = exercise?.status ?? null
+  const exerciseStatus = teamAccessStatus(exercise?.status, getExerciseSlot(vm.slotId))
   const accessPolicy = exercise?.accessPolicy ?? null
   if (isBlueAccessClosed(actor.isAdmin, member?.cell ?? null, exerciseStatus, accessPolicy)) {
     return NextResponse.json({ error: EXERCISE_CLOSED_BLUE_DENY_MESSAGE }, { status: 403 })

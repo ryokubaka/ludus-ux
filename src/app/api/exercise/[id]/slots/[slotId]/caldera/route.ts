@@ -121,7 +121,7 @@ export async function POST(
   const exercise = getExerciseRecord(id)!
   const blocked =
     action === "start_manual_operation"
-      ? effectSendBlock(exercise)
+      ? effectSendBlock(exercise, slot)
       : action === "import_link" || action === "sync_pending_links"
         ? effectProposalBlock(exercise)
         : null

@@ -166,6 +166,14 @@ export function isBlueAccessPaused(
   return !isAdmin && cell === "blue" && exerciseStatus === "paused"
 }
 
+/** A held team is treated as if the exercise were paused for it. */
+export function teamAccessStatus(
+  status: ExerciseStatus | null | undefined,
+  slot: { heldAt?: number | null } | null | undefined,
+): ExerciseStatus | null {
+  return slot?.heldAt ? "paused" : (status ?? null)
+}
+
 /** Whether the exercise keeps blue off its VMs before the start and after the end. */
 export function isBlueAccessClosed(
   isAdmin: boolean,

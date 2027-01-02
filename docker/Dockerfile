@@ -92,6 +92,8 @@ COPY --from=builder --chown=nextjs:nodejs /app/node_modules/better-sqlite3 ./nod
 
 # Release notes API (`GET /api/changelog`) reads `CHANGELOG.md` from cwd — not part of Next standalone trace.
 COPY --from=builder --chown=nextjs:nodejs /app/CHANGELOG.md ./CHANGELOG.md
+# Sample exercise scenarios offered in setup.
+COPY --from=builder --chown=nextjs:nodejs /app/docs/exercise-playbook/*.yml ./docs/exercise-playbook/
 # Only what the app sends to the Ludus or Docker host, or runs itself.
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/upgrade.sh /app/scripts/lux-verify-tag.sh /app/scripts/lux-git-identity.sh ./scripts/
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/lux-host/lux-host /app/scripts/lux-host/sudoers.in /app/scripts/lux-host/record-update-key.mjs ./scripts/lux-host/

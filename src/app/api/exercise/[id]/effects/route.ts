@@ -60,6 +60,7 @@ export async function POST(
     calderaAdversaryId?: unknown
     calderaAbilityId?: unknown
     calderaAgentPaw?: unknown
+    byHand?: unknown
   }>(request)
 
   const params =
@@ -98,6 +99,7 @@ export async function POST(
       calderaAdversaryId: text(body.calderaAdversaryId),
       calderaAbilityId: text(body.calderaAbilityId),
       calderaAgentPaw: text(body.calderaAgentPaw),
+      byHand: body.byHand === true,
     })
     logLuxRouteAction(request, gate.session, {
       detail: `exercise=${id} choose_effect=${effect.id} catalog=${effect.catalogId}`,

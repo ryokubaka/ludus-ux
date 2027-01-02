@@ -12,6 +12,7 @@ import {
   updateExerciseLifecycle,
   updateExerciseSettings,
 } from "@/lib/exercise/store"
+import { setPauseDetails } from "@/lib/exercise/flow-store"
 import { discoverControlRangeCaldera } from "@/lib/exercise/slot-lifecycle"
 import { invalidateCalderaSlotSnapshotCache } from "@/lib/exercise/caldera-client"
 import { holdExerciseCaldera, releaseExerciseCaldera, stopExerciseCaldera } from "@/lib/exercise/effect-actions"
@@ -22,6 +23,7 @@ import {
 } from "@/lib/exercise/range-presence"
 import { isExerciseAccessPolicy, isExerciseCalderaTransport, isExerciseRedOpsMode } from "@/lib/exercise/types"
 import { exerciseView } from "@/lib/exercise/view"
+import { exerciseViewResponse } from "@/lib/exercise/view-etag"
 import { revokeExerciseCellVncSessions, revokeExerciseVncSessions } from "@/lib/proxmox/vnc-token-store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
@@ -40,7 +42,7 @@ export async function GET(
   checkProvisioningSlots(id, fallbackAdminKey)
   const view = exerciseView(actor, id)
   if (!view) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
-  return NextResponse.json(view)
+  return exerciseViewResponse(request, view)
 }
 
 export async function PATCH(
@@ -61,6 +63,8 @@ export async function PATCH(
   const exerciseWide = canActExerciseWide(actor.isAdmin, member)
   const body = await parseJsonBody<{
     clockAction?: unknown
+    pauseReason?: unknown
+    pauseResumeAt?: unknown
     name?: unknown
     description?: unknown
     scenarioId?: unknown
@@ -86,7 +90,14 @@ export async function PATCH(
         return NextResponse.json({ error: "clockAction must be start, pause, resume, end, or reset_clock." }, { status: 400 })
       }
       const before = getExerciseRecord(id)!
-      const exercise = updateExerciseLifecycle(id, action)
+      let exercise = updateExerciseLifecycle(id, action)
+      if (action === "pause" && (body.pauseReason !== undefined || body.pauseResumeAt !== undefined)) {
+        exercise = setPauseDetails(
+          id,
+          typeof body.pauseReason === "string" ? body.pauseReason : null,
+          typeof body.pauseResumeAt === "number" && Number.isFinite(body.pauseResumeAt) ? body.pauseResumeAt : null,
+        )
+      }
       let disconnectedBlueConsoles = 0
       const cutOff = exercise.status !== "running" && (action === "pause" || exercise.accessPolicy === "running_only")
       if (cutOff) {

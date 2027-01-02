@@ -9,10 +9,17 @@ import {
   parseBatchedCheckOutput,
   type GuestCheckResult,
 } from "@/lib/exercise/checks"
+import { computeObjectiveScore, isPrevented } from "@/lib/exercise/objective-score"
+import type { ScenarioScoring } from "@/lib/exercise/scoring-model"
+import type { RubricScore } from "@/lib/exercise/submission-types"
+import { listRubricScores } from "@/lib/exercise/submissions"
+import { runDueScheduledEffects } from "@/lib/exercise/effect-flow"
 import { maintainExerciseEffects } from "@/lib/exercise/effect-actions"
 import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import {
+  getCatalogForExercise,
   getExerciseEffect,
+  getExercisePlan,
   getExerciseGradeForEffect,
   getExerciseRecord,
   getExerciseVmByProxmoxId,
@@ -42,6 +49,7 @@ import {
   effectHasAutoCheck,
   normalizeExerciseUsername,
   notificationAckLatencyMs,
+  type ExerciseCatalogItem,
   type ExerciseCheckRun,
   type ExerciseEffect,
   type ExerciseGrade,
@@ -71,9 +79,15 @@ export function computeSlotScore(
   injects: readonly ExerciseInject[] = [],
   members: readonly Pick<ExerciseMember, "username" | "cell" | "slotId">[] = [],
   roeViolations: readonly ExerciseRoeViolation[] = [],
-  clock: { pauses?: readonly ExercisePause[]; now?: number } = {},
+  clock: {
+    pauses?: readonly ExercisePause[]
+    now?: number
+    scoring?: ScenarioScoring
+    catalog?: readonly ExerciseCatalogItem[]
+    rubric?: readonly RubricScore[]
+  } = {},
 ): SlotScoreSummary {
-  const pauses = clock.pauses ?? []
+  const pauses = (clock.pauses ?? []).filter((p) => !p.slotId || p.slotId === slot.id)
   const sentEffects = effects
     .filter((fx) => fx.status === "sent" && fx.slotId === slot.id)
     .sort((a, b) => (a.sentAt ?? a.chosenAt) - (b.sentAt ?? b.chosenAt))
@@ -87,6 +101,9 @@ export function computeSlotScore(
   let effectsBlocked = 0
   let effectsUnknown = 0
   let effectsAwaiting = 0
+  let effectsPrevented = 0
+  let checkErrors = 0
+  const detections: number[] = []
   const remediationDurations: number[] = []
 
   type TimelineEvent = {
@@ -103,16 +120,23 @@ export function computeSlotScore(
     const status = grade?.status ?? "in_effect"
     const sentTs = fx.sentAt ?? fx.chosenAt
 
+    if (grade?.lastError && !grade.override) checkErrors++
+    if (fx.detectedAt != null) {
+      const from = Math.min(sentTs, grade?.firstInEffectAt ?? sentTs)
+      if (fx.detectedAt >= from) detections.push(activeDurationMs(from, fx.detectedAt, pauses))
+    }
+
     if (status === "awaiting") {
       effectsAwaiting++
       continue
     }
-    if (status === "blocked" && grade && grade.firstInEffectAt == null && fx.checkSpec?.objective === "hardening") {
+    if (grade && isPrevented(fx, grade)) {
       effectsBlocked++
+      effectsPrevented++
       events.push({
         timestamp: grade.blockedAt ?? grade.recordedAt,
         delta: +fx.pointsRecovery,
-        event: `Prevented by hardening: ${fx.label}`,
+        event: `Prevented${fx.prevented ? "" : " by hardening"}: ${fx.label}`,
         effectId: fx.id,
         status: "blocked",
       })
@@ -172,7 +196,7 @@ export function computeSlotScore(
   }
 
   events.sort((a, b) => a.timestamp - b.timestamp)
-  const timeline: SlotScoreSummary["timeline"] = []
+  let timeline: SlotScoreSummary["timeline"] = []
   let running = exercise.startingScore
   for (const ev of events) {
     running = Math.max(0, running + ev.delta)
@@ -185,6 +209,33 @@ export function computeSlotScore(
     })
   }
   currentScore = running
+  let startingScore = exercise.startingScore
+  const objective = clock.scoring?.model === "objectives"
+  let objectivesScored: number | undefined
+  if (objective) {
+    const result = computeObjectiveScore({
+      scoring: clock.scoring!.objectives,
+      catalog: clock.catalog ?? [],
+      effects: sentEffects,
+      grades: gradeByEffect,
+      penalties: confirmedRoe.map((v) => ({ timestamp: v.reviewedAt ?? v.createdAt, points: v.pointsPenalty, event: `ROE penalty: ${v.label}` })),
+      pauses,
+    })
+    startingScore = 100
+    currentScore = result.score
+    objectivesScored = result.scored
+    timeline = result.timeline
+  }
+
+  const criteria = clock.scoring?.rubric ?? []
+  const rubricMax = criteria.reduce((sum, c) => sum + c.max, 0)
+  const given = (clock.rubric ?? []).filter((r) => r.slotId === slot.id && criteria.some((c) => c.id === r.criterion))
+  const rubricScore = given.length > 0 ? given.reduce((sum, r) => sum + r.score, 0) : null
+  const rubricWeight = clock.scoring?.rubricWeight ?? 0
+  const combinedScore =
+    rubricWeight > 0 && rubricMax > 0
+      ? Math.round(((Math.min(1, currentScore / startingScore) * (1 - rubricWeight) + ((rubricScore ?? 0) / rubricMax) * rubricWeight) * 1000)) / 10
+      : null
 
   const meanTimeToRemediateMs =
     remediationDurations.length > 0
@@ -223,7 +274,7 @@ export function computeSlotScore(
     slotId: slot.id,
     slotName: slot.name,
     rangeId: slot.rangeId,
-    startingScore: exercise.startingScore,
+    startingScore,
     currentScore,
     effectsSent: sentEffects.length,
     effectsInEffect,
@@ -232,6 +283,14 @@ export function computeSlotScore(
     effectsBlocked,
     effectsUnknown,
     effectsAwaiting,
+    effectsPrevented,
+    checkErrors,
+    scoringModel: objective ? "objectives" : "points",
+    ...(objectivesScored !== undefined ? { objectivesScored } : {}),
+    meanTimeToDetectMs: detections.length ? Math.round(detections.reduce((sum, v) => sum + v, 0) / detections.length) : null,
+    rubricScore,
+    rubricMax,
+    combinedScore,
     meanTimeToRemediateMs,
     notificationsDelivered: notifications.length,
     notificationsAcknowledged: acknowledged.length,
@@ -256,7 +315,13 @@ export function computeExerciseScoreboard(exerciseId: string): SlotScoreSummary[
   const injects = listExerciseInjects(exerciseId)
   const members = listExerciseMembers(exerciseId)
   const roeViolations = listExerciseRoeViolations(exerciseId, undefined, null)
-  const clock = { pauses: listExercisePauses(exerciseId), now: Date.now() }
+  const clock = {
+    pauses: listExercisePauses(exerciseId),
+    now: Date.now(),
+    scoring: getExercisePlan(exerciseId).scoring,
+    catalog: getCatalogForExercise(exerciseId),
+    rubric: listRubricScores(exerciseId),
+  }
   return slots.map((slot) => computeSlotScore(exercise, slot, effects, grades, injects, members, roeViolations, clock))
 }
 
@@ -313,8 +378,10 @@ export async function runExerciseCheckSweep(
   const source = options?.source ?? "auto"
   const actorName = options?.triggeredBy || "grading-engine"
   const now = Date.now()
+  const held = new Set(listExerciseSlots(exerciseId).filter((s) => s.heldAt).map((s) => s.id))
   const effects = allSentEffects.filter((fx) => {
     if (!automatic(fx)) return false
+    if (!options?.force && held.has(fx.slotId!)) return false
     const grade = gradeByEffect.get(fx.id)
     if (options?.force || source !== "auto" || grade?.status !== "blocked" || grade.blockedAt == null || grade.lastCheckedAt == null) return true
     if (now - grade.blockedAt < SETTLED_AFTER_MS) return true
@@ -346,7 +413,7 @@ export async function runExerciseCheckSweep(
     // The team may have been reset, or the grade overridden, while the check ran.
     const current = getExerciseEffect(fx.id)
     const grade = getExerciseGradeForEffect(fx.id)
-    if (!current || current.archivedAt || grade?.override) return
+    if (!current || current.archivedAt || current.status !== "sent" || grade?.override) return
     const { status, snippet } = interpretGuestCheckResult(result, inEffectExitCode)
     summary.checked++
 
@@ -570,6 +637,14 @@ async function schedulerTick(): Promise<void> {
     // Queued notifications (status="scheduled") are NOT auto-delivered; White Cell,
     // Exercise Control, and LUX Admins receive due-time indicators in the UI and
     // explicitly choose when to send (including overriding early or holding late).
+
+    const due = `due:${ex.id}`
+    if (!state.inflight.has(due)) {
+      state.inflight.add(due)
+      void runDueScheduledEffects(ex)
+        .catch((err) => console.warn(`[exercise-scheduler] scheduled run failed for ${ex.id}:`, err instanceof Error ? err.message : err))
+        .finally(() => state.inflight.delete(due))
+    }
 
     // Run out-of-band grading sweep when interval has elapsed.
     const last = state.lastSweepByExercise.get(ex.id) ?? 0

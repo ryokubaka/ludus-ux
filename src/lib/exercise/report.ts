@@ -1,7 +1,14 @@
 import "server-only"
 
-import { computeSlotScore } from "@/lib/exercise/grading-engine"
+import { listEffectEvents } from "@/lib/exercise/flow-store"
+import { EFFECT_EVENT_LABEL } from "@/lib/exercise/flow-types"
+import { computeExerciseScoreboard } from "@/lib/exercise/grading-engine"
+import { isPrevented } from "@/lib/exercise/objective-score"
+import { injectTextForTeam } from "@/lib/exercise/team-text"
+import { SUBMISSION_KIND_LABEL, SUBMISSION_STATUS_LABEL } from "@/lib/exercise/submission-types"
+import { listRubricScores, listSubmissions } from "@/lib/exercise/submissions"
 import {
+  getExercisePlan,
   getExerciseRecord,
   listExerciseCandidateAlerts,
   listExerciseCheckRuns,
@@ -15,7 +22,7 @@ import {
   listExerciseVmHistory,
   listExerciseVms,
 } from "@/lib/exercise/store"
-import { computeExerciseElapsedMs, injectForTeam, notificationAckLatencyMs } from "@/lib/exercise/types"
+import { activeDurationMs, computeExerciseElapsedMs, injectForTeam, notificationAckLatencyMs, type ExerciseEffect, type ExerciseGrade, type ExerciseInject } from "@/lib/exercise/types"
 
 function formatDuration(ms: number | null): string {
   if (ms == null) return "—"
@@ -52,16 +59,11 @@ export function buildExerciseReportData(exerciseId: string) {
   const injects = listExerciseInjects(exerciseId)
   const members = listExerciseMembers(exerciseId)
   const candidateAlerts = listExerciseCandidateAlerts(exerciseId, undefined, 250)
-  // Compute scoreboard from the complete ROE violation set so AAR scores match
-  // live grading even when an exercise exceeds 250 ROE records; cap only the
-  // displayed history slice below.
-  const allRoeViolations = listExerciseRoeViolations(exerciseId, undefined, null)
-  const roeViolations = allRoeViolations.slice(0, 250)
+  // The scoreboard counts every ROE violation. Only the displayed history is capped.
+  const roeViolations = listExerciseRoeViolations(exerciseId, undefined, 250)
+  const { scoring, dayMinutes } = getExercisePlan(exerciseId)
   const pauses = listExercisePauses(exerciseId)
-  const clock = { pauses, now: Date.now() }
-  const scoreboard = slots.map((slot) =>
-    computeSlotScore(exercise, slot, effects, grades, injects, members, allRoeViolations, clock),
-  )
+  const scoreboard = computeExerciseScoreboard(exerciseId)
   const elapsedMs = computeExerciseElapsedMs(exercise)
 
   return {
@@ -73,7 +75,8 @@ export function buildExerciseReportData(exerciseId: string) {
       status: exercise.status,
       elapsedMs,
       elapsedFormatted: formatDuration(elapsedMs),
-      startingScore: exercise.startingScore,
+      startingScore: scoring.model === "objectives" ? 100 : exercise.startingScore,
+      dayMinutes,
       checkIntervalSeconds: exercise.checkIntervalSeconds,
     },
     scoreboard,
@@ -87,6 +90,10 @@ export function buildExerciseReportData(exerciseId: string) {
     effects,
     archivedEffects: listExerciseEffects(exerciseId, undefined, { includeArchived: true }).filter((fx) => fx.archivedAt),
     pauses,
+    scoring,
+    submissions: listSubmissions(exerciseId),
+    rubricScores: listRubricScores(exerciseId),
+    effectEvents: listEffectEvents(exerciseId),
     grades,
     checkRuns,
     injects,
@@ -97,6 +104,12 @@ export function buildExerciseReportData(exerciseId: string) {
 
 function notificationTables(data: NonNullable<ReturnType<typeof buildExerciseReportData>>) {
   const teams = new Map(data.slots.map((slot) => [slot.id, slot.name]))
+  const slots = new Map(listExerciseSlots(data.exercise.id).map((slot) => [slot.id, slot]))
+  const vms = listExerciseVms(data.exercise.id)
+  const forTeam = (inj: ExerciseInject) => {
+    const slot = inj.slotId ? slots.get(inj.slotId) : undefined
+    return slot ? injectTextForTeam(inj, slot, vms.filter((vm) => vm.slotId === slot.id)) : inj
+  }
   const latency = (ms: number | null) => ms != null && ms < 1000 ? `${ms} ms` : formatDuration(ms)
   return [
     {
@@ -111,16 +124,128 @@ function notificationTables(data: NonNullable<ReturnType<typeof buildExerciseRep
       headers: ["Team", "Audience", "Notification", "Message", "Sent at", "Acknowledged at", "Acknowledged by", "Ack latency"],
       rows: data.injects.filter((inj) => inj.status === "delivered").flatMap((inj) =>
         inj.acks && data.slots.length > 0 ? data.slots.map((slot) => ({ ...injectForTeam(inj, slot.id), slotId: slot.id })) : [inj],
-      ).map((inj) => [
+      ).map(forTeam).map((inj) => [
         inj.slotId ? teams.get(inj.slotId) ?? "—" : "Exercise-wide",
         inj.audience, inj.title, inj.body,
         inj.deliveredAt == null ? "—" : new Date(inj.deliveredAt).toISOString(),
         inj.acknowledgedAt == null ? "Pending" : new Date(inj.acknowledgedAt).toISOString(),
-        inj.acknowledgedBy ?? "—", latency(notificationAckLatencyMs(inj, data.pauses)),
+        inj.acknowledgedBy ?? "—", latency(notificationAckLatencyMs(inj, data.pauses.filter((p) => !p.slotId || p.slotId === inj.slotId))),
       ]),
       empty: "No notifications delivered.",
     },
   ]
+}
+
+type ReportData = NonNullable<ReturnType<typeof buildExerciseReportData>>
+type Table = { headers: string[]; rows: string[][]; empty: string }
+
+const iso = (ms: number | null | undefined) => (ms == null ? "—" : new Date(ms).toISOString())
+
+/** Sections that appear only when the exercise used them. */
+function extraSections(data: ReportData): Array<{ title: string; intro?: string; tables: Table[] }> {
+  const teams = new Map(data.slots.map((s) => [s.id, s.name]))
+  const effects = new Map([...data.effects, ...data.archivedEffects].map((fx) => [fx.id, fx]))
+  const grades = new Map(data.grades.map((g) => [g.effectId, g]))
+  const team = (id: string | null | undefined) => (id && teams.get(id)) || "—"
+  const sections: Array<{ title: string; intro?: string; tables: Table[] }> = []
+  const { scoring } = data
+  const objective = scoring.model === "objectives"
+  const rubricUsed = data.rubricScores.length > 0
+
+  if (objective || rubricUsed || data.submissions.length > 0 || data.scoreboard.some((s) => s.effectsPrevented)) {
+    const o = scoring.objectives
+    const pct = (n: number) => `${Math.round(n * 100)}%`
+    const headers = ["Team", ...(objective ? ["Objectives scored"] : []), "Prevented", "Mean time to detect", ...(rubricUsed ? ["Rubric"] : []), ...(scoring.rubricWeight > 0 ? ["Combined"] : [])]
+    sections.push({
+      title: "Assessment Summary",
+      intro: objective
+        ? `Objective scoring. Each objective counts once per team. Prevention earns full credit. Recovery within ${o.fullCreditMinutes} minutes earns ${pct(o.recoveryCredit)}, falling to ${pct(o.recoveryCredit * o.lateCredit)} by ${o.decayMinutes} minutes. ROE penalties subtract percentage points.`
+        : undefined,
+      tables: [{
+        headers,
+        rows: data.scoreboard.map((s) => [
+          s.slotName,
+          ...(objective ? [String(s.objectivesScored ?? 0)] : []),
+          String(s.effectsPrevented ?? 0),
+          formatDuration(s.meanTimeToDetectMs ?? null),
+          ...(rubricUsed ? [s.rubricScore == null ? "—" : `${s.rubricScore} / ${s.rubricMax}`] : []),
+          ...(scoring.rubricWeight > 0 ? [s.combinedScore == null ? "—" : `${s.combinedScore}%`] : []),
+        ]),
+        empty: "No slots configured.",
+      }],
+    })
+  }
+  if (rubricUsed) {
+    sections.push({
+      title: "Qualitative Rubric",
+      tables: [{
+        headers: ["Team", "Criterion", "Score", "Note", "Scored by"],
+        rows: data.slots.flatMap((slot) => scoring.rubric.flatMap((c) => {
+          const r = data.rubricScores.find((x) => x.slotId === slot.id && x.criterion === c.id)
+          return r ? [[slot.name, c.label, `${r.score} / ${c.max}`, r.note ?? "—", r.scoredBy]] : []
+        })),
+        empty: "",
+      }],
+    })
+  }
+  if (data.submissions.length > 0) {
+    sections.push({
+      title: "Blue Team Reports",
+      tables: [{
+        headers: ["Team", "Kind", "Report", "Submitted", "Matched effect", "Time to detect", "Review"],
+        rows: [...data.submissions].reverse().map((s) => {
+          const fx = s.effectId ? effects.get(s.effectId) : undefined
+          const from = fx ? Math.min(fx.sentAt ?? fx.chosenAt, grades.get(fx.id)?.firstInEffectAt ?? Infinity) : null
+          const pauses = data.pauses.filter((p) => !p.slotId || p.slotId === s.slotId)
+          return [
+            team(s.slotId),
+            SUBMISSION_KIND_LABEL[s.kind],
+            `${s.title}${s.host ? ` (${s.host})` : ""}\n${s.body}`,
+            `${iso(s.submittedAt)} by ${s.submittedBy}`,
+            fx?.label ?? "—",
+            from != null && s.submittedAt >= from ? formatDuration(activeDurationMs(from, s.submittedAt, pauses)) : "—",
+            `${SUBMISSION_STATUS_LABEL[s.status]}${s.reply ? `: ${s.reply}` : ""}`,
+          ]
+        }),
+        empty: "",
+      }],
+    })
+  }
+  if (data.effectEvents.length > 0) {
+    sections.push({
+      title: "Effect Changes",
+      tables: [{
+        headers: ["When", "Team", "Effect", "Change", "By", "Note"],
+        rows: [...data.effectEvents].reverse().map((e) => {
+          const fx = effects.get(e.effectId)
+          return [iso(e.at), team(fx?.slotId), fx?.label ?? "—", EFFECT_EVENT_LABEL[e.kind], e.actor, e.note ?? "—"]
+        }),
+        empty: "",
+      }],
+    })
+  }
+  return sections
+}
+
+function markdownTable({ headers, rows, empty }: Table): string[] {
+  if (!rows.length) return [`_${empty}_`, ""]
+  return [
+    `| ${headers.join(" | ")} |`,
+    `|${"---|".repeat(headers.length)}`,
+    ...rows.map((row) => `| ${row.map((value) => escapeHtml(value).replaceAll("|", "&#124;").replace(/\r\n?|\n/g, "<br>")).join(" | ")} |`),
+    "",
+  ]
+}
+
+function htmlTable({ headers, rows, empty }: Table): string {
+  if (!rows.length) return `<p>${escapeHtml(empty)}</p>`
+  const head = headers.map((header) => `<th>${escapeHtml(header)}</th>`).join("")
+  const body = rows.map((row) => `<tr>${row.map((value) => `<td>${escapeHtml(value)}</td>`).join("")}</tr>`).join("")
+  return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`
+}
+
+function outcomeLabel(fx: ExerciseEffect, grade: ExerciseGrade | undefined): string {
+  return isPrevented(fx, grade) ? "prevented" : gradeLabel(grade?.status)
 }
 
 export function renderExerciseReportMarkdown(exerciseId: string): string | null {
@@ -153,6 +278,12 @@ export function renderExerciseReportMarkdown(exerciseId: string): string | null 
     )
   }
 
+  for (const section of extraSections(data)) {
+    lines.push("", `## ${section.title}`, "")
+    if (section.intro) lines.push(section.intro, "")
+    for (const table of section.tables) lines.push(...markdownTable(table))
+  }
+
   lines.push("", "## Red Ground Truth & Remediation", "")
   const sent = data.effects.filter((fx) => fx.status === "sent")
   if (sent.length === 0) {
@@ -165,7 +296,7 @@ export function renderExerciseReportMarkdown(exerciseId: string): string | null 
       const vm = fx.targetProxmoxId ? vmById.get(fx.targetProxmoxId) : undefined
       const grade = gradeByEffect.get(fx.id)
       lines.push(
-        `| ${slot?.name ?? "—"} | ${fx.label} | ${fx.mitreTechnique ?? "—"} | ${vm?.name ?? (fx.targetProxmoxId ? `VM ${fx.targetProxmoxId}` : "—")} | ${gradeLabel(grade?.status)} | ${grade?.lastCheckSource ?? "manual"} | ${fx.sentAt ? new Date(fx.sentAt).toISOString() : "—"} | ${grade?.blockedAt ? new Date(grade.blockedAt).toISOString() : "—"} |`,
+        `| ${slot?.name ?? "—"} | ${fx.label} | ${fx.mitreTechnique ?? "—"} | ${vm?.name ?? (fx.targetProxmoxId ? `VM ${fx.targetProxmoxId}` : "—")} | ${outcomeLabel(fx, grade)} | ${grade?.lastCheckSource ?? "manual"} | ${fx.sentAt ? new Date(fx.sentAt).toISOString() : "—"} | ${grade?.blockedAt ? new Date(grade.blockedAt).toISOString() : "—"} |`,
       )
     }
   }
@@ -225,6 +356,10 @@ export function renderExerciseReportHtml(exerciseId: string): string | null {
     return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`
   }).join("")
 
+  const extras = extraSections(data)
+    .map((s) => `<h2>${escapeHtml(s.title)}</h2>${s.intro ? `<p>${escapeHtml(s.intro)}</p>` : ""}<div class="notifications">${s.tables.map(htmlTable).join("")}</div>`)
+    .join("")
+
   const scoreRows = data.scoreboard
     .map(
       (s) =>
@@ -244,7 +379,7 @@ export function renderExerciseReportHtml(exerciseId: string): string | null {
     .map((fx) => {
       const grade = gradeByEffect.get(fx.id)
       const slot = fx.slotId ? slotById.get(fx.slotId) : undefined
-      return `<tr><td>${escapeHtml(slot?.name ?? "—")}</td><td>${escapeHtml(fx.label)}</td><td>${escapeHtml(fx.mitreTechnique ?? "—")}</td><td>${escapeHtml(gradeLabel(grade?.status))}</td><td>${escapeHtml(grade?.lastCheckSource ?? "manual")}</td><td>${escapeHtml(fx.sentAt ? new Date(fx.sentAt).toISOString() : "—")}</td></tr>`
+      return `<tr><td>${escapeHtml(slot?.name ?? "—")}</td><td>${escapeHtml(fx.label)}</td><td>${escapeHtml(fx.mitreTechnique ?? "—")}</td><td>${escapeHtml(outcomeLabel(fx, grade))}</td><td>${escapeHtml(grade?.lastCheckSource ?? "manual")}</td><td>${escapeHtml(fx.sentAt ? new Date(fx.sentAt).toISOString() : "—")}</td></tr>`
     })
     .join("")
 
@@ -271,6 +406,7 @@ export function renderExerciseReportHtml(exerciseId: string): string | null {
     <thead><tr><th>Team</th><th>Range</th><th>Score</th><th>Sent</th><th>In Effect</th><th>Blocked</th><th>ROE Penalties</th><th>MTTR</th></tr></thead>
     <tbody>${scoreRows || '<tr><td colspan="8">No slots configured.</td></tr>'}</tbody>
   </table>
+  ${extras}
   <h2>Off-Limit Actions &amp; ROE Violations</h2>
   <table>
     <thead><tr><th>Team</th><th>Action</th><th>Status</th><th>Penalty</th><th>Actor</th><th>Target</th><th>Playbook Branch</th></tr></thead>

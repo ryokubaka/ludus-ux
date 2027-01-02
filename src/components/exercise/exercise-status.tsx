@@ -87,9 +87,12 @@ const EFFECT_STATUS: Record<ExerciseEffectStatus, { label: string; tone: Tone }>
   rejected: { label: "Rejected", tone: "neutral" },
   killed: { label: "Stopped", tone: "neutral" },
   failed: { label: "Failed", tone: "error" },
+  withdrawn: { label: "Withdrawn", tone: "neutral" },
+  voided: { label: "Voided", tone: "neutral" },
 }
 
 function effectStatusMeta(effect: ExerciseEffect): { label: string; tone: Tone } {
+  if (effect.status === "approved" && effect.scheduledAtMs != null) return { label: "Scheduled", tone: "info" }
   if (effect.status !== "sent") return EFFECT_STATUS[effect.status]
   if (!effectExecutes(effect)) return { label: "Recorded", tone: "success" }
   if (!effectUsesCaldera(effect)) return EFFECT_STATUS.sent

@@ -1,3 +1,5 @@
+import type { ScenarioScoring } from "@/lib/exercise/scoring-model"
+
 export const EXERCISE_CELLS = ["blue", "red", "white", "control"] as const
 export type ExerciseCell = (typeof EXERCISE_CELLS)[number]
 
@@ -31,6 +33,8 @@ export const EXERCISE_EFFECT_STATUSES = [
   "pending",
   "approved",
   "sending",
+  "withdrawn",
+  "voided",
   "rejected",
   "sent",
   "killed",
@@ -65,6 +69,7 @@ export const EXERCISE_CHECK_KINDS = [
   "windows_service_stopped",
   "windows_file_exists",
   "windows_scheduled_task_exists",
+  "windows_adcs_esc1",
   "linux_user_exists",
   "linux_service_stopped",
   "linux_file_exists",
@@ -118,6 +123,11 @@ export type ExerciseRecord = {
   clockElapsedMs: number
   redOpsMode: ExerciseRedOpsMode
   accessPolicy?: ExerciseAccessPolicy
+  pauseReason?: string | null
+  /** When staff expect to resume. */
+  pauseResumeAt?: number | null
+  /** Set while red may not run anything and blue keeps working. */
+  redFrozenAt?: number | null
   controlRangeId: string | null
   controlCalderaUrl: string | null
   controlCalderaHasApiKey: boolean
@@ -173,6 +183,9 @@ export type ExerciseSlot = {
   lastError: string | null
   /** Set while the deploy waits for the shared Control Zone. */
   deployQueuedAt?: number | null
+  /** Set while this one team is held. */
+  heldAt?: number | null
+  holdReason?: string | null
   createdAt: number
   updatedAt: number
 }
@@ -239,6 +252,14 @@ export type ExerciseEffect = {
   decisionNote?: string | null
   /** Set when the team's range was reset. Archived effects no longer count. */
   archivedAt?: number | null
+  /** Exercise clock time at which LUX runs this approved effect. */
+  scheduledAtMs?: number | null
+  scheduledBy?: string | null
+  /** Shared by effects proposed together for several teams. */
+  waveId?: string | null
+  /** White cell recorded that blue prevented it. */
+  prevented?: boolean
+  detectedAt?: number | null
 }
 
 export type ExerciseGrade = {
@@ -386,7 +407,15 @@ export type ExerciseCatalogItem = {
   /** Caldera fact trait -> value. `{param}` inserts an effect parameter. */
   calderaFacts?: Record<string, string>
   check?: ExerciseCheckSpec
+  /** Planned exercise clock time. */
+  offsetMinutes?: number
+  /** Weight under objective scoring. Defaults to `pointsPenalty`. */
+  weight?: number
+  /** `manual`: red carries it out by hand even in a Caldera exercise. */
+  delivery?: "caldera" | "manual"
 }
+
+export type ExercisePlan = { scoring: ScenarioScoring; dayMinutes: number | null }
 
 export type ExerciseRoeViolationStatus = "pending_review" | "confirmed" | "dismissed"
 
@@ -428,6 +457,16 @@ export type SlotScoreSummary = {
   effectsBlocked: number
   effectsUnknown: number
   effectsAwaiting?: number
+  effectsPrevented?: number
+  checkErrors?: number
+  scoringModel?: "points" | "objectives"
+  /** Objective scoring: how many objectives count so far. */
+  objectivesScored?: number
+  meanTimeToDetectMs?: number | null
+  rubricScore?: number | null
+  rubricMax?: number
+  /** Technical and rubric scores blended by the scenario's rubric weight, 0..100. */
+  combinedScore?: number | null
   meanTimeToRemediateMs: number | null
   notificationsDelivered: number
   notificationsAcknowledged: number
@@ -514,15 +553,20 @@ export function normalizeExerciseUsername(username: string | null | undefined): 
   return (username || "").trim().toLowerCase()
 }
 
-export type ExercisePause = { pausedAt: number; resumedAt: number | null }
+export type ExercisePause = { pausedAt: number; resumedAt: number | null; slotId?: string | null }
 
 /** Time between two moments, leaving out the time the exercise was paused. */
 export function activeDurationMs(from: number, to: number, pauses: readonly ExercisePause[] = []): number {
   let total = Math.max(0, to - from)
-  for (const pause of pauses) {
-    const start = Math.max(from, pause.pausedAt)
+  // A team hold can overlap an exercise pause, so overlapping spans count once.
+  let covered = from
+  for (const pause of [...pauses].sort((a, b) => a.pausedAt - b.pausedAt)) {
+    const start = Math.max(covered, pause.pausedAt)
     const end = Math.min(to, pause.resumedAt ?? to)
-    if (end > start) total -= end - start
+    if (end > start) {
+      total -= end - start
+      covered = end
+    }
   }
   return Math.max(0, total)
 }
@@ -587,8 +631,14 @@ export function effectProposalBlock(exercise: Pick<ExerciseRecord, "status">): s
 }
 
 /** Why an effect cannot run now. */
-export function effectSendBlock(exercise: Pick<ExerciseRecord, "status">): string | null {
-  if (exercise.status === "running") return null
+export function effectSendBlock(
+  exercise: Pick<ExerciseRecord, "status" | "redFrozenAt">,
+  slot?: Pick<ExerciseSlot, "heldAt"> | null,
+): string | null {
+  if (exercise.status === "running") {
+    if (exercise.redFrozenAt) return "Red activity is frozen. Wait until it is released."
+    return slot?.heldAt ? "This team is on hold." : null
+  }
   if (exercise.status === "ended") return "This exercise has ended."
   return exercise.status === "paused" ? "The exercise is paused. Resume it first." : "Start the exercise first."
 }
@@ -617,7 +667,14 @@ export function effectScoringText(effect: {
   pointsRecovery: number
   autoChecked: boolean
   hardening?: boolean
+  /** Objective scoring weight. Zero means the effect is not scored. */
+  objectiveWeight?: number
 }): string {
+  if (effect.objectiveWeight !== undefined) {
+    return effect.objectiveWeight > 0
+      ? `Scored objective, weight ${effect.objectiveWeight}. Blue earns full credit for preventing it and less the longer recovery takes.`
+      : "Not scored."
+  }
   const cost = effect.autoChecked
     ? `Blue loses ${effect.pointsPenalty} points once a check sees it`
     : `Blue loses ${effect.pointsPenalty} points as soon as it is recorded`

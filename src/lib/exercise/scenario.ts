@@ -1,4 +1,6 @@
 import yaml from "js-yaml"
+import { parseClockOffset, parseDayMinutes } from "@/lib/exercise/clock-format"
+import { parseScenarioScoring, type ScenarioScoring } from "@/lib/exercise/scoring-model"
 import {
   isExerciseCheckKind,
   isExerciseInjectAudience,
@@ -23,6 +25,9 @@ export interface ParsedScenarioDocument {
   checkIntervalSeconds: number
   effects: ExerciseCatalogItem[]
   injects: ParsedScenarioInject[]
+  scoring: ScenarioScoring
+  /** Active minutes in one exercise day. */
+  dayMinutes: number | null
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -124,6 +129,10 @@ export function parseScenarioYaml(yamlText: string): ParsedScenarioDocument {
     3600,
   )
 
+  const scoringModel = parseScenarioScoring(root.scoring, root.rubric)
+  const dayMinutes = parseDayMinutes(asRecord(root.clock)?.day_minutes ?? root.day_minutes)
+  const offsetOf = (item: Record<string, unknown>, where: string) => parseClockOffset(item, dayMinutes, where)
+
   const rawEffects = Array.isArray(root.effects) ? root.effects : []
   const seenEffects = new Set<string>()
   const effects: ExerciseCatalogItem[] = []
@@ -167,11 +176,17 @@ export function parseScenarioYaml(yamlText: string): ParsedScenarioDocument {
     }
     const targetHost = asString(item.target_host ?? item.targetHost)
     const calderaHost = asString(caldera?.host)
+    const offsetMinutes = offsetOf(item, `effects[${i}]`)
+    const delivery = asString(item.delivery)
+    if (delivery && delivery !== "caldera" && delivery !== "manual") throw new Error(`effects[${i}].delivery must be caldera or manual.`)
 
     effects.push({
       id,
       ...(targetHost ? { targetHost } : {}),
       ...(calderaHost ? { calderaHost } : {}),
+      ...(offsetMinutes != null ? { offsetMinutes } : {}),
+      ...(item.weight != null ? { weight: asPositiveInt(item.weight, 10, 0, 1000) } : {}),
+      ...(delivery === "caldera" || delivery === "manual" ? { delivery } : {}),
       ...(calderaFacts && Object.keys(calderaFacts).length > 0 ? { calderaFacts } : {}),
       label,
       summary: asString(item.summary) || label,
@@ -199,9 +214,7 @@ export function parseScenarioYaml(yamlText: string): ParsedScenarioDocument {
     if (!isExerciseInjectAudience(audienceRaw)) {
       throw new Error(`injects[${i}].audience must be blue, red, white, or all.`)
     }
-    const offsetRaw = item.offset_minutes ?? item.offsetMinutes
-    const offsetMinutes =
-      offsetRaw == null || offsetRaw === "" ? null : asPositiveInt(offsetRaw, 0, 0, 10080)
+    const offsetMinutes = offsetOf(item, `injects[${i}]`)
     injects.push({
       id: asString(item.id) || `inj-${i + 1}`,
       title,
@@ -219,6 +232,8 @@ export function parseScenarioYaml(yamlText: string): ParsedScenarioDocument {
     checkIntervalSeconds,
     effects,
     injects,
+    scoring: scoringModel,
+    dayMinutes,
   }
 }
 

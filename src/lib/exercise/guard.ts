@@ -9,6 +9,7 @@ import {
   decideExerciseVmAccess,
   isBlueAccessClosed,
   isBlueAccessPaused,
+  teamAccessStatus,
   type ExerciseVmAction,
 } from "@/lib/exercise/access"
 import { resolveExerciseActor, resolveExerciseActorFromLayoutSession } from "@/lib/exercise/actor"
@@ -19,6 +20,7 @@ import {
   getExerciseSlotByRangeIdIgnoringCase,
   getExerciseMember,
   getExerciseRecord,
+  getExerciseSlot,
   getExerciseVmByProxmoxId,
   listAllExerciseRangeIds,
   listExerciseMembershipsForUser,
@@ -83,7 +85,7 @@ export function exerciseRangeGuard(actor: ExerciseActor, rangeId: string, mutate
   if (actor.isAdmin) return ALLOWED
   const member = membershipFor(actor, slot.exerciseId)
   const exercise = getExerciseRecord(slot.exerciseId)
-  const exerciseStatus = exercise?.status ?? null
+  const exerciseStatus = teamAccessStatus(exercise?.status, slot)
   const accessPolicy = exercise?.accessPolicy ?? null
   if (isBlueAccessPaused(false, member?.cell ?? null, exerciseStatus)) {
     flagBlueOffLimit({
@@ -162,7 +164,7 @@ export function exerciseVmGuard(
   const member = membershipFor(actor, vm.exerciseId)
   const cell = member?.cell ?? null
   const exercise = getExerciseRecord(vm.exerciseId)
-  const exerciseStatus = exercise?.status ?? null
+  const exerciseStatus = teamAccessStatus(exercise?.status, getExerciseSlot(vm.slotId))
   const accessPolicy = exercise?.accessPolicy ?? null
   if (isBlueAccessPaused(false, cell, exerciseStatus)) {
     flagBlueOffLimit({
@@ -209,7 +211,7 @@ export function filterExerciseRangePayload(actor: ExerciseActor, rangeId: string
   if (!slot || actor.isAdmin) return data
   const member = membershipFor(actor, slot.exerciseId)
   const exercise = getExerciseRecord(slot.exerciseId)
-  const exerciseStatus = exercise?.status ?? null
+  const exerciseStatus = teamAccessStatus(exercise?.status, slot)
   const accessPolicy = exercise?.accessPolicy ?? null
   if (!data || typeof data !== "object") return data
   const range = data as { VMs?: unknown; rangeID?: unknown; numberOfVMs?: unknown }
@@ -246,7 +248,7 @@ export function filterExerciseAccessibleRanges(actor: ExerciseActor, data: unkno
     if (!slot) return true
     const member = membershipByExercise.get(slot.exerciseId)
     const exercise = getExerciseRecord(slot.exerciseId)
-    const exerciseStatus = exercise?.status ?? null
+    const exerciseStatus = teamAccessStatus(exercise?.status, slot)
     const accessPolicy = exercise?.accessPolicy ?? null
     return canAccessExerciseRange({
       isAdmin: false,

@@ -4,6 +4,7 @@ import { requireSession, parseJsonBody } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import {
   canApproveEffect,
+  canChooseEffect,
   canKillCaldera,
   canSendApprovedEffect,
   canSendEffect,
@@ -14,6 +15,8 @@ import {
   sendApprovedExerciseEffect,
   stopExerciseEffect,
 } from "@/lib/exercise/effect-actions"
+import { retryEffect, scheduleEffect, voidEffect, withdrawEffect } from "@/lib/exercise/effect-flow"
+import { markEffectPrevented } from "@/lib/exercise/flow-store"
 import { decideExerciseEffect, getExerciseEffect, getExerciseMember, getExerciseRecord } from "@/lib/exercise/store"
 import { effectProposalBlock } from "@/lib/exercise/types"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
@@ -37,7 +40,7 @@ export async function POST(
   if (!memberCanActOnSlot(actor.isAdmin, member, effect.slotId)) {
     return NextResponse.json({ error: "That effect is outside your exercise assignment." }, { status: 403 })
   }
-  const body = await parseJsonBody<{ action?: unknown; note?: unknown }>(request)
+  const body = await parseJsonBody<{ action?: unknown; note?: unknown; atMs?: unknown }>(request)
   const action = typeof body.action === "string" ? body.action : ""
   const note = typeof body.note === "string" ? body.note : null
   const exercise = getExerciseRecord(id)
@@ -50,7 +53,7 @@ export async function POST(
     if (!canKillCaldera(actor.isAdmin, cell)) {
       return NextResponse.json({ error: "Only white cell, exercise control, or admins can kill an effect." }, { status: 403 })
     }
-    if (effect.status === "rejected" || effect.status === "killed" || effect.status === "failed") {
+    if (["rejected", "killed", "failed", "withdrawn", "voided"].includes(effect.status)) {
       return NextResponse.json({ error: "That effect is already closed." }, { status: 409 })
     }
     const stopped = await stopExerciseEffect(
@@ -82,8 +85,28 @@ export async function POST(
     return NextResponse.json({ effect: outcome.effect, dispatchedViaCaldera: outcome.dispatchedViaCaldera })
   }
 
+  const by = actor.username
+  const flowActions: Record<string, [boolean, () => unknown]> = {
+    withdraw: [canChooseEffect(actor.isAdmin, cell), async () => ({ effect: await withdrawEffect(effect, by, note) })],
+    retry: [canChooseEffect(actor.isAdmin, cell) || canApproveEffect(actor.isAdmin, cell), async () => ({ effect: await retryEffect(effect, by) })],
+    schedule: [canSendApprovedEffect(actor.isAdmin, cell), () => ({ effect: scheduleEffect(effect, body.atMs == null ? null : Number(body.atMs), by) })],
+    void: [canApproveEffect(actor.isAdmin, cell), () => voidEffect(effect, by, note ?? "")],
+    prevent: [canApproveEffect(actor.isAdmin, cell), () => ({ effect: markEffectPrevented(effect, by, note) })],
+  }
+  if (Object.hasOwn(flowActions, action)) {
+    const [allowed, run] = flowActions[action]!
+    if (!allowed) return NextResponse.json({ error: "Your cell cannot do that." }, { status: 403 })
+    try {
+      const result = await run()
+      logLuxRouteAction(request, gate.session, { detail: `exercise=${id} ${action}_effect=${effectId}` })
+      return NextResponse.json(result)
+    } catch (err) {
+      return NextResponse.json({ error: err instanceof Error ? err.message : "Could not apply that action." }, { status: 409 })
+    }
+  }
+
   if (action !== "approve" && action !== "reject") {
-    return NextResponse.json({ error: "Action must be approve, reject, send, or kill." }, { status: 400 })
+    return NextResponse.json({ error: "Action must be approve, reject, send, kill, withdraw, retry, schedule, void, or prevent." }, { status: 400 })
   }
   if (!canApproveEffect(actor.isAdmin, cell)) {
     return NextResponse.json({ error: "Only white cell, exercise control, or admins can decide an effect." }, { status: 403 })

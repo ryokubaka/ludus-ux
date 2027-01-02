@@ -26,6 +26,7 @@ import {
   type CalderaOperation,
 } from "@/lib/exercise/caldera-client"
 import { exerciseCatalogItem } from "@/lib/exercise/catalog"
+import { catalogItemUsesCaldera } from "@/lib/exercise/flow-types"
 import { findVmForHost, vmMatchesHost } from "@/lib/exercise/effect-targets"
 import { deliverPayloadToTarget, planPayloadDelivery } from "@/lib/exercise/red-infra"
 import {
@@ -72,6 +73,8 @@ export interface EffectProposal {
   calderaAdversaryId?: string | null
   calderaAbilityId?: string | null
   calderaAgentPaw?: string | null
+  byHand?: boolean
+  waveId?: string | null
 }
 
 async function teamAgents(slot: ExerciseSlot): Promise<CalderaAgent[]> {
@@ -114,6 +117,7 @@ export async function proposeExerciseEffect(input: EffectProposal): Promise<Exer
     chosenBy: input.chosenBy,
     targetProxmoxId: input.targetProxmoxId,
     params: input.params,
+    waveId: input.waveId ?? null,
   }
 
   if (input.catalogId.startsWith("caldera:")) {
@@ -163,8 +167,8 @@ export async function proposeExerciseEffect(input: EffectProposal): Promise<Exer
 
   const item = exerciseCatalogItem(input.catalogId, getCatalogForExercise(input.exerciseId))
   if (!item) throw new Error("Unknown effect.")
-  const automated = exercise.redOpsMode === "caldera" && !!(item.calderaAbilityId || item.calderaAdversaryId)
-  if (!automated) return chooseExerciseEffect(base)
+  const automated = !input.byHand && catalogItemUsesCaldera(item, exercise.redOpsMode)
+  if (!automated) return chooseExerciseEffect({ ...base, byHand: true })
 
   const target = input.targetProxmoxId != null ? getExerciseVmByProxmoxId(input.targetProxmoxId) : null
   const slot = connectedSlot(input.exerciseId, input.slotId ?? target?.slotId ?? null)
@@ -275,9 +279,9 @@ export async function sendApprovedExerciseEffect(effectId: string, sentBy: strin
   const before = getExerciseEffect(effectId)
   const exercise = before ? getExerciseRecord(before.exerciseId) : null
   if (!before || !exercise) return { ok: false, status: 409, error: "Effect not found." }
-  const blocked = effectSendBlock(exercise)
-  if (blocked) return { ok: false, status: 409, error: blocked }
   const slot = before.slotId ? getExerciseSlot(before.slotId) : null
+  const blocked = effectSendBlock(exercise, slot)
+  if (blocked) return { ok: false, status: 409, error: blocked }
   if (slot?.status === "resetting") return { ok: false, status: 409, error: "This team's range is being reset." }
 
   let effect: ExerciseEffect
@@ -304,7 +308,7 @@ export async function sendApprovedExerciseEffect(effectId: string, sentBy: strin
   }
 
   const now = getExerciseRecord(exercise.id)
-  const interrupted = now ? effectSendBlock(now) : "The exercise was deleted."
+  const interrupted = now ? effectSendBlock(now, slot ? getExerciseSlot(slot.id) : null) : "The exercise was deleted."
   const current = getExerciseEffect(effectId)
   if (interrupted || current?.status !== "sending") {
     if (slot && result.calderaOperationId) {
@@ -368,9 +372,10 @@ function connectedSlots(exerciseId: string): ExerciseSlot[] {
 }
 
 /** Hold every queued Caldera step while the exercise is paused. Returns problems to show. */
-export async function holdExerciseCaldera(exerciseId: string): Promise<string[]> {
+export async function holdExerciseCaldera(exerciseId: string, onlySlotId?: string): Promise<string[]> {
   const problems: string[] = []
   for (const slot of connectedSlots(exerciseId)) {
+    if (onlySlotId && slot.id !== onlySlotId) continue
     const ops = await calderaListOperations(slot)
     if (!ops.ok || !Array.isArray(ops.data)) {
       problems.push(`${slot.name}: ${ops.error || "could not reach Caldera"}`)
@@ -399,11 +404,15 @@ export async function holdExerciseCaldera(exerciseId: string): Promise<string[]>
   return problems
 }
 
+/** Release held Caldera work, except for teams still held or while red is frozen. */
 export async function releaseExerciseCaldera(exerciseId: string): Promise<string[]> {
   const problems: string[] = []
+  const exercise = getExerciseRecord(exerciseId)
+  if (exercise && effectSendBlock(exercise)) return problems
   const holds = listCalderaHolds(exerciseId).sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "operation" ? -1 : 1))
   for (const hold of holds) {
     const slot = getExerciseSlot(hold.slotId)
+    if (slot?.heldAt) continue
     if (!slot || !resolveCalderaTargetForSlot(slot)) {
       removeCalderaHold(hold)
       continue

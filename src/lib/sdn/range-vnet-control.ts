@@ -245,7 +245,8 @@ async function reapplyHubForPoweredRanges(ranges: RangeObject[], apiKey: string)
     const bridges = rangeHubBridges(range.rangeNumber)
     if (bridges.length === 0) continue
     const vms = range.VMs ?? range.vms ?? []
-    if (!vms.some((vm) => vm.poweredOn)) continue
+    const isDeploying = String(range.rangeState ?? "").toUpperCase() === "DEPLOYING"
+    if (!isDeploying && !vms.some((vm) => vm.poweredOn)) continue
     const text = await rangeConfigText(
       range.rangeID,
       apiKey,
@@ -262,24 +263,26 @@ async function reapplyHubForPoweredRanges(ranges: RangeObject[], apiKey: string)
 }
 
 /**
- * Restore hub mode for a powered-on Security Onion range.
+ * Restore hub mode for powered-on or deploying Security Onion ranges.
  * Alias updates and orphan removal stay on the admin action, so a
  * running LUX does not rewrite SDN config on its own.
  */
 export async function runRangeVnetPass(): Promise<void> {
-  const apiKey = getSettings().rootApiKey.trim()
+  const settings = getSettings()
+  const candidates = [settings.rootApiKey.trim(), settings.blueprintOperatorApiKey.trim()].filter(Boolean)
   const g = globalThis as RangeVnetGlobal
-  if (!apiKey) {
+  if (candidates.length === 0) {
     if (!g.__luxRangeVnetNoKeyWarned) {
       g.__luxRangeVnetNoKeyWarned = true
-      console.info("[range-vnet] skipped; root API key is not set")
+      console.info("[range-vnet] skipped; no admin API key is set")
     }
     return
   }
-  if (isLudusRootApiKey(apiKey)) {
+  const apiKey = candidates.find((k) => !isLudusRootApiKey(k)) ?? ""
+  if (!apiKey) {
     if (!g.__luxRangeVnetRootKeyWarned) {
       g.__luxRangeVnetRootKeyWarned = true
-      console.info("[range-vnet] skipped; the ROOT API key cannot list ranges. Hub mode still runs when that range is powered on.")
+      console.info("[range-vnet] skipped; the ROOT API key cannot list ranges. Hub mode still runs on range deploy and power-on.")
     }
     return
   }

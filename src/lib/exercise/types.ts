@@ -13,7 +13,8 @@ export type ExerciseVmOs = (typeof EXERCISE_VM_OS)[number]
 export const EXERCISE_STATUSES = ["draft", "running", "paused", "ended"] as const
 export type ExerciseStatus = (typeof EXERCISE_STATUSES)[number]
 
-export const EXERCISE_SLOT_STATUSES = ["provisioning", "ready", "running", "resetting", "error"] as const
+/** `not_deployed`: the range does not exist on Ludus, or it has no VMs. */
+export const EXERCISE_SLOT_STATUSES = ["not_deployed", "provisioning", "ready", "running", "resetting", "error"] as const
 export type ExerciseSlotStatus = (typeof EXERCISE_SLOT_STATUSES)[number]
 
 export const EXERCISE_CALDERA_TRANSPORTS = ["direct", "ssh_tunnel", "guest_agent"] as const
@@ -116,6 +117,29 @@ export type ExerciseRecord = {
   updatedAt: number
 }
 
+/**
+ * What Ludus last said about the exercise's shared Caldera server.
+ * `custom`: a typed-in URL with no range, so there is no range to check.
+ */
+export type ControlZoneState =
+  | "none"
+  | "custom"
+  | "unknown"
+  | "missing"
+  | "not_deployed"
+  | "deploying"
+  | "failed"
+  | "no_caldera"
+  | "stopped"
+  | "ready"
+
+export type ControlZoneStatus = {
+  rangeId: string | null
+  state: ControlZoneState
+  /** When Ludus last answered. Null before the first check. */
+  checkedAt: number | null
+}
+
 export type ExerciseSlot = {
   id: string
   exerciseId: string
@@ -132,6 +156,8 @@ export type ExerciseSlot = {
   calderaVmProxmoxId: number | null
   testingEnabled: boolean
   testingCheckedAt: number | null
+  /** When the clean snapshot was last taken. Cleared when the range is redeployed or deleted. */
+  cleanSnapshotAt: number | null
   status: ExerciseSlotStatus
   lastError: string | null
   createdAt: number
@@ -369,6 +395,8 @@ export type SlotScoreSummary = {
   notificationsAcknowledged: number
   notificationsPending: number
   meanTimeToAckMs: number | null
+  /** When the longest-unanswered notification reached this team. */
+  oldestPendingNotificationAt: number | null
   roePenaltiesApplied: number
   roePointsDeducted: number
   roePendingReview: number
@@ -403,6 +431,7 @@ export function isExerciseStatus(value: unknown): value is ExerciseStatus {
 
 export function isExerciseSlotStatus(value: unknown): value is ExerciseSlotStatus {
   return (
+    value === "not_deployed" ||
     value === "provisioning" ||
     value === "ready" ||
     value === "running" ||

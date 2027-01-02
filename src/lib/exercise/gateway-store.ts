@@ -547,6 +547,17 @@ export function decideGatewayProposal(input: {
   decidedByIsAdmin?: boolean
   note?: string
 }): { proposal: ExerciseGatewayProposal; createdScenarioId?: string; createdInjectId?: string } {
+  // Accepting creates a record and closes the proposal. Neither happens without the other.
+  return getDb().transaction(() => applyGatewayDecision(input))()
+}
+
+function applyGatewayDecision(input: {
+  proposalId: string
+  decision: "accept" | "reject"
+  decidedBy: string
+  decidedByIsAdmin?: boolean
+  note?: string
+}): { proposal: ExerciseGatewayProposal; createdScenarioId?: string; createdInjectId?: string } {
   const row = getDb()
     .prepare("SELECT * FROM exercise_gateway_proposals WHERE id = ?")
     .get(input.proposalId) as GatewayProposalRow | undefined

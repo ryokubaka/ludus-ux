@@ -2541,12 +2541,19 @@ paths:
     get:
       tags: [Range]
       summary: Exercise view filtered by cell and slot
+      description: >-
+        Reads the last known Ludus state, which LUX refreshes every 60 seconds for exercises that have
+        not ended. `controlZone.state` is the live state of the Control Zone (`ready`, `deploying`, `failed`, `stopped`,
+        `no_caldera`, `not_deployed`, `missing`, `custom`, `none`, or `unknown`). A slot whose range is not on Ludus has status
+        `not_deployed`. `cleanSnapshotAt` is null until the snapshot is taken, and again after a
+        redeploy. VMs deleted on Ludus are left out of `vms`; `effects[].targetName` keeps the name
+        of an attack's target VM.
       operationId: getExerciseRecord
       security:
         - sessionCookie: []
     patch:
       tags: [Range]
-      summary: Update exercise settings, shared Control Range Caldera connection, or control session clock
+      summary: Update the name, description, scoring, and red cell mode, the shared Control Zone Caldera connection, or the exercise clock
       operationId: updateExerciseRecord
       security:
         - sessionCookie: []
@@ -2573,6 +2580,9 @@ paths:
     post:
       tags: [Range]
       summary: Run slot lifecycle action (sync_vms, provision, clean_snapshot, reset, enable_testing)
+      description: >-
+        `sync_vms` on a range that is not on Ludus succeeds with `missing: true`, removes the slot's
+        VMs, and sets its status to `not_deployed`.
       operationId: runExerciseSlotAction
       security:
         - sessionCookie: []
@@ -2595,16 +2605,32 @@ paths:
       operationId: runSlotCalderaAction
       security:
         - sessionCookie: []
+  /api/exercise/{id}/slots/{slotId}/deploy-log:
+    get:
+      tags: [Range]
+      summary: Why a team's range deploy failed (white, control, admin)
+      description: >-
+        When the last failed deploy ran, and the host, task, and message of each failure.
+        `excerpt` holds the end of the raw log for LUX admins and is empty for everyone else.
+      operationId: getSlotDeployLog
+      security:
+        - sessionCookie: []
   /api/exercise/{id}/slots/{slotId}/emulation:
     get:
       tags: [Range]
       summary: Live Fake Internet (Hollownet), GHOSTS workstation emulation, and Ludus testing mode status for one slot (white, control, admin)
+      description: >-
+        White cell, control, and admins also get each Windows workstation's automatic sign-in account
+        and password, and the emulation accounts in the range's Active Directory. Red cell gets a summary only.
       operationId: getSlotEmulationState
       security:
         - sessionCookie: []
     post:
       tags: [Range]
       summary: Enable Ludus testing mode, restart Hollownet, publish custom Fake Internet site overlays, or start/stop/reconfigure GHOSTS workstation emulation (white, control, admin)
+      description: >-
+        `set_user` with `vmProxmoxId` and `username` signs a Windows workstation in as another emulation
+        account from the directory and restarts it.
       operationId: runSlotEmulationAction
       security:
         - sessionCookie: []
@@ -2755,7 +2781,7 @@ paths:
   /api/exercise/control-zone:
     post:
       tags: [Range]
-      summary: Deploy the shared out-of-scope Control Range (`training-control-zone`) blueprint — the prerequisite for Caldera-driven red actions (LUX admins)
+      summary: Deploy the shared out-of-scope Control Zone (`training-control-zone`) blueprint — the prerequisite for Caldera-driven red actions (LUX admins)
       description: >-
         Creates a new Ludus range, applies the Control Zone blueprint, and starts its deploy. An
         existing range is never changed. With `exerciseId`, the new range replaces that exercise's
@@ -2839,6 +2865,61 @@ paths:
       operationId: getExerciseMe
       security:
         - sessionCookie: []
+  /api/exercise/prerequisites:
+    get:
+      tags: [Range]
+      summary: What exercise ranges still need on Ludus before they can deploy (LUX admins)
+      operationId: getExercisePrerequisites
+      security:
+        - sessionCookie: []
+      parameters:
+        - in: query
+          name: blueprintId
+          schema: { type: string }
+          description: Blueprint chosen for team ranges. Defaults to the installed `training-range`.
+        - in: query
+          name: exact
+          schema: { type: string, enum: ["1"] }
+          description: >-
+            The teams will deploy `blueprintId`. Without it, a blueprint that is not built for
+            exercises does not stand in for a missing `training-range`.
+        - in: query
+          name: controlZone
+          schema: { type: string, enum: ["1"] }
+          description: Also require `training-control-zone`.
+      responses:
+        '200':
+          description: >-
+            `ready`, `sourceUrl`, `blueprints` (`name`, `id`, `sourceId`), `missingRoles`,
+            `missingTemplates` (`name`, `state` of missing, unbuilt, or building, `sourceId`),
+            and `installing`.
+    post:
+      tags: [Range]
+      summary: Add the missing source, blueprints, roles, collections, and templates (LUX admins)
+      description: >-
+        Installs with the key that deploys exercise ranges and starts builds for unbuilt
+        templates. Answers with `steps` (`label`, `ok`, `detail`) and the new `status`,
+        or 409 while another install is running.
+      operationId: installExercisePrerequisites
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                blueprintId: { type: string }
+                exact: { type: boolean }
+                controlZone: { type: boolean }
+                sourceUrl:
+                  type: string
+                  description: Used only when no registered source has a missing blueprint.
+                sourceRef: { type: string }
+      responses:
+        '200':
+          description: Steps taken and the resulting status.
   /api/exercise/options:
     get:
       tags: [Range]

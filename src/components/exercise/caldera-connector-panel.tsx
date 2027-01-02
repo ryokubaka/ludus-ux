@@ -20,6 +20,9 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
+import { ConfirmBar } from "@/components/ui/confirm-bar"
+import { EffectStatusBadge, EffectWaiting } from "@/components/exercise/exercise-status"
+import { useConfirm } from "@/hooks/use-confirm"
 import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
 import { formatActionDateTime } from "@/lib/exercise/format-time"
@@ -30,9 +33,7 @@ import type {
   ExerciseEffect,
   ExerciseSlot,
 } from "@/lib/exercise/types"
-
-const SELECT_CLASS =
-  "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+import { SELECT_CLASS } from "@/components/exercise/select-class"
 
 export interface CalderaSlotState {
   configured: boolean
@@ -98,18 +99,28 @@ function calderaLinkStatusMeta(status: number): {
 } {
   switch (status) {
     case -1:
-      return { label: "Paused in Caldera", tone: "warning" }
+      return { label: "Waiting", tone: "warning" }
     case -2:
       return { label: "Discarded", tone: "neutral" }
     case -3:
-      return { label: "Approved — queued", tone: "info" }
+      return { label: "Queued", tone: "info" }
     case 0:
-      return { label: "Completed", tone: "success" }
+      return { label: "Done", tone: "success" }
     default:
       return status > 0
-        ? { label: `Exited (${status})`, tone: "error" }
+        ? { label: `Failed (${status})`, tone: "error" }
         : { label: `Status ${status}`, tone: "neutral" }
   }
+}
+
+/** "filePath" to "File path". */
+function readableKey(key: string): string {
+  const words = key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/_/g, " ").toLowerCase()
+  return words.charAt(0).toUpperCase() + words.slice(1)
+}
+
+export function isCalderaOperationRunning(operation: CalderaSlotState["operations"][number]): boolean {
+  return operation.state !== "finished" && operation.state !== "cleanup"
 }
 
 export interface CalderaConnectorPanelProps {
@@ -124,9 +135,11 @@ export interface CalderaConnectorPanelProps {
     zone: string
     roleTag: string | null
   }>
-  effects: ExerciseEffect[]
+  effects: Array<ExerciseEffect & { targetName?: string | null }>
   caldera: CalderaSlotState | null
   calderaLoading: boolean
+  /** False when the exercise has no Caldera server. Its actions are hidden then. */
+  serverAvailable: boolean
   cell: ExerciseCell | "admin" | null
   isAdmin: boolean
   canChooseEffect: boolean
@@ -181,6 +194,7 @@ export function CalderaConnectorPanel({
   effects,
   caldera,
   calderaLoading,
+  serverAvailable,
   cell,
   isAdmin,
   canChooseEffect,
@@ -199,7 +213,9 @@ export function CalderaConnectorPanel({
   onJumpToScenarios,
   onJumpToSetup,
 }: CalderaConnectorPanelProps) {
-  const [effectMode, setEffectMode] = useState<"catalog" | "caldera_ability">("catalog")
+  const [pickedEffectMode, setEffectMode] = useState<"catalog" | "caldera_ability">("catalog")
+  const effectMode = serverAvailable ? pickedEffectMode : "catalog"
+  const { pendingAction, confirm, cancelConfirm, commitConfirm } = useConfirm()
   const [catalogId, setCatalogId] = useState(() => catalog[0]?.id ?? "")
   const [targetVm, setTargetVm] = useState("")
   const [paramValue, setParamValue] = useState("")
@@ -469,50 +485,31 @@ export function CalderaConnectorPanel({
 
   return (
     <div className="space-y-6">
-      {/* ── TEAM SCOPE HEADER BAR (1..N BLUE TEAMS) ────────────────────────── */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 p-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2">
-            <Label htmlFor="active-red-slot" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              Active Blue Team
-            </Label>
-            <select
-              id="active-red-slot"
-              className="h-9 min-w-[230px] rounded-md border border-input bg-background px-2.5 text-sm font-medium"
-              value={selectedSlotId}
-              onChange={(e) => onSelectSlotId(e.target.value)}
-            >
-              {slots.length === 0 ? (
-                <option value="">No blue-team slots configured</option>
-              ) : (
-                slots.map((s) => {
-                  const c = countsBySlot.map.get(s.id)
-                  const summaryParts: string[] = []
-                  if (c?.pending) summaryParts.push(`${c.pending} pending`)
-                  if (c?.approved) summaryParts.push(`${c.approved} ready`)
-                  return (
-                    <option key={s.id} value={s.id}>
-                      {s.name} ({s.rangeId}){summaryParts.length ? ` — ${summaryParts.join(", ")}` : ""}
-                    </option>
-                  )
-                })
-              )}
-            </select>
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <Badge className={statusBadge(countsBySlot.totalPending > 0 ? "warning" : "neutral")}>
-              {countsBySlot.totalPending} pending approval
-            </Badge>
-            <Badge className={statusBadge(countsBySlot.totalApproved > 0 ? "info" : "neutral")}>
-              {countsBySlot.totalApproved} approved / ready to send
-            </Badge>
-            <Badge className={statusBadge("success")}>{countsBySlot.totalSent} sent</Badge>
-          </div>
+      {slots.length > 1 && (
+        <div className="flex items-center gap-2">
+          <Label htmlFor="active-red-slot">Team</Label>
+          <select
+            id="active-red-slot"
+            className="h-9 min-w-56 rounded-md border border-input bg-background px-2.5 text-sm"
+            value={selectedSlotId}
+            onChange={(e) => onSelectSlotId(e.target.value)}
+          >
+            {slots.map((s) => {
+              const c = countsBySlot.map.get(s.id)
+              const waiting = [
+                c?.pending ? `${c.pending} to approve` : "",
+                c?.approved ? `${c.approved} to run` : "",
+              ].filter(Boolean)
+              return (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                  {waiting.length > 0 ? `: ${waiting.join(", ")}` : ""}
+                </option>
+              )
+            })}
+          </select>
         </div>
-        <span className="text-xs text-muted-foreground">
-          Workflow: <strong>Red proposes</strong> → <strong>White/Admin approves</strong> → <strong>Red/Admin sends</strong>
-        </span>
-      </div>
+      )}
 
       {/* ── PROPOSE RED EFFECT (CATALOG OR DIRECT CALDERA ABILITY) ─────────── */}
       {canChooseEffect && (
@@ -520,37 +517,42 @@ export function CalderaConnectorPanel({
           <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
             <div>
               <CardTitle className="text-base font-semibold">
-                Propose red effect{activeSlot ? ` — ${activeSlot.name} (${activeSlot.rangeId})` : ""}
+                Propose an attack{activeSlot ? ` on ${activeSlot.name}` : ""}
               </CardTitle>
               <p className="text-xs text-muted-foreground">
-                Queue a graded scenario effect (with automated QEMU checks) or any live MITRE ATT&amp;CK ability from Caldera for White Cell approval.
+                White cell approves it, then red cell runs it.
               </p>
             </div>
-            <div className="flex gap-1.5">
-              <Button
-                type="button"
-                size="sm"
-                variant={effectMode === "catalog" ? "default" : "outline"}
-                onClick={() => setEffectMode("catalog")}
-              >
-                Graded Catalog ({catalog.length})
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={effectMode === "caldera_ability" ? "default" : "outline"}
-                onClick={() => setEffectMode("caldera_ability")}
-              >
-                Caldera Ability ({caldera?.abilities?.length ?? 0})
-              </Button>
-            </div>
+            {serverAvailable && (
+              <div className="flex gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={effectMode === "catalog" ? "secondary" : "ghost"}
+                  aria-pressed={effectMode === "catalog"}
+                  onClick={() => setEffectMode("catalog")}
+                >
+                  From the scenario
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={effectMode === "caldera_ability" ? "secondary" : "ghost"}
+                  aria-pressed={effectMode === "caldera_ability"}
+                  title="Caldera abilities are not graded automatically"
+                  onClick={() => setEffectMode("caldera_ability")}
+                >
+                  Any Caldera ability
+                </Button>
+              </div>
+            )}
           </CardHeader>
           <CardContent className="space-y-4">
             {effectMode === "catalog" ? (
               <>
                 <div className="grid gap-4 md:grid-cols-3">
                   <div className="space-y-2">
-                    <Label htmlFor="exercise-effect">Graded effect</Label>
+                    <Label htmlFor="exercise-effect">Attack</Label>
                     <select
                       id="exercise-effect"
                       className={SELECT_CLASS}
@@ -565,7 +567,7 @@ export function CalderaConnectorPanel({
                     </select>
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="exercise-target">Blue target VM</Label>
+                    <Label htmlFor="exercise-target">Target VM</Label>
                     <select
                       id="exercise-target"
                       className={SELECT_CLASS}
@@ -574,49 +576,47 @@ export function CalderaConnectorPanel({
                       onChange={(e) => setTargetVm(e.target.value)}
                     >
                       {filteredEffectTargets.length === 0 ? (
-                        <option value="">Sync slot VMs to populate targets</option>
+                        <option value="">This team has no VMs yet</option>
                       ) : (
                         filteredEffectTargets.map((vm) => (
                           <option key={vm.proxmoxId} value={vm.proxmoxId}>
-                            {vm.name} ({vm.zone.toUpperCase()}
-                            {vm.roleTag ? ` · ${vm.roleTag}` : ""})
+                            {vm.name}
                           </option>
                         ))
                       )}
                     </select>
                   </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="exercise-param">
-                      {firstParamKey ? selectedCatalogItem?.paramLabels?.[firstParamKey] || firstParamKey : "Parameter"}
-                    </Label>
-                    <Input
-                      id="exercise-param"
-                      disabled={!firstParamKey}
-                      value={paramValue}
-                      onChange={(e) => setParamValue(e.target.value)}
-                      placeholder={
-                        firstParamKey ? selectedCatalogItem?.defaultParams?.[firstParamKey] || "" : "No parameter required"
-                      }
-                    />
-                  </div>
+                  {firstParamKey && (
+                    <div className="space-y-2">
+                      <Label htmlFor="exercise-param">
+                        {selectedCatalogItem?.paramLabels?.[firstParamKey] || readableKey(firstParamKey)}
+                      </Label>
+                      <Input
+                        id="exercise-param"
+                        value={paramValue}
+                        onChange={(e) => setParamValue(e.target.value)}
+                        placeholder={selectedCatalogItem?.defaultParams?.[firstParamKey] || ""}
+                      />
+                    </div>
+                  )}
                 </div>
                 {selectedCatalogItem && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
                     <span>
-                      {selectedCatalogItem.summary} (Penalty: -{selectedCatalogItem.pointsPenalty} pts · Recovery: +
-                      {selectedCatalogItem.pointsRecovery} pts)
+                      {selectedCatalogItem.summary} Blue loses {selectedCatalogItem.pointsPenalty} points if it
+                      works, and gets {selectedCatalogItem.pointsRecovery} back for recovering.
                       {canManageScenarios && (
                         <>
-                          {" · "}
+                          {" "}
                           <button type="button" className="text-primary underline" onClick={onJumpToScenarios}>
-                            Build custom scenario effects
+                            Edit the scenario
                           </button>
                         </>
                       )}
                     </span>
                     <Button
                       type="button"
-                      disabled={busy !== null || !selectedSlotId}
+                      disabled={busy !== null || !selectedSlotId || filteredEffectTargets.length === 0}
                       onClick={() =>
                         void onProposeCatalogEffect({
                           slotId: selectedSlotId || null,
@@ -626,7 +626,7 @@ export function CalderaConnectorPanel({
                         })
                       }
                     >
-                      Queue for approval
+                      Ask for approval
                     </Button>
                   </div>
                 )}
@@ -638,13 +638,13 @@ export function CalderaConnectorPanel({
               </div>
             ) : !caldera?.reachable ? (
               <p className="text-sm text-muted-foreground">
-                Caldera is not reachable for this slot yet. Check the Caldera connector card below.
+                Caldera is not answering. See below.
               </p>
             ) : (
               <>
                 <div className="grid gap-4 md:grid-cols-3">
                   <div className="space-y-2">
-                    <Label htmlFor="caldera-agent-paw">Target Sandcat agent</Label>
+                    <Label htmlFor="caldera-agent-paw">Target VM</Label>
                     <select
                       id="caldera-agent-paw"
                       className={SELECT_CLASS}
@@ -653,29 +653,29 @@ export function CalderaConnectorPanel({
                       onChange={(e) => setSelectedAgentPaw(e.target.value)}
                     >
                       {visibleAgents.length === 0 ? (
-                        <option value="">No Sandcat agents connected</option>
+                        <option value="">No agents connected</option>
                       ) : (
                         visibleAgents.map((ag) => (
                           <option key={ag.paw} value={ag.paw}>
-                            {ag.host} ({ag.platform || "unknown"} · paw {ag.paw}
-                            {ag.group ? ` · ${ag.group}` : ""})
+                            {ag.host}
+                            {ag.platform ? ` (${ag.platform})` : ""}
                           </option>
                         ))
                       )}
                     </select>
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="caldera-ability-filter">Filter abilities</Label>
+                    <Label htmlFor="caldera-ability-filter">Find an ability</Label>
                     <Input
                       id="caldera-ability-filter"
                       value={abilityFilter}
                       onChange={(e) => setAbilityFilter(e.target.value)}
-                      placeholder="Search tactic, technique, name…"
+                      placeholder="Name, tactic, or technique"
                     />
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="caldera-ability-select">
-                      Caldera ability ({filteredCalderaAbilities.length})
+                      Ability
                     </Label>
                     <select
                       id="caldera-ability-select"
@@ -704,10 +704,10 @@ export function CalderaConnectorPanel({
                       <>
                         <strong>{selectedCalderaAbility.tactic || "ATT&CK"}</strong>
                         {selectedCalderaAbility.technique_id ? ` · ${selectedCalderaAbility.technique_id}` : ""}
-                        {selectedCalderaAbility.description ? ` — ${selectedCalderaAbility.description}` : ""}
+                        {selectedCalderaAbility.description ? `: ${selectedCalderaAbility.description}` : ""}
                       </>
                     ) : (
-                      "Queueing creates a pending request; after White Cell approves, Red Cell can execute it on the chosen agent."
+                      "Pick an ability."
                     )}
                   </span>
                   <Button
@@ -725,7 +725,7 @@ export function CalderaConnectorPanel({
                       })
                     }}
                   >
-                    Queue Caldera ability for approval
+                    Ask for approval
                   </Button>
                 </div>
               </>
@@ -734,23 +734,17 @@ export function CalderaConnectorPanel({
         </Card>
       )}
 
-      {/* ── CALDERA CONNECTOR CARD ─────────────────────────────────────────── */}
+      {serverAvailable && (
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <CardTitle className="text-base font-semibold">
-                Caldera connector{activeSlot ? ` — ${activeSlot.name}` : ""}
+                Caldera operations
               </CardTitle>
-              {caldera?.source === "control_range" && (
-                <Badge className={statusBadge("info")}>Shared Control Range (Out-of-Scope)</Badge>
-              )}
-              {caldera?.source === "slot" && (
-                <Badge variant="outline">Per-slot Caldera</Badge>
-              )}
             </div>
             <p className="text-xs text-muted-foreground">
-              Manual-mode operations pause every step in Caldera (`autonomous: 0`). Red queues steps for White Cell approval, then executes approved steps and inspects output here.
+              Every step waits for white cell approval before it runs.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -758,8 +752,7 @@ export function CalderaConnectorPanel({
               <>
                 <Button asChild type="button" size="sm" variant="outline">
                   <a href={caldera.calderaUrl} target="_blank" rel="noreferrer">
-                    <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
-                    Open Caldera UI
+                    <ExternalLink /> Open Caldera
                   </a>
                 </Button>
                 <Button
@@ -767,6 +760,7 @@ export function CalderaConnectorPanel({
                   size="sm"
                   variant="ghost"
                   title="Copy Caldera URL"
+                  aria-label="Copy Caldera URL"
                   onClick={() => onCopyText("Caldera URL", caldera.calderaUrl!)}
                 >
                   <Copy className="h-3.5 w-3.5" />
@@ -780,8 +774,7 @@ export function CalderaConnectorPanel({
                   target="_blank"
                   rel="noreferrer"
                 >
-                  <Monitor className="mr-1.5 h-3.5 w-3.5" />
-                  Caldera Console
+                  <Monitor /> VM console
                 </a>
               </Button>
             )}
@@ -792,43 +785,50 @@ export function CalderaConnectorPanel({
               disabled={calderaLoading || !selectedSlotId}
               onClick={() => void onRefreshCaldera(selectedSlotId, true)}
             >
-              <RefreshCw className={cn("mr-1.5 h-3.5 w-3.5", calderaLoading && "animate-spin")} />
-              Refresh
+              <RefreshCw className={cn(calderaLoading && "animate-spin")} /> Refresh
             </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={busy !== null || !caldera?.reachable || !selectedSlotId}
-              onClick={() => void onCalderaAction(selectedSlotId, "sync_pending_links")}
-            >
-              Sync paused steps
-            </Button>
-            {canKillCaldera && (
+            {caldera?.reachable && operationsNewestFirst.length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={busy !== null || !selectedSlotId}
+                title="Ask for approval of every waiting step"
+                onClick={() => void onCalderaAction(selectedSlotId, "sync_pending_links")}
+              >
+                Send waiting steps for approval
+              </Button>
+            )}
+            {canKillCaldera && operationsNewestFirst.some(isCalderaOperationRunning) && (
               <Button
                 type="button"
                 size="sm"
                 variant="destructive"
-                disabled={busy !== null || !caldera?.configured || !selectedSlotId}
-                onClick={() => void onCalderaAction(selectedSlotId, "kill_all")}
+                disabled={busy !== null || !selectedSlotId}
+                onClick={() =>
+                  confirm(`Stop every Caldera operation against ${activeSlot?.name ?? "this team"}? Attacks waiting for approval or to be run are cancelled too.`, () =>
+                    void onCalderaAction(selectedSlotId, "kill_all"),
+                  )
+                }
               >
-                Kill all ops
+                Stop all
               </Button>
             )}
           </div>
         </CardHeader>
         <CardContent className="space-y-4 text-sm">
+          <ConfirmBar pending={pendingAction} onConfirm={commitConfirm} onCancel={cancelConfirm} />
           {calderaLoading && !caldera ? (
             <div className="flex items-center gap-2 py-2 text-muted-foreground">
               <Loader2 className="h-4 w-4 animate-spin" />
-              Connecting to Caldera for {activeSlot?.name || "selected slot"}…
+              Connecting to Caldera…
             </div>
           ) : !caldera || !caldera.configured ? (
             <p className="text-muted-foreground">
-              No Caldera server is attached yet. Configure a <strong>Shared Control Range</strong> (recommended — keeps Caldera out of Blue&apos;s range) or sync a slot&apos;s Caldera under <strong>User &amp; Team Management</strong>.
+              LUX has not connected to Caldera yet. It keeps trying while the server starts.
             </p>
           ) : !caldera.reachable ? (
-            <p className="text-destructive">Caldera unreachable: {caldera.error || "connection failed"}</p>
+            <p className="text-destructive">Caldera did not answer: {caldera.error || "connection failed"}</p>
           ) : (
             <>
               {caldera.source === "slot" && (
@@ -839,39 +839,21 @@ export function CalderaConnectorPanel({
                   )}
                 >
                   <span>
-                    This slot is connected to an <strong>in-range Caldera VM</strong> from an older blueprint. Deploy or attach a <strong>Shared Control Zone</strong> under <strong>User &amp; Team Management</strong> so Blue Teams cannot discover Caldera during recon.
+                    Caldera runs inside this team&apos;s range, where blue cell can find it. Use a separate Control Zone.
                   </span>
                   {onJumpToSetup && (
                     <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={onJumpToSetup}>
-                      <Server className="mr-1.5 h-3 w-3" />
-                      User &amp; Team Management
+                      Set up Caldera
                     </Button>
                   )}
                 </div>
               )}
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                <div className="flex flex-wrap items-center gap-3">
-                  <span>Agents: <strong>{visibleAgents.length}</strong>{caldera.agents.length !== visibleAgents.length ? ` of ${caldera.agents.length}` : ""}</span>
-                  <span>Adversaries: <strong>{caldera.adversaries.length}</strong></span>
-                  <span>Abilities: <strong>{caldera.abilities.length}</strong></span>
-                  <span>Operations: <strong>{caldera.operations.length}</strong></span>
-                  {calderaLoading && (
-                    <span className="inline-flex items-center gap-1">
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                      Refreshing…
-                    </span>
-                  )}
-                </div>
-              </div>
-
               {/* Connected Sandcat Agents */}
               <div className="space-y-1.5">
-                <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                  Connected Sandcat Agents ({visibleAgents.length})
-                </p>
+                <h3 className="text-sm font-medium">Connected VMs</h3>
                 {visibleAgents.length === 0 ? (
                   <p className="text-xs text-muted-foreground">
-                    No Sandcat agents have beaconed in yet. Ensure the target blue VM&apos;s Caldera agent service is running.
+                    None yet. Check that the Caldera agent runs on the target VMs.
                   </p>
                 ) : (
                   <ul className="grid gap-2 md:grid-cols-2">
@@ -881,17 +863,13 @@ export function CalderaConnectorPanel({
                         className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/20 px-3 py-2 text-xs"
                       >
                         <div className="flex flex-wrap items-center gap-2">
-                          <Badge className={statusBadge(ag.trusted === false ? "warning" : "success")}>
-                            {ag.host}
-                          </Badge>
-                          <span className="font-mono text-muted-foreground">paw {ag.paw}</span>
-                          {ag.platform && <Badge variant="outline">{ag.platform}</Badge>}
-                          {ag.group && <Badge variant="secondary">{ag.group}</Badge>}
+                          <span className="font-medium">{ag.host}</span>
+                          {ag.platform && <span className="text-muted-foreground">{ag.platform}</span>}
+                          {ag.trusted === false && <Badge className={statusBadge("warning")}>Lost contact</Badge>}
                         </div>
-                        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted-foreground">
-                          {ag.executors && ag.executors.length > 0 && <span>{ag.executors.join(", ")}</span>}
-                          {ag.last_seen && <span>seen {formatActionDateTime(ag.last_seen)}</span>}
-                        </div>
+                        {ag.last_seen && (
+                          <span className="text-muted-foreground">Seen {formatActionDateTime(ag.last_seen)}</span>
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -903,7 +881,7 @@ export function CalderaConnectorPanel({
                 <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3">
                   <div className="grid gap-3 md:grid-cols-4">
                     <div className="space-y-1 md:col-span-2">
-                      <Label htmlFor="caldera-adv">Start manual-mode adversary operation</Label>
+                      <Label htmlFor="caldera-adv">Adversary</Label>
                       <select
                         id="caldera-adv"
                         className={SELECT_CLASS}
@@ -913,7 +891,7 @@ export function CalderaConnectorPanel({
                         {caldera.adversaries.map((adv) => (
                           <option key={adv.adversary_id} value={adv.adversary_id}>
                             {adv.name}
-                            {adv.description ? ` — ${adv.description.slice(0, 60)}` : ""}
+                            {adv.description ? `: ${adv.description.slice(0, 60)}` : ""}
                           </option>
                         ))}
                       </select>
@@ -930,13 +908,13 @@ export function CalderaConnectorPanel({
                       >
                         <span className="truncate text-sm">
                           {visibleAgents.length === 0
-                            ? "No enrolled VMs"
+                            ? "No connected VMs"
                             : selectedTargetAgents.length === 0
-                              ? "Select target VMs…"
+                              ? "Choose VMs"
                               : selectedTargetAgents.length === visibleAgents.length
-                                ? `All enrolled VMs (${visibleAgents.length})`
+                                ? `All ${visibleAgents.length} VMs`
                                 : selectedTargetAgents.length === 1
-                                  ? `${selectedTargetAgents[0]!.host} (1 of ${visibleAgents.length})`
+                                  ? selectedTargetAgents[0]!.host
                                   : `${selectedTargetAgents.length} of ${visibleAgents.length} VMs`}
                         </span>
                         <ChevronDown className={cn("ml-2 h-4 w-4 shrink-0 opacity-60 transition-transform", targetDropdownOpen && "rotate-180")} />
@@ -944,7 +922,7 @@ export function CalderaConnectorPanel({
                       {targetDropdownOpen && visibleAgents.length > 0 && (
                         <div className="absolute left-0 right-0 z-30 mt-1 min-w-[260px] rounded-md border border-border bg-popover p-2 shadow-lg">
                           <div className="mb-1.5 flex items-center justify-between border-b border-border/60 pb-1.5 text-[11px]">
-                            <span className="font-medium text-muted-foreground">Choose target hosts</span>
+                            <span className="font-medium text-muted-foreground">Targets</span>
                             <div className="flex gap-2">
                               <button
                                 type="button"
@@ -1009,25 +987,20 @@ export function CalderaConnectorPanel({
                           })
                         }}
                       >
-                        Start manual op
+                        Start operation
                       </Button>
                     </div>
                   </div>
-                  <p className="text-[11px] text-muted-foreground">
-                    Starts a paused Caldera operation scoped to your selected target VM(s). LUX automatically maps the agent group{resolvedOpGroup ? ` (${resolvedOpGroup})` : ""} and imports only paused steps for the checked hosts into the approval queue.
-                  </p>
                 </div>
               )}
 
               {/* Caldera Operations Selector & Step Chain */}
               <div className="space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                    Caldera Operations &amp; Step Chain ({operationsNewestFirst.length})
-                  </p>
-                  {operationsNewestFirst.length > 0 && (
+                  <h3 className="text-sm font-medium">Operation</h3>
+                  {operationsNewestFirst.length > 1 && (
                     <select
-                      aria-label="Select Caldera operation"
+                      aria-label="Operation"
                       className="h-8 min-w-[260px] rounded-md border border-input bg-background px-2 text-xs"
                       value={activeOperation?.id || ""}
                       onChange={(e) => setSelectedOperationId(e.target.value)}
@@ -1036,8 +1009,8 @@ export function CalderaConnectorPanel({
                         const paused = (op.chain || []).filter((l) => l.status === -1).length
                         return (
                           <option key={op.id} value={op.id}>
-                            {op.name} [{op.state}] ({(op.chain || []).length} steps
-                            {paused > 0 ? `, ${paused} paused` : ""})
+                            {op.name} ({op.state}
+                            {paused > 0 ? `, ${paused} waiting` : ""})
                           </option>
                         )
                       })}
@@ -1047,27 +1020,16 @@ export function CalderaConnectorPanel({
 
                 {!activeOperation ? (
                   <p className="text-xs text-muted-foreground">
-                    No Caldera operations yet. Start a manual adversary operation above, or propose a single Caldera ability.
+                    None started for this team.
                   </p>
                 ) : (
                   <div className="rounded-md border border-border p-3 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-medium text-foreground">{activeOperation.name}</span>
-                        <Badge
-                          className={statusBadge(
-                            activeOperation.state !== "finished" && activeOperation.state !== "cleanup"
-                              ? "success"
-                              : "neutral",
-                          )}
-                        >
+                        <Badge className={statusBadge(isCalderaOperationRunning(activeOperation) ? "success" : "neutral")}>
                           {activeOperation.state}
                         </Badge>
-                        {activeOperation.autonomous === 0 && <Badge variant="outline">manual approval</Badge>}
-                        {activeOperation.adversary?.name && (
-                          <Badge variant="secondary">{activeOperation.adversary.name}</Badge>
-                        )}
-                        {activeOperation.group && <Badge variant="outline">group: {activeOperation.group}</Badge>}
                         {activeOperation.start && (
                           <span className="text-muted-foreground">
                             Started {formatActionDateTime(activeOperation.start)}
@@ -1076,8 +1038,7 @@ export function CalderaConnectorPanel({
                       </div>
                       <div className="flex items-center gap-1.5">
                         {canKillCaldera &&
-                          activeOperation.state !== "finished" &&
-                          activeOperation.state !== "cleanup" && (
+                          isCalderaOperationRunning(activeOperation) && (
                             <Button
                               type="button"
                               size="sm"
@@ -1087,7 +1048,7 @@ export function CalderaConnectorPanel({
                                 void onCalderaAction(selectedSlotId, "kill", { operationId: activeOperation.id })
                               }
                             >
-                              Stop op
+                              Stop
                             </Button>
                           )}
                       </div>
@@ -1095,7 +1056,7 @@ export function CalderaConnectorPanel({
 
                     {(activeOperation.chain || []).length === 0 ? (
                       <p className="mt-2 text-muted-foreground">
-                        No steps queued in this operation yet (waiting for planner or compatible Sandcat agent).
+                        No steps yet.
                       </p>
                     ) : (
                       <ul className="mt-2.5 space-y-2 border-t border-border/60 pt-2.5">
@@ -1131,9 +1092,6 @@ export function CalderaConnectorPanel({
                                       {lk.ability.technique_id}
                                     </Badge>
                                   )}
-                                  <span className="font-mono text-[11px] text-muted-foreground">
-                                    paw {lk.paw}
-                                  </span>
                                   {lk.finish ? (
                                     <span className="text-[11px] text-muted-foreground">
                                       · Finished {formatActionDateTime(lk.finish)}
@@ -1147,25 +1105,7 @@ export function CalderaConnectorPanel({
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   {linkedEffect ? (
                                     <>
-                                      <Badge
-                                        className={statusBadge(
-                                          linkedEffect.status === "pending"
-                                            ? "warning"
-                                            : linkedEffect.status === "approved"
-                                              ? "info"
-                                              : linkedEffect.status === "sent"
-                                                ? "success"
-                                                : "neutral",
-                                        )}
-                                      >
-                                        {linkedEffect.status === "pending"
-                                          ? "Pending White Cell approval"
-                                          : linkedEffect.status === "approved"
-                                            ? "Approved — ready to send"
-                                            : linkedEffect.status === "sent"
-                                              ? "Sent"
-                                              : linkedEffect.status}
-                                      </Badge>
+                                      <EffectStatusBadge status={linkedEffect.status} />
                                       {linkedEffect.status === "approved" && canSendApprovedEffect && (
                                         <Button
                                           type="button"
@@ -1174,8 +1114,7 @@ export function CalderaConnectorPanel({
                                           disabled={busy !== null}
                                           onClick={() => void onEffectAction(linkedEffect.id, "send")}
                                         >
-                                          <Play className="mr-1 h-3 w-3" />
-                                          Send now
+                                          <Play /> Run
                                         </Button>
                                       )}
                                     </>
@@ -1193,7 +1132,7 @@ export function CalderaConnectorPanel({
                                         })
                                       }
                                     >
-                                      Import to approval queue
+                                      Ask for approval
                                     </Button>
                                   ) : (
                                     <Badge className={statusBadge(meta.tone)}>{meta.label}</Badge>
@@ -1222,22 +1161,22 @@ export function CalderaConnectorPanel({
                                   {outputState.loading ? (
                                     <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                                       <Loader2 className="h-3 w-3 animate-spin" />
-                                      Fetching execution output from Caldera…
+                                      Loading output…
                                     </span>
                                   ) : outputState.error ? (
                                     <span className="text-destructive">{outputState.error}</span>
                                   ) : (
                                     <div className="space-y-1.5">
                                       <div className="flex items-center justify-between text-[10px] text-muted-foreground">
-                                        <span>Caldera execution output</span>
-                                        {outputState.exitCode != null && <span>exit_code={outputState.exitCode}</span>}
+                                        <span>Output</span>
+                                        {outputState.exitCode != null && <span>Exit code {outputState.exitCode}</span>}
                                       </div>
                                       {outputState.stdout ? (
                                         <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all text-foreground">
                                           {outputState.stdout}
                                         </pre>
                                       ) : (
-                                        <span className="text-muted-foreground">(no stdout)</span>
+                                        <span className="text-muted-foreground">No output</span>
                                       )}
                                       {outputState.stderr && (
                                         <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all text-destructive">
@@ -1260,96 +1199,68 @@ export function CalderaConnectorPanel({
           )}
         </CardContent>
       </Card>
+      )}
 
       {/* ── RED EFFECTS APPROVAL QUEUE & AUDIT LOG ─────────────────────────── */}
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 space-y-0">
           <div>
-            <CardTitle className="text-base font-semibold">Red effects approval queue &amp; action log</CardTitle>
-            <p className="text-xs text-muted-foreground">
-              White Cell (or LUX Admin on behalf of White Cell) approves pending requests; Red Cell (or Admin) then executes approved actions.
-            </p>
+            <CardTitle className="text-base font-semibold">Attacks</CardTitle>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {slots.length > 1 && (
               <select
-                aria-label="Filter effects by blue team"
+                aria-label="Filter attacks by blue team"
                 className="h-8 rounded-md border border-input bg-background px-2 text-xs"
                 value={queueSlotFilter}
                 onChange={(e) => setQueueSlotFilter(e.target.value)}
               >
                 <option value="all">
-                  All blue teams ({countsBySlot.totalPending} pending, {countsBySlot.totalApproved} ready)
+                  All teams
                 </option>
-                {slots.map((s) => {
-                  const c = countsBySlot.map.get(s.id)
-                  return (
-                    <option key={s.id} value={s.id}>
-                      {s.name} ({s.rangeId}){c?.pending ? ` — ${c.pending} pending` : ""}
-                      {c?.approved ? `, ${c.approved} ready` : ""}
-                    </option>
-                  )
-                })}
+                {slots.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
               </select>
             )}
             <div className="flex flex-wrap gap-1">
-              <Button
-                type="button"
-                size="sm"
-                variant={queueStatusFilter === "all" ? "default" : "outline"}
-                className="h-8 text-xs"
-                onClick={() => setQueueStatusFilter("all")}
-              >
-                All ({effects.length})
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={queueStatusFilter === "pending" ? "default" : "outline"}
-                className="h-8 text-xs"
-                onClick={() => setQueueStatusFilter("pending")}
-              >
-                Pending ({countsBySlot.totalPending})
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={queueStatusFilter === "approved" ? "default" : "outline"}
-                className="h-8 text-xs"
-                onClick={() => setQueueStatusFilter("approved")}
-              >
-                Approved ({countsBySlot.totalApproved})
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={queueStatusFilter === "sent" ? "default" : "outline"}
-                className="h-8 text-xs"
-                onClick={() => setQueueStatusFilter("sent")}
-              >
-                Sent ({countsBySlot.totalSent})
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={queueStatusFilter === "closed" ? "default" : "outline"}
-                className="h-8 text-xs"
-                onClick={() => setQueueStatusFilter("closed")}
-              >
-                Closed
-              </Button>
+              {(
+                [
+                  ["all", "All", 0],
+                  ["pending", "To approve", countsBySlot.totalPending],
+                  ["approved", "To run", countsBySlot.totalApproved],
+                  ["sent", "Done", 0],
+                  ["closed", "Closed", 0],
+                ] as const
+              ).map(([id, label, count]) => (
+                <Button
+                  key={id}
+                  type="button"
+                  size="sm"
+                  variant={queueStatusFilter === id ? "secondary" : "ghost"}
+                  aria-pressed={queueStatusFilter === id}
+                  onClick={() => setQueueStatusFilter(id)}
+                >
+                  {label}
+                  {count > 0 ? ` (${count})` : ""}
+                </Button>
+              ))}
             </div>
           </div>
         </CardHeader>
         <CardContent>
           {filteredQueueEffects.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No red effects match this filter.</p>
+            <p className="text-sm text-muted-foreground">
+              {effects.length === 0 ? "None proposed yet." : "None match this filter."}
+            </p>
           ) : (
             <ul className="space-y-3">
               {filteredQueueEffects.map((effect) => {
                 const slot = effect.slotId ? slotById.get(effect.slotId) : undefined
                 const canViewEffectOutput = Boolean(
-                  effect.status === "sent" && effect.slotId && effect.calderaOperationId && effect.calderaLinkId,
+                  serverAvailable && effect.status === "sent" && effect.slotId && effect.calderaOperationId && effect.calderaLinkId,
                 )
                 const outKey =
                   effect.calderaOperationId && effect.calderaLinkId
@@ -1378,7 +1289,7 @@ export function CalderaConnectorPanel({
                           const agentInfo = effect.calderaAgentPaw
                             ? agentByPaw.get(effect.calderaAgentPaw)
                             : undefined
-                          const hostDisplay = targetVmInfo?.name || agentInfo?.host || null
+                          const hostDisplay = targetVmInfo?.name || effect.targetName || agentInfo?.host || null
                           return hostDisplay ? (
                             <Badge className="gap-1 border border-primary/30 bg-primary/15 font-mono text-xs font-semibold text-primary">
                               <Monitor className="h-3 w-3" />
@@ -1387,27 +1298,8 @@ export function CalderaConnectorPanel({
                           ) : null
                         })()}
                         <span className="font-medium text-foreground">{effect.label}</span>
-                        {slot && <Badge variant="outline">{slot.name}</Badge>}
-                        {effect.mitreTechnique && <Badge variant="secondary">{effect.mitreTechnique}</Badge>}
-                        <Badge
-                          className={statusBadge(
-                            effect.status === "pending"
-                              ? "warning"
-                              : effect.status === "approved"
-                                ? "info"
-                                : effect.status === "rejected" || effect.status === "killed"
-                                  ? "neutral"
-                                  : effect.status === "failed"
-                                    ? "error"
-                                    : "success",
-                          )}
-                        >
-                          {effect.status === "pending"
-                            ? "Pending approval"
-                            : effect.status === "approved"
-                              ? "Approved — ready to send"
-                              : effect.status}
-                        </Badge>
+                        <EffectStatusBadge status={effect.status} />
+                        <EffectWaiting effect={effect} />
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
                         {/* Stage 1: White Cell / Control / Admin approves ONLY (never sends!) */}
@@ -1417,11 +1309,9 @@ export function CalderaConnectorPanel({
                               type="button"
                               size="sm"
                               disabled={busy !== null}
-                              title={isAdmin ? "Approve on behalf of White Cell (does not send yet)" : "Approve for Red Cell execution"}
                               onClick={() => void onEffectAction(effect.id, "approve")}
                             >
-                              <CheckCircle2 className="mr-1.5 h-3.5 w-3.5" />
-                              {isAdmin ? "Approve (White Cell)" : "Approve"}
+                              <CheckCircle2 /> Approve
                             </Button>
                             <Button
                               type="button"
@@ -1443,8 +1333,7 @@ export function CalderaConnectorPanel({
                             disabled={busy !== null}
                             onClick={() => void onEffectAction(effect.id, "send")}
                           >
-                            <Play className="mr-1.5 h-3.5 w-3.5" />
-                            Send / Execute
+                            <Play /> Run
                           </Button>
                         )}
 
@@ -1465,7 +1354,7 @@ export function CalderaConnectorPanel({
 
                         {/* Kill switch */}
                         {canKillCaldera &&
-                          (effect.status === "pending" || effect.status === "approved" || effect.status === "sent") && (
+                          (effect.status === "approved" || effect.status === "sent") && (
                             <Button
                               type="button"
                               size="sm"
@@ -1473,8 +1362,7 @@ export function CalderaConnectorPanel({
                               disabled={busy !== null}
                               onClick={() => void onEffectAction(effect.id, "kill")}
                             >
-                              <ShieldAlert className="mr-1 h-3.5 w-3.5" />
-                              Kill
+                              <ShieldAlert /> Stop
                             </Button>
                           )}
                       </div>
@@ -1482,6 +1370,8 @@ export function CalderaConnectorPanel({
 
                     {/* Full Date/Time Action Audit Trail */}
                     <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                      {slot && slots.length > 1 && <span>{slot.name}</span>}
+                      {effect.mitreTechnique && <span>{effect.mitreTechnique}</span>}
                       <span>
                         Proposed by <strong>{effect.chosenBy}</strong> · {formatActionDateTime(effect.chosenAt)}
                       </span>
@@ -1493,18 +1383,13 @@ export function CalderaConnectorPanel({
                       )}
                       {effect.sentAt && (
                         <span>
-                          Sent{effect.sentBy ? ` by ${effect.sentBy}` : ""} · {formatActionDateTime(effect.sentAt)}
+                          Run{effect.sentBy ? ` by ${effect.sentBy}` : ""} · {formatActionDateTime(effect.sentAt)}
                         </span>
                       )}
                       {effect.killedAt && (
                         <span>
-                          Killed{effect.killedBy ? ` by ${effect.killedBy}` : ""} · {formatActionDateTime(effect.killedAt)}
+                          Stopped{effect.killedBy ? ` by ${effect.killedBy}` : ""} · {formatActionDateTime(effect.killedAt)}
                         </span>
-                      )}
-                      {effect.targetProxmoxId && <span>Target VMID {effect.targetProxmoxId}</span>}
-                      {effect.calderaAgentPaw && <span className="font-mono">paw {effect.calderaAgentPaw}</span>}
-                      {effect.calderaOperationId && (
-                        <span className="font-mono">op {effect.calderaOperationId.slice(0, 8)}</span>
                       )}
                     </div>
 
@@ -1517,22 +1402,22 @@ export function CalderaConnectorPanel({
                         {outState.loading ? (
                           <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                             <Loader2 className="h-3 w-3 animate-spin" />
-                            Fetching execution output from Caldera…
+                            Loading output…
                           </span>
                         ) : outState.error ? (
                           <span className="text-destructive">{outState.error}</span>
                         ) : (
                           <div className="space-y-1.5">
                             <div className="flex items-center justify-between text-[10px] text-muted-foreground">
-                              <span>Caldera execution output</span>
-                              {outState.exitCode != null && <span>exit_code={outState.exitCode}</span>}
+                              <span>Output</span>
+                              {outState.exitCode != null && <span>Exit code {outState.exitCode}</span>}
                             </div>
                             {outState.stdout ? (
                               <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all text-foreground">
                                 {outState.stdout}
                               </pre>
                             ) : (
-                              <span className="text-muted-foreground">(no stdout)</span>
+                              <span className="text-muted-foreground">No output</span>
                             )}
                             {outState.stderr && (
                               <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all text-destructive">

@@ -98,7 +98,7 @@ function ShellContent({ children }: { children: React.ReactNode }) {
         <ImpersonationBanner />
         <div
           className={cn(
-            "flex flex-1 flex-col min-h-0 min-w-0 overflow-y-auto p-4 lg:p-6",
+            "flex flex-1 flex-col min-h-0 min-w-0 overflow-y-auto p-4 lg:p-6 [scrollbar-gutter:stable]",
             exitingImpersonation && "invisible pointer-events-none",
           )}
           aria-hidden={exitingImpersonation || undefined}

@@ -1,4 +1,4 @@
-import type { ExerciseCatalogItem, ExerciseInjectAudience } from "@/lib/exercise/types"
+import type { ControlZoneStatus, ExerciseCatalogItem, ExerciseInjectAudience } from "@/lib/exercise/types"
 
 export interface ExerciseBlueprintOption {
   id: string
@@ -232,7 +232,14 @@ export function rankExerciseBlueprints(
     if (b.score !== a.score) return b.score - a.score
     return a.option.name.localeCompare(b.option.name)
   })
-  return scored.map((entry) => entry.option)
+  // The same blueprint from two sources reads identically in a list, so name the source.
+  const uses = new Map<string, number>()
+  for (const { option } of scored) uses.set(option.name, (uses.get(option.name) ?? 0) + 1)
+  return scored.map(({ option }) =>
+    uses.get(option.name)! > 1
+      ? { ...option, name: `${option.name} · ${option.sourceId ?? option.id.split("/")[0]}` }
+      : option,
+  )
 }
 
 /**
@@ -344,13 +351,12 @@ export function findControlZoneRange(
   return detectedRanges?.find((r) => sameRangeId(r.rangeId, rangeId)) ?? null
 }
 
-/** The exercise has a saved Caldera connection, or its attached Control Zone is ready to be discovered. */
-export function isExerciseControlZoneReady(
-  exercise: { controlRangeId: string | null; controlCalderaUrl: string | null },
-  detectedRanges: readonly ExerciseControlZoneRangeOption[] | undefined,
-): boolean {
-  if (exercise.controlCalderaUrl) return true
-  return findControlZoneRange(detectedRanges, exercise.controlRangeId)?.ready ?? false
+/**
+ * Whether the exercise can use its shared Caldera server, from the last Ludus check. A saved URL
+ * alone proves nothing: it outlives the range it pointed at.
+ */
+export function isExerciseControlZoneReady(status: Pick<ControlZoneStatus, "state"> | null | undefined): boolean {
+  return status?.state === "ready" || status?.state === "custom"
 }
 
 export type ControlZoneSetupState = "ready" | "deploying" | "required"

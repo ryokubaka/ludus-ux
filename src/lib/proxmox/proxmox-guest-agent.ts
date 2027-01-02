@@ -8,6 +8,7 @@
  * feed or tamper with grading results.
  */
 
+import { createHash } from "node:crypto"
 import { ludusFetch } from "@/lib/ludus/ludus-fetch"
 import { proxmoxGetNodeForVmid, proxmoxLogin, type ProxmoxAuth } from "@/lib/proxmox/proxmox-http"
 import type { ExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
@@ -19,6 +20,47 @@ export interface ProxmoxGuestExecResult {
   stderr: string
   durationMs: number
   error?: string
+}
+
+/** Proxmox rejects a longer `input-data` on `agent/exec`. */
+export const GUEST_EXEC_INPUT_MAX = 65_536
+
+// A ticket is good for two hours. Every guest operation used to sign in and list the cluster again.
+const AUTH_TTL_MS = 30 * 60_000
+const NODE_TTL_MS = 5 * 60_000
+
+const authCache = new Map<string, { at: number; auth: Promise<ProxmoxAuth> }>()
+const nodeCache = new Map<string, { at: number; node: string }>()
+
+export function resetProxmoxGuestExecCacheForTests(): void {
+  authCache.clear()
+  nodeCache.clear()
+}
+
+function authKey(creds: ExerciseProxmoxCredentials): string {
+  const secret = createHash("sha256").update(creds.password).digest("hex")
+  return `${creds.host}\n${creds.user}\n${secret}`
+}
+
+function cachedLogin(creds: ExerciseProxmoxCredentials): Promise<ProxmoxAuth> {
+  const key = authKey(creds)
+  const hit = authCache.get(key)
+  if (hit && Date.now() - hit.at < AUTH_TTL_MS) return hit.auth
+  const auth = proxmoxLogin(creds.host, creds.user, creds.password)
+  authCache.set(key, { at: Date.now(), auth })
+  auth.catch(() => {
+    if (authCache.get(key)?.auth === auth) authCache.delete(key)
+  })
+  return auth
+}
+
+async function cachedNode(host: string, auth: ProxmoxAuth, vmid: number): Promise<{ node: string; cached: boolean }> {
+  const key = `${host}\n${vmid}`
+  const hit = nodeCache.get(key)
+  if (hit && Date.now() - hit.at < NODE_TTL_MS) return { node: hit.node, cached: true }
+  const node = await proxmoxGetNodeForVmid(host, auth, String(vmid))
+  nodeCache.set(key, { at: Date.now(), node })
+  return { node, cached: false }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -55,30 +97,56 @@ export async function proxmoxGuestExec(
     }
   }
 
-  try {
-    const auth = options?.auth ?? (await proxmoxLogin(creds.host, creds.user, creds.password))
-    const node = options?.node ?? (await proxmoxGetNodeForVmid(creds.host, auth, String(vmid)))
-    if (!/^[a-zA-Z0-9._-]+$/.test(node)) {
-      throw new Error("Invalid Proxmox node name returned for VM.")
+  if (options?.inputData !== undefined && options.inputData.length > GUEST_EXEC_INPUT_MAX) {
+    return {
+      ok: false,
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      durationMs: 0,
+      error: `That is too much data for the guest agent (${options.inputData.length} characters, limit ${GUEST_EXEC_INPUT_MAX}).`,
     }
+  }
 
+  try {
     const execBody: Record<string, unknown> = { command }
     if (options?.inputData !== undefined) {
       execBody["input-data"] = options.inputData
     }
 
-    const startRes = await ludusFetch(
-      `https://${creds.host}:8006/api2/json/nodes/${encodeURIComponent(node)}/qemu/${vmid}/agent/exec`,
-      {
-        method: "POST",
-        headers: {
-          Cookie: `PVEAuthCookie=${auth.cookie}`,
-          CSRFPreventionToken: auth.csrf,
-          "Content-Type": "application/json",
+    const launch = async () => {
+      const auth = options?.auth ?? (await cachedLogin(creds))
+      const found = options?.node ? { node: options.node, cached: false } : await cachedNode(creds.host, auth, vmid)
+      const { node } = found
+      if (!/^[a-zA-Z0-9._-]+$/.test(node)) {
+        throw new Error("Invalid Proxmox node name returned for VM.")
+      }
+      const startRes = await ludusFetch(
+        `https://${creds.host}:8006/api2/json/nodes/${encodeURIComponent(node)}/qemu/${vmid}/agent/exec`,
+        {
+          method: "POST",
+          headers: {
+            Cookie: `PVEAuthCookie=${auth.cookie}`,
+            CSRFPreventionToken: auth.csrf,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(execBody),
         },
-        body: JSON.stringify(execBody),
-      },
-    )
+      )
+      return { auth, node, nodeWasCached: found.cached, startRes }
+    }
+
+    let attempt = await launch()
+    if (!attempt.startRes.ok) {
+      // Only cases where Proxmox cannot have started the command: a dead ticket, or a VM that moved.
+      const expired = attempt.startRes.status === 401 && !options?.auth
+      const moved =
+        attempt.nodeWasCached && /does not exist/i.test(await attempt.startRes.clone().text().catch(() => ""))
+      if (expired) authCache.delete(authKey(creds))
+      if (moved) nodeCache.delete(`${creds.host}\n${vmid}`)
+      if (expired || moved) attempt = await launch()
+    }
+    const { auth, node, startRes } = attempt
 
     if (!startRes.ok) {
       const text = await startRes.text().catch(() => "")
@@ -106,8 +174,11 @@ export async function proxmoxGuestExec(
     }
 
     const deadline = started + timeoutMs
+    // Most commands finish quickly, so look early and then back off to `pollMs`.
+    let wait = Math.min(100, pollMs)
     while (Date.now() < deadline) {
-      await sleep(pollMs)
+      await sleep(wait)
+      wait = Math.min(pollMs, Math.ceil(wait * 1.6))
       const statusRes = await ludusFetch(
         `https://${creds.host}:8006/api2/json/nodes/${encodeURIComponent(node)}/qemu/${vmid}/agent/exec-status?pid=${pid}`,
         {

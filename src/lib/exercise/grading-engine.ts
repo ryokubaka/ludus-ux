@@ -18,7 +18,11 @@ import {
   raiseExerciseRoeViolation,
   recordExerciseGrade,
 } from "@/lib/exercise/store"
-import { syncSlotVmsFromLudus } from "@/lib/exercise/slot-lifecycle"
+import {
+  checkProvisioningSlots,
+  refreshExercisePresence,
+  refreshExercisePresenceWithin,
+} from "@/lib/exercise/range-presence"
 import {
   normalizeExerciseUsername,
   notificationAckLatencyMs,
@@ -181,6 +185,8 @@ export function computeSlotScore(
   })
   const latencies = acknowledged.map(notificationAckLatencyMs).filter((ms) => ms !== null)
 
+  const pendingSince = pending.flatMap((inj) => (inj.deliveredAt == null ? [] : [inj.deliveredAt]))
+
   return {
     slotId: slot.id,
     slotName: slot.name,
@@ -200,6 +206,7 @@ export function computeSlotScore(
     meanTimeToAckMs: latencies.length
       ? Math.round(latencies.reduce((total, ms) => total + ms, 0) / latencies.length)
       : null,
+    oldestPendingNotificationAt: pendingSince.length ? Math.min(...pendingSince) : null,
     roePenaltiesApplied: confirmedRoe.length,
     roePointsDeducted,
     roePendingReview: pendingRoe.length,
@@ -275,6 +282,8 @@ export async function runExerciseCheckSweep(
   }
   if (effects.length === 0) return summary
 
+  // Checks run commands inside a VM, so its VMID must still belong to this exercise.
+  if (!options?.execOverride) await refreshExercisePresenceWithin(exerciseId, 5_000)
   const execFn = options?.execOverride ?? proxmoxGuestExec
   const creds = options?.execOverride
     ? { host: "mock", user: "mock", password: "mock" }
@@ -302,7 +311,7 @@ export async function runExerciseCheckSweep(
       const vmEffects = vmQueues[queueIdx++]!
       for (const fx of vmEffects) {
         const vm = getExerciseVmByProxmoxId(fx.targetProxmoxId!)
-        if (!vm || !fx.checkSpec || !fx.slotId) continue
+        if (!vm || vm.exerciseId !== exerciseId || !fx.checkSpec || !fx.slotId) continue
         let argv: string[]
         let inEffectExitCode: number
         try {
@@ -390,7 +399,6 @@ export async function runExerciseCheckSweep(
 type SchedulerState = {
   timer: ReturnType<typeof setInterval> | null
   lastSweepByExercise: Map<string, number>
-  lastProvisionCheckBySlot?: Map<string, number>
   inflight: Set<string>
   vmLocks?: Map<number, Promise<void>>
 }
@@ -440,7 +448,6 @@ async function withVmGuestExecLock<T>(proxmoxId: number, fn: () => Promise<T>): 
 async function schedulerTick(): Promise<void> {
   if (!getSettings().exerciseEnabled) return
   const state = schedulerState()
-  if (!state.lastProvisionCheckBySlot) state.lastProvisionCheckBySlot = new Map()
   const now = Date.now()
   let allExercises: ExerciseRecord[]
   try {
@@ -449,30 +456,12 @@ async function schedulerTick(): Promise<void> {
     return
   }
 
-  // Watch provisioning blue-team slots (even while the exercise is still in draft):
-  // as soon as Ludus reports SUCCESS, sync VMs and automatically place the range into
-  // Ludus testing mode (no external Internet).
+  // Compare every exercise with Ludus, whether or not anyone has it open: deleted ranges and VMs
+  // are dropped, and a slot that finished deploying is synced and put into testing mode.
   for (const ex of allExercises) {
-    if (ex.status === "ended") continue
-    let slots: ExerciseSlot[]
-    try {
-      slots = listExerciseSlots(ex.id)
-    } catch {
-      continue
-    }
-    for (const slot of slots) {
-      if (slot.status !== "provisioning") continue
-      const lockKey = `slot:${slot.id}`
-      const lastCheck = state.lastProvisionCheckBySlot.get(slot.id) ?? 0
-      if (now - lastCheck < 30_000 || state.inflight.has(lockKey)) continue
-      state.inflight.add(lockKey)
-      state.lastProvisionCheckBySlot.set(slot.id, now)
-      void syncSlotVmsFromLudus(slot, undefined, { autoEnableTesting: true })
-        .catch(() => null)
-        .finally(() => {
-          state.inflight.delete(lockKey)
-        })
-    }
+    const every = ex.status === "ended" ? 10 * 60_000 : 60_000
+    void refreshExercisePresence(ex.id, { maxAgeMs: every })
+    if (ex.status !== "ended") checkProvisioningSlots(ex.id)
   }
 
   const exercises = allExercises.filter((ex) => ex.status === "running")

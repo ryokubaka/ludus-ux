@@ -278,18 +278,22 @@ async function tryShareBlueprintWithHotclone(
   ).catch(() => undefined)
 }
 
-async function tryInstallFromRegisteredSources(opts: {
+/**
+ * Install missing source-local roles and collections globally with the admin key,
+ * then as the target account when that did not make them visible to it.
+ */
+export async function tryInstallFromRegisteredSources(opts: {
   stillMissing: BlueprintRequirement[]
   blueprintId?: string | null
   blueprintSourceId?: string | null
   adminApiKey?: string
-  hotcloneApiKey: string
+  targetApiKey: string
   log?: (line: string) => void
 }): Promise<{ installed: AnsibleItem[]; remaining: BlueprintRequirement[]; errors: Array<{ name: string; error: string }> }> {
   const errors: Array<{ name: string; error: string }> = []
   const adminKey = opts.adminApiKey?.trim() || ""
   if (!adminKey || opts.stillMissing.length === 0) {
-    const installed = await fetchInstalledAnsibleServer(opts.hotcloneApiKey)
+    const installed = await fetchInstalledAnsibleServer(opts.targetApiKey)
     return {
       installed,
       remaining: missingAnsibleWithVersionMismatch(installed, opts.stillMissing),
@@ -301,7 +305,7 @@ async function tryInstallFromRegisteredSources(opts: {
   try {
     sources = await listSources(adminKey)
   } catch {
-    const installed = await fetchInstalledAnsibleServer(opts.hotcloneApiKey)
+    const installed = await fetchInstalledAnsibleServer(opts.targetApiKey)
     return {
       installed,
       remaining: missingAnsibleWithVersionMismatch(installed, opts.stillMissing),
@@ -325,7 +329,7 @@ async function tryInstallFromRegisteredSources(opts: {
     return aPref - bPref
   })
 
-  let currentInstalled = await fetchInstalledAnsibleServer(opts.hotcloneApiKey)
+  let currentInstalled = await fetchInstalledAnsibleServer(opts.targetApiKey)
   let remaining = missingAnsibleWithVersionMismatch(currentInstalled, opts.stillMissing)
 
   for (const src of orderedSources) {
@@ -390,10 +394,10 @@ async function tryInstallFromRegisteredSources(opts: {
       errors.push({ name: sid, error: msg })
     }
 
-    currentInstalled = await fetchInstalledAnsibleServer(opts.hotcloneApiKey)
+    currentInstalled = await fetchInstalledAnsibleServer(opts.targetApiKey)
     remaining = missingAnsibleWithVersionMismatch(currentInstalled, opts.stillMissing)
 
-    // If global source install didn't make the roles visible to hotclone, retry as hotclone.
+    // If global source install didn't make the roles visible to the target account, retry as that account.
     if (remaining.length > 0) {
       const stillRoles = matchedLocalRoles.filter((name) =>
         remaining.some((req) => req.kind === "role" && namesMatch(req.name, name)),
@@ -404,7 +408,7 @@ async function tryInstallFromRegisteredSources(opts: {
       if (stillRoles.length > 0 || stillCols.length > 0) {
         try {
           await installFromSource(
-            opts.hotcloneApiKey,
+            opts.targetApiKey,
             sid,
             {
               ...(stillRoles.length > 0 ? { localRoles: stillRoles } : {}),
@@ -415,7 +419,7 @@ async function tryInstallFromRegisteredSources(opts: {
         } catch (err) {
           errors.push({ name: sid, error: errorMessage(err) })
         }
-        currentInstalled = await fetchInstalledAnsibleServer(opts.hotcloneApiKey)
+        currentInstalled = await fetchInstalledAnsibleServer(opts.targetApiKey)
         remaining = missingAnsibleWithVersionMismatch(currentInstalled, opts.stillMissing)
       }
     }
@@ -554,7 +558,7 @@ export async function installHotcloneBlueprintDependencies(opts: {
       blueprintId,
       blueprintSourceId,
       adminApiKey: adminKey,
-      hotcloneApiKey: hotcloneKey,
+      targetApiKey: hotcloneKey,
       log: opts.log,
     })
     currentInstalled = srcRes.installed

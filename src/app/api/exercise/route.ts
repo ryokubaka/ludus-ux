@@ -183,13 +183,14 @@ export async function POST(request: NextRequest) {
       for (const entry of createdSlots) {
         if (entry.mode === "existing") {
           try {
-            const sync = await syncSlotVmsFromLudus(entry.slot, admin.session.apiKey)
+            const sync = await syncSlotVmsFromLudus(entry.slot, admin.session.apiKey, { manual: true })
             slotResults.push({
               slotId: entry.slot.id,
               rangeId: entry.slot.rangeId,
               action: "sync_vms",
-              ok: true,
+              ok: !sync.missing,
               syncedCount: sync.synced.length,
+              ...(sync.missing ? { error: `Range ${entry.slot.rangeId} does not exist on Ludus.` } : {}),
             })
           } catch (err) {
             slotResults.push({

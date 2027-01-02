@@ -57,8 +57,16 @@ export async function POST(
     if (!canKillCaldera(actor.isAdmin, cell)) {
       return NextResponse.json({ error: "Only white cell, exercise control, or admins can kill an effect." }, { status: 403 })
     }
+    let warning: string | undefined
     if (slot && effect.calderaOperationId && resolveCalderaTargetForSlot(slot)) {
-      await calderaKillOperation(slot, effect.calderaOperationId).catch(() => {})
+      const stopped = await calderaKillOperation(slot, effect.calderaOperationId).catch((err: unknown) => ({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      }))
+      if (!stopped.ok) {
+        console.warn(`[exercise] Caldera did not stop ${effect.calderaOperationId}: ${stopped.error}`)
+        warning = `Caldera did not stop the operation: ${stopped.error || "no reason given"}`
+      }
       invalidateCalderaSlotSnapshotCache(slot.id)
       invalidateCalderaSlotSnapshotCache(id)
     }
@@ -68,7 +76,7 @@ export async function POST(
       isManualRed ? "Marked ended by white cell." : "Killed by white cell.",
     )
     logLuxRouteAction(request, gate.session, { detail: `exercise=${id} kill_effect=${effectId}` })
-    return NextResponse.json({ effect: killed })
+    return NextResponse.json({ effect: killed, warning })
   }
 
   if (action === "send") {
@@ -123,7 +131,10 @@ export async function POST(
   try {
     if (action === "reject") {
       if (slot && effect.calderaOperationId && effect.calderaLinkId && resolveCalderaTargetForSlot(slot)) {
-        await calderaDecideLink(slot, effect.calderaOperationId, effect.calderaLinkId, "discard").catch(() => {})
+        const discarded = await calderaDecideLink(slot, effect.calderaOperationId, effect.calderaLinkId, "discard").catch(
+          (err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+        )
+        if (!discarded.ok) console.warn(`[exercise] Caldera did not discard a rejected step: ${discarded.error}`)
         invalidateCalderaSlotSnapshotCache(slot.id)
         invalidateCalderaSlotSnapshotCache(id)
       }

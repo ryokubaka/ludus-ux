@@ -11,6 +11,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Eye,
   FileUp,
   Loader2,
   Plus,
@@ -60,7 +61,19 @@ import {
   type ExerciseScenarioRecord,
   type ExerciseScenarioStatus,
 } from "@/lib/exercise/types"
+import {
+  AUDIENCE_LABEL,
+  ROLE_LABELS,
+  ScenarioViewerDialog,
+  describeCheck,
+  offsetLabel,
+  plural,
+  viewedBuiltInCatalog,
+  viewedSavedScenario,
+  type ViewedScenario,
+} from "@/components/exercise/scenario-viewer-dialog"
 import { statusBadge, statusSurface, statusText } from "@/lib/ui/status-colors"
+import { SELECT_CLASS } from "@/components/exercise/select-class"
 
 export interface ScenarioBuilderWizardProps {
   scenarios: ExerciseScenarioRecord[]
@@ -77,10 +90,7 @@ export interface ScenarioBuilderWizardProps {
   onAttachScenario: (scenarioId: string | null) => Promise<void>
 }
 
-const STEPS = ["Details & Scoring", "Effects & Grading Rules", "Scheduled Notifications", "Review & Save"] as const
-
-const SELECT_CLASS =
-  "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+const STEPS = ["Details", "Attacks", "Notifications", "Review"] as const
 
 const CATALOG_FILTERS: ReadonlyArray<{ id: ScenarioCatalogCategory | "all"; label: string }> = [
   { id: "all", label: "All" },
@@ -106,46 +116,12 @@ const MITRE_TACTICS = [
   "impair-process-control",
 ]
 
-const ROLE_LABELS: Record<string, string> = {
-  dc: "Domain controller",
-  workstation: "Workstation",
-  analyst: "Analyst",
-  velociraptor: "Velociraptor",
-  hmi: "HMI",
-  plc: "PLC",
-  sim: "Process simulator",
-}
-
-const AUDIENCE_LABEL: Record<ExerciseInjectAudience, string> = {
-  blue: "Blue",
-  red: "Red",
-  white: "White",
-  all: "All cells",
-}
-
-function offsetLabel(minutes: number | null): string {
-  return minutes === null ? "Sent manually" : `T+${minutes}m`
-}
-
-function plural(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? "" : "s"}`
-}
-
 function moveItem<T>(items: T[], from: number, to: number): T[] {
   if (to < 0 || to >= items.length) return items
   const next = [...items]
   const [moved] = next.splice(from, 1)
   next.splice(to, 0, moved!)
   return next
-}
-
-function describeCheck(effect: ScenarioEffectDraft): string {
-  const info = scenarioCheckKindInfo(effect.checkKind)
-  if (!info) return "No automated check. Graded manually."
-  if (info.kind === "modbus_register_changed") {
-    return `${info.label}: register ${effect.checkModbusRegister}, baseline ${effect.checkModbusBaseline}`
-  }
-  return info.paramKey ? `${info.label}: ${effect.checkParamValue || "not set"}` : info.label
 }
 
 /** Number field that lets the person clear it and type before the value is clamped. */
@@ -270,6 +246,7 @@ export function ScenarioBuilderWizard({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const topRef = useRef<HTMLDivElement>(null)
   const { pendingAction, confirm, cancelConfirm, commitConfirm } = useConfirm()
+  const [viewed, setViewed] = useState<ViewedScenario | null>(null)
 
   const activeScenario = scenarios.find((s) => s.id === activeScenarioId) ?? null
   const initialYaml = activeScenario?.yamlContent || defaultTemplateYaml
@@ -332,7 +309,7 @@ export function ScenarioBuilderWizard({
     replaceDraft(
       result.draft,
       yamlText,
-      `Loaded ${source}: ${plural(effects.length, "effect")}, ${plural(notifications.length, "notification")}. Nothing is saved until you save it in the last step.`,
+      `Loaded ${source}: ${plural(effects.length, "attack")}, ${plural(notifications.length, "notification")}. Nothing is saved until you save it in the last step.`,
     )
   }
 
@@ -380,7 +357,15 @@ export function ScenarioBuilderWizard({
 
   return (
     <div ref={topRef} className="space-y-6">
+      <ScenarioViewerDialog scenario={viewed} onClose={() => setViewed(null)} />
       <ActiveScenarioCallout
+        onView={
+          activeScenario
+            ? () => setViewed(viewedSavedScenario(activeScenario))
+            : activeScenarioId
+              ? undefined
+              : () => setViewed(viewedBuiltInCatalog())
+        }
         activeScenarioId={activeScenarioId}
         activeScenario={activeScenario}
         isLiveRunning={isLiveRunning}
@@ -388,7 +373,7 @@ export function ScenarioBuilderWizard({
         busy={busy}
         onUseBuiltIn={() =>
           confirm(
-            "Switch this exercise back to the built-in default catalog? This overrides the currently active scenario's effects and grading rules.",
+            "Use the built-in catalog instead? It replaces this scenario's attacks and checks.",
             () => void run(() => onAttachScenario(null)),
             "active-callout",
           )
@@ -410,6 +395,7 @@ export function ScenarioBuilderWizard({
         canManage={canManageScenarios}
         busy={busy}
         onSeedDefault={() => void run(onSeedDefault)}
+        onView={(sc) => setViewed(viewedSavedScenario(sc))}
         onLoad={(sc) =>
           guardUnsaved(() => {
             loadYaml(sc.yamlContent, `${sc.name} v${sc.version}`)
@@ -424,7 +410,7 @@ export function ScenarioBuilderWizard({
         }}
         onAttach={(sc) =>
           confirm(
-            `Switch this exercise to "${sc.name} v${sc.version}"? This replaces the current scenario's effects and grading rules.`,
+            `Use "${sc.name} v${sc.version}"? It replaces the current attacks and checks.`,
             () => void run(() => onAttachScenario(sc.id)),
             `row-${sc.id}`,
           )
@@ -434,16 +420,6 @@ export function ScenarioBuilderWizard({
         )}
       />
 
-      {isLiveRunning ? (
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="text-base font-semibold">Scenario builder (locked while live)</CardTitle>
-          </CardHeader>
-          <CardContent className="text-sm text-muted-foreground">
-            The Scenario Builder is hidden while an exercise is actively running to prevent unintended mid-exercise changes. <strong>Pause</strong> the exercise (or work on an exercise in the <strong>draft / building</strong> stage) to edit effects, grading rules, or switch scenarios.
-          </CardContent>
-        </Card>
-      ) : (
       <div ref={builderRef}>
       <Card>
         <CardHeader className="space-y-4 border-b border-border pb-4">
@@ -451,19 +427,17 @@ export function ScenarioBuilderWizard({
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
                 <CardTitle className="text-base font-semibold">Scenario builder</CardTitle>
-                <Badge variant="outline" className="max-w-full truncate">
+                <span className="max-w-full truncate text-sm text-muted-foreground">
                   {draft.name.trim() || "Untitled scenario"}
-                </Badge>
+                </span>
                 {savedMatch ? (
                   <Badge className={statusBadge("success")}>Saved as v{savedMatch.version}</Badge>
-                ) : (
-                  <Badge className={statusBadge(hasUnsavedEdits ? "warning" : "neutral")}>
-                    {hasUnsavedEdits ? "Unsaved changes" : "Not saved"}
-                  </Badge>
-                )}
+                ) : hasUnsavedEdits ? (
+                  <Badge className={statusBadge("warning")}>Unsaved changes</Badge>
+                ) : null}
               </div>
               <p className="text-xs text-muted-foreground">
-                Author or edit effects, automated grading checks, and queued notifications. Saving creates a new numbered version ready to use immediately.
+                Each save is a new version. Saved versions never change.
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -494,9 +468,6 @@ export function ScenarioBuilderWizard({
               />
               <Button type="button" size="sm" variant="outline" onClick={() => fileInputRef.current?.click()}>
                 <FileUp /> Import .yml
-              </Button>
-              <Button type="button" size="sm" variant="outline" disabled={cannotExport} onClick={exportDraft}>
-                <Download /> Export .yml
               </Button>
             </div>
           </div>
@@ -606,12 +577,12 @@ export function ScenarioBuilderWizard({
         </CardContent>
       </Card>
       </div>
-      )}
     </div>
   )
 }
 
 function ActiveScenarioCallout({
+  onView,
   activeScenarioId,
   activeScenario,
   isLiveRunning,
@@ -626,47 +597,41 @@ function ActiveScenarioCallout({
   canManage: boolean
   busy: string | null
   onUseBuiltIn: () => void
+  onView?: () => void
   confirmBar: ReactNode
 }) {
   const isArchived = activeScenario?.status === "archived"
   return (
-    <div className={cn("space-y-2 rounded-md border p-4 text-sm", statusSurface("info"), "text-foreground")}>
+    <div className="space-y-2 rounded-md border border-border p-4 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="font-medium">Active scenario:</span>
-          {activeScenario ? (
-            <>
-              <span className="font-semibold">
-                {activeScenario.name} v{activeScenario.version}
-              </span>
-              <Badge className={statusBadge(isArchived ? "warning" : "success")}>
-                {isArchived ? "Archived" : "Active"}
-              </Badge>
-            </>
-          ) : (
-            <span>{activeScenarioId ? "The attached scenario is not in this list." : "Built-in default catalog"}</span>
+        <div className="min-w-0">
+          <p className="text-xs text-muted-foreground">This exercise uses</p>
+          <p className="flex flex-wrap items-center gap-2 font-semibold">
+            {activeScenario
+              ? `${activeScenario.name} v${activeScenario.version}`
+              : activeScenarioId
+                ? "A scenario that is not in this list"
+                : "Built-in catalog"}
+            {isArchived && <Badge className={statusBadge("warning")}>Archived</Badge>}
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {onView && (
+            <Button type="button" size="sm" variant="outline" onClick={onView}>
+              <Eye /> View
+            </Button>
+          )}
+          {activeScenarioId && canManage && !isLiveRunning && (
+            <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={onUseBuiltIn}>
+              Use built-in catalog
+            </Button>
           )}
         </div>
-        {activeScenarioId && canManage && (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={busy !== null || isLiveRunning}
-            title={isLiveRunning ? "Pause the exercise before changing the active scenario" : undefined}
-            onClick={onUseBuiltIn}
-          >
-            Use built-in catalog instead
-          </Button>
-        )}
       </div>
-      {isLiveRunning && (
-        <p className="text-xs font-medium text-muted-foreground">
-          Exercise is currently running. Pause the exercise to switch scenarios or edit effects &amp; grading rules.
-        </p>
-      )}
       <p className="text-xs text-muted-foreground">
-        Scenarios define the red effect catalog, automated guest-agent grading checks, and queued notifications for an exercise. Switching scenarios updates the effects and checks immediately (queued notifications are seeded when an exercise is created).
+        {isLiveRunning
+          ? "Pause the exercise to switch scenarios. You can still write the next one."
+          : "A scenario sets the attacks, how they are graded, and the notifications an exercise starts with."}
       </p>
       {confirmBar}
     </div>
@@ -740,7 +705,7 @@ function DetailsStep({
       <Field
         label="Automated check interval (seconds)"
         htmlFor={`${id}-interval`}
-        hint="How often LUX checks whether each effect is still active, from 15 to 3600."
+        hint="How often LUX checks whether each attack still works, from 15 to 3600."
       >
         <NumberInput
           id={`${id}-interval`}
@@ -792,9 +757,9 @@ function EffectsStep({
     <div className="grid gap-6 lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)]">
       <section aria-label="Action catalog" className="space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold">Action catalog</h3>
+          <h3 className="text-sm font-semibold">Attack catalog</h3>
           <Button type="button" size="sm" variant="outline" onClick={() => addEffect(null)}>
-            <Plus /> Custom Effect
+            <Plus /> Custom attack
           </Button>
         </div>
         <div role="group" aria-label="Filter actions" className="flex flex-wrap gap-1.5">
@@ -828,11 +793,11 @@ function EffectsStep({
         </ul>
       </section>
 
-      <section aria-label="Scenario effects" className="space-y-3">
-        <h3 className="text-sm font-semibold">Effects in this scenario ({draft.effects.length})</h3>
+      <section aria-label="Scenario attacks" className="space-y-3">
+        <h3 className="text-sm font-semibold">Attacks in this scenario ({draft.effects.length})</h3>
         {draft.effects.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            No effects yet. Add one from the catalog. Without effects, an exercise uses the built-in default catalog.
+            No attacks yet. Add one from the catalog. Without any, an exercise uses the built-in catalog.
           </p>
         ) : (
           <ul className="space-y-3">
@@ -920,7 +885,7 @@ function EffectCard({
       {open && (
         <div className="space-y-4 border-t border-border p-3">
           <div className="grid gap-4 md:grid-cols-2">
-            <Field label="Label" htmlFor={`${id}-label`} hint={`Effect id: ${effect.id}`} className="md:col-span-2">
+            <Field label="Label" htmlFor={`${id}-label`} hint={`ID: ${effect.id}`} className="md:col-span-2">
               <Input id={`${id}-label`} value={effect.label} onChange={(e) => patch({ label: e.target.value })} />
             </Field>
             <Field label="Summary" htmlFor={`${id}-summary`} className="md:col-span-2">
@@ -976,7 +941,7 @@ function EffectCard({
             <Field
               label="Automated check"
               htmlFor={`${id}-check`}
-              hint="LUX runs this on the target VM to see whether the effect is still active."
+              hint="LUX runs this on the target VM to see whether the attack still works."
             >
               <select
                 id={`${id}-check`}
@@ -984,7 +949,7 @@ function EffectCard({
                 value={effect.checkKind}
                 onChange={(e) => onChange(effectWithCheckKind(effect, e.target.value as ExerciseCheckKind | ""))}
               >
-                <option value="">None — graded manually</option>
+                <option value="">None, graded by hand</option>
                 {SCENARIO_CHECK_KINDS.map((k) => (
                   <option key={k.kind} value={k.kind}>
                     {k.label}
@@ -1072,7 +1037,7 @@ function EffectCard({
           </div>
 
           <div className="grid gap-4 md:grid-cols-2">
-            <Field label="Penalty points" htmlFor={`${id}-penalty`} hint="Taken from the blue team while the effect is active.">
+            <Field label="Penalty points" htmlFor={`${id}-penalty`} hint="Taken from the blue team while the attack works.">
               <NumberInput
                 id={`${id}-penalty`}
                 {...SCENARIO_LIMITS.points}
@@ -1296,7 +1261,7 @@ function ReviewStep({
       </dl>
 
       <section className="space-y-2">
-        <h3 className="text-sm font-semibold">Effects ({draft.effects.length})</h3>
+        <h3 className="text-sm font-semibold">Attacks ({draft.effects.length})</h3>
         {draft.effects.length === 0 ? (
           <p className="text-sm text-muted-foreground">No effects. An exercise using this scenario keeps the built-in default catalog.</p>
         ) : (
@@ -1374,6 +1339,7 @@ function ScenarioLibrary({
   canManage,
   busy,
   onSeedDefault,
+  onView,
   onLoad,
   onReview,
   onAttach,
@@ -1385,6 +1351,7 @@ function ScenarioLibrary({
   canManage: boolean
   busy: string | null
   onSeedDefault: () => void
+  onView: (scenario: ExerciseScenarioRecord) => void
   onLoad: (scenario: ExerciseScenarioRecord) => void
   onReview: (scenario: ExerciseScenarioRecord, status: ExerciseScenarioStatus) => void
   onAttach: (scenario: ExerciseScenarioRecord) => void
@@ -1406,9 +1373,6 @@ function ScenarioLibrary({
       <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
         <div>
           <CardTitle className="text-base font-semibold">Saved scenarios</CardTitle>
-          <p className="text-xs text-muted-foreground">
-            Choose a scenario for this exercise, load one into the builder to edit as a new version, or export as YAML.
-          </p>
         </div>
         {canManage && !templateSeeded && (
           <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={onSeedDefault}>
@@ -1432,16 +1396,16 @@ function ScenarioLibrary({
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="min-w-0 space-y-1">
                         <div className="flex flex-wrap items-center gap-2 text-sm">
-                          <Badge variant="outline">v{sc.version}</Badge>
+                          <span className="font-medium">Version {sc.version}</span>
                           {isArchived && <Badge className={statusBadge("aborted")}>Archived</Badge>}
                           {isActive && (
                             <Badge className={statusBadge("info")}>
-                              <CheckCircle2 className="mr-1 h-3 w-3" /> Active
+                              <CheckCircle2 className="mr-1 h-3 w-3" /> In use
                             </Badge>
                           )}
                           <span className="text-xs text-muted-foreground">
                             {parsed.ok
-                              ? `${plural(parsed.draft.effects.length, "effect")}, ${plural(parsed.draft.notifications.length, "notification")}`
+                              ? `${plural(parsed.draft.effects.length, "attack")}, ${plural(parsed.draft.notifications.length, "notification")}`
                               : "This YAML can no longer be read."}
                           </span>
                         </div>
@@ -1450,30 +1414,22 @@ function ScenarioLibrary({
                         </p>
                       </div>
                       <div className="flex flex-wrap gap-1.5">
-                        {canManage && !isArchived && !isActive && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={busy !== null || isLiveRunning}
-                            title={isLiveRunning ? "Pause the exercise before switching scenarios" : undefined}
-                            onClick={() => onAttach(sc)}
-                          >
-                            Use on this exercise
-                          </Button>
-                        )}
-                        {!isLiveRunning && (
-                          <Button type="button" size="sm" variant="outline" onClick={() => onLoad(sc)}>
-                            Edit in builder
-                          </Button>
-                        )}
                         <Button
                           type="button"
                           size="sm"
-                          variant="ghost"
-                          aria-label={`Export ${sc.name} v${sc.version}`}
-                          onClick={() => downloadTextFile(`${sc.slug}-v${sc.version}.yml`, sc.yamlContent)}
+                          variant="outline"
+                          aria-label={`View ${sc.name} v${sc.version}`}
+                          onClick={() => onView(sc)}
                         >
-                          <Download /> Export .yml
+                          <Eye /> View
+                        </Button>
+                        {canManage && !isArchived && !isActive && !isLiveRunning && (
+                          <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => onAttach(sc)}>
+                            Use on this exercise
+                          </Button>
+                        )}
+                        <Button type="button" size="sm" variant="outline" onClick={() => onLoad(sc)}>
+                          Edit in builder
                         </Button>
                         {canManage && isArchived && (
                           <Button
@@ -1481,19 +1437,17 @@ function ScenarioLibrary({
                             size="sm"
                             variant="ghost"
                             disabled={busy !== null || (isLiveRunning && isActive)}
-                            title={isLiveRunning && isActive ? "Pause the exercise before modifying the active scenario" : undefined}
                             onClick={() => onReview(sc, "approved")}
                           >
                             Restore
                           </Button>
                         )}
-                        {canManage && !isArchived && (
+                        {canManage && !isArchived && !(isLiveRunning && isActive) && (
                           <Button
                             type="button"
                             size="sm"
                             variant="ghost"
-                            disabled={busy !== null || (isLiveRunning && isActive)}
-                            title={isLiveRunning && isActive ? "Pause the exercise before archiving the active scenario" : undefined}
+                            disabled={busy !== null}
                             onClick={() => onReview(sc, "archived")}
                           >
                             <Archive /> Archive

@@ -13,6 +13,11 @@ import {
 } from "@/lib/exercise/store"
 import { discoverControlRangeCaldera } from "@/lib/exercise/slot-lifecycle"
 import { invalidateCalderaSlotSnapshotCache } from "@/lib/exercise/caldera-client"
+import {
+  checkProvisioningSlots,
+  invalidateExercisePresence,
+  refreshExercisePresenceWithin,
+} from "@/lib/exercise/range-presence"
 import { isExerciseCalderaTransport, isExerciseRedOpsMode } from "@/lib/exercise/types"
 import { exerciseView } from "@/lib/exercise/view"
 import { revokeExerciseCellVncSessions } from "@/lib/proxmox/vnc-token-store"
@@ -28,6 +33,9 @@ export async function GET(
   if (disabled) return disabled
   const { id } = await context.params
   const actor = await resolveExerciseActor(gate.session, request)
+  const fallbackAdminKey = actor.isAdmin ? gate.session.apiKey : undefined
+  await refreshExercisePresenceWithin(id, 4_000, { fallbackAdminKey })
+  checkProvisioningSlots(id, fallbackAdminKey)
   const view = exerciseView(actor, id)
   if (!view) return NextResponse.json({ error: "Exercise not found" }, { status: 404 })
   return NextResponse.json(view)
@@ -105,7 +113,7 @@ export async function PATCH(
 
     if (touchesControlRange && !actor.isAdmin) {
       return NextResponse.json(
-        { error: "Only LUX admins can configure the shared Control Range Caldera connection." },
+        { error: "Only LUX admins can configure the shared Control Zone Caldera connection." },
         { status: 403 },
       )
     }
@@ -117,7 +125,7 @@ export async function PATCH(
           ? body.controlRangeId.trim()
           : getExerciseRecord(id)?.controlRangeId || ""
       if (!targetRangeId) {
-        return NextResponse.json({ error: "Select a Control Range ID first." }, { status: 400 })
+        return NextResponse.json({ error: "Select a Control Zone range first." }, { status: 400 })
       }
       discovered = await discoverControlRangeCaldera(targetRangeId, gate.session.apiKey)
       if (!discovered.found) {
@@ -174,7 +182,10 @@ export async function PATCH(
               ? Number(body.controlCalderaVmProxmoxId)
               : undefined,
     })
-    if (touchesControlRange) invalidateCalderaSlotSnapshotCache(id)
+    if (touchesControlRange) {
+      invalidateCalderaSlotSnapshotCache(id)
+      invalidateExercisePresence(id)
+    }
     logLuxRouteAction(request, gate.session, { detail: `exercise=${id} updated` })
     return NextResponse.json({ exercise, discovered })
   } catch (err) {
@@ -196,6 +207,7 @@ export async function DELETE(
   if (!deleted) {
     return finishAdminResponse(NextResponse.json({ error: "Exercise not found" }, { status: 404 }), admin)
   }
+  invalidateExercisePresence(id)
   logLuxRouteAction(request, admin.session, { detail: `exercise=${id} deleted` })
   return finishAdminResponse(NextResponse.json({ ok: true }), admin)
 }

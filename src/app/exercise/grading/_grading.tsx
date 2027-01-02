@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
+import { replaceEqualDeep } from "@tanstack/react-query"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -23,13 +24,16 @@ import type {
   ExerciseVm,
   SlotScoreSummary,
 } from "@/lib/exercise/types"
+import { SELECT_CLASS } from "@/components/exercise/select-class"
+import { useToast } from "@/hooks/use-toast"
+import { useVisibleInterval } from "@/lib/ui/use-visible-interval"
 
 type ExerciseView = {
   exercise: ExerciseRecord & { elapsedMs: number }
   canSeeGrading: boolean
   slots: ExerciseSlot[]
   vms: ExerciseVm[]
-  effects: ExerciseEffect[]
+  effects: Array<ExerciseEffect & { targetName?: string | null }>
   grades: ExerciseGrade[]
   scoreboard: SlotScoreSummary[]
   checkRuns: ExerciseCheckRun[]
@@ -37,8 +41,12 @@ type ExerciseView = {
   roeViolations: ExerciseRoeViolation[]
 }
 
-const SELECT_CLASS =
-  "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+const CHECK_LABEL: Record<string, string> = {
+  in_effect: "still working",
+  blocked: "blocked",
+  unknown: "could not tell",
+  error: "check failed",
+}
 
 function formatMs(ms: number | null): string {
   if (ms == null) return "—"
@@ -48,14 +56,20 @@ function formatMs(ms: number | null): string {
   return m > 0 ? `${m}m ${s}s` : `${s}s`
 }
 
+/** Violations and grades arrive from other people and from the background checks. */
+const LIVE_VIEW_POLL_MS = 5_000
+const IDLE_VIEW_POLL_MS = 15_000
+
 export function ExerciseGradingPageClient() {
+  const { toast } = useToast()
   const [exercises, setExercises] = useState<ExerciseRecord[]>([])
   const [selectedId, setSelectedId] = useState("")
   const [view, setView] = useState<ExerciseView | null>(null)
   const viewSeqRef = useRef(0)
   const viewAbortRef = useRef<AbortController | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [gradingIds, setGradingIds] = useState<ReadonlySet<string>>(new Set())
+  const [savingFinding, setSavingFinding] = useState(false)
   const [runningChecks, setRunningChecks] = useState(false)
   const [noteByEffect, setNoteByEffect] = useState<Record<string, string>>({})
   const [effectFilter, setEffectFilter] = useState<"all" | "manual" | "in_effect" | "blocked">("all")
@@ -70,6 +84,8 @@ export function ExerciseGradingPageClient() {
   const [roePenalty, setRoePenalty] = useState(String(EXERCISE_ROE_RULES[0]!.defaultPenalty))
   const [roeDetails, setRoeDetails] = useState("")
   const [raisingRoe, setRaisingRoe] = useState(false)
+  const [showRoeForm, setShowRoeForm] = useState(false)
+  const [showAlertForm, setShowAlertForm] = useState(false)
 
   // Candidate alert manual log (autopopulated slot + blue host selector)
   const [alertSlotId, setAlertSlotId] = useState("")
@@ -98,7 +114,15 @@ export function ExerciseGradingPageClient() {
     })
   }, [])
 
-  const loadView = useCallback(async (id: string) => {
+  const say = useCallback((title: string) => toast({ title }), [toast])
+  const complain = useCallback(
+    (description: string) => toast({ title: "Action failed", description, variant: "destructive" }),
+    [toast],
+  )
+
+  const loadView = useCallback(async (id: string, { background = false }: { background?: boolean } = {}) => {
+    // A background check never cancels a load that is already on its way.
+    if (background && viewAbortRef.current) return
     viewAbortRef.current?.abort()
     const seq = ++viewSeqRef.current
     if (!id) {
@@ -112,19 +136,23 @@ export function ExerciseGradingPageClient() {
       const data = (await res.json().catch(() => ({}))) as ExerciseView & { error?: string }
       if (seq !== viewSeqRef.current) return
       if (!res.ok || !data.canSeeGrading) {
+        // A failed background check keeps what is on screen, unless access is gone.
+        if (background && !res.ok && res.status !== 404) return
         setError(data.error || "Grading is not available to this cell.")
         setView(null)
         return
       }
       setError(null)
-      setView(data)
+      setView((current) => replaceEqualDeep(current, data))
       const slots = data.slots ?? []
       setAlertSlotId((cur) => (cur && slots.some((s) => s.id === cur) ? cur : (slots[0]?.id ?? "")))
       setRoeSlotId((cur) => (cur && slots.some((s) => s.id === cur) ? cur : (slots[0]?.id ?? "")))
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return
-      if (seq !== viewSeqRef.current) return
+      if (seq !== viewSeqRef.current || background) return
       setError(err instanceof Error ? err.message : "Could not load grading view.")
+    } finally {
+      if (viewAbortRef.current === controller) viewAbortRef.current = null
     }
   }, [])
 
@@ -137,6 +165,19 @@ export function ExerciseGradingPageClient() {
     setView((cur) => (cur && cur.exercise.id !== selectedId ? null : cur))
     void loadView(selectedId)
   }, [loadView, selectedId])
+
+  const liveExercise = view?.exercise.status === "running" || view?.exercise.status === "paused"
+  useVisibleInterval(
+    () => loadView(selectedId, { background: true }),
+    selectedId ? (liveExercise ? LIVE_VIEW_POLL_MS : IDLE_VIEW_POLL_MS) : null,
+  )
+
+  useEffect(() => {
+    if (!selectedId) return
+    const url = new URL(window.location.href)
+    url.searchParams.set("exerciseId", selectedId)
+    if (url.href !== window.location.href) window.history.replaceState(null, "", url)
+  }, [selectedId])
 
   const blueHostsForAlertSlot = useMemo(() => {
     if (!view || !alertSlotId) return []
@@ -171,8 +212,6 @@ export function ExerciseGradingPageClient() {
   async function reportRoeViolation() {
     if (!selectedId || !roeSlotId) return
     setRaisingRoe(true)
-    setError(null)
-    setNotice(null)
     try {
       const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/roe`, {
         method: "POST",
@@ -187,11 +226,12 @@ export function ExerciseGradingPageClient() {
       })
       const data = (await res.json().catch(() => ({}))) as { error?: string }
       if (!res.ok) {
-        setError(data.error || "Could not raise ROE violation.")
+        complain(data.error || "Could not report the violation.")
         return
       }
       setRoeDetails("")
-      setNotice("Off-limit action raised to White Cell review queue.")
+      setShowRoeForm(false)
+      say("Violation reported. Confirm or dismiss it below.")
       await loadView(selectedId)
     } finally {
       setRaisingRoe(false)
@@ -205,8 +245,6 @@ export function ExerciseGradingPageClient() {
   ) {
     if (!selectedId) return
     setRoeBusyId(violationId)
-    setError(null)
-    setNotice(null)
     try {
       const rawPen = roePenaltyById[violationId]
       const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/roe`, {
@@ -226,17 +264,17 @@ export function ExerciseGradingPageClient() {
         error?: string
       }
       if (!res.ok) {
-        setError(data.error || "Could not review ROE violation.")
+        complain(data.error || "Could not save the review.")
         return
       }
       if (decision === "confirm") {
-        setNotice(
+        say(
           data.branchInject
-            ? `ROE penalty applied (-${data.violation?.pointsPenalty ?? 0} pts) and playbook branch notification "${data.branchInject.title}" queued in Notifications.`
-            : `ROE penalty confirmed (-${data.violation?.pointsPenalty ?? 0} pts).`,
+            ? `${data.violation?.pointsPenalty ?? 0} points taken off. The notification "${data.branchInject.title}" is ready to send.`
+            : `${data.violation?.pointsPenalty ?? 0} points taken off.`,
         )
       } else {
-        setNotice("ROE flag dismissed (no penalty applied).")
+        say("Dismissed. No points taken off.")
       }
       await loadView(selectedId)
     } finally {
@@ -247,8 +285,6 @@ export function ExerciseGradingPageClient() {
   async function runGuestChecks(slotId?: string) {
     if (!selectedId) return
     setRunningChecks(true)
-    setError(null)
-    setNotice(null)
     try {
       const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/grades`, {
         method: "POST",
@@ -267,25 +303,27 @@ export function ExerciseGradingPageClient() {
         error?: string
       }
       if (!res.ok) {
-        setError(data.error || "Out-of-band guest-agent check sweep failed.")
+        complain(data.error || "The checks failed.")
         return
       }
       await loadView(selectedId)
       if (data.sweep) {
         const pendingManual = data.sweep.manualPendingReview ?? data.sweep.skippedManual ?? 0
-        const alreadyGradedManual = Math.max(0, (data.sweep.skippedManual ?? 0) - pendingManual)
-        const manualParts: string[] = []
-        if (pendingManual > 0) {
-          manualParts.push(
-            `${pendingManual} sent action${pendingManual === 1 ? "" : "s"} without an automated check require manual grading`,
-          )
-        }
-        if (alreadyGradedManual > 0) {
-          manualParts.push(`${alreadyGradedManual} manual already graded`)
-        }
-        const manualNote = manualParts.length > 0 ? ` ${manualParts.join(" (")}${manualParts.length > 1 ? ")" : ""}.` : ""
-        setNotice(
-          `Guest-agent sweep complete: ${data.sweep.checked} automated checks run (${data.sweep.inEffect} in effect, ${data.sweep.blocked} blocked, ${data.sweep.errors} errors).${manualNote}`,
+        const { checked, inEffect, blocked, errors } = data.sweep
+        const results = [
+          inEffect > 0 ? `${inEffect} still working` : "",
+          blocked > 0 ? `${blocked} blocked` : "",
+          errors > 0 ? `${errors} could not be checked` : "",
+        ].filter(Boolean)
+        say(
+          [
+            checked === 0
+              ? "No attack needs an automatic check."
+              : `Checked ${checked} attack${checked === 1 ? "" : "s"}${results.length > 0 ? `: ${results.join(", ")}` : ""}.`,
+            pendingManual > 0 ? `${pendingManual} to grade by hand.` : "",
+          ]
+            .filter(Boolean)
+            .join(" "),
         )
       }
     } finally {
@@ -293,42 +331,63 @@ export function ExerciseGradingPageClient() {
     }
   }
 
-  async function setGrade(effectId: string, status: ExerciseGradeStatus) {
-    if (!selectedId) return
-    setError(null)
-    const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/grades`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ effectId, status, note: noteByEffect[effectId] || null }),
-    })
-    const data = (await res.json().catch(() => ({}))) as { error?: string }
-    if (!res.ok) {
-      setError(data.error || "Could not record that grade.")
-      return
+  async function setGrade(effectId: string, status: ExerciseGradeStatus, label?: string) {
+    if (!selectedId || gradingIds.has(effectId)) return
+    const setSaving = (saving: boolean) =>
+      setGradingIds((current) => {
+        const next = new Set(current)
+        if (saving) next.add(effectId)
+        else next.delete(effectId)
+        return next
+      })
+    setSaving(true)
+    try {
+      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/grades`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ effectId, status, note: noteByEffect[effectId] || null }),
+      }).catch(() => null)
+      const data = (await res?.json().catch(() => ({}))) as { error?: string } | undefined
+      if (!res?.ok) {
+        complain(data?.error || "Could not save that grade.")
+        return
+      }
+      setNoteByEffect((prev) => ({ ...prev, [effectId]: "" }))
+      const graded = { blocked: "blocked", unknown: "cannot tell", in_effect: "still working" }[status]
+      say(`${label ?? "Attack"}: ${graded}.`)
+      await loadView(selectedId)
+    } finally {
+      setSaving(false)
     }
-    await loadView(selectedId)
   }
 
   async function logCandidateAlert() {
-    if (!selectedId || !alertSlotId || !alertTitle.trim()) return
-    const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/alerts`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        slotId: alertSlotId,
-        source: alertSource,
-        severity: alertSeverity,
-        host: alertHost || null,
-        title: alertTitle,
-      }),
-    })
-    if (!res.ok) {
-      const d = (await res.json().catch(() => ({}))) as { error?: string }
-      setError(d.error || "Could not log candidate alert.")
-      return
+    if (!selectedId || !alertSlotId || !alertTitle.trim() || savingFinding) return
+    setSavingFinding(true)
+    try {
+      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/alerts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          slotId: alertSlotId,
+          source: alertSource,
+          severity: alertSeverity,
+          host: alertHost || null,
+          title: alertTitle,
+        }),
+      }).catch(() => null)
+      if (!res?.ok) {
+        const d = (await res?.json().catch(() => ({}))) as { error?: string } | undefined
+        complain(d?.error || "Could not save the finding.")
+        return
+      }
+      setAlertTitle("")
+      setShowAlertForm(false)
+      say("Finding saved")
+      await loadView(selectedId)
+    } finally {
+      setSavingFinding(false)
     }
-    setAlertTitle("")
-    await loadView(selectedId)
   }
 
   const gradeByEffect = useMemo(
@@ -336,6 +395,7 @@ export function ExerciseGradingPageClient() {
     [view?.grades],
   )
   const slotById = useMemo(() => new Map((view?.slots || []).map((s) => [s.id, s])), [view?.slots])
+  const effectNames = useMemo(() => new Map((view?.effects || []).map((fx) => [fx.id, fx.label])), [view?.effects])
   const vmByProxmoxId = useMemo(
     () => new Map((view?.vms || []).map((v) => [v.proxmoxId, v])),
     [view?.vms],
@@ -368,13 +428,8 @@ export function ExerciseGradingPageClient() {
   return (
     <div className="space-y-6">
       {error && (
-        <div className={cn("rounded-md border px-3 py-2 text-sm text-foreground", statusSurface("error"))}>
+        <div className={cn("rounded-md border px-3 py-2 text-sm", statusSurface("error"), "text-foreground")}>
           {error}
-        </div>
-      )}
-      {notice && (
-        <div className={cn("rounded-md border px-3 py-2 text-sm text-foreground", statusSurface("success"))}>
-          {notice}
         </div>
       )}
 
@@ -392,7 +447,7 @@ export function ExerciseGradingPageClient() {
             >
               {exercises.map((exercise) => (
                 <option key={exercise.id} value={exercise.id}>
-                  {exercise.name} ({exercise.status})
+                  {exercise.name}
                 </option>
               ))}
             </select>
@@ -400,19 +455,19 @@ export function ExerciseGradingPageClient() {
           {view && (
             <div className="flex flex-wrap items-center gap-2">
               <Button type="button" size="sm" disabled={runningChecks} onClick={() => void runGuestChecks()}>
-                {runningChecks ? "Running QEMU checks…" : "Run out-of-band checks now"}
+                {runningChecks ? "Checking…" : "Check all teams now"}
               </Button>
               <Button asChild size="sm" variant="outline">
-                <a href={`/api/exercise/${encodeURIComponent(selectedId)}/report?format=markdown`}>Export AAR (.md)</a>
+                <a href={`/api/exercise/${encodeURIComponent(selectedId)}/report?format=markdown`}>Report (Markdown)</a>
               </Button>
               <Button asChild size="sm" variant="outline">
                 <a href={`/api/exercise/${encodeURIComponent(selectedId)}/report?format=html`} target="_blank" rel="noreferrer">
-                  Printable AAR (.html)
+                  Printable report
                 </a>
               </Button>
               <Button asChild size="sm" variant="ghost">
                 <Link href={selectedId ? `/exercise?exerciseId=${encodeURIComponent(selectedId)}` : "/exercise"}>
-                  Back to Exercise
+                  Back to the exercise
                 </Link>
               </Button>
             </div>
@@ -428,49 +483,55 @@ export function ExerciseGradingPageClient() {
                 <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
                   <div>
                     <CardTitle className="text-base font-semibold">{team.slotName}</CardTitle>
-                    <p className="font-mono text-xs text-muted-foreground">Range {team.rangeId}</p>
+                    <p className="font-mono text-xs text-muted-foreground">{team.rangeId}</p>
                   </div>
                   <div className="text-right">
                     <div className="text-2xl font-bold">{team.currentScore}</div>
-                    <div className="text-xs text-muted-foreground">/ {team.startingScore} pts</div>
+                    <div className="text-xs text-muted-foreground">of {team.startingScore} points</div>
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-2 text-xs text-muted-foreground">
                   <div className="flex flex-wrap gap-2">
-                    <Badge variant="outline">Sent: {team.effectsSent}</Badge>
-                    {team.effectsInEffectManual > 0 ? (
-                      <>
-                        <Badge className={statusBadge(team.effectsInEffectAuto > 0 ? "warning" : "neutral")}>
-                          In effect (auto): {team.effectsInEffectAuto}
-                        </Badge>
-                        <Badge className={statusBadge("warning")}>
-                          Manual review: {team.effectsInEffectManual}
-                        </Badge>
-                      </>
-                    ) : (
-                      <Badge className={statusBadge(team.effectsInEffect > 0 ? "warning" : "neutral")}>
-                        In effect: {team.effectsInEffect}
-                      </Badge>
+                    {team.effectsSent === 0 && <span>No attacks run yet.</span>}
+                    {team.effectsInEffectAuto > 0 && (
+                      <Badge className={statusBadge("warning")}>{team.effectsInEffectAuto} still working</Badge>
                     )}
-                    <Badge className={statusBadge("success")}>Blocked: {team.effectsBlocked}</Badge>
+                    {team.effectsInEffectManual > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEffectFilter("manual")
+                          const sentEffectsCard = document.getElementById("sent-effects-grading")
+                          sentEffectsCard?.focus({ preventScroll: true })
+                          sentEffectsCard?.scrollIntoView({ behavior: "smooth" })
+                        }}
+                        className="cursor-pointer rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        aria-controls="sent-effects-grading"
+                      >
+                        <Badge className={cn(statusBadge("warning"), "hover:opacity-90")}>
+                          {team.effectsInEffectManual} to grade
+                        </Badge>
+                      </button>
+                    )}
+                    {team.effectsBlocked > 0 && (
+                      <Badge className={statusBadge("success")}>{team.effectsBlocked} blocked</Badge>
+                    )}
                     {team.roePointsDeducted > 0 && (
-                      <Badge className={statusBadge("error")}>
-                        ROE: -{team.roePointsDeducted} pts ({team.roePenaltiesApplied})
-                      </Badge>
+                      <Badge className={statusBadge("error")}>-{team.roePointsDeducted} for rule violations</Badge>
                     )}
                     {team.roePendingReview > 0 && (
-                      <Badge className={statusBadge("warning")}>
-                        {team.roePendingReview} ROE pending
-                      </Badge>
+                      <Badge className={statusBadge("warning")}>{team.roePendingReview} to review</Badge>
                     )}
                   </div>
-                  <p>Mean time to remediate (MTTR): <strong>{formatMs(team.meanTimeToRemediateMs)}</strong></p>
-                  <p>
-                    Notification response (MTTA):{" "}
-                    <strong>{formatMs(team.meanTimeToAckMs)}</strong>{" "}
-                    ({team.notificationsAcknowledged}/{team.notificationsDelivered} ack
-                    {team.notificationsPending > 0 ? `, ${team.notificationsPending} pending` : ""})
-                  </p>
+                  {team.meanTimeToRemediateMs != null && (
+                    <p>Average time to fix an attack: {formatMs(team.meanTimeToRemediateMs)}</p>
+                  )}
+                  {team.notificationsDelivered > 0 && (
+                    <p>
+                      Read {team.notificationsAcknowledged} of {team.notificationsDelivered} notifications
+                      {team.meanTimeToAckMs != null ? `, after ${formatMs(team.meanTimeToAckMs)} on average` : ""}
+                    </p>
+                  )}
                   <Button
                     type="button"
                     size="sm"
@@ -478,7 +539,7 @@ export function ExerciseGradingPageClient() {
                     disabled={runningChecks}
                     onClick={() => void runGuestChecks(team.slotId)}
                   >
-                    Check {team.slotName}
+                    Check now
                   </Button>
                 </CardContent>
               </Card>
@@ -489,31 +550,36 @@ export function ExerciseGradingPageClient() {
             <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
               <div>
                 <CardTitle className="flex items-center gap-2 text-base font-semibold">
-                  Off-limit actions &amp; ROE violation review
+                  Rule violations
                   {(view.roeViolations || []).filter((v) => v.status === "pending_review").length > 0 && (
                     <Badge className={statusBadge("warning")}>
-                      {(view.roeViolations || []).filter((v) => v.status === "pending_review").length} pending review
+                      {(view.roeViolations || []).filter((v) => v.status === "pending_review").length} to review
                     </Badge>
                   )}
                 </CardTitle>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Off-limit actions detected by LUX (PAUSEX attempts, out-of-scope access, uncoordinated OT/core power events, guest-agent loss) or reported by White/Red Cell appear here for White Cell review. Confirmed violations deduct grading points and can trigger branching playbook notifications (e.g., forced OT outage &amp; system-owner recovery).
+                  A confirmed violation takes points off the team&apos;s score.
                 </p>
               </div>
+              {view.slots.length > 0 && (
+                <Button type="button" size="sm" variant="outline" aria-expanded={showRoeForm} onClick={() => setShowRoeForm((v) => !v)}>
+                  {showRoeForm ? "Cancel" : "Report a violation"}
+                </Button>
+              )}
             </CardHeader>
             <CardContent className="space-y-4">
+              {showRoeForm && (
               <div className="rounded-md border border-border bg-muted/20 p-3 space-y-3">
-                <p className="text-xs font-medium text-foreground">Report observed off-limit action</p>
                 <div className="grid gap-3 md:grid-cols-6">
                   <select
-                    aria-label="ROE team slot"
+                    aria-label="Team"
                     className="h-9 rounded-md border border-input bg-background px-2 text-sm disabled:opacity-50"
                     disabled={view.slots.length === 0}
                     value={roeSlotId}
                     onChange={(e) => setRoeSlotId(e.target.value)}
                   >
                     {view.slots.length === 0 ? (
-                      <option value="">No team slots yet</option>
+                      <option value="">No teams yet</option>
                     ) : (
                       view.slots.map((s) => (
                         <option key={s.id} value={s.id}>
@@ -523,19 +589,19 @@ export function ExerciseGradingPageClient() {
                     )}
                   </select>
                   <select
-                    aria-label="Off-limit rule"
+                    aria-label="Rule"
                     className="h-9 rounded-md border border-input bg-background px-2 text-sm md:col-span-2"
                     value={roeRuleId}
                     onChange={(e) => handleSelectRoeRule(e.target.value)}
                   >
                     {EXERCISE_ROE_RULES.map((r) => (
                       <option key={r.id} value={r.id}>
-                        {r.label} (-{r.defaultPenalty} pts{r.playbookBranch ? ` · ${r.playbookBranch.id}` : ""})
+                        {r.label} (-{r.defaultPenalty})
                       </option>
                     ))}
                   </select>
                   <select
-                    aria-label="ROE target host"
+                    aria-label="VM"
                     className="h-9 rounded-md border border-input bg-background px-2 text-sm"
                     disabled={blueHostsForRoeSlot.length === 0}
                     value={roeHost}
@@ -546,7 +612,7 @@ export function ExerciseGradingPageClient() {
                     ) : (
                       blueHostsForRoeSlot.map((v) => (
                         <option key={v.proxmoxId} value={v.name}>
-                          {v.name} ({v.zone.toUpperCase()})
+                          {v.name}
                         </option>
                       ))
                     )}
@@ -567,25 +633,26 @@ export function ExerciseGradingPageClient() {
                     disabled={!roeSlotId || raisingRoe}
                     onClick={() => void reportRoeViolation()}
                   >
-                    {raisingRoe ? "Raising…" : "Raise for review"}
+                    {raisingRoe ? "Saving…" : "Report"}
                   </Button>
                 </div>
                 <Input
                   className="h-8 text-xs"
-                  placeholder="Evidence / details (e.g., Blue ran OpenVAS/Nmap against 10.9.40.0/24 from ANALYST01)"
+                  placeholder="What happened"
                   value={roeDetails}
                   onChange={(e) => setRoeDetails(e.target.value)}
                 />
                 {getExerciseRoeRule(roeRuleId)?.playbookBranch && (
                   <p className="text-xs text-muted-foreground">
-                    <strong>Playbook branch ({getExerciseRoeRule(roeRuleId)!.playbookBranch!.id}):</strong>{" "}
+                    Consequence:{" "}
                     {getExerciseRoeRule(roeRuleId)!.playbookBranch!.summary}
                   </p>
                 )}
               </div>
+              )}
 
               {(view.roeViolations || []).length === 0 ? (
-                <p className="text-sm text-muted-foreground">No off-limit actions or ROE violations raised yet.</p>
+                <p className="text-sm text-muted-foreground">None.</p>
               ) : (
                 <ul className="space-y-3">
                   {(view.roeViolations || []).map((v) => {
@@ -604,15 +671,6 @@ export function ExerciseGradingPageClient() {
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="font-medium text-foreground">{v.label}</span>
-                            {slot && <Badge variant="outline">{slot.name}</Badge>}
-                            <Badge variant="secondary">{v.source === "auto" ? "Auto-flagged" : "Reported"}</Badge>
-                            <Badge
-                              className={statusBadge(
-                                v.severity === "critical" ? "error" : v.severity === "high" ? "warning" : "neutral",
-                              )}
-                            >
-                              {v.severity}
-                            </Badge>
                             <Badge
                               className={statusBadge(
                                 v.status === "confirmed"
@@ -623,25 +681,31 @@ export function ExerciseGradingPageClient() {
                               )}
                             >
                               {v.status === "confirmed"
-                                ? `Confirmed (-${v.pointsPenalty} pts)`
+                                ? `Confirmed, -${v.pointsPenalty} points`
                                 : v.status === "dismissed"
                                   ? "Dismissed"
-                                  : "Pending White Cell review"}
+                                  : "Needs review"}
                             </Badge>
                             {v.playbookBranchApplied && v.playbookBranchId && (
-                              <Badge className={statusBadge("info")}>Branch queued: {v.playbookBranchId}</Badge>
+                              <Badge className={statusBadge("info")}>Consequence queued</Badge>
                             )}
                           </div>
                           <span className="text-xs text-muted-foreground">
-                            {formatActionDateTime(v.createdAt)}
-                            {v.actorUsername ? ` · Actor: ${v.actorUsername}` : ""}
-                            {v.targetHost ? ` · Target: ${v.targetHost}` : ""}
+                            {[
+                              slot?.name,
+                              v.targetHost,
+                              v.actorUsername ? `by ${v.actorUsername}` : null,
+                              v.source === "auto" ? "found by LUX" : "reported",
+                              formatActionDateTime(v.createdAt),
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
                           </span>
                         </div>
                         {v.details && <p className="mt-1.5 text-xs text-muted-foreground">{v.details}</p>}
                         {rule?.playbookBranch && (
                           <p className="mt-1.5 rounded border border-border bg-background/60 px-2.5 py-1.5 text-xs text-muted-foreground">
-                            <strong>Playbook Branch {rule.playbookBranch.id}: {rule.playbookBranch.title}</strong> —{" "}
+                            Consequence: {rule.playbookBranch.title}.{" "}
                             {rule.playbookBranch.summary}
                           </p>
                         )}
@@ -653,7 +717,7 @@ export function ExerciseGradingPageClient() {
                         {isPending && (
                           <div className="mt-3 flex flex-wrap items-center gap-2">
                             <Label htmlFor={`roe-pen-${v.id}`} className="text-xs text-muted-foreground">
-                              Penalty pts
+                              Points
                             </Label>
                             <Input
                               id={`roe-pen-${v.id}`}
@@ -668,7 +732,7 @@ export function ExerciseGradingPageClient() {
                             />
                             <Input
                               className="h-8 max-w-xs text-xs"
-                              placeholder="White Cell review note"
+                              placeholder="Note (optional)"
                               value={roeNoteById[v.id] ?? ""}
                               onChange={(e) =>
                                 setRoeNoteById((prev) => ({ ...prev, [v.id]: e.target.value }))
@@ -681,7 +745,7 @@ export function ExerciseGradingPageClient() {
                               disabled={roeBusyId === v.id}
                               onClick={() => void reviewRoe(v.id, "confirm", false)}
                             >
-                              Confirm penalty
+                              Confirm
                             </Button>
                             {rule?.playbookBranch && (
                               <Button
@@ -690,7 +754,7 @@ export function ExerciseGradingPageClient() {
                                 disabled={roeBusyId === v.id}
                                 onClick={() => void reviewRoe(v.id, "confirm", true)}
                               >
-                                Confirm + Queue {rule.playbookBranch.id}
+                                Confirm with consequence
                               </Button>
                             )}
                             <Button
@@ -712,53 +776,62 @@ export function ExerciseGradingPageClient() {
             </CardContent>
           </Card>
 
-          <Card>
+          <Card
+            id="sent-effects-grading"
+            role="region"
+            aria-labelledby="sent-effects-grading-title"
+            tabIndex={-1}
+          >
             <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
               <div>
-                <CardTitle className="text-base font-semibold">Red ground truth — Sent effects</CardTitle>
+                <CardTitle id="sent-effects-grading-title" className="text-base font-semibold">
+                  Attacks
+                </CardTitle>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  Effects with a guest-agent check are graded automatically during sweeps. Effects without a check (such as discovery or ad-hoc Caldera steps) stay in effect until graded manually by White Cell.
+                  LUX checks most of these by itself. Grade the rest by hand.
                 </p>
               </div>
               <div className="flex flex-wrap gap-1">
-                <Button type="button" size="sm" variant={effectFilter === "all" ? "default" : "outline"} className="h-8 text-xs" onClick={() => setEffectFilter("all")}>
-                  All ({sentEffects.length})
-                </Button>
-                <Button type="button" size="sm" variant={effectFilter === "manual" ? "default" : "outline"} className="h-8 text-xs" onClick={() => setEffectFilter("manual")}>
-                  Needs manual grading ({manualPendingCount})
-                </Button>
-                <Button type="button" size="sm" variant={effectFilter === "in_effect" ? "default" : "outline"} className="h-8 text-xs" onClick={() => setEffectFilter("in_effect")}>
-                  In effect
-                </Button>
-                <Button type="button" size="sm" variant={effectFilter === "blocked" ? "default" : "outline"} className="h-8 text-xs" onClick={() => setEffectFilter("blocked")}>
-                  Blocked
-                </Button>
+                {(
+                  [
+                    ["all", "All"],
+                    ["manual", manualPendingCount > 0 ? `To grade (${manualPendingCount})` : "To grade"],
+                    ["in_effect", "Still working"],
+                    ["blocked", "Blocked"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <Button
+                    key={id}
+                    type="button"
+                    size="sm"
+                    variant={effectFilter === id ? "secondary" : "ghost"}
+                    aria-pressed={effectFilter === id}
+                    onClick={() => setEffectFilter(id)}
+                  >
+                    {label}
+                  </Button>
+                ))}
               </div>
             </CardHeader>
             <CardContent>
               {filteredSentEffects.length === 0 ? (
                 <p className="text-sm text-muted-foreground">
-                  {sentEffects.length === 0 ? "No approved red effect has been sent yet." : "No sent effects match this filter."}
+                  {sentEffects.length === 0 ? "Red cell has not run any yet." : "None match this filter."}
                 </p>
               ) : (
                 <ul className="space-y-3">
                   {filteredSentEffects.map((effect) => {
                       const grade = gradeByEffect.get(effect.id)
                       const slot = effect.slotId ? slotById.get(effect.slotId) : undefined
-                      const targetVm = effect.targetProxmoxId ? vmByProxmoxId.get(effect.targetProxmoxId) : undefined
+                      const targetName = effect.targetProxmoxId
+                        ? (vmByProxmoxId.get(effect.targetProxmoxId)?.name ?? effect.targetName)
+                        : null
                       const hasAutoCheck = effect.checkSpec != null && effect.targetProxmoxId != null
                       return (
                         <li key={effect.id} className="rounded-md border border-border p-3 text-sm">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="font-medium">{effect.label}</span>
-                              {targetVm && (
-                                <Badge variant="secondary" className="font-mono text-xs">
-                                  {targetVm.name}
-                                </Badge>
-                              )}
-                              {slot && <Badge variant="outline">{slot.name}</Badge>}
-                              {effect.mitreTechnique && <Badge variant="secondary">{effect.mitreTechnique}</Badge>}
                               <Badge
                                 className={statusBadge(
                                   grade?.status === "blocked"
@@ -773,41 +846,67 @@ export function ExerciseGradingPageClient() {
                                   : grade?.status === "unknown"
                                     ? "Unknown"
                                     : hasAutoCheck
-                                      ? "Still in effect"
-                                      : "Manual review (in effect)"}
-                              </Badge>
-                              <Badge variant="outline">
-                                {hasAutoCheck
-                                  ? grade?.lastCheckSource === "auto"
-                                    ? "QEMU auto-check"
-                                    : "Auto-check ready"
-                                  : "Manual grading only"}
+                                      ? "Still working"
+                                      : "Needs a grade"}
                               </Badge>
                             </div>
                             <span className="text-xs text-muted-foreground">
-                              -{effect.pointsPenalty} / +{effect.pointsRecovery} pts
-                              {effect.sentAt ? ` · Sent ${formatActionDateTime(effect.sentAt)}` : ""}
+                              {[
+                                targetName,
+                                slot?.name,
+                                effect.mitreTechnique,
+                                `-${effect.pointsPenalty} / +${effect.pointsRecovery} points`,
+                                effect.sentAt ? `run ${formatActionDateTime(effect.sentAt)}` : null,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
                             </span>
                           </div>
                           {grade?.lastOutput && (
                             <p className="mt-1 font-mono text-xs text-muted-foreground">
-                              Last probe: {grade.lastOutput}
+                              Last check: {grade.lastOutput}
+                            </p>
+                          )}
+                          {grade && (
+                            <p className="mt-1 text-xs text-muted-foreground">
+                              Graded {formatActionDateTime(grade.recordedAt)} by {grade.recordedBy}
+                              {grade.note ? `: ${grade.note}` : ""}
                             </p>
                           )}
                           <div className="mt-2 flex flex-wrap items-center gap-2">
                             <Input
                               className="h-8 max-w-xs text-xs"
-                              placeholder="Optional assessor note"
+                              placeholder="Note (optional)"
                               value={noteByEffect[effect.id] ?? ""}
                               onChange={(e) =>
                                 setNoteByEffect((prev) => ({ ...prev, [effect.id]: e.target.value }))
                               }
                             />
-                            <Button type="button" size="sm" variant="outline" onClick={() => void setGrade(effect.id, "in_effect")}>
-                              Mark still in effect
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={gradingIds.has(effect.id)}
+                              onClick={() => void setGrade(effect.id, "in_effect", effect.label)}
+                            >
+                              Still working
                             </Button>
-                            <Button type="button" size="sm" onClick={() => void setGrade(effect.id, "blocked")}>
-                              Mark blocked
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={gradingIds.has(effect.id)}
+                              onClick={() => void setGrade(effect.id, "blocked", effect.label)}
+                            >
+                              Blocked
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              disabled={gradingIds.has(effect.id)}
+                              onClick={() => void setGrade(effect.id, "unknown", effect.label)}
+                            >
+                              Cannot tell
                             </Button>
                           </div>
                         </li>
@@ -820,20 +919,21 @@ export function ExerciseGradingPageClient() {
 
           <Card>
             <CardHeader>
-              <CardTitle className="text-base font-semibold">Recent QEMU guest-agent check runs</CardTitle>
+              <CardTitle className="text-base font-semibold">Recent checks</CardTitle>
             </CardHeader>
             <CardContent>
               {view.checkRuns.length === 0 ? (
-                <p className="text-sm text-muted-foreground">No out-of-band check runs recorded yet.</p>
+                <p className="text-sm text-muted-foreground">None yet.</p>
               ) : (
-                <ul className="space-y-1.5 font-mono text-xs">
+                <ul className="space-y-1.5 text-xs">
                   {view.checkRuns.slice(0, 25).map((run) => (
                     <li key={run.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-border px-2.5 py-1.5">
                       <span>
-                        {formatActionDateTime(run.checkedAt)} · VM {run.targetProxmoxId ?? "?"} ·{" "}
-                        <strong>{run.status}</strong> (exit {run.exitCode ?? "?"})
+                        {formatActionDateTime(run.checkedAt)} ·{" "}
+                        {effectNames.get(run.effectId) ?? "Attack"}:{" "}
+                        <strong>{CHECK_LABEL[run.status] ?? run.status}</strong>
                       </span>
-                      <span className="truncate text-muted-foreground">{run.outputSnippet || "—"}</span>
+                      <span className="truncate font-mono text-muted-foreground">{run.outputSnippet}</span>
                     </li>
                   ))}
                 </ul>
@@ -843,21 +943,31 @@ export function ExerciseGradingPageClient() {
 
           <Card>
             <CardHeader>
-              <CardTitle className="text-base font-semibold">
-                Blue candidate alerts (informational — never feeds red ground truth)
-              </CardTitle>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <CardTitle className="text-base font-semibold">What blue cell noticed</CardTitle>
+                  <p className="text-xs text-muted-foreground">For the report only. It does not change the score.</p>
+                </div>
+                {view.slots.length > 0 && (
+                  <Button type="button" size="sm" variant="outline" aria-expanded={showAlertForm} onClick={() => setShowAlertForm((v) => !v)}>
+                    {showAlertForm ? "Cancel" : "Add a finding"}
+                  </Button>
+                )}
+              </div>
             </CardHeader>
             <CardContent className="space-y-4">
+              {showAlertForm && (
+              <>
               <div className="grid gap-3 md:grid-cols-6">
                 <select
-                  aria-label="Alert team slot"
+                  aria-label="Team"
                   className="h-9 rounded-md border border-input bg-background px-2 text-sm disabled:opacity-50"
                   disabled={view.slots.length === 0}
                   value={alertSlotId}
                   onChange={(e) => setAlertSlotId(e.target.value)}
                 >
                   {view.slots.length === 0 ? (
-                    <option value="">No team slots yet</option>
+                    <option value="">No teams yet</option>
                   ) : (
                     view.slots.map((s) => (
                       <option key={s.id} value={s.id}>
@@ -867,7 +977,7 @@ export function ExerciseGradingPageClient() {
                   )}
                 </select>
                 <select
-                  aria-label="Alert source"
+                  aria-label="Found in"
                   className="h-9 rounded-md border border-input bg-background px-2 text-sm"
                   value={alertSource}
                   onChange={(e) => setAlertSource(e.target.value)}
@@ -878,7 +988,7 @@ export function ExerciseGradingPageClient() {
                   <option value="manual">Manual observation</option>
                 </select>
                 <select
-                  aria-label="Alert host"
+                  aria-label="VM"
                   className="h-9 rounded-md border border-input bg-background px-2 text-sm"
                   disabled={blueHostsForAlertSlot.length === 0}
                   value={alertHost}
@@ -895,7 +1005,7 @@ export function ExerciseGradingPageClient() {
                   )}
                 </select>
                 <select
-                  aria-label="Alert severity"
+                  aria-label="Severity"
                   className="h-9 rounded-md border border-input bg-background px-2 text-sm"
                   value={alertSeverity}
                   onChange={(e) => setAlertSeverity(e.target.value as "low" | "medium" | "high" | "critical")}
@@ -907,26 +1017,28 @@ export function ExerciseGradingPageClient() {
                 </select>
                 <Input
                   className="h-9 md:col-span-2"
-                  placeholder="Observed blue-side alert or hunt finding"
+                  placeholder="What they found"
                   value={alertTitle}
                   onChange={(e) => setAlertTitle(e.target.value)}
                 />
               </div>
               <div className="flex justify-end">
-                <Button type="button" size="sm" variant="outline" disabled={!alertSlotId || !alertTitle.trim()} onClick={() => void logCandidateAlert()}>
-                  Record candidate alert
+                <Button type="button" size="sm" variant="outline" disabled={savingFinding || !alertSlotId || !alertTitle.trim()} onClick={() => void logCandidateAlert()}>
+                  Save
                 </Button>
               </div>
+              </>
+              )}
               {view.candidateAlerts.length === 0 ? (
-                <p className="text-xs text-muted-foreground">No candidate alerts recorded.</p>
+                <p className="text-sm text-muted-foreground">None recorded.</p>
               ) : (
                 <ul className="space-y-1.5 text-sm">
                   {view.candidateAlerts.map((a) => (
                     <li key={a.id} className="flex flex-wrap items-center gap-2 rounded border border-border px-2.5 py-1.5">
-                      <Badge variant="outline">{a.source}</Badge>
-                      <Badge variant="secondary">{a.severity}</Badge>
-                      {a.host && <span className="font-mono text-xs text-muted-foreground">{a.host}</span>}
                       <span>{a.title}</span>
+                      <span className="text-xs text-muted-foreground">
+                        {[a.host, a.source.replace(/_/g, " "), a.severity].filter(Boolean).join(" · ")}
+                      </span>
                     </li>
                   ))}
                 </ul>

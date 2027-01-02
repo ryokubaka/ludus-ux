@@ -11,6 +11,7 @@ import {
   listExerciseMembers,
   listExerciseRoeViolations,
   listExerciseSlots,
+  listExerciseVmHistory,
   listExerciseVms,
 } from "@/lib/exercise/store"
 import { computeExerciseElapsedMs, notificationAckLatencyMs } from "@/lib/exercise/types"
@@ -114,7 +115,7 @@ function notificationTables(data: NonNullable<ReturnType<typeof buildExerciseRep
 export function renderExerciseReportMarkdown(exerciseId: string): string | null {
   const data = buildExerciseReportData(exerciseId)
   if (!data) return null
-  const vmById = new Map(listExerciseVms(exerciseId).map((v) => [v.proxmoxId, v]))
+  const vmById = new Map(listExerciseVmHistory(exerciseId).map((v) => [v.proxmoxId, v]))
   const slotById = new Map(data.slots.map((s) => [s.id, s]))
   const gradeByEffect = new Map(data.grades.map((g) => [g.effectId, g]))
 

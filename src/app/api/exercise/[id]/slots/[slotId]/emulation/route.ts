@@ -9,8 +9,10 @@ import {
   inspectSlotEmulation,
   isEmulationProfileId,
   publishFakeInternetCustomSite,
+  readSlotEmulationSummary,
   restartSlotFakeInternet,
 } from "@/lib/exercise/emulation"
+import { setWorkstationUser } from "@/lib/exercise/emulation-users"
 import { ensureExerciseSlotTestingMode } from "@/lib/exercise/slot-lifecycle"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
@@ -30,9 +32,10 @@ export async function GET(
 
   const actor = await resolveExerciseActor(gate.session, request)
   const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
-  if (!canSeeWhiteViews(actor.isAdmin, member?.cell ?? null)) {
+  const cell = member?.cell ?? null
+  if (!canSeeWhiteViews(actor.isAdmin, cell) && cell !== "red") {
     return NextResponse.json(
-      { error: "Emulation and Fake Internet controls are restricted to white cell, control, and admins." },
+      { error: "Emulation status is not available to blue cell." },
       { status: 403 },
     )
   }
@@ -40,7 +43,11 @@ export async function GET(
     return NextResponse.json({ error: "That slot is outside your exercise assignment." }, { status: 403 })
   }
 
-  const status = await inspectSlotEmulation(slot)
+  if (!canSeeWhiteViews(actor.isAdmin, cell)) {
+    return NextResponse.json({ summary: await readSlotEmulationSummary(slot) })
+  }
+
+  const status = await inspectSlotEmulation(slot, { withDirectory: true })
   return NextResponse.json({ status })
 }
 
@@ -81,6 +88,7 @@ export async function POST(
     browseEnabled?: unknown
     officeEnabled?: unknown
     intervalMinutes?: unknown
+    username?: unknown
   }>(request)
 
   const action = typeof body.action === "string" ? body.action : ""
@@ -119,6 +127,21 @@ export async function POST(
     return NextResponse.json(res)
   }
 
+  if (action === "set_user") {
+    const vmProxmoxId = Number(body.vmProxmoxId)
+    const username = typeof body.username === "string" ? body.username : ""
+    if (!Number.isInteger(vmProxmoxId) || vmProxmoxId <= 0 || !username) {
+      return NextResponse.json({ error: "Valid vmProxmoxId and username are required." }, { status: 400 })
+    }
+    const res = await setWorkstationUser(slot, { vmProxmoxId, username })
+    logLuxRouteAction(request, gate.session, {
+      outcome: res.ok ? "success" : "failure",
+      detail: `exercise=${id} slot=${slotId} emulation=set_user vm=${vmProxmoxId} user=${username.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64)}`,
+    })
+    if (!res.ok) return NextResponse.json({ error: res.error }, { status: 502 })
+    return NextResponse.json(res)
+  }
+
   if (action === "start" || action === "stop" || action === "update_profile") {
     const vmProxmoxId = Number(body.vmProxmoxId)
     if (!Number.isInteger(vmProxmoxId) || vmProxmoxId <= 0) {
@@ -146,7 +169,7 @@ export async function POST(
   return NextResponse.json(
     {
       error:
-        "action must be enable_testing, restart_fake_internet, publish_custom_site, start, stop, or update_profile.",
+        "action must be enable_testing, restart_fake_internet, publish_custom_site, set_user, start, stop, or update_profile.",
     },
     { status: 400 },
   )

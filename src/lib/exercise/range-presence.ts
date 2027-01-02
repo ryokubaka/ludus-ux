@@ -1,0 +1,250 @@
+import "server-only"
+
+/**
+ * Keeps exercises honest about what exists on Ludus.
+ *
+ * Ranges and VMs can be deleted outside the exercise module at any time, and Proxmox reuses VMIDs.
+ * So nothing an exercise stored about a range is trusted for long: it is compared with Ludus every
+ * minute in the background, when someone opens the exercise, and before a VM console or power
+ * action. Only a clear "not found" from Ludus removes anything. An outage changes nothing.
+ */
+
+import { invalidateCalderaSlotSnapshotCache } from "@/lib/exercise/caldera-client"
+import { readLudusRange, type LudusRangeRead } from "@/lib/exercise/range-read"
+import { resolveExerciseLudusApiKey } from "@/lib/exercise/service-auth"
+import {
+  applyLudusRangeToSlot,
+  discoverControlRangeCaldera,
+  markSlotRangeMissing,
+  syncSlotVmsFromLudus,
+} from "@/lib/exercise/slot-lifecycle"
+import {
+  getExerciseRecord,
+  getExerciseSlot,
+  getExerciseVmByProxmoxId,
+  listExerciseSlots,
+  updateExerciseSettings,
+} from "@/lib/exercise/store"
+import type { ControlZoneState, ControlZoneStatus, ExerciseVm } from "@/lib/exercise/types"
+
+const DEFAULT_MAX_AGE_MS = 10_000
+const PROVISION_CHECK_MS = 30_000
+const DISCOVERY_RETRY_MS = 60_000
+
+interface PresenceState {
+  /** Time of the last completed check, per exercise. */
+  checkedAt: Map<string, number>
+  controlZone: Map<string, ControlZoneStatus>
+  inflight: Map<string, Promise<void>>
+  provisionCheckedAt: Map<string, number>
+  provisionInflight: Set<string>
+  /** Last Caldera discovery attempt, per exercise and control range. */
+  discoveryAt: Map<string, number>
+}
+
+// Instrumentation and the route handlers are separate bundles, so module state is not shared.
+const g = globalThis as typeof globalThis & { __luxExercisePresence?: PresenceState }
+
+function presenceState(): PresenceState {
+  g.__luxExercisePresence ??= {
+    checkedAt: new Map(),
+    controlZone: new Map(),
+    inflight: new Map(),
+    provisionCheckedAt: new Map(),
+    provisionInflight: new Set(),
+    discoveryAt: new Map(),
+  }
+  return g.__luxExercisePresence
+}
+
+/** Forget the last check so the next one reads Ludus again. */
+export function invalidateExercisePresence(exerciseId: string): void {
+  const state = presenceState()
+  state.checkedAt.delete(exerciseId)
+  state.controlZone.delete(exerciseId)
+}
+
+export function resetExercisePresenceForTests(): void {
+  g.__luxExercisePresence = undefined
+}
+
+function sameId(a: string | null | undefined, b: string | null | undefined): boolean {
+  return (a ?? "").trim().toUpperCase() === (b ?? "").trim().toUpperCase()
+}
+
+/** Last known state of the exercise's shared Caldera server. */
+export function getControlZoneStatus(exerciseId: string): ControlZoneStatus {
+  const exercise = getExerciseRecord(exerciseId)
+  const rangeId = exercise?.controlRangeId ?? null
+  if (!rangeId) {
+    return { rangeId: null, state: exercise?.controlCalderaUrl ? "custom" : "none", checkedAt: null }
+  }
+  const known = presenceState().controlZone.get(exerciseId)
+  return known && sameId(known.rangeId, rangeId) ? known : { rangeId, state: "unknown", checkedAt: null }
+}
+
+async function refreshSlot(slotId: string, apiKey: string): Promise<void> {
+  const before = getExerciseSlot(slotId)
+  // Provisioning is followed by `checkProvisioningSlots`. A rollback leaves the VM list alone.
+  if (!before || before.status === "provisioning" || before.status === "resetting") return
+  const read = await readLudusRange(apiKey, before.rangeId)
+  if (read.state === "unknown") return
+  // The slot may have been deleted or redeployed while Ludus answered.
+  const slot = getExerciseSlot(slotId)
+  if (!slot || slot.status !== before.status || slot.updatedAt !== before.updatedAt) return
+  const after = read.state === "missing" ? markSlotRangeMissing(slot) : applyLudusRangeToSlot(slot, read).slot
+  if (after && after.calderaUrl !== slot.calderaUrl) invalidateCalderaSlotSnapshotCache(slotId)
+}
+
+function controlZoneStateOf(read: LudusRangeRead): ControlZoneState {
+  if (read.state !== "present") return read.state
+  const rangeState = String(read.range.rangeState ?? "").toUpperCase()
+  if (rangeState === "DEPLOYING" || rangeState === "WAITING") return "deploying"
+  const caldera = read.vms.find((vm) => /caldera/i.test(vm.name))
+  if (rangeState === "ERROR" || rangeState === "ABORTED") return "failed"
+  if (!caldera) {
+    if (!read.complete) return "unknown"
+    return read.vms.length === 0 ? "not_deployed" : "no_caldera"
+  }
+  return caldera.poweredOn === false ? "stopped" : "ready"
+}
+
+async function refreshControlZone(exerciseId: string, apiKey: string): Promise<void> {
+  const state = presenceState()
+  const rangeId = getExerciseRecord(exerciseId)?.controlRangeId
+  if (!rangeId) {
+    state.controlZone.delete(exerciseId)
+    return
+  }
+  const read = await readLudusRange(apiKey, rangeId)
+  const exercise = getExerciseRecord(exerciseId)
+  if (!exercise || !sameId(exercise.controlRangeId, rangeId)) return
+  const zone = controlZoneStateOf(read)
+  state.controlZone.set(exerciseId, {
+    rangeId,
+    state: zone,
+    checkedAt: zone === "unknown" ? (state.controlZone.get(exerciseId)?.checkedAt ?? null) : Date.now(),
+  })
+
+  const caldera = read.state === "present" ? read.vms.find((vm) => /caldera/i.test(vm.name)) : undefined
+  const serverGone = zone === "missing" || zone === "not_deployed" || zone === "no_caldera"
+  const serverReplaced =
+    caldera !== undefined &&
+    exercise.controlCalderaVmProxmoxId != null &&
+    exercise.controlCalderaVmProxmoxId !== caldera.proxmoxId
+  if (serverGone || serverReplaced) {
+    // The URL, key, and VM belonged to a server that no longer exists.
+    if (exercise.controlCalderaUrl || exercise.controlCalderaHasApiKey || exercise.controlCalderaVmProxmoxId != null) {
+      updateExerciseSettings(exerciseId, {
+        controlCalderaUrl: null,
+        controlCalderaApiKey: null,
+        controlCalderaVmProxmoxId: null,
+      })
+      invalidateCalderaSlotSnapshotCache(exerciseId)
+      console.log(`[exercise] ${exerciseId}: Caldera in ${rangeId} is gone from Ludus; saved connection cleared`)
+    }
+    state.discoveryAt.delete(`${exerciseId}|${rangeId}`)
+  }
+  if (zone === "ready" && !getExerciseRecord(exerciseId)?.controlCalderaUrl) {
+    void discoverCaldera(exerciseId, rangeId, apiKey)
+  }
+}
+
+/** Reconnect to a Caldera server that appeared in the control range. Reads its key over the guest agent. */
+async function discoverCaldera(exerciseId: string, rangeId: string, apiKey: string): Promise<void> {
+  const state = presenceState()
+  const key = `${exerciseId}|${rangeId}`
+  const now = Date.now()
+  if (now - (state.discoveryAt.get(key) ?? 0) < DISCOVERY_RETRY_MS) return
+  state.discoveryAt.set(key, now)
+  const found = await discoverControlRangeCaldera(rangeId, apiKey).catch(() => null)
+  const exercise = getExerciseRecord(exerciseId)
+  // An admin may have typed a URL or changed the range meanwhile.
+  if (!found?.calderaUrl || !exercise || !sameId(exercise.controlRangeId, rangeId) || exercise.controlCalderaUrl) return
+  updateExerciseSettings(exerciseId, {
+    controlCalderaUrl: found.calderaUrl,
+    controlCalderaVmProxmoxId: found.calderaVmProxmoxId,
+    ...(found.calderaApiKey ? { controlCalderaApiKey: found.calderaApiKey } : {}),
+  })
+  invalidateCalderaSlotSnapshotCache(exerciseId)
+}
+
+/**
+ * Compare an exercise with Ludus and correct what it stored. Concurrent callers share one check.
+ * Never rejects: a failed read leaves the exercise as it was.
+ */
+export function refreshExercisePresence(
+  exerciseId: string,
+  opts: { fallbackAdminKey?: string; maxAgeMs?: number } = {},
+): Promise<void> {
+  const state = presenceState()
+  const running = state.inflight.get(exerciseId)
+  if (running) return running
+  const maxAgeMs = opts.maxAgeMs ?? DEFAULT_MAX_AGE_MS
+  if (Date.now() - (state.checkedAt.get(exerciseId) ?? 0) < maxAgeMs) return Promise.resolve()
+  const apiKey = resolveExerciseLudusApiKey(opts.fallbackAdminKey)
+  if (!apiKey) return Promise.resolve()
+
+  const work = (async () => {
+    const results = await Promise.allSettled([
+      refreshControlZone(exerciseId, apiKey),
+      ...listExerciseSlots(exerciseId).map((slot) => refreshSlot(slot.id, apiKey)),
+    ])
+    for (const result of results) {
+      if (result.status === "rejected") {
+        const reason = result.reason instanceof Error ? result.reason.message : String(result.reason)
+        console.warn(`[exercise] could not apply Ludus state to ${exerciseId}: ${reason}`)
+      }
+    }
+    state.checkedAt.set(exerciseId, Date.now())
+  })()
+    .catch((err: unknown) => {
+      console.warn(`[exercise] presence check failed for ${exerciseId}:`, err instanceof Error ? err.message : err)
+    })
+    .finally(() => {
+      state.inflight.delete(exerciseId)
+    })
+  state.inflight.set(exerciseId, work)
+  return work
+}
+
+/** Like `refreshExercisePresence`, but a slow Ludus does not hold up the caller. The check keeps running. */
+export async function refreshExercisePresenceWithin(
+  exerciseId: string,
+  budgetMs: number,
+  opts: { fallbackAdminKey?: string; maxAgeMs?: number } = {},
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    refreshExercisePresence(exerciseId, opts),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, budgetMs)
+    }),
+  ])
+  clearTimeout(timer)
+}
+
+/** The exercise VM behind a VMID, after checking that the VMID still belongs to it. */
+export async function getLiveExerciseVm(proxmoxId: number, fallbackAdminKey?: string): Promise<ExerciseVm | null> {
+  const vm = getExerciseVmByProxmoxId(proxmoxId)
+  if (!vm) return null
+  await refreshExercisePresenceWithin(vm.exerciseId, 4_000, { fallbackAdminKey })
+  return getExerciseVmByProxmoxId(proxmoxId)
+}
+
+/** Follow slots that are deploying: sync them when Ludus finishes and turn on testing mode. */
+export function checkProvisioningSlots(exerciseId: string, fallbackAdminKey?: string): void {
+  const state = presenceState()
+  const now = Date.now()
+  for (const slot of listExerciseSlots(exerciseId)) {
+    if (slot.status !== "provisioning" || state.provisionInflight.has(slot.id)) continue
+    if (now - (state.provisionCheckedAt.get(slot.id) ?? 0) < PROVISION_CHECK_MS) continue
+    state.provisionInflight.add(slot.id)
+    state.provisionCheckedAt.set(slot.id, now)
+    void syncSlotVmsFromLudus(slot, fallbackAdminKey, { autoEnableTesting: true })
+      .catch(() => null)
+      .finally(() => {
+        state.provisionInflight.delete(slot.id)
+      })
+  }
+}

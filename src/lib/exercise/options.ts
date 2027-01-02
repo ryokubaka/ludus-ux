@@ -123,6 +123,22 @@ function summarizeScenario(raw: {
   }
 }
 
+type ResourceEstimate = NonNullable<ReturnType<typeof estimateRangeConfigResources>>
+
+// Blueprint configs rarely change, and the options are re-read whenever a team's range does.
+const BLUEPRINT_ESTIMATE_TTL_MS = 5 * 60_000
+const blueprintEstimates = new Map<string, { at: number; estimate: ResourceEstimate }>()
+
+async function blueprintEstimate(id: string, apiKey: string): Promise<ResourceEstimate | null> {
+  const hit = blueprintEstimates.get(id)
+  if (hit && Date.now() - hit.at < BLUEPRINT_ESTIMATE_TTL_MS) return hit.estimate
+  const cfg = await ludusRequest<unknown>(ludusBlueprintPath(id, "config"), { apiKey })
+  const yamlText = blueprintConfigYaml(cfg.data)
+  const estimate = yamlText ? estimateRangeConfigResources(yamlText) : null
+  if (estimate) blueprintEstimates.set(id, { at: Date.now(), estimate })
+  return estimate
+}
+
 /**
  * Assemble live autopopulation options for the Exercise Setup Wizard and
  * Slots & Cells management panels from Ludus, Hot Clone, SQLite, and LUX settings.
@@ -162,7 +178,8 @@ export async function loadExerciseSetupOptions(opts: {
   if (serviceApiKey) {
     const actorUser = (opts.actorUsername || "admin").trim() || "admin"
     const [adminData, bpRes, hcPlugin, hcCatalog] = await Promise.all([
-      opts.isAdmin ? getAdminData(serviceApiKey).catch(() => null) : Promise.resolve(null),
+      // A cached list would still offer ranges that were just deleted.
+      opts.isAdmin ? getAdminData(serviceApiKey, { bypassCache: true }).catch(() => null) : Promise.resolve(null),
       opts.isAdmin
         ? ludusRequest<unknown>("/blueprints", { apiKey: serviceApiKey }).catch(() => ({
             data: null,
@@ -265,11 +282,7 @@ export async function loadExerciseSetupOptions(opts: {
       blueprints = await Promise.all(
         blueprints.map(async (bp) => {
           try {
-            const cfg = await ludusRequest<unknown>(ludusBlueprintPath(bp.id, "config"), {
-              apiKey: serviceApiKey,
-            })
-            const yamlText = blueprintConfigYaml(cfg.data)
-            const estimate = yamlText ? estimateRangeConfigResources(yamlText) : null
+            const estimate = await blueprintEstimate(bp.id, serviceApiKey)
             if (!estimate) return bp
             return { ...bp, ramGb: estimate.ramGb, cpus: estimate.cpus, vmCount: estimate.vmCount }
           } catch {

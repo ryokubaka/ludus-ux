@@ -4,12 +4,12 @@ import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { decideExerciseVmAccess, isBlueAccessPaused } from "@/lib/exercise/access"
 import { EXERCISE_PAUSED_BLUE_DENY_MESSAGE } from "@/lib/exercise/guard"
+import { getLiveExerciseVm } from "@/lib/exercise/range-presence"
 import { brokerExerciseVmPower } from "@/lib/exercise/slot-lifecycle"
 import {
   getExerciseMember,
   getExerciseRecord,
   getExerciseSlot,
-  getExerciseVmByProxmoxId,
   raiseExerciseRoeViolation,
 } from "@/lib/exercise/store"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
@@ -28,12 +28,12 @@ export async function POST(
     return NextResponse.json({ error: "Invalid proxmoxId." }, { status: 400 })
   }
 
-  const vm = getExerciseVmByProxmoxId(proxmoxId)
+  const actor = await resolveExerciseActor(gate.session, request)
+  const vm = await getLiveExerciseVm(proxmoxId, actor.isAdmin ? gate.session.apiKey : undefined)
   if (!vm || vm.exerciseId !== id) {
     return NextResponse.json({ error: "VM not found in this exercise." }, { status: 404 })
   }
 
-  const actor = await resolveExerciseActor(gate.session, request)
   const member = actor.isAdmin ? null : getExerciseMember(id, actor.username)
   const exerciseStatus = getExerciseRecord(id)?.status ?? null
   if (isBlueAccessPaused(actor.isAdmin, member?.cell ?? null, exerciseStatus)) {

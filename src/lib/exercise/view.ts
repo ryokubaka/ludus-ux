@@ -17,6 +17,7 @@ import {
 } from "@/lib/exercise/access"
 import { EXERCISE_EFFECT_CATALOG } from "@/lib/exercise/catalog"
 import { getExerciseScenario } from "@/lib/exercise/gateway-store"
+import { getControlZoneStatus } from "@/lib/exercise/range-presence"
 import { computeExerciseScoreboard, ensureExerciseCheckScheduler } from "@/lib/exercise/grading-engine"
 import {
   getCatalogForExercise,
@@ -32,6 +33,7 @@ import {
   listExerciseRecords,
   listExerciseRoeViolations,
   listExerciseSlots,
+  listExerciseVmHistory,
   listExerciseVms,
 } from "@/lib/exercise/store"
 import {
@@ -191,7 +193,18 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
   )
 
   const inScope = (row: { slotId: string | null }) => memberCanActOnSlot(actor.isAdmin, member, row.slotId)
-  const effects = showEffects ? listExerciseEffects(exercise.id).filter(inScope) : []
+  // History keeps the names of VMs that were deleted since.
+  const vmNames = showEffects
+    ? new Map(listExerciseVmHistory(exercise.id).map((vm) => [vm.proxmoxId, vm.name]))
+    : new Map<number, string>()
+  const effects = showEffects
+    ? listExerciseEffects(exercise.id)
+        .filter(inScope)
+        .map((fx) => ({
+          ...fx,
+          targetName: fx.targetProxmoxId != null ? (vmNames.get(fx.targetProxmoxId) ?? null) : null,
+        }))
+    : []
 
   const visibleExercise =
     !actor.isAdmin && cell === "blue"
@@ -232,6 +245,8 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
     canManageClockAndInjects: canManageClockAndInjects(actor.isAdmin, cell),
     canManageClock: canManageClockAndInjects(actor.isAdmin, cell) && canActExerciseWide(actor.isAdmin, member),
     canManageScenarios: showControl && canActExerciseWide(actor.isAdmin, member),
+    controlZone:
+      seesSlotInfrastructure || cell === "red" ? getControlZoneStatus(exercise.id) : null,
     slots: seesSlotInfrastructure ? visibleSlots : visibleSlots.map(summarizeSlot),
     members: showControl ? listExerciseMembers(exercise.id).filter(inScope) : [],
     vms,

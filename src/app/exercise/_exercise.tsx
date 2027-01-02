@@ -2,16 +2,35 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
-import { ClipboardCheck, Loader2, Plus, RefreshCw, Rocket, Server } from "lucide-react"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { replaceEqualDeep } from "@tanstack/react-query"
+import { Loader2, Pencil, Plus } from "lucide-react"
+import { Card, CardContent } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
+import { ConfirmBar } from "@/components/ui/confirm-bar"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
 import { ToastAction } from "@/components/ui/toast"
+import { useConfirm } from "@/hooks/use-confirm"
 import { useToast } from "@/hooks/use-toast"
 import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
+import { useVisibleInterval } from "@/lib/ui/use-visible-interval"
 import { cn } from "@/lib/core/utils"
+import type { CellBoardTarget } from "@/components/exercise/cell-board"
+import { ExerciseEditDialog, type ExerciseEdit } from "@/components/exercise/exercise-edit-dialog"
+import { ExerciseVmsPanel, type ExerciseVmView, type VmPowerAction } from "@/components/exercise/exercise-vms-panel"
+import { CELL_LABEL, controlZoneDetail, isSlotDeployed } from "@/components/exercise/exercise-status"
+import {
+  ScenarioViewerDialog,
+  viewedBuiltInCatalog,
+  viewedSavedScenario,
+  type ViewedScenario,
+} from "@/components/exercise/scenario-viewer-dialog"
+import {
+  TeamSetupPanel,
+  type CalderaConnectionInput,
+  type NewTeamInput,
+  type SlotAction,
+} from "@/components/exercise/team-setup-panel"
 import {
   ExerciseSetupWizard,
   type ExerciseWizardCreatedResult,
@@ -20,6 +39,7 @@ import { ExerciseLaunchChecklist } from "@/components/exercise/exercise-launch-c
 import {
   CalderaConnectorPanel,
   type CalderaSlotState,
+  isCalderaOperationRunning,
 } from "@/components/exercise/caldera-connector-panel"
 import { ManualRedOpsPanel } from "@/components/exercise/manual-red-ops-panel"
 import { RedInfraPanel } from "@/components/exercise/red-infra-panel"
@@ -31,19 +51,23 @@ import { ScenarioBuilderWizard } from "@/components/exercise/scenario-builder-wi
 import { GatewayBridgeCard } from "@/components/exercise/gateway-bridge-card"
 import {
   EmulationPanel,
-  type EmulationProfileId,
+  type WorkstationActionPayload,
   type SlotEmulationStatus,
 } from "@/components/exercise/emulation-panel"
+import { EmulationSummaryPanel } from "@/components/exercise/emulation-summary"
+import { LiveOpsPanel } from "@/components/exercise/live-ops-panel"
+import type { ProposalTemplate } from "@/lib/exercise/proposal-history"
 import {
   EXERCISE_INJECT_TEMPLATES,
-  generateNextRangeId,
+  isExerciseControlZoneReady,
   type ExerciseSetupOptions,
 } from "@/lib/exercise/options-helpers"
 import type {
-  ExerciseCalderaTransport,
+  ControlZoneStatus,
   ExerciseCatalogItem,
   ExerciseCell,
   ExerciseEffect,
+  ExerciseEffectStatus,
   ExerciseGateway,
   ExerciseGatewayProposal,
   ExerciseGatewayWork,
@@ -51,17 +75,19 @@ import type {
   ExerciseInjectAudience,
   ExerciseMember,
   ExerciseRecord,
-  ExerciseRedOpsMode,
   ExerciseRoeViolation,
   ExerciseScenarioRecord,
   ExerciseScenarioStatus,
   ExerciseSlot,
-  ExerciseVm,
+  ExerciseStatus,
   ExerciseVmCell,
+  SlotScoreSummary,
 } from "@/lib/exercise/types"
+import { SELECT_CLASS } from "@/components/exercise/select-class"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { effectChangeNotice, effectStatuses } from "@/lib/exercise/effect-changes"
 
 type ExerciseListItem = ExerciseRecord
-type VmView = ExerciseVm & { viewOnly: boolean; canPower: boolean }
 
 type ActiveScenarioSummary = {
   id: string
@@ -89,9 +115,11 @@ type ExerciseView = {
   canManageClockAndInjects: boolean
   canManageClock: boolean
   canManageScenarios: boolean
+  /** Null for blue cell. */
+  controlZone: ControlZoneStatus | null
   slots: ExerciseSlot[]
   members: ExerciseMember[]
-  vms: VmView[]
+  vms: ExerciseVmView[]
   catalog: readonly ExerciseCatalogItem[]
   effectTargets: Array<{
     proxmoxId: number
@@ -100,29 +128,50 @@ type ExerciseView = {
     zone: string
     roleTag: string | null
   }>
-  effects: ExerciseEffect[]
+  effects: Array<ExerciseEffect & { targetName?: string | null }>
   injects: ExerciseInject[]
+  scoreboard: SlotScoreSummary[]
   roeViolations?: ExerciseRoeViolation[]
 }
 
-type TabId = "vms" | "effects" | "red-infra" | "injects" | "emulation" | "setup" | "scenarios" | "gateway"
+type TabId = "vms" | "live" | "effects" | "red-infra" | "injects" | "emulation" | "setup" | "scenarios" | "gateway"
 
-const SELECT_CLASS =
-  "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+/**
+ * How often an open page re-reads the exercise, which is how one cell sees what another did.
+ * The server checks Ludus at most every 10 seconds however often this asks.
+ */
+const LIVE_VIEW_POLL_MS = 5_000
+const IDLE_VIEW_POLL_MS = 15_000
+const RUNNING_OPERATION_POLL_MS = 6_000
+const CALDERA_POLL_MS = 30_000
 
-function cellLabel(cell: ExerciseCell | "admin"): string {
-  switch (cell) {
-    case "admin":
-      return "LUX admin"
-    case "control":
-      return "Exercise control"
-    case "blue":
-      return "Blue cell"
-    case "red":
-      return "Red cell"
-    case "white":
-      return "White cell"
-  }
+const TAB_IDS: readonly TabId[] = ["vms", "live", "effects", "red-infra", "injects", "emulation", "setup", "scenarios", "gateway"]
+
+// A trigger keeps the same size whether it is open or not, so choosing a tab never moves the row.
+const TAB_CLASS =
+  "group h-8 gap-1.5 rounded-md border border-transparent px-3 text-xs text-foreground hover:bg-accent data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:hover:bg-primary/90"
+// Counts stay on the open tab, so they sit on the page background there to remain readable.
+const TAB_BADGE = "px-1.5 py-0 text-[10px] group-data-[state=active]:bg-background"
+
+const STATUS_BADGE: Record<ExerciseStatus, { label: string; tone: Parameters<typeof statusBadge>[0] }> = {
+  draft: { label: "Draft", tone: "neutral" },
+  running: { label: "Running", tone: "success" },
+  paused: { label: "Paused", tone: "warning" },
+  ended: { label: "Ended", tone: "neutral" },
+}
+
+const SLOT_ACTION_DONE: Record<Exclude<SlotAction, "sync_vms">, string> = {
+  provision: "Deploy started",
+  clean_snapshot: "Clean snapshot taken",
+  reset: "Team reset",
+  enable_testing: "Testing mode is on",
+}
+
+const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`
+
+async function errorFrom(res: Response | null, fallback: string): Promise<string> {
+  const data = (await res?.json().catch(() => ({}))) as { error?: string } | undefined
+  return data?.error || fallback
 }
 
 function formatClock(ms: number): string {
@@ -144,54 +193,35 @@ export function ExercisePageClient() {
   const [isAdmin, setIsAdmin] = useState(false)
   const [showWizard, setShowWizard] = useState(false)
   const [setupOptions, setSetupOptions] = useState<ExerciseSetupOptions | null>(null)
-  const [optionsLoading, setOptionsLoading] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [viewedScenario, setViewedScenario] = useState<ViewedScenario | null>(null)
+  const [pendingMembers, setPendingMembers] = useState<ReadonlySet<string>>(new Set())
+  const { pendingAction, confirm, cancelConfirm, commitConfirm } = useConfirm()
   const [tab, setTab] = useState<TabId>("vms")
   const [loadError, setLoadError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  // Pausing and stopping attacks stay available while a slow action is running.
+  const [clockBusy, setClockBusy] = useState<string | null>(null)
+  const [stoppingAll, setStoppingAll] = useState(false)
   const [clockDisplayMs, setClockDisplayMs] = useState(0)
+  const clockAnchorRef = useRef({ serverMs: 0, at: 0 })
+  const [scenariosOpened, setScenariosOpened] = useState(false)
+  const [proposalHistoryList, setProposalHistoryList] = useState<ProposalTemplate[]>([])
 
-  // VMs tab multi-team filter
-  const [vmFilterSlotId, setVmFilterSlotId] = useState<string>("all")
-
-  // Shared Control Range (out-of-scope Caldera) form
-  const [ctrlRangeId, setCtrlRangeId] = useState("")
-  const [ctrlCalderaUrl, setCtrlCalderaUrl] = useState("")
-  const [ctrlCalderaKey, setCtrlCalderaKey] = useState("")
-  const [ctrlCalderaTransport, setCtrlCalderaTransport] = useState<ExerciseCalderaTransport>("guest_agent")
-  const [ctrlCalderaVmId, setCtrlCalderaVmId] = useState("")
-  const [showCtrlAdv, setShowCtrlAdv] = useState(false)
-
-  // Add slot form (autopopulated)
-  const [slotMode, setSlotMode] = useState<"hotclone" | "new" | "existing">("new")
-  const [slotName, setSlotName] = useState("")
-  const [slotRangeId, setSlotRangeId] = useState("")
-  const [slotBlueprint, setSlotBlueprint] = useState("")
-  const [slotHotcloneSourceId, setSlotHotcloneSourceId] = useState("")
-  const [slotCalderaUrl, setSlotCalderaUrl] = useState("")
-  const [slotCalderaKey, setSlotCalderaKey] = useState("")
-  const [slotCalderaTransport, setSlotCalderaTransport] = useState<ExerciseCalderaTransport>("guest_agent")
-  const [showSlotCalderaAdv, setShowSlotCalderaAdv] = useState(false)
-
-  // Member & VM mapping forms (autopopulated from Ludus)
-  const [memberName, setMemberName] = useState("")
-  const [memberCell, setMemberCell] = useState<ExerciseCell>("blue")
-  const [memberSlotId, setMemberSlotId] = useState("")
-  const [showManualVmOverride, setShowManualVmOverride] = useState(false)
-  const [vmSlotId, setVmSlotId] = useState("")
-  const [vmSelectedProxmoxId, setVmSelectedProxmoxId] = useState("")
-  const [vmCell, setVmCell] = useState<ExerciseVmCell>("blue")
-
-  // Active Caldera slot state + client cache
-  const [calderaSlotId, setCalderaSlotId] = useState("")
+  // The team picked in Red operations, Red infrastructure, and Emulation
+  const [slotId, setSlotId] = useState("")
   const [caldera, setCaldera] = useState<CalderaSlotState | null>(null)
   const [calderaLoading, setCalderaLoading] = useState(false)
   const calderaCacheRef = useRef<Map<string, CalderaSlotState>>(new Map())
   const calderaRequestSeqRef = useRef(0)
+  const calderaInFlightRef = useRef(false)
 
   // Emulation (GHOSTS) & Fake Internet (Hollownet) state
-  const [emulationSlotId, setEmulationSlotId] = useState("")
+  const emulationRequestSeqRef = useRef(0)
   const [emulationStatus, setEmulationStatus] = useState<SlotEmulationStatus | null>(null)
   const [emulationLoading, setEmulationLoading] = useState(false)
+
+  const effectSnapshotRef = useRef<{ exerciseId: string; statuses: Map<string, ExerciseEffectStatus> } | null>(null)
 
   // Track pending notification IDs already toasted so we pop a toast when new ones arrive
   const seenPendingNotifIdsRef = useRef<Set<string>>(new Set())
@@ -246,18 +276,13 @@ export function ExercisePageClient() {
   }, [])
 
   const loadOptions = useCallback(async () => {
-    setOptionsLoading(true)
-    try {
-      const res = await fetch("/api/exercise/options")
-      if (!res.ok) return
-      const data = (await res.json()) as ExerciseSetupOptions
-      setSetupOptions(data)
-    } finally {
-      setOptionsLoading(false)
-    }
+    const res = await fetch("/api/exercise/options").catch(() => null)
+    if (res?.ok) setSetupOptions((await res.json()) as ExerciseSetupOptions)
   }, [])
 
-  const loadView = useCallback(async (id: string) => {
+  const loadView = useCallback(async (id: string, { background = false }: { background?: boolean } = {}) => {
+    // A background check never cancels a load that is already on its way.
+    if (background && viewAbortRef.current) return
     viewAbortRef.current?.abort()
     const seq = ++viewRequestSeqRef.current
     if (!id) {
@@ -271,27 +296,26 @@ export function ExercisePageClient() {
       const data = (await res.json().catch(() => ({}))) as ExerciseView & { error?: string }
       if (seq !== viewRequestSeqRef.current) return
       if (!res.ok) {
+        // A failed background check keeps what is on screen, unless the exercise was deleted.
+        if (background && res.status !== 404) return
         setLoadError(data.error || "Could not load that exercise.")
         setView(null)
         return
       }
       setLoadError(null)
-      setView(data)
+      // Unchanged parts keep their identity, so a background check does not reset the panels.
+      setView((current) => replaceEqualDeep(current, data))
+      clockAnchorRef.current = { serverMs: data.exercise.elapsedMs, at: performance.now() }
       setClockDisplayMs(data.exercise.elapsedMs)
-      setCtrlRangeId(data.exercise.controlRangeId || "")
-      setCtrlCalderaUrl(data.exercise.controlCalderaUrl || "")
-      setCtrlCalderaTransport(data.exercise.controlCalderaTransport || "guest_agent")
-      setCtrlCalderaVmId(
-        data.exercise.controlCalderaVmProxmoxId != null ? String(data.exercise.controlCalderaVmProxmoxId) : "",
-      )
       const firstSlot = data.slots[0]?.id ?? ""
       const keepSlot = (cur: string) => (cur && data.slots.some((s) => s.id === cur) ? cur : firstSlot)
-      setVmSlotId(keepSlot)
-      setCalderaSlotId(keepSlot)
+      setSlotId(keepSlot)
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return
-      if (seq !== viewRequestSeqRef.current) return
+      if (seq !== viewRequestSeqRef.current || background) return
       setLoadError(err instanceof Error ? err.message : "Could not load that exercise.")
+    } finally {
+      if (viewAbortRef.current === controller) viewAbortRef.current = null
     }
   }, [])
 
@@ -322,47 +346,58 @@ export function ExercisePageClient() {
     }
   }, [])
 
-  const loadCaldera = useCallback(async (exId: string, slotId: string, opts?: { fresh?: boolean }) => {
-    if (!exId || !slotId) {
-      setCaldera(null)
-      setCalderaLoading(false)
-      return
-    }
-    const cacheKey = `${exId}:${slotId}`
-    const cached = calderaCacheRef.current.get(cacheKey)
-    if (cached) setCaldera(cached)
-    const seq = ++calderaRequestSeqRef.current
-    setCalderaLoading(true)
-    try {
-      const qs = opts?.fresh ? "?fresh=1" : ""
-      const res = await fetch(
-        `/api/exercise/${encodeURIComponent(exId)}/slots/${encodeURIComponent(slotId)}/caldera${qs}`,
-      )
-      if (seq !== calderaRequestSeqRef.current) return
-      if (!res.ok) {
-        if (!cached) {
-          setCaldera({
-            configured: true,
-            reachable: false,
-            error: `HTTP ${res.status}`,
-            agents: [],
-            adversaries: [],
-            abilities: [],
-            operations: [],
-          })
-        }
+  const loadCaldera = useCallback(
+    async (exId: string, forSlot: string, opts?: { fresh?: boolean; silent?: boolean }) => {
+      if (!exId || !forSlot) {
+        setCaldera(null)
+        setCalderaLoading(false)
         return
       }
-      const data = (await res.json()) as CalderaSlotState
-      if (seq !== calderaRequestSeqRef.current) return
-      calderaCacheRef.current.set(cacheKey, data)
-      setCaldera(data)
-    } finally {
-      if (seq === calderaRequestSeqRef.current) {
-        setCalderaLoading(false)
+      if (opts?.silent && calderaInFlightRef.current) return
+      const cacheKey = `${exId}:${forSlot}`
+      const cached = calderaCacheRef.current.get(cacheKey)
+      // Never leave another team's agents on screen while this one loads.
+      if (!opts?.silent) setCaldera(cached ?? null)
+      const seq = ++calderaRequestSeqRef.current
+      calderaInFlightRef.current = true
+      if (!opts?.silent) setCalderaLoading(true)
+      const failed = (error: string) => {
+        if (cached) return
+        setCaldera({
+          configured: true,
+          reachable: false,
+          error,
+          agents: [],
+          adversaries: [],
+          abilities: [],
+          operations: [],
+        })
       }
-    }
-  }, [])
+      try {
+        const qs = opts?.fresh ? "?fresh=1" : ""
+        const res = await fetch(
+          `/api/exercise/${encodeURIComponent(exId)}/slots/${encodeURIComponent(forSlot)}/caldera${qs}`,
+        )
+        if (seq !== calderaRequestSeqRef.current) return
+        if (!res.ok) {
+          failed(`HTTP ${res.status}`)
+          return
+        }
+        const data = (await res.json()) as CalderaSlotState
+        if (seq !== calderaRequestSeqRef.current) return
+        calderaCacheRef.current.set(cacheKey, data)
+        setCaldera((current) => replaceEqualDeep(current, data))
+      } catch (err) {
+        if (seq === calderaRequestSeqRef.current) failed(err instanceof Error ? err.message : String(err))
+      } finally {
+        if (seq === calderaRequestSeqRef.current) {
+          calderaInFlightRef.current = false
+          setCalderaLoading(false)
+        }
+      }
+    },
+    [],
+  )
 
   useEffect(() => {
     void loadList()
@@ -370,43 +405,148 @@ export function ExercisePageClient() {
   }, [loadList])
 
   useEffect(() => {
-    seenPendingNotifIdsRef.current.clear()
     setView((cur) => (cur && cur.exercise.id !== selectedId ? null : cur))
     setCaldera(null)
     void loadView(selectedId)
   }, [loadView, selectedId])
 
+  const liveExercise = view?.exercise.status === "running" || view?.exercise.status === "paused"
+  useVisibleInterval(
+    () => {
+      // A move that is still saving is shown already. A re-read now would undo it on screen.
+      if (pendingMembers.size > 0) return
+      return loadView(selectedId, { background: true })
+    },
+    selectedId && !showWizard ? (liveExercise ? LIVE_VIEW_POLL_MS : IDLE_VIEW_POLL_MS) : null,
+  )
+
+  // Keep the exercise and tab in the address, so a reload or a shared link comes back here.
   useEffect(() => {
-    if (isAdmin || view?.canControl) void loadOptions()
-  }, [isAdmin, view?.canControl, loadOptions])
+    const wanted = new URLSearchParams(window.location.search).get("tab") as TabId | null
+    if (wanted && TAB_IDS.includes(wanted)) setTab(wanted)
+  }, [])
 
   useEffect(() => {
-    if (isAdmin || view?.canSeeGrading || view?.canManageScenarios) {
+    if (!listLoaded) return
+    const url = new URL(window.location.href)
+    if (selectedId) url.searchParams.set("exerciseId", selectedId)
+    else url.searchParams.delete("exerciseId")
+    if (tab === "vms") url.searchParams.delete("tab")
+    else url.searchParams.set("tab", tab)
+    if (url.href !== window.location.href) window.history.replaceState(null, "", url)
+  }, [listLoaded, selectedId, tab])
+
+  // A link can name a tab this cell does not have.
+  useEffect(() => {
+    if (!view) return
+    const allowed: Record<TabId, boolean> = {
+      vms: true,
+      effects: view.canSeeEffects,
+      "red-infra": view.canSeeEffects,
+      injects: true,
+      live: view.canSeeGrading,
+      emulation: view.canSeeGrading || view.canSeeEffects,
+      setup: view.canControl,
+      scenarios: view.canManageScenarios,
+      gateway: view.canManageScenarios,
+    }
+    if (!allowed[tab]) setTab("vms")
+  }, [view, tab])
+
+  // A half-written scenario survives a visit to another tab.
+  useEffect(() => {
+    if (tab === "scenarios") setScenariosOpened(true)
+  }, [tab])
+  useEffect(() => setScenariosOpened(false), [selectedId])
+
+  // Ranges and VMs offered in the forms follow what the server last saw on Ludus.
+  const ludusStateKey = view
+    ? [view.controlZone?.state, ...view.slots.map((s) => `${s.rangeId}:${s.status}`), view.vms.length].join("|")
+    : ""
+  const wantsOptions = isAdmin || !!view?.canControl
+  const waitingForView = selectedId !== "" && !view
+  useEffect(() => {
+    if (wantsOptions && !waitingForView) void loadOptions()
+  }, [wantsOptions, waitingForView, ludusStateKey, loadOptions])
+
+  useEffect(() => {
+    if (isAdmin || view?.canManageScenarios) {
       void loadScenariosAndGateways()
     }
-  }, [isAdmin, view?.canSeeGrading, view?.canManageScenarios, loadScenariosAndGateways])
+  }, [isAdmin, view?.canManageScenarios, loadScenariosAndGateways])
+
+  const calderaOnScreen =
+    tab === "effects" &&
+    !!selectedId &&
+    !!slotId &&
+    !!view?.canSeeEffects &&
+    view.exercise.redOpsMode !== "manual"
 
   useEffect(() => {
-    if (
-      tab === "effects" &&
-      selectedId &&
-      calderaSlotId &&
-      view?.canSeeEffects &&
-      view.exercise.redOpsMode !== "manual"
-    ) {
-      void loadCaldera(selectedId, calderaSlotId)
+    if (calderaOnScreen) void loadCaldera(selectedId, slotId)
+  }, [calderaOnScreen, selectedId, slotId, loadCaldera])
+
+  // Earlier proposals, for red cell to start from. Re-read when a new attack appears.
+  const wantsProposalHistory =
+    tab === "effects" && !!selectedId && !!view?.canChooseEffect && view.exercise.redOpsMode === "manual"
+  const effectCount = view?.effects.length ?? 0
+  useEffect(() => setProposalHistoryList([]), [selectedId])
+  useEffect(() => {
+    if (!wantsProposalHistory) return
+    let stale = false
+    void fetch(`/api/exercise/${encodeURIComponent(selectedId)}/proposal-history`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { proposals?: ProposalTemplate[] } | null) => {
+        if (!stale && data?.proposals) setProposalHistoryList(data.proposals)
+      })
+      .catch(() => {})
+    return () => {
+      stale = true
     }
-  }, [tab, selectedId, calderaSlotId, view?.canSeeEffects, view?.exercise.redOpsMode, loadCaldera])
+  }, [wantsProposalHistory, selectedId, effectCount])
+
+  // Follow running operations, and agents that check in.
+  const operationRunning = !!caldera?.operations.some(isCalderaOperationRunning)
+  useVisibleInterval(
+    () => loadCaldera(selectedId, slotId, { silent: true }),
+    calderaOnScreen ? (operationRunning ? RUNNING_OPERATION_POLL_MS : CALDERA_POLL_MS) : null,
+  )
 
   useEffect(() => {
     if (listLoaded && isAdmin && exercises.length === 0) setShowWizard(true)
   }, [listLoaded, isAdmin, exercises.length])
 
+  // Counted from the server's time, so a slowed background tab does not drift.
   useEffect(() => {
     if (!view?.exercise.clockRunning) return
-    const interval = setInterval(() => setClockDisplayMs((ms) => ms + 1000), 1000)
+    const interval = setInterval(() => {
+      const { serverMs, at } = clockAnchorRef.current
+      setClockDisplayMs(serverMs + (performance.now() - at))
+    }, 500)
     return () => clearInterval(interval)
   }, [view?.exercise.clockRunning])
+
+  // Say what another cell did: a proposal to approve, or a decision on yours.
+  useEffect(() => {
+    if (!view) return
+    const before = effectSnapshotRef.current
+    effectSnapshotRef.current = { exerciseId: view.exercise.id, statuses: effectStatuses(view.effects) }
+    if (!before || before.exerciseId !== view.exercise.id || tab === "effects") return
+    const notice = effectChangeNotice(before.statuses, view.effects, {
+      username: view.username ?? "",
+      canApprove: view.canApproveEffect,
+      canSend: view.canSendApprovedEffect,
+    })
+    if (!notice) return
+    toast({
+      title: notice,
+      action: (
+        <ToastAction altText="Open Red operations" onClick={() => setTab("effects")}>
+          Open
+        </ToastAction>
+      ),
+    })
+  }, [view, tab, toast])
 
   const pendingRoeCount = useMemo(
     () => (view?.roeViolations || []).filter((v) => v.status === "pending_review").length,
@@ -446,7 +586,7 @@ export function ExercisePageClient() {
           : `${unseen.length} team notifications awaiting acknowledgement`,
       description:
         unseen.length === 1
-          ? latest.body.slice(0, 140)
+          ? latest.body.length > 140 ? `${latest.body.slice(0, 139).trimEnd()}…` : latest.body
           : `Latest: ${latest.title}`,
       action: (
         <ToastAction altText="Open Notifications" onClick={() => setTab("injects")}>
@@ -468,16 +608,13 @@ export function ExercisePageClient() {
         unseen.length === 1
           ? `Ready to send (T+${latest.offsetMinutes ?? 0}m): ${latest.title}`
           : `${unseen.length} queued notifications are due to send`,
-      description: "Open Notifications to send now or hold until ready.",
       action: (
         <ToastAction altText="Open Notifications" onClick={() => setTab("injects")}>
-          Review &amp; Send
+          Review
         </ToastAction>
       ),
     })
   }, [view?.canManageClockAndInjects, dueQueuedNotifications, tab, toast])
-
-  const slotById = useMemo(() => new Map((view?.slots || []).map((s) => [s.id, s])), [view?.slots])
 
   const pendingEffectCount = useMemo(
     () => (view?.effects || []).filter((e) => e.status === "pending").length,
@@ -487,107 +624,6 @@ export function ExercisePageClient() {
     () => (view?.effects || []).filter((e) => e.status === "approved").length,
     [view?.effects],
   )
-
-  const availableExistingRanges = useMemo(
-    () => (setupOptions?.existingRanges || []).filter((r) => !r.alreadyAttached),
-    [setupOptions?.existingRanges],
-  )
-  const hotcloneSources = useMemo(
-    () => (setupOptions?.hotclone?.pluginReady ? setupOptions.hotclone.sources : []),
-    [setupOptions?.hotclone],
-  )
-
-  const allUsedRangeIds = useMemo(() => {
-    const set = new Set<string>(setupOptions?.usedRangeIds || [])
-    for (const s of view?.slots || []) set.add(s.rangeId.toUpperCase())
-    return [...set]
-  }, [setupOptions?.usedRangeIds, view?.slots])
-
-  useEffect(() => {
-    if (!view || !setupOptions) return
-    const takenNames = new Set(view.slots.map((s) => s.name.trim().toLowerCase()))
-    let nextNum = view.slots.length + 1
-    while (takenNames.has(`blue team ${nextNum}`)) nextNum++
-    setSlotName((cur) => (cur && !takenNames.has(cur.trim().toLowerCase()) ? cur : `Blue Team ${nextNum}`))
-    if (!slotBlueprint && setupOptions.recommendedBlueprintId) {
-      setSlotBlueprint(setupOptions.recommendedBlueprintId)
-    } else if (!slotBlueprint && setupOptions.blueprints[0]?.id) {
-      setSlotBlueprint(setupOptions.blueprints[0].id)
-    }
-    if (!slotHotcloneSourceId && setupOptions.hotclone?.recommendedSourceId) {
-      setSlotHotcloneSourceId(setupOptions.hotclone.recommendedSourceId)
-    } else if (!slotHotcloneSourceId && hotcloneSources[0]?.id) {
-      setSlotHotcloneSourceId(hotcloneSources[0].id)
-    }
-    if (slotMode !== "existing") {
-      setSlotRangeId((cur) => {
-        if (cur && !allUsedRangeIds.includes(cur.toUpperCase())) return cur
-        return generateNextRangeId(allUsedRangeIds, "EX", nextNum)
-      })
-    } else {
-      setSlotRangeId((cur) => {
-        if (cur && availableExistingRanges.some((r) => r.rangeId === cur)) return cur
-        return availableExistingRanges[0]?.rangeId || ""
-      })
-    }
-  }, [
-    view,
-    setupOptions,
-    slotMode,
-    slotBlueprint,
-    slotHotcloneSourceId,
-    hotcloneSources,
-    allUsedRangeIds,
-    availableExistingRanges,
-  ])
-
-  const unassignedUsersForExercise = useMemo(() => {
-    const allUsers = setupOptions?.users || []
-    const existing = new Set((view?.members || []).map((m) => m.username.toLowerCase()))
-    return allUsers.filter((u) => !existing.has(u.username.toLowerCase()))
-  }, [setupOptions?.users, view?.members])
-
-  useEffect(() => {
-    setMemberName((cur) => {
-      if (cur && unassignedUsersForExercise.some((u) => u.username === cur)) return cur
-      return unassignedUsersForExercise[0]?.username || ""
-    })
-  }, [unassignedUsersForExercise])
-
-  const unmappedVmsForSelectedSlot = useMemo(() => {
-    if (!view || !setupOptions || !vmSlotId) return []
-    const slot = slotById.get(vmSlotId)
-    if (!slot) return []
-    const rangeInfo = setupOptions.existingRanges.find(
-      (r) => r.rangeId.toUpperCase() === slot.rangeId.toUpperCase(),
-    )
-    if (!rangeInfo) return []
-    const mappedIds = new Set(view.vms.map((v) => v.proxmoxId))
-    return rangeInfo.vms.filter((v) => !mappedIds.has(v.proxmoxId))
-  }, [view, setupOptions, vmSlotId, slotById])
-
-  useEffect(() => {
-    const first = unmappedVmsForSelectedSlot[0]
-    if (!first) {
-      setVmSelectedProxmoxId("")
-      return
-    }
-    setVmSelectedProxmoxId((cur) => {
-      if (cur && unmappedVmsForSelectedSlot.some((v) => String(v.proxmoxId) === cur)) return cur
-      setVmCell(first.cell)
-      return String(first.proxmoxId)
-    })
-  }, [unmappedVmsForSelectedSlot])
-
-  const effectiveMemberSlotId = !view
-    ? ""
-    : view.memberSlotId
-      ? view.memberSlotId
-      : memberSlotId && view.slots.some((s) => s.id === memberSlotId)
-        ? memberSlotId
-        : memberCell === "blue"
-          ? (view.slots[0]?.id ?? "")
-          : ""
 
   async function runAction(key: string, fn: () => Promise<void>) {
     setBusy(key)
@@ -607,43 +643,54 @@ export function ExercisePageClient() {
 
     const results = result.slotResults || []
     const failed = results.filter((r) => !r.ok)
+    const deploying = results.filter((r) => r.ok && r.action !== "sync_vms").length
     if (failed.length > 0) {
       showErrorToast(
-        `${failed.length} slot action(s) failed: ${failed.map((f) => `${f.rangeId}: ${f.error}`).join("; ")}`,
-        `Exercise "${result.exercise.name}" created with warnings`,
+        failed.map((f) => `${f.rangeId}: ${f.error}`).join("; "),
+        `${result.exercise.name} was created, but not every range is ready`,
       )
-    } else if (results.length > 0) {
-      const hotcloned = results.filter((r) => r.action === "hotclone").length
-      const deployed = results.filter((r) => r.action === "provision").length
-      const synced = results.filter((r) => r.action === "sync_vms").length
-      const parts: string[] = []
-      if (hotcloned > 0) parts.push(`Hot Clone started for ${hotcloned} range(s)`)
-      if (deployed > 0) parts.push(`blueprint deployment started for ${deployed} range(s)`)
-      if (synced > 0) parts.push(`synced VMs for ${synced} existing range(s)`)
-      showSuccessToast(`Exercise "${result.exercise.name}" created`, parts.join(", "))
     } else {
-      showSuccessToast(`Exercise "${result.exercise.name}" created`, "Use the launch checklist to deploy and start.")
+      showSuccessToast(
+        `${result.exercise.name} created`,
+        deploying > 0 ? `${deploying} range${deploying === 1 ? " is" : "s are"} deploying.` : undefined,
+      )
     }
   }
 
-  async function deleteExercise() {
-    if (!selectedId || !window.confirm("Delete this exercise and all its slots, effects, and grades?")) return
-    await runAction("delete-exercise", async () => {
-      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}`, { method: "DELETE" })
-      if (!res.ok) {
-        const d = (await res.json().catch(() => ({}))) as { error?: string }
-        showErrorToast(d.error || "Could not delete exercise.")
-        return
-      }
-      setSelectedId("")
-      await Promise.all([loadList(), loadOptions()])
-      showSuccessToast("Exercise deleted")
-    })
+  /** PATCH the exercise. Resolves to an error message, or null. */
+  async function patchExercise(body: Record<string, unknown>, fallback: string): Promise<string | null> {
+    const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).catch(() => null)
+    if (!res?.ok) return errorFrom(res, fallback)
+    await loadView(selectedId)
+    return null
+  }
+
+  async function saveExercise(edit: ExerciseEdit): Promise<string | null> {
+    const problem = await patchExercise({ ...edit }, "Could not save the exercise.")
+    if (problem) return problem
+    await loadList()
+    showSuccessToast("Exercise saved")
+    return null
+  }
+
+  async function deleteExercise(): Promise<string | null> {
+    const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}`, { method: "DELETE" }).catch(() => null)
+    if (!res?.ok) return errorFrom(res, "Could not delete the exercise.")
+    setEditing(false)
+    setSelectedId("")
+    await Promise.all([loadList(), loadOptions()])
+    showSuccessToast("Exercise deleted")
+    return null
   }
 
   async function controlClock(clockAction: "start" | "pause" | "resume" | "end" | "reset_clock") {
     if (!selectedId) return
-    await runAction(`clock-${clockAction}`, async () => {
+    setClockBusy(`clock-${clockAction}`)
+    try {
       const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -661,272 +708,234 @@ export function ExercisePageClient() {
       if (clockAction === "pause") {
         const cut = data.disconnectedBlueConsoles ?? 0
         showSuccessToast(
-          "Exercise paused (PAUSEX)",
+          "Exercise paused",
           cut > 0
-            ? `Blue Team VM access suspended; ${cut} active Blue console${cut === 1 ? "" : "s"} disconnected.`
-            : "Blue Team VM and console access suspended until resumed.",
+            ? `Blue cell lost VM access. ${cut} open console${cut === 1 ? " was" : "s were"} closed.`
+            : "Blue cell has no VM access until you resume.",
         )
       } else {
-        showSuccessToast(`Exercise clock: ${clockAction}`)
+        showSuccessToast(
+          { start: "Exercise started", resume: "Exercise resumed", end: "Exercise ended", reset_clock: "Clock reset" }[
+            clockAction
+          ],
+        )
       }
-    })
+    } finally {
+      setClockBusy(null)
+    }
   }
 
-  async function saveControlRange(opts: { discover?: boolean; clear?: boolean } = {}) {
-    if (!selectedId) return
-    // The form still holds the previous range's URL and VM ID after the range ID
-    // is edited. Leave untouched values out so the server clears them.
-    const rangeChanged =
-      ctrlRangeId.trim().toUpperCase() !== (view?.exercise.controlRangeId || "").toUpperCase()
-    const savedVmId =
-      view?.exercise.controlCalderaVmProxmoxId != null ? String(view.exercise.controlCalderaVmProxmoxId) : ""
-    const skipUrl =
-      opts.discover || (rangeChanged && ctrlCalderaUrl.trim() === (view?.exercise.controlCalderaUrl || ""))
-    const skipVmId = opts.discover || (rangeChanged && ctrlCalderaVmId.trim() === savedVmId)
-    await runAction("save-control-range", async () => {
-      const body = opts.clear
-        ? {
-            controlRangeId: null,
-            controlCalderaUrl: null,
-            controlCalderaApiKey: null,
-            controlCalderaVmProxmoxId: null,
-          }
-        : {
-            controlRangeId: ctrlRangeId.trim() || null,
-            controlCalderaUrl: skipUrl ? undefined : ctrlCalderaUrl.trim() || null,
-            controlCalderaApiKey: opts.discover ? undefined : ctrlCalderaKey.trim() || undefined,
-            controlCalderaTransport: ctrlCalderaTransport,
-            controlCalderaVmProxmoxId:
-              skipVmId ? undefined : ctrlCalderaVmId.trim() ? Number(ctrlCalderaVmId.trim()) : null,
-            discoverControlCaldera: opts.discover === true,
-          }
-      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      })
-      const data = (await res.json().catch(() => ({}))) as {
-        error?: string
-        discovered?: { vmName?: string | null; calderaUrl?: string | null; calderaApiKey?: string | null } | null
-      }
-      if (!res.ok) {
-        showErrorToast(data.error || "Could not save shared Control Range Caldera settings.")
-        return
-      }
-      setCtrlCalderaKey("")
+  /** The kill switch: every team's Caldera operations, whichever tab is open. */
+  async function stopAllAttacks() {
+    if (!view) return
+    setStoppingAll(true)
+    try {
+      let stopped = 0
+      const problems: string[] = []
+      await Promise.all(
+        view.slots.map(async (slot) => {
+          const res = await fetch(
+            `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(slot.id)}/caldera`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "kill_all" }),
+            },
+          ).catch(() => null)
+          const data = (await res?.json().catch(() => ({}))) as
+            | { killed?: string[]; errors?: string[]; error?: string }
+            | undefined
+          stopped += data?.killed?.length ?? 0
+          if (!res?.ok) problems.push(`${slot.name}: ${data?.error || data?.errors?.[0] || "Caldera did not answer."}`)
+        }),
+      )
       calderaCacheRef.current.clear()
       await loadView(selectedId)
-      if (calderaSlotId) void loadCaldera(selectedId, calderaSlotId, { fresh: true })
-      if (opts.clear) {
-        showSuccessToast("Shared Control Range cleared")
-      } else if (opts.discover) {
-        showSuccessToast(
-          "Shared Control Range Caldera discovered",
-          data.discovered?.calderaApiKey
-            ? `${data.discovered.vmName || "Caldera"} (${data.discovered.calderaUrl || "found"}) + API key loaded.`
-            : `${data.discovered?.vmName || "Caldera"} found. Enter the Caldera red API key if not auto-read.`,
-        )
-      } else {
-        showSuccessToast("Shared Control Range Caldera saved")
-      }
-    })
-  }
-
-  async function updateRedOpsMode(nextMode: ExerciseRedOpsMode) {
-    if (!selectedId || view?.exercise.redOpsMode === nextMode) return
-    await runAction("update-red-ops-mode", async () => {
-      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ redOpsMode: nextMode }),
-      })
-      const data = (await res.json().catch(() => ({}))) as { error?: string }
-      if (!res.ok) {
-        showErrorToast(data.error || "Could not update Red operations mode.")
-        return
-      }
-      await loadView(selectedId)
-      showSuccessToast(
-        nextMode === "manual"
-          ? "Switched to Human-Led / Manual Red Cell mode"
-          : "Switched to Caldera Automated mode",
-      )
-    })
+      if (calderaOnScreen) void loadCaldera(selectedId, slotId, { fresh: true })
+      if (problems.length > 0) showErrorToast(problems.join(" "), "Not every operation stopped")
+      else showSuccessToast(`${plural(stopped, "operation")} stopped`)
+    } finally {
+      setStoppingAll(false)
+    }
   }
 
   async function deployControlZone() {
-    const targetRangeId = setupOptions?.controlZone.suggestedNewRangeId || "CTRL1"
-    const targetBlueprintId = setupOptions?.controlZone.blueprintId || undefined
     await runAction("deploy-control-zone", async () => {
       const res = await fetch("/api/exercise/control-zone", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          rangeId: targetRangeId,
-          blueprintId: targetBlueprintId,
+          rangeId: setupOptions?.controlZone.suggestedNewRangeId || "CTRL1",
+          blueprintId: setupOptions?.controlZone.blueprintId || undefined,
           exerciseId: selectedId || undefined,
         }),
       })
       const data = (await res.json().catch(() => ({}))) as { rangeId?: string; error?: string }
       if (!res.ok || !data.rangeId) {
-        showErrorToast(data.error || "Could not deploy Control Zone range.")
+        showErrorToast(data.error || "Could not deploy the Control Zone.")
         return
       }
       calderaCacheRef.current.clear()
-      await Promise.all([loadOptions(), selectedId ? loadView(selectedId) : Promise.resolve()])
-      showSuccessToast(
-        `Control Zone ${data.rangeId} deploy started`,
-        selectedId
-          ? "Attached to this exercise. Click Auto-discover Caldera once deployment completes."
-          : "Monitor deployment under Ranges.",
-      )
+      await Promise.all([loadOptions(), loadView(selectedId)])
+      showSuccessToast(`${data.rangeId} is deploying`, "LUX connects to Caldera when it finishes.")
     })
   }
 
-  async function attachDetectedControlZone(rangeId: string) {
-    if (!selectedId || !rangeId) return
-    await runAction("attach-control-zone", async () => {
-      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          controlRangeId: rangeId,
-          discoverControlCaldera: true,
-        }),
-      })
-      const data = (await res.json().catch(() => ({}))) as { error?: string }
-      if (!res.ok) {
-        showErrorToast(data.error || `Could not attach Control Zone ${rangeId}.`)
+  async function saveCaldera(key: string, body: Record<string, unknown>, done: string): Promise<boolean> {
+    let ok = false
+    await runAction(key, async () => {
+      const problem = await patchExercise(body, "Could not save the Caldera connection.")
+      if (problem) {
+        showErrorToast(problem)
         return
       }
+      ok = true
       calderaCacheRef.current.clear()
-      await loadView(selectedId)
-      if (calderaSlotId) void loadCaldera(selectedId, calderaSlotId, { fresh: true })
-      showSuccessToast(`Attached Control Zone ${rangeId}`)
+      if (slotId) void loadCaldera(selectedId, slotId, { fresh: true })
+      showSuccessToast(done)
     })
+    return ok
   }
 
-  async function addSlot() {
-    if (!selectedId || !slotName.trim() || !slotRangeId.trim()) return
+  function attachControlZone(rangeId: string | null) {
+    // The server drops the old range's URL, key, and VM, then finds the new ones.
+    void saveCaldera(
+      "attach-control-zone",
+      rangeId
+        ? { controlRangeId: rangeId }
+        : { controlRangeId: null, controlCalderaUrl: null, controlCalderaApiKey: null, controlCalderaVmProxmoxId: null },
+      rangeId ? `${rangeId} attached` : "Control Zone detached",
+    )
+  }
+
+  function saveCalderaConnection(input: CalderaConnectionInput): Promise<boolean> {
+    return saveCaldera(
+      "save-caldera",
+      {
+        controlCalderaUrl: input.url,
+        controlCalderaApiKey: input.apiKey,
+        controlCalderaTransport: input.transport,
+        controlCalderaVmProxmoxId: input.vmProxmoxId,
+      },
+      "Caldera connection saved",
+    )
+  }
+
+  async function addTeam(input: NewTeamInput): Promise<boolean> {
+    let added = false
     await runAction("add-slot", async () => {
-      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/slots`, {
+      const slotsUrl = `/api/exercise/${encodeURIComponent(selectedId)}/slots`
+      const res = await fetch(slotsUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          name: slotName,
-          rangeId: slotRangeId,
-          blueprintId: slotMode === "new" ? slotBlueprint : undefined,
-          hotcloneSourceId: slotMode === "hotclone" ? slotHotcloneSourceId || undefined : undefined,
-          ...(view?.exercise.redOpsMode === "manual"
-            ? {}
-            : {
-                calderaUrl: slotCalderaUrl || undefined,
-                calderaApiKey: slotCalderaKey || undefined,
-                calderaTransport: slotCalderaTransport,
-              }),
+          name: input.name,
+          rangeId: input.rangeId,
+          blueprintId: input.blueprintId,
+          hotcloneSourceId: input.hotcloneSourceId,
         }),
       })
       const data = (await res.json().catch(() => ({}))) as { error?: string; slot?: ExerciseSlot }
       if (!res.ok) {
-        showErrorToast(data.error || "Could not add slot.")
+        showErrorToast(data.error || "Could not add the team.")
         return
       }
-      setSlotCalderaUrl("")
-      setSlotCalderaKey("")
-      setShowSlotCalderaAdv(false)
-      if (slotMode === "existing" && data.slot) {
-        await fetch(
-          `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(data.slot.id)}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ action: "sync_vms" }),
-          },
-        ).catch(() => {})
+      added = true
+      if (input.mode === "existing" && data.slot) {
+        await fetch(`${slotsUrl}/${encodeURIComponent(data.slot.id)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "sync_vms" }),
+        }).catch(() => null)
       }
       await Promise.all([loadView(selectedId), loadOptions()])
-      showSuccessToast(
-        slotMode === "existing"
-          ? `Attached range ${slotRangeId} and synced VMs`
-          : `Blue-team slot "${slotName}" added`,
-      )
+      showSuccessToast(`${input.name} added`)
     })
+    return added
   }
 
-  const loadEmulationStatus = useCallback(async (exerciseId: string, slotId: string) => {
-    if (!exerciseId || !slotId) return
+  async function renameTeam(slotId: string, name: string): Promise<boolean> {
+    let ok = false
+    await runAction(`slot-${slotId}-rename`, async () => {
+      const res = await fetch(
+        `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(slotId)}`,
+        { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) },
+      ).catch(() => null)
+      if (!res?.ok) {
+        showErrorToast(await errorFrom(res, "Could not rename the team."))
+        return
+      }
+      ok = true
+      await loadView(selectedId)
+    })
+    return ok
+  }
+
+  const loadEmulationStatus = useCallback(async (exerciseId: string, forSlot: string) => {
+    if (!exerciseId || !forSlot) return
+    const seq = ++emulationRequestSeqRef.current
     setEmulationLoading(true)
     try {
       const res = await fetch(
-        `/api/exercise/${encodeURIComponent(exerciseId)}/slots/${encodeURIComponent(slotId)}/emulation`,
+        `/api/exercise/${encodeURIComponent(exerciseId)}/slots/${encodeURIComponent(forSlot)}/emulation`,
       )
       const data = (await res.json().catch(() => ({}))) as { status?: SlotEmulationStatus; error?: string }
-      if (res.ok && data.status) {
+      if (seq === emulationRequestSeqRef.current && res.ok && data.status) {
         setEmulationStatus(data.status)
       }
     } finally {
-      setEmulationLoading(false)
+      if (seq === emulationRequestSeqRef.current) setEmulationLoading(false)
     }
   }, [])
 
+  const emulationSlot = view?.slots.find((s) => s.id === slotId)
+  const emulationDeployed =
+    !!emulationSlot && isSlotDeployed(emulationSlot, view!.vms.filter((vm) => vm.slotId === emulationSlot.id).length)
+
+  // One team's status is never shown under another's name.
   useEffect(() => {
-    if (!view || view.slots.length === 0) {
-      setEmulationSlotId("")
-      setEmulationStatus(null)
-      return
-    }
-    setEmulationSlotId((cur) => (cur && view.slots.some((s) => s.id === cur) ? cur : view.slots[0].id))
-  }, [view])
+    emulationRequestSeqRef.current++
+    setEmulationStatus(null)
+    setEmulationLoading(false)
+  }, [selectedId, slotId])
 
   useEffect(() => {
-    if (tab !== "emulation" || !selectedId || !emulationSlotId || !view?.canSeeGrading) return
-    void loadEmulationStatus(selectedId, emulationSlotId)
-  }, [tab, selectedId, emulationSlotId, view?.canSeeGrading, loadEmulationStatus])
+    if (tab !== "emulation" || !selectedId || !slotId || !view?.canSeeGrading || !emulationDeployed) return
+    void loadEmulationStatus(selectedId, slotId)
+  }, [tab, selectedId, slotId, emulationDeployed, view?.canSeeGrading, loadEmulationStatus])
 
-  async function slotLifecycle(
-    slotId: string,
-    action: "sync_vms" | "provision" | "clean_snapshot" | "reset" | "enable_testing",
-  ) {
-    if (!selectedId) return
-    if (action === "reset" && !window.confirm("Roll back every VM in this slot to its clean baseline snapshot?")) {
-      return
-    }
-    await runAction(`slot-${slotId}-${action}`, async () => {
-      const res = await fetch(
-        `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(slotId)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action }),
-        },
-      )
-      const data = (await res.json().catch(() => ({}))) as {
-        error?: string
-        synced?: unknown[]
-        hotcloneJobId?: string
-        testingAutoStarted?: boolean
-        alreadyEnabled?: boolean
-      }
-      if (!res.ok) {
-        showErrorToast(data.error || `Slot ${action} failed.`)
-        return
+  /** Run one action on each team in turn. */
+  async function slotLifecycle(slotIds: readonly string[], action: SlotAction) {
+    const teams = (view?.slots ?? []).filter((s) => slotIds.includes(s.id))
+    if (!selectedId || teams.length === 0) return
+    await runAction(teams.length === 1 ? `slot-${teams[0]!.id}-${action}` : `slots-${action}`, async () => {
+      const problems: string[] = []
+      let vmCount = 0
+      for (const slot of teams) {
+        const res = await fetch(
+          `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(slot.id)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action }),
+          },
+        ).catch(() => null)
+        if (!res?.ok) {
+          problems.push(`${slot.name}: ${await errorFrom(res, "That did not work.")}`)
+          continue
+        }
+        const data = (await res.json().catch(() => ({}))) as { synced?: unknown[]; missing?: boolean }
+        if (data.missing) problems.push(`${slot.name}: ${slot.rangeId} is not on Ludus. Deploy it to use this team.`)
+        vmCount += data.synced?.length ?? 0
       }
       await Promise.all([loadView(selectedId), loadOptions()])
-      showSuccessToast(
-        action === "sync_vms"
-          ? `Synced ${data.synced?.length ?? 0} VM(s) from Ludus${data.testingAutoStarted ? " · Testing mode enabled" : ""}`
-          : action === "provision"
-            ? data.hotcloneJobId
-              ? "Hot Clone deploy started (testing mode will auto-enable on completion)"
-              : "Ludus blueprint deploy started (testing mode will auto-enable on completion)"
-            : action === "clean_snapshot"
-              ? "Clean baseline snapshot captured"
-              : action === "enable_testing"
-                ? data.alreadyEnabled
-                  ? "Testing mode is already active (external Internet blocked)"
-                  : "Testing mode enabled (external Internet blocked)"
-                : "Slot rolled back to clean baseline",
-      )
+      if (problems.length > 0) {
+        showErrorToast(problems.join(" "), action === "sync_vms" ? "Range not found" : "Action failed")
+      } else {
+        showSuccessToast(
+          action === "sync_vms" ? `Found ${plural(vmCount, "VM")}` : SLOT_ACTION_DONE[action],
+        )
+      }
     })
   }
 
@@ -966,11 +975,11 @@ export function ExercisePageClient() {
       )
       const data = (await res.json().catch(() => ({}))) as { error?: string }
       if (!res.ok) {
-        showErrorToast(data.error || "Could not restart Hollownet Fake Internet.")
+        showErrorToast(data.error || "Could not restart the fake internet.")
         return
       }
       await loadEmulationStatus(selectedId, slotId)
-      showSuccessToast("Fake Internet restarted")
+      showSuccessToast("Fake internet restarted")
     })
   }
 
@@ -991,26 +1000,19 @@ export function ExercisePageClient() {
       )
       const data = (await res.json().catch(() => ({}))) as { error?: string; domain?: string }
       if (!res.ok) {
-        showErrorToast(data.error || "Could not publish custom Fake Internet page.")
+        showErrorToast(data.error || "Could not add that website.")
         return
       }
       ok = true
       await loadEmulationStatus(selectedId, slotId)
-      showSuccessToast(`Published https://${data.domain || payload.domain}/`, "Hollownet serves the overlay within 5 seconds.")
+      showSuccessToast(`https://${data.domain || payload.domain}/ is live`)
     })
     return ok
   }
 
   async function handleWorkstationEmulationAction(
     slotId: string,
-    payload: {
-      vmProxmoxId: number
-      action: "start" | "stop" | "update_profile"
-      profile?: EmulationProfileId
-      browseEnabled?: boolean
-      officeEnabled?: boolean
-      intervalMinutes?: number
-    },
+    payload: WorkstationActionPayload,
   ): Promise<boolean> {
     if (!selectedId) return false
     let ok = false
@@ -1023,7 +1025,7 @@ export function ExercisePageClient() {
           body: JSON.stringify(payload),
         },
       )
-      const data = (await res.json().catch(() => ({}))) as { error?: string }
+      const data = (await res.json().catch(() => ({}))) as { error?: string; account?: string }
       if (!res.ok) {
         showErrorToast(data.error || `Workstation emulation ${payload.action} failed.`)
         return
@@ -1031,7 +1033,9 @@ export function ExercisePageClient() {
       ok = true
       await loadEmulationStatus(selectedId, slotId)
       showSuccessToast(
-        payload.action === "stop"
+        payload.action === "set_user"
+          ? `Restarting. It will sign in as ${data.account}.`
+          : payload.action === "stop"
           ? "User emulation paused"
           : payload.action === "start"
             ? "User emulation started"
@@ -1041,138 +1045,106 @@ export function ExercisePageClient() {
     return ok
   }
 
-  async function runAllSlotsLifecycle(action: "sync_vms" | "provision" | "clean_snapshot") {
-    if (!selectedId || !view || view.slots.length === 0) return
-    await runAction(`all-slots-${action}`, async () => {
-      const failures: string[] = []
-      let totalSynced = 0
-      for (const slot of view.slots) {
-        const res = await fetch(
-          `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(slot.id)}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ action }),
-          },
-        )
-        const data = (await res.json().catch(() => ({}))) as { synced?: unknown[]; error?: string }
-        if (!res.ok) failures.push(`${slot.name} (${slot.rangeId}): ${data.error || "failed"}`)
-        else if (action === "sync_vms") totalSynced += data.synced?.length ?? 0
-      }
-      await Promise.all([loadView(selectedId), loadOptions()])
-      if (failures.length > 0) showErrorToast(failures.join(" · "))
-      else {
-        showSuccessToast(
-          action === "sync_vms"
-            ? `Synced ${totalSynced} VM(s) across ${view.slots.length} slot(s)`
-            : action === "provision"
-              ? `Deployment started for ${view.slots.length} slot(s)`
-              : `Clean snapshots captured for ${view.slots.length} slot(s)`,
-        )
-      }
-    })
-  }
-
-  async function deleteSlot(slotId: string) {
-    if (!selectedId || !window.confirm("Remove this blue-team slot from the exercise?")) return
-    await runAction(`del-slot-${slotId}`, async () => {
+  async function removeTeam(slotId: string) {
+    await runAction(`slot-${slotId}-remove`, async () => {
       const res = await fetch(
         `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(slotId)}`,
         { method: "DELETE" },
-      )
-      if (!res.ok) {
-        const d = (await res.json().catch(() => ({}))) as { error?: string }
-        showErrorToast(d.error || "Could not remove slot.")
+      ).catch(() => null)
+      if (!res?.ok) {
+        showErrorToast(await errorFrom(res, "Could not remove the team."))
         return
       }
       await Promise.all([loadView(selectedId), loadOptions()])
-      showSuccessToast("Slot removed")
+      showSuccessToast("Team removed")
     })
   }
 
-  async function addMember() {
-    if (!selectedId || !memberName) return
-    await runAction("add-member", async () => {
-      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/members`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          username: memberName,
-          cell: memberCell,
-          slotId: effectiveMemberSlotId || null,
-        }),
-      })
-      const data = (await res.json().catch(() => ({}))) as { error?: string }
-      if (!res.ok) {
-        showErrorToast(data.error || "Could not assign that user.")
-        return
-      }
-      await loadView(selectedId)
-      showSuccessToast(`Assigned ${memberName} to ${cellLabel(memberCell)}`)
-    })
-  }
-
-  async function removeMember(username: string) {
-    if (!selectedId) return
-    await runAction(`rm-member-${username}`, async () => {
-      await fetch(
-        `/api/exercise/${encodeURIComponent(selectedId)}/members?username=${encodeURIComponent(username)}`,
-        { method: "DELETE" },
+  /** Show the move at once, then save it. A failed save puts the user back. */
+  async function moveMember(username: string, target: CellBoardTarget) {
+    if (!view) return
+    const exerciseId = view.exercise.id
+    const key = username.toLowerCase()
+    const same = (m: ExerciseMember) => m.username.toLowerCase() === key
+    const before = view.members.find(same)
+    const place = (member: ExerciseMember | undefined) =>
+      setView((current) =>
+        current?.exercise.id === exerciseId
+          ? { ...current, members: [...current.members.filter((m) => !same(m)), ...(member ? [member] : [])] }
+          : current,
       )
-      await loadView(selectedId)
-      showSuccessToast(`Removed ${username}`)
+    // A view that is still loading holds the old assignment.
+    viewAbortRef.current?.abort()
+    viewRequestSeqRef.current++
+    setPendingMembers((current) => new Set(current).add(key))
+    place(target ? { ...before, exerciseId, username, ...target } : undefined)
+
+    const url = `/api/exercise/${encodeURIComponent(exerciseId)}/members`
+    const res = await (
+      target
+        ? fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username, ...target }),
+          })
+        : fetch(`${url}?username=${encodeURIComponent(username)}`, { method: "DELETE" })
+    ).catch(() => null)
+    if (!res?.ok) {
+      place(before)
+      showErrorToast(await errorFrom(res, "Could not move that user."), `${username} was not moved`)
+    }
+    setPendingMembers((current) => {
+      const next = new Set(current)
+      next.delete(key)
+      return next
     })
   }
 
-  async function addDiscoveredVm() {
-    if (!selectedId || !vmSelectedProxmoxId) return
-    const chosen = unmappedVmsForSelectedSlot.find((v) => String(v.proxmoxId) === vmSelectedProxmoxId)
-    if (!chosen) return
+  async function mapVm(input: { slotId: string; proxmoxId: number; name: string; cell: ExerciseVmCell }) {
     await runAction("add-vm", async () => {
       const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/vms`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          slotId: vmSlotId || undefined,
-          name: chosen.name,
-          proxmoxId: chosen.proxmoxId,
-          cell: vmCell,
-        }),
-      })
-      const data = (await res.json().catch(() => ({}))) as { error?: string }
-      if (!res.ok) {
-        showErrorToast(data.error || "Could not map that VM.")
+        body: JSON.stringify(input),
+      }).catch(() => null)
+      if (!res?.ok) {
+        showErrorToast(await errorFrom(res, "Could not add that VM."))
         return
       }
       await loadView(selectedId)
-      showSuccessToast(`Mapped ${chosen.name} as ${vmCell}`)
+      showSuccessToast(`${input.name} added`)
     })
   }
 
-  async function removeVm(proxmoxId: number) {
-    if (!selectedId) return
-    await runAction(`rm-vm-${proxmoxId}`, async () => {
-      await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/vms?proxmoxId=${proxmoxId}`, { method: "DELETE" })
-      await loadView(selectedId)
-      showSuccessToast(`Unmapped VMID ${proxmoxId}`)
+  async function removeVm(vm: ExerciseVmView) {
+    await runAction(`rm-vm-${vm.proxmoxId}`, async () => {
+      const res = await fetch(
+        `/api/exercise/${encodeURIComponent(selectedId)}/vms?proxmoxId=${vm.proxmoxId}`,
+        { method: "DELETE" },
+      ).catch(() => null)
+      if (!res?.ok) {
+        showErrorToast(await errorFrom(res, "Could not take that VM out."))
+        return
+      }
+      await Promise.all([loadView(selectedId), loadOptions()])
+      showSuccessToast(`${vm.name} left out`, "Add it back under Teams & users.")
     })
   }
 
-  async function powerVm(proxmoxId: number, action: "start" | "shutdown" | "reset" | "stop") {
-    if (!selectedId) return
-    if (action === "stop" && !window.confirm(`Force power off VM ${proxmoxId}?`)) return
-    await runAction(`power-${proxmoxId}-${action}`, async () => {
-      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/vms/${proxmoxId}/power`, {
+  async function powerVm(vm: ExerciseVmView, action: VmPowerAction) {
+    await runAction(`power-${vm.proxmoxId}-${action}`, async () => {
+      const res = await fetch(`/api/exercise/${encodeURIComponent(selectedId)}/vms/${vm.proxmoxId}/power`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action }),
-      })
-      const data = (await res.json().catch(() => ({}))) as { error?: string }
-      if (!res.ok) {
-        showErrorToast(data.error || "VM power action failed.")
+      }).catch(() => null)
+      if (!res?.ok) {
+        showErrorToast(await errorFrom(res, "VM power action failed."), vm.name)
         return
       }
-      showSuccessToast(`Power "${action}" sent to VM ${proxmoxId}`)
+      showSuccessToast(
+        { start: `Starting ${vm.name}`, shutdown: `Shutting down ${vm.name}`, reset: `Restarting ${vm.name}`, stop: `${vm.name} powered off` }[action],
+      )
     })
   }
 
@@ -1195,12 +1167,12 @@ export function ExercisePageClient() {
       }).catch(() => null)
       const data = (await res?.json().catch(() => ({}))) as { error?: string } | undefined
       if (!res?.ok) {
-        showErrorToast(data?.error || "Could not queue that effect.")
+        showErrorToast(data?.error || "Could not propose that attack.")
         return
       }
       queued = true
       await loadView(selectedId)
-      showSuccessToast("Effect queued", "Awaiting White Cell or Admin approval.")
+      showSuccessToast("Sent for approval")
     })
     return queued
   }
@@ -1230,11 +1202,11 @@ export function ExercisePageClient() {
       })
       const data = (await res.json().catch(() => ({}))) as { error?: string }
       if (!res.ok) {
-        showErrorToast(data.error || "Could not queue that Caldera ability.")
+        showErrorToast(data.error || "Could not propose that ability.")
         return
       }
       await loadView(selectedId)
-      showSuccessToast(`Queued "${input.label}"`, "Awaiting White Cell or Admin approval.")
+      showSuccessToast("Sent for approval", input.label)
     })
   }
 
@@ -1249,26 +1221,32 @@ export function ExercisePageClient() {
           body: JSON.stringify({ action }),
         },
       )
-      const data = (await res.json().catch(() => ({}))) as { error?: string; dispatchedViaCaldera?: boolean }
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string
+        warning?: string
+        dispatchedViaCaldera?: boolean
+      }
       if (!res.ok) {
-        showErrorToast(data.error || `Could not ${action} that effect.`)
+        showErrorToast(data.error || `Could not ${action === "send" ? "run" : action === "kill" ? "stop" : action} that attack.`)
         await loadView(selectedId)
         return
       }
       await Promise.all([
         loadView(selectedId),
-        calderaSlotId ? loadCaldera(selectedId, calderaSlotId, { fresh: true }) : Promise.resolve(),
+        slotId ? loadCaldera(selectedId, slotId, { fresh: true }) : Promise.resolve(),
       ])
       if (action === "approve") {
-        showSuccessToast("Effect approved", "Ready for Red Cell or Admin to execute.")
+        showSuccessToast("Attack approved", "Red cell can run it now.")
       } else if (action === "send") {
         showSuccessToast(
-          data.dispatchedViaCaldera ? "Dispatched to Caldera" : "Effect recorded as sent",
+          data.dispatchedViaCaldera ? "Running in Caldera" : "Marked as done",
         )
       } else if (action === "reject") {
-        showSuccessToast("Effect rejected")
+        showSuccessToast("Attack rejected")
+      } else if (data.warning) {
+        showErrorToast(data.warning, "Marked stopped in LUX only")
       } else {
-        showSuccessToast("Effect killed")
+        showSuccessToast("Attack stopped")
       }
     })
   }
@@ -1285,9 +1263,6 @@ export function ExercisePageClient() {
     },
   ) {
     if (!selectedId || !slotId) return
-    if (action === "kill_all" && !window.confirm("Immediately stop all active Caldera operations in this slot?")) {
-      return
-    }
     await runAction(`caldera-${action}-${opts?.operationId || opts?.linkId || "slot"}`, async () => {
       const res = await fetch(
         `/api/exercise/${encodeURIComponent(selectedId)}/slots/${encodeURIComponent(slotId)}/caldera`,
@@ -1312,27 +1287,27 @@ export function ExercisePageClient() {
         operation?: { name?: string }
       }
       if (!res.ok) {
-        showErrorToast(data.error || `Caldera ${action} failed.`)
+        showErrorToast(data.error || "Caldera did not do that.")
         return
       }
       await Promise.all([loadView(selectedId), loadCaldera(selectedId, slotId, { fresh: true })])
       if (action === "sync_pending_links") {
-        showSuccessToast(`Imported ${data.imported?.length ?? 0} paused step(s) for approval`)
+        showSuccessToast(`${plural(data.imported?.length ?? 0, "step")} sent for approval`)
       } else if (action === "import_link") {
         showSuccessToast(
-          data.alreadyImported ? "Already in approval queue" : "Step imported to approval queue",
+          data.alreadyImported ? "Already waiting for approval" : "Sent for approval",
         )
       } else if (action === "kill_all") {
-        showSuccessToast(`Stopped ${data.killed?.length ?? 0} active Caldera operation(s)`)
+        showSuccessToast(`${plural(data.killed?.length ?? 0, "operation")} stopped`)
       } else if (action === "kill") {
-        showSuccessToast("Caldera operation stopped")
+        showSuccessToast("Operation stopped")
       } else {
         const count = data.imported?.length ?? 0
         showSuccessToast(
-          `Started manual op "${data.operation?.name || ""}"`,
+          `${data.operation?.name || "Operation"} started`,
           count > 0
-            ? `Imported ${count} paused step(s) into the approval queue.`
-            : "Steps will pause for White Cell approval.",
+            ? `${plural(count, "step")} sent for approval.`
+            : "Each step waits for white cell approval.",
         )
       }
     })
@@ -1396,7 +1371,7 @@ export function ExercisePageClient() {
       }
       ok = true
       await loadView(selectedId)
-      showSuccessToast(input.deliverImmediately ? "Notification sent" : "Notification added to send queue")
+      showSuccessToast(input.deliverImmediately ? "Notification sent" : "Notification saved")
     })
     return ok
   }
@@ -1418,8 +1393,8 @@ export function ExercisePageClient() {
         return
       }
       await loadView(selectedId)
-      if (action === "acknowledge") showSuccessToast("Notification acknowledged")
-      else if (action === "rescind_ack") showSuccessToast("Acknowledgement rescinded")
+      if (action === "acknowledge") showSuccessToast("Marked as read")
+      else if (action === "rescind_ack") showSuccessToast("Marked as unread")
       else if (action === "deliver") showSuccessToast("Notification sent")
       else showSuccessToast("Notification cancelled")
     })
@@ -1456,11 +1431,11 @@ export function ExercisePageClient() {
       })
       if (!res.ok) {
         const d = (await res.json().catch(() => ({}))) as { error?: string }
-        showErrorToast(d.error || "Could not seed default scenario.")
+        showErrorToast(d.error || "Could not add the default scenario.")
         return
       }
       await Promise.all([loadScenariosAndGateways(), loadOptions()])
-      showSuccessToast("Default IT + OT scenario seeded")
+      showSuccessToast("Default scenario added")
     })
   }
 
@@ -1477,7 +1452,7 @@ export function ExercisePageClient() {
         return
       }
       await Promise.all([loadScenariosAndGateways(), loadOptions(), selectedId ? loadView(selectedId) : Promise.resolve()])
-      showSuccessToast(`Scenario status updated to ${status}`)
+      showSuccessToast(status === "archived" ? "Scenario archived" : "Scenario updated")
     })
   }
 
@@ -1491,12 +1466,12 @@ export function ExercisePageClient() {
       })
       if (!res.ok) {
         const d = (await res.json().catch(() => ({}))) as { error?: string }
-        showErrorToast(d.error || "Could not attach scenario to this exercise.")
+        showErrorToast(d.error || "Could not change the scenario.")
         return
       }
       await loadView(selectedId)
       showSuccessToast(
-        scenarioId ? "Scenario attached to exercise" : "Reverted to built-in default catalog",
+        scenarioId ? "Scenario changed" : "Using the built-in catalog",
       )
     })
   }
@@ -1515,7 +1490,7 @@ export function ExercisePageClient() {
       }
       setCreatedGatewayToken(data.token || null)
       await loadScenariosAndGateways()
-      showSuccessToast("Gateway registered", "Copy the one-time bearer token shown below.")
+      showSuccessToast("Gateway registered", "Copy its token now. LUX shows it once.")
     })
   }
 
@@ -1564,16 +1539,25 @@ export function ExercisePageClient() {
   }
 
   const injectTemplates = setupOptions?.injectTemplates || EXERCISE_INJECT_TEMPLATES
-  const visibleSlotsForVmTab = useMemo(() => {
-    const slots = view?.slots || []
-    if (vmFilterSlotId === "all") return slots
-    return slots.filter((s) => s.id === vmFilterSlotId)
-  }, [view?.slots, vmFilterSlotId])
+  const controlZoneState = view?.controlZone?.state ?? "unknown"
+  const calderaMissing =
+    view?.exercise.redOpsMode !== "manual" &&
+    // An older range can carry its own Caldera VM.
+    !caldera?.configured &&
+    !isExerciseControlZoneReady(view?.controlZone) &&
+    controlZoneState !== "unknown"
+
+  function viewActiveScenario() {
+    const saved = scenarios.find((s) => s.id === view?.exercise.scenarioId)
+    if (saved) setViewedScenario(viewedSavedScenario(saved))
+    else if (view?.activeScenario) showErrorToast("Try again in a moment.", "The scenario is still loading")
+    else setViewedScenario(viewedBuiltInCatalog())
+  }
 
   return (
     <div className="space-y-6">
       {loadError && (
-        <div className={cn("rounded-md border px-3 py-2 text-sm text-foreground", statusSurface("error"))}>
+        <div className={cn("rounded-md border px-3 py-2 text-sm", statusSurface("error"), "text-foreground")}>
           {loadError}
         </div>
       )}
@@ -1596,11 +1580,17 @@ export function ExercisePageClient() {
                 >
                   {exercises.map((exercise) => (
                     <option key={exercise.id} value={exercise.id}>
-                      {exercise.name} ({exercise.status})
+                      {exercise.name}
                     </option>
                   ))}
                 </select>
               </div>
+            )}
+
+            {view?.canManageScenarios && (
+              <Button type="button" variant="outline" onClick={() => setEditing(true)}>
+                <Pencil /> Edit
+              </Button>
             )}
 
             {isAdmin && (
@@ -1613,73 +1603,98 @@ export function ExercisePageClient() {
                   void loadOptions()
                 }}
               >
-                <Plus className="mr-1.5 h-4 w-4" />
-                New Exercise
+                <Plus /> New exercise
               </Button>
             )}
           </div>
 
           {view && (
             <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="outline">{cellLabel(view.cell)}</Badge>
-              <Badge
-                className={statusBadge(
-                  view.exercise.status === "running"
-                    ? "success"
-                    : view.exercise.status === "paused"
-                      ? "warning"
-                      : "neutral",
-                )}
-              >
-                {view.exercise.status}
-              </Badge>
-              <Badge variant="outline">
-                {view.exercise.redOpsMode === "manual" ? "Manual Red Ops" : "Caldera Mode"}
-              </Badge>
-              {view.canManageScenarios ? (
-                <button
-                  type="button"
-                  onClick={() => setTab("scenarios")}
-                  className="inline-flex items-center rounded-md border border-border bg-muted/40 px-2 py-0.5 text-xs text-muted-foreground hover:text-foreground"
-                  title="Manage exercise scenario"
-                >
-                  {view.activeScenario
-                    ? `Scenario: ${view.activeScenario.name} v${view.activeScenario.version}`
-                    : "Scenario: Built-in catalog"}
-                </button>
-              ) : view.activeScenario ? (
-                <Badge variant="secondary">
-                  {view.activeScenario.name} v{view.activeScenario.version}
+              <span className="text-xs text-muted-foreground">{CELL_LABEL[view.cell]}</span>
+              {view.canManageScenarios && (
+                <Button type="button" size="sm" variant="ghost" onClick={viewActiveScenario}>
+                  Scenario: {view.activeScenario?.name ?? "built-in catalog"}
+                </Button>
+              )}
+              {!view.canManageScenarios && view.activeScenario && (
+                <span className="text-xs text-muted-foreground">Scenario: {view.activeScenario.name}</span>
+              )}
+              <span role="status">
+                <Badge className={statusBadge(STATUS_BADGE[view.exercise.status].tone)}>
+                  {STATUS_BADGE[view.exercise.status].label}
                 </Badge>
-              ) : null}
-              <span className="rounded-md border border-border px-2.5 py-1 font-mono text-xs">
-                {formatClock(clockDisplayMs)}
               </span>
+              {view.exercise.status !== "draft" && (
+                <span className="font-mono text-sm" title="Exercise clock">
+                  {formatClock(clockDisplayMs)}
+                </span>
+              )}
               {view.canManageClock && (
                 <div className="flex items-center gap-1">
-                  {view.exercise.status !== "running" && (
+                  {view.exercise.status === "running" ? (
                     <Button
                       type="button"
                       size="sm"
-                      variant={view.exercise.status === "draft" && view.canControl ? "outline" : "default"}
-                      disabled={busy !== null}
-                      onClick={() => void controlClock(view.exercise.status === "paused" ? "resume" : "start")}
+                      variant="outline"
+                      disabled={clockBusy !== null}
+                      onClick={() =>
+                        confirm(
+                          "Pause the exercise? Blue cell loses VM access and their open consoles close.",
+                          () => void controlClock("pause"),
+                        )
+                      }
                     >
-                      {view.exercise.status === "paused" ? "Resume" : "Start"}
-                    </Button>
-                  )}
-                  {view.exercise.status === "running" && (
-                    <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void controlClock("pause")}>
                       Pause
                     </Button>
+                  ) : // The launch checklist has the Start button for a draft.
+                  view.exercise.status === "draft" && view.canControl ? null : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={view.exercise.status === "ended" ? "outline" : "default"}
+                      disabled={clockBusy !== null}
+                      onClick={() => void controlClock(view.exercise.status === "paused" ? "resume" : "start")}
+                    >
+                      {{ draft: "Start", paused: "Resume", ended: "Start again" }[view.exercise.status]}
+                    </Button>
                   )}
-                  {view.exercise.status !== "ended" && (
-                    <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void controlClock("end")}>
+                  {(view.exercise.status === "running" || view.exercise.status === "paused") && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={clockBusy !== null}
+                      onClick={() =>
+                        confirm("End the exercise? This stops the clock and automatic grading.", () => void controlClock("end"))
+                      }
+                    >
                       End
                     </Button>
                   )}
                 </div>
               )}
+              {view.canKillCaldera &&
+                view.exercise.redOpsMode !== "manual" &&
+                liveExercise &&
+                !calderaMissing &&
+                view.slots.length > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="destructive"
+                    disabled={stoppingAll}
+                    onClick={() =>
+                      confirm(
+                        `Stop every Caldera operation against ${
+                          view.slots.length === 1 ? view.slots[0]!.name : "all teams"
+                        }? Attacks waiting for approval or to be run are cancelled too.`,
+                        () => void stopAllAttacks(),
+                      )
+                    }
+                  >
+                    {stoppingAll ? "Stopping…" : "Stop all attacks"}
+                  </Button>
+                )}
               {view.canSeeGrading && (
                 <Button
                   asChild
@@ -1691,10 +1706,10 @@ export function ExercisePageClient() {
                     href={selectedId ? `/exercise/grading?exerciseId=${encodeURIComponent(selectedId)}` : "/exercise/grading"}
                     className="flex items-center gap-1.5"
                   >
-                    Grading &amp; AAR
+                    Grading
                     {pendingRoeCount > 0 && (
                       <Badge className={cn("px-1.5 py-0 text-[10px]", statusBadge("warning"))}>
-                        {pendingRoeCount} ROE review
+                        {pendingRoeCount} to review
                       </Badge>
                     )}
                   </Link>
@@ -1704,6 +1719,8 @@ export function ExercisePageClient() {
           )}
         </div>
       )}
+
+      <ConfirmBar pending={pendingAction} onConfirm={commitConfirm} onCancel={cancelConfirm} />
 
       {/* ── GUIDED NEW EXERCISE WIZARD ──────────────────────────────────────── */}
       {isAdmin && showWizard && (
@@ -1734,280 +1751,150 @@ export function ExercisePageClient() {
           {view.canControl && (
             <ExerciseLaunchChecklist
               exercise={view.exercise}
+              controlZone={view.controlZone}
               slots={view.slots}
               vms={view.vms}
               members={view.members}
               setupOptions={setupOptions}
               canManage={view.canManage}
               canManageClock={view.canManageClock}
-              busy={busy}
+              busy={busy ?? clockBusy}
               onJumpToSetup={() => setTab("setup")}
-              onProvisionAllSlots={() => void runAllSlotsLifecycle("provision")}
-              onSyncAllSlots={() => void runAllSlotsLifecycle("sync_vms")}
-              onSnapshotAllSlots={() => void runAllSlotsLifecycle("clean_snapshot")}
+              onProvisionSlots={(ids) => void slotLifecycle(ids, "provision")}
+              onSyncAllSlots={() => void slotLifecycle(view.slots.map((s) => s.id), "sync_vms")}
+              onSnapshotSlots={(ids) => void slotLifecycle(ids, "clean_snapshot")}
               onStartExercise={() => void controlClock("start")}
               onDeployControlZone={() => void deployControlZone()}
-              onAttachControlZone={(rid) => void attachDetectedControlZone(rid)}
+              onAttachControlZone={attachControlZone}
             />
           )}
 
-          <div className="flex flex-wrap gap-2 border-b border-border pb-2">
-            <Button type="button" size="sm" variant={tab === "vms" ? "default" : "ghost"} onClick={() => setTab("vms")}>
-              VMs &amp; Consoles ({view.vms.length})
-            </Button>
+          {/* At least a screen tall, so switching to a shorter tab cannot pull the page out from under the pointer. */}
+          <Tabs
+            value={tab}
+            onValueChange={(next) => setTab(next as TabId)}
+            className="min-h-[calc(100dvh-4rem)] space-y-6"
+          >
+          <TabsList className="flex h-auto w-full flex-wrap justify-start gap-2 rounded-none border-b border-border bg-transparent p-0 pb-2">
+            <TabsTrigger value="vms" className={TAB_CLASS}>
+              VMs
+            </TabsTrigger>
+            {view.canSeeGrading && (
+              <TabsTrigger value="live" className={TAB_CLASS}>
+                Live
+              </TabsTrigger>
+            )}
             {view.canSeeEffects && (
-              <Button
-                type="button"
-                size="sm"
-                variant={tab === "effects" ? "default" : "ghost"}
+              <TabsTrigger
+                value="effects"
                 className={cn(
+                  TAB_CLASS,
                   (pendingEffectCount > 0 || approvedEffectCount > 0) &&
                     tab !== "effects" &&
-                    cn("border", statusSurface(pendingEffectCount > 0 ? "warning" : "info")),
+                    statusSurface(pendingEffectCount > 0 ? "warning" : "info"),
                 )}
-                onClick={() => setTab("effects")}
               >
-                <span className="flex items-center gap-1.5">
-                  {view.exercise.redOpsMode === "manual" ? "Red Operations & Approvals" : "Red Effects & Caldera"}
-                  {pendingEffectCount > 0 && (
-                    <Badge className={cn("px-1.5 py-0 text-[10px]", statusBadge("warning"))}>
-                      {pendingEffectCount} pending
-                    </Badge>
-                  )}
-                  {approvedEffectCount > 0 && (
-                    <Badge className={cn("px-1.5 py-0 text-[10px]", statusBadge("info"))}>
-                      {approvedEffectCount} ready
-                    </Badge>
-                  )}
-                </span>
-              </Button>
+                Red operations
+                {pendingEffectCount > 0 && (
+                  <Badge className={cn(TAB_BADGE, statusBadge("warning"))}>
+                    {pendingEffectCount} to approve
+                  </Badge>
+                )}
+                {approvedEffectCount > 0 && (
+                  <Badge className={cn(TAB_BADGE, statusBadge("info"))}>
+                    {approvedEffectCount} to run
+                  </Badge>
+                )}
+              </TabsTrigger>
             )}
             {view.canSeeEffects && (
-              <Button
-                type="button"
-                size="sm"
-                variant={tab === "red-infra" ? "default" : "ghost"}
-                onClick={() => setTab("red-infra")}
-              >
-                Red Infrastructure
-              </Button>
+              <TabsTrigger value="red-infra" className={TAB_CLASS}>
+                Red infrastructure
+              </TabsTrigger>
             )}
-            <Button
-              type="button"
-              size="sm"
-              variant={tab === "injects" ? "default" : "ghost"}
+            <TabsTrigger
+              value="injects"
               className={cn(
+                TAB_CLASS,
                 (pendingNotificationCount > 0 || dueQueuedNotificationCount > 0) &&
                   tab !== "injects" &&
-                  cn("border", statusSurface("warning")),
+                  statusSurface("warning"),
               )}
-              onClick={() => setTab("injects")}
             >
-              <span className="flex items-center gap-1.5">
-                {(pendingNotificationCount > 0 || dueQueuedNotificationCount > 0) && (
-                  <span className="relative flex h-2 w-2">
-                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
-                    <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-500" />
-                  </span>
-                )}
-                Notifications
-                {dueQueuedNotificationCount > 0 && (
-                  <Badge className={cn("ml-0.5 px-1.5 py-0 text-[10px]", statusBadge("warning"))}>
-                    {dueQueuedNotificationCount} ready to send
-                  </Badge>
-                )}
-                {pendingNotificationCount > 0 ? (
-                  <Badge className={cn("ml-0.5 px-1.5 py-0 text-[10px]", statusBadge("warning"))}>
-                    {pendingNotificationCount} pending
-                  </Badge>
-                ) : dueQueuedNotificationCount === 0 ? (
-                  <span>({view.injects.length})</span>
-                ) : null}
-              </span>
-            </Button>
-            {view.canSeeGrading && (
-              <Button type="button" size="sm" variant={tab === "emulation" ? "default" : "ghost"} onClick={() => setTab("emulation")}>
-                Emulation &amp; Fake Internet
-              </Button>
+              Notifications
+              {dueQueuedNotificationCount > 0 && (
+                <Badge className={cn(TAB_BADGE, statusBadge("warning"))}>
+                  {dueQueuedNotificationCount} to send
+                </Badge>
+              )}
+              {pendingNotificationCount > 0 && (
+                <Badge className={cn(TAB_BADGE, statusBadge("warning"))}>
+                  {pendingNotificationCount} unread
+                </Badge>
+              )}
+            </TabsTrigger>
+            {(view.canSeeGrading || view.canSeeEffects) && (
+              <TabsTrigger value="emulation" className={TAB_CLASS}>
+                Emulation
+              </TabsTrigger>
             )}
             {view.canControl && (
-              <Button type="button" size="sm" variant={tab === "setup" ? "default" : "ghost"} onClick={() => setTab("setup")}>
-                User &amp; Team Management ({view.slots.length})
-              </Button>
+              <TabsTrigger value="setup" className={TAB_CLASS}>
+                Teams &amp; users
+              </TabsTrigger>
             )}
             {view.canManageScenarios && (
-              <Button type="button" size="sm" variant={tab === "scenarios" ? "default" : "ghost"} onClick={() => setTab("scenarios")}>
+              <TabsTrigger value="scenarios" className={TAB_CLASS}>
                 Scenarios
-              </Button>
+              </TabsTrigger>
             )}
             {view.canManageScenarios && (
-              <Button type="button" size="sm" variant={tab === "gateway" ? "default" : "ghost"} onClick={() => setTab("gateway")}>
-                Gateway Bridge
-              </Button>
+              <TabsTrigger value="gateway" className={TAB_CLASS}>
+                Gateway
+              </TabsTrigger>
             )}
-          </div>
+          </TabsList>
 
-          {/* ── TAB: VMS & CONSOLES ─────────────────────────────────────────── */}
-          {tab === "vms" && (
-            <div className="space-y-4">
-              {view.cell === "blue" && view.exercise.status === "paused" ? (
-                <div className={cn("rounded-md border p-4 text-sm", statusSurface("warning"))}>
-                  <p className="font-semibold">Exercise Paused (PAUSEX)</p>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Blue Team VM and console access is suspended while the exercise is paused. Any active VM consoles have been disconnected and will be restored when Exercise Control resumes the exercise.
-                  </p>
-                </div>
-              ) : (
-                <>
-              {view.slots.length > 1 && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <Label htmlFor="vm-team-filter" className="text-xs text-muted-foreground">
-                    Filter by team
-                  </Label>
-                  <select
-                    id="vm-team-filter"
-                    className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
-                    value={vmFilterSlotId}
-                    onChange={(e) => setVmFilterSlotId(e.target.value)}
-                  >
-                    <option value="all">All blue teams ({view.slots.length})</option>
-                    {view.slots.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name} ({s.rangeId})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
+          <TabsContent value="vms" className="mt-0">
+            <ExerciseVmsPanel
+              exerciseStatus={view.exercise.status}
+              cell={view.cell}
+              slots={view.slots}
+              vms={view.vms}
+              canManage={view.canManage}
+              canReadDeployLog={view.canSeeGrading}
+              busy={busy}
+              onPower={(vm, action) => void powerVm(vm, action)}
+              onRemoveVm={(vm) => void removeVm(vm)}
+              onDeploy={(slotId) => void slotLifecycle([slotId], "provision")}
+              onOpenSetup={view.canControl ? () => setTab("setup") : undefined}
+            />
+          </TabsContent>
 
-              {view.slots.length === 0 ? (
-                <Card>
-                  <CardContent className="flex flex-wrap items-center justify-between gap-3 pt-6 text-sm text-muted-foreground">
-                    <span>No blue-team slots are configured for this exercise yet.</span>
-                    {view.canControl && (
-                      <Button type="button" size="sm" onClick={() => setTab("setup")}>
-                        Configure Blue Team Slots
-                      </Button>
-                    )}
-                  </CardContent>
-                </Card>
-              ) : (
-                visibleSlotsForVmTab.map((slot) => {
-                  const slotVms = view.vms.filter((v) => v.slotId === slot.id)
-                  const blueVms = slotVms.filter((v) => v.cell === "blue")
-                  const redVms = slotVms.filter((v) => v.cell === "red")
-                  const showCellGroups = blueVms.length > 0 && redVms.length > 0
-                  const renderVmRow = (vm: VmView) => (
-                    <li key={vm.proxmoxId} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-sm">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium">{vm.name}</span>
-                        <span className="font-mono text-xs text-muted-foreground">VMID {vm.proxmoxId}</span>
-                        {vm.ip && <span className="font-mono text-xs text-muted-foreground">{vm.ip}</span>}
-                        <Badge variant="outline">{vm.zone.toUpperCase()}</Badge>
-                        <Badge variant="outline">{vm.cell}</Badge>
-                        {vm.roleTag && <Badge variant="secondary">{vm.roleTag}</Badge>}
-                        {vm.viewOnly && <Badge className={statusBadge("info")}>View only (server enforced)</Badge>}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Button asChild variant="outline" size="sm">
-                          <a
-                            href={`/novnc-console.html?vmId=${vm.proxmoxId}&vmName=${encodeURIComponent(vm.name)}`}
-                            target="_blank"
-                            rel="noreferrer"
-                          >
-                            {vm.viewOnly ? "View console" : "Open console"}
-                          </a>
-                        </Button>
-                        {vm.canPower && (
-                          <>
-                            <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void powerVm(vm.proxmoxId, "start")}>
-                              Start
-                            </Button>
-                            <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void powerVm(vm.proxmoxId, "reset")}>
-                              Restart
-                            </Button>
-                            <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void powerVm(vm.proxmoxId, "stop")}>
-                              Stop
-                            </Button>
-                          </>
-                        )}
-                        {view.canManage && (
-                          <Button type="button" size="sm" variant="ghost" onClick={() => void removeVm(vm.proxmoxId)}>
-                            Unmap
-                          </Button>
-                        )}
-                      </div>
-                    </li>
-                  )
-                  return (
-                    <Card key={slot.id}>
-                      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <CardTitle className="text-base font-semibold">{slot.name}</CardTitle>
-                          <Badge variant="outline" className="font-mono">
-                            Range {slot.rangeId}
-                          </Badge>
-                          <Badge
-                            className={statusBadge(
-                              slot.status === "error"
-                                ? "error"
-                                : slot.status === "provisioning" || slot.status === "resetting"
-                                  ? "warning"
-                                  : slotVms.length === 0
-                                    ? "neutral"
-                                    : "success",
-                            )}
-                          >
-                            {slot.status === "ready" && slotVms.length === 0 ? "awaiting deploy / sync" : slot.status}
-                          </Badge>
-                        </div>
-                        {view.canManage && (
-                          <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void slotLifecycle(slot.id, "sync_vms")}>
-                            Sync VMs from Ludus
-                          </Button>
-                        )}
-                      </CardHeader>
-                      <CardContent>
-                        {slotVms.length === 0 ? (
-                          <p className="text-sm text-muted-foreground">
-                            No VMs are mapped for your cell in this slot yet.{view.canManage ? " Deploy the range or click Sync VMs from Ludus." : ""}
-                          </p>
-                        ) : showCellGroups ? (
-                          <div className="space-y-4">
-                            <div className="space-y-2">
-                              <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                                Blue Team Infrastructure (visible to Blue &amp; White)
-                              </p>
-                              <ul className="space-y-2">{blueVms.map(renderVmRow)}</ul>
-                            </div>
-                            <div className="space-y-2">
-                              <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                                Red Zone Infrastructure (VLAN 99 — hidden from Blue)
-                              </p>
-                              <ul className="space-y-2">{redVms.map(renderVmRow)}</ul>
-                            </div>
-                          </div>
-                        ) : (
-                          <ul className="space-y-2">{slotVms.map(renderVmRow)}</ul>
-                        )}
-                      </CardContent>
-                    </Card>
-                  )
-                })
-              )}
-                </>
-              )}
-            </div>
+          {view.canSeeGrading && (
+            <TabsContent value="live" className="mt-0">
+              <LiveOpsPanel
+                slots={view.slots}
+                scoreboard={view.scoreboard}
+                effects={view.effects}
+                injects={view.injects}
+                elapsedClockMs={clockDisplayMs}
+                exerciseStatus={view.exercise.status}
+                canSend={view.canManageClockAndInjects}
+                busy={busy}
+                onSend={(injectId) => void updateNotification(injectId, "deliver")}
+              />
+            </TabsContent>
           )}
 
-          {/* ── TAB: RED EFFECTS & CALDERA / MANUAL RED OPS ─────────────────── */}
-          {tab === "effects" && view.canSeeEffects && (
-            view.exercise.redOpsMode === "manual" ? (
+          {view.canSeeEffects && (
+            <TabsContent value="effects" className="mt-0">
+            {view.exercise.redOpsMode === "manual" ? (
               <ManualRedOpsPanel
                 key={view.exercise.id}
                 slots={view.slots}
-                selectedSlotId={calderaSlotId}
-                onSelectSlotId={setCalderaSlotId}
+                selectedSlotId={slotId}
+                onSelectSlotId={setSlotId}
                 catalog={view.catalog}
                 effectTargets={view.effectTargets}
                 effects={view.effects}
@@ -2016,62 +1903,43 @@ export function ExercisePageClient() {
                 canApproveEffect={view.canApproveEffect}
                 canSendApprovedEffect={view.canSendApprovedEffect}
                 canKillCaldera={view.canKillCaldera}
-                canSeeGrading={view.canSeeGrading}
                 busy={busy}
+                history={proposalHistoryList}
                 onProposeEffect={proposeCatalogEffect}
                 onEffectAction={handleEffectAction}
               />
             ) : (
               <div className="space-y-4">
-                {!view.exercise.controlRangeId && !view.exercise.controlCalderaUrl && view.canManage && (
+                {calderaMissing && (
                   <div
                     className={cn(
                       "flex flex-wrap items-center justify-between gap-3 rounded-md border px-4 py-3 text-sm",
-                      statusSurface("warning"),
+                      statusSurface(controlZoneState === "deploying" ? "info" : "warning"),
+                      "text-foreground",
                     )}
                   >
-                    <div>
-                      <p className="font-medium text-foreground">
-                        Control Zone prerequisite: no shared Caldera Control Zone is attached
-                      </p>
-                      <p className="text-xs text-muted-foreground">
-                        Deploy or attach a <code className="font-mono">training-control-zone</code> range for automated Caldera operations, or switch this exercise to Human-Led / Manual Red mode under User &amp; Team Management.
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {setupOptions?.controlZone.recommendedRangeId && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          disabled={busy !== null}
-                          onClick={() => void attachDetectedControlZone(setupOptions.controlZone.recommendedRangeId!)}
-                        >
-                          <Server className="mr-1.5 h-3.5 w-3.5" />
-                          Attach {setupOptions.controlZone.recommendedRangeId}
-                        </Button>
-                      )}
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={setupOptions?.controlZone.recommendedRangeId ? "outline" : "default"}
-                        disabled={busy !== null || setupOptions?.controlZone.blueprintInstalled === false}
-                        onClick={() => void deployControlZone()}
-                      >
-                        <Rocket className="mr-1.5 h-3.5 w-3.5" />
-                        Deploy Control Zone ({setupOptions?.controlZone.suggestedNewRangeId || "CTRL1"})
+                    <p>
+                      {view.canManage || controlZoneState === "deploying"
+                        ? controlZoneDetail(controlZoneState, view.controlZone?.rangeId ?? null)
+                        : "Caldera is not running, so approved attacks cannot run yet. Ask a LUX admin to set it up."}
+                    </p>
+                    {view.canManage && controlZoneState !== "deploying" && (
+                      <Button type="button" size="sm" onClick={() => setTab("setup")}>
+                        Set up Caldera
                       </Button>
-                    </div>
+                    )}
                   </div>
                 )}
                 <CalderaConnectorPanel
                   slots={view.slots}
-                  selectedSlotId={calderaSlotId}
-                  onSelectSlotId={setCalderaSlotId}
+                  selectedSlotId={slotId}
+                  onSelectSlotId={setSlotId}
                   catalog={view.catalog}
                   effectTargets={view.effectTargets}
                   effects={view.effects}
                   caldera={caldera}
                   calderaLoading={calderaLoading}
+                  serverAvailable={!calderaMissing}
                   cell={view.cell}
                   isAdmin={isAdmin}
                   canChooseEffect={view.canChooseEffect}
@@ -2080,7 +1948,7 @@ export function ExercisePageClient() {
                   canKillCaldera={view.canKillCaldera}
                   canManageScenarios={view.canManageScenarios}
                   busy={busy}
-                  onRefreshCaldera={(slotId, fresh) => loadCaldera(selectedId, slotId, { fresh })}
+                  onRefreshCaldera={(forSlot, fresh) => loadCaldera(selectedId, forSlot, { fresh })}
                   onProposeCatalogEffect={proposeCatalogEffect}
                   onProposeCalderaAbility={proposeCalderaAbility}
                   onEffectAction={handleEffectAction}
@@ -2091,22 +1959,23 @@ export function ExercisePageClient() {
                   onJumpToSetup={view.canControl ? () => setTab("setup") : undefined}
                 />
               </div>
-            )
+            )}
+            </TabsContent>
           )}
 
-          {/* ── TAB: RED INFRASTRUCTURE (ADAPTIX / REDIRECTOR / REFLECTRA) ─── */}
-          {tab === "red-infra" && view.canSeeEffects && (
+          {view.canSeeEffects && (
+            <TabsContent value="red-infra" className="mt-0">
             <RedInfraPanel
               exerciseId={selectedId}
               slots={view.slots}
-              selectedSlotId={calderaSlotId}
-              onSelectSlotId={setCalderaSlotId}
+              selectedSlotId={slotId}
+              onSelectSlotId={setSlotId}
               canAct={view.canChooseEffect}
             />
+            </TabsContent>
           )}
 
-          {/* ── TAB: NOTIFICATIONS QUEUE ────────────────────────────────────── */}
-          {tab === "injects" && (
+          <TabsContent value="injects" className="mt-0">
             <NotificationsQueuePanel
               injects={view.injects}
               slots={view.slots}
@@ -2121,17 +1990,25 @@ export function ExercisePageClient() {
               onCreateNotification={createNotification}
               onUpdateNotification={updateNotification}
             />
+          </TabsContent>
+
+          {!view.canSeeGrading && view.canSeeEffects && (
+            <TabsContent value="emulation" className="mt-0">
+              <EmulationSummaryPanel
+                exerciseId={selectedId}
+                slots={view.slots}
+                selectedSlotId={slotId}
+                onSelectSlot={setSlotId}
+              />
+            </TabsContent>
           )}
 
-          {/* ── TAB: EMULATION & FAKE INTERNET ──────────────────────────────── */}
-          {tab === "emulation" && view.canSeeGrading && (
+          {view.canSeeGrading && (
+            <TabsContent value="emulation" className="mt-0">
             <EmulationPanel
-              slots={view.slots}
-              selectedSlotId={emulationSlotId}
-              onSelectSlot={(sid) => {
-                setEmulationSlotId(sid)
-                if (selectedId) void loadEmulationStatus(selectedId, sid)
-              }}
+              slots={view.slots.map((s) => ({ ...s, vmCount: view.vms.filter((vm) => vm.slotId === s.id).length }))}
+              selectedSlotId={slotId}
+              onSelectSlot={setSlotId}
               status={emulationStatus}
               loading={emulationLoading}
               busyAction={busy}
@@ -2142,656 +2019,41 @@ export function ExercisePageClient() {
               onPublishCustomSite={handlePublishCustomSite}
               onWorkstationAction={handleWorkstationEmulationAction}
             />
+            </TabsContent>
           )}
 
-          {/* ── TAB: SLOTS & CELLS ──────────────────────────────────────────── */}
-          {tab === "setup" && view.canControl && (
-            <div className="space-y-6">
-              {/* RED OPERATIONS MODE SWITCHER */}
-              {view.canManage && (
-                <Card>
-                  <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
-                    <div>
-                      <CardTitle className="flex items-center gap-2 text-base font-semibold">
-                        <ClipboardCheck className="h-4 w-4 text-muted-foreground" />
-                        Red Cell Operations Mode
-                      </CardTitle>
-                      <p className="text-xs text-muted-foreground">
-                        Caldera mode requires a dedicated Control Zone range. Human-Led / Manual Red mode skips the Control Zone and tracks White Cell approvals and execution logs directly in LUX.
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={view.exercise.redOpsMode !== "manual" ? "default" : "outline"}
-                        disabled={busy !== null}
-                        onClick={() => void updateRedOpsMode("caldera")}
-                      >
-                        <Server className="mr-1.5 h-3.5 w-3.5" />
-                        Caldera Automated
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={view.exercise.redOpsMode === "manual" ? "default" : "outline"}
-                        disabled={busy !== null}
-                        onClick={() => void updateRedOpsMode("manual")}
-                      >
-                        <ClipboardCheck className="mr-1.5 h-3.5 w-3.5" />
-                        Human-Led / Manual Red
-                      </Button>
-                    </div>
-                  </CardHeader>
-                </Card>
-              )}
-
-              {/* SHARED OUT-OF-SCOPE CONTROL RANGE (CALDERA) */}
-              {view.canManage && view.exercise.redOpsMode !== "manual" && (
-                <Card>
-                  <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
-                    <div>
-                      <CardTitle className="flex items-center gap-2 text-base font-semibold">
-                        <Server className="h-4 w-4 text-muted-foreground" />
-                        Shared Control Range — Out-of-Scope Caldera
-                      </CardTitle>
-                      <p className="text-xs text-muted-foreground">
-                        Prerequisite for Caldera mode: point this exercise at a dedicated <code className="font-mono">training-control-zone</code> range hosting Caldera so Blue Teams performing recon inside their own ranges never discover a Caldera VM.
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {view.exercise.controlCalderaUrl ? (
-                        <Badge className={statusBadge("success")}>
-                          Connected ({view.exercise.controlRangeId || "custom"})
-                        </Badge>
-                      ) : view.exercise.controlRangeId ? (
-                        <Badge className={statusBadge("info")}>
-                          Attached ({view.exercise.controlRangeId})
-                        </Badge>
-                      ) : (
-                        <Badge className={statusBadge("warning")}>Control Zone not attached</Badge>
-                      )}
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={view.exercise.controlRangeId ? "outline" : "default"}
-                        disabled={busy !== null || setupOptions?.controlZone.blueprintInstalled === false}
-                        onClick={() => void deployControlZone()}
-                      >
-                        <Rocket className="mr-1.5 h-3.5 w-3.5" />
-                        Deploy Control Zone ({setupOptions?.controlZone.suggestedNewRangeId || "CTRL1"})
-                      </Button>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="space-y-4">
-                    <div className="grid gap-4 md:grid-cols-3">
-                      <div className="space-y-2">
-                        <Label htmlFor="ctrl-range-id">Control Zone Range ID</Label>
-                        <div className="flex gap-2">
-                          <Input
-                            id="ctrl-range-id"
-                            className="font-mono"
-                            value={ctrlRangeId}
-                            onChange={(e) => setCtrlRangeId(e.target.value.toUpperCase())}
-                            placeholder="e.g. CTRL1"
-                          />
-                          {availableExistingRanges.length > 0 && (
-                            <select
-                              aria-label="Pick existing range as Control Zone"
-                              className="h-10 max-w-[160px] rounded-md border border-input bg-background px-2 text-xs"
-                              value=""
-                              onChange={(e) => {
-                                if (e.target.value) setCtrlRangeId(e.target.value)
-                              }}
-                            >
-                              <option value="">Pick range…</option>
-                              {availableExistingRanges.map((r) => (
-                                <option key={r.rangeId} value={r.rangeId}>
-                                  {r.rangeId} ({r.vmCount} VMs)
-                                </option>
-                              ))}
-                            </select>
-                          )}
-                        </div>
-                      </div>
-                      <div className="space-y-2">
-                        <Label htmlFor="ctrl-transport">Caldera transport</Label>
-                        <select
-                          id="ctrl-transport"
-                          className={SELECT_CLASS}
-                          value={ctrlCalderaTransport}
-                          onChange={(e) => setCtrlCalderaTransport(e.target.value as ExerciseCalderaTransport)}
-                        >
-                          <option value="guest_agent">QEMU guest-agent relay (air-gapped)</option>
-                          <option value="direct">Direct HTTP(S)</option>
-                          <option value="ssh_tunnel">SSH tunnel via Ludus host</option>
-                        </select>
-                      </div>
-                      <div className="flex flex-wrap items-end gap-2">
-                        <Button
-                          type="button"
-                          size="sm"
-                          disabled={busy !== null || !ctrlRangeId.trim()}
-                          onClick={() => void saveControlRange({ discover: true })}
-                        >
-                          Auto-discover Caldera
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={busy !== null}
-                          onClick={() => setShowCtrlAdv((v) => !v)}
-                        >
-                          {showCtrlAdv ? "Hide details" : "Manual fields"}
-                        </Button>
-                        {view.exercise.controlCalderaUrl && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            disabled={busy !== null}
-                            onClick={() => void saveControlRange({ clear: true })}
-                          >
-                            Clear
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-
-                    {showCtrlAdv && (
-                      <div className="grid gap-4 rounded-md border border-border bg-muted/20 p-3 md:grid-cols-3">
-                        <div className="space-y-1.5">
-                          <Label htmlFor="ctrl-url">Caldera URL</Label>
-                          <Input
-                            id="ctrl-url"
-                            value={ctrlCalderaUrl}
-                            onChange={(e) => setCtrlCalderaUrl(e.target.value)}
-                            placeholder="http://10.1.99.10:8888"
-                          />
-                        </div>
-                        <div className="space-y-1.5">
-                          <Label htmlFor="ctrl-key">Caldera red API key</Label>
-                          <Input
-                            id="ctrl-key"
-                            type="password"
-                            value={ctrlCalderaKey}
-                            onChange={(e) => setCtrlCalderaKey(e.target.value)}
-                            placeholder={view.exercise.controlCalderaHasApiKey ? "Saved (leave blank to keep)" : "Encrypted at rest"}
-                          />
-                        </div>
-                        <div className="space-y-1.5">
-                          <Label htmlFor="ctrl-vmid">Caldera VM Proxmox ID</Label>
-                          <div className="flex gap-2">
-                            <Input
-                              id="ctrl-vmid"
-                              value={ctrlCalderaVmId}
-                              onChange={(e) => setCtrlCalderaVmId(e.target.value)}
-                              placeholder="e.g. 125"
-                            />
-                            <Button type="button" size="sm" disabled={busy !== null} onClick={() => void saveControlRange()}>
-                              Save
-                            </Button>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </CardContent>
-                </Card>
-              )}
-
-              {/* BLUE TEAM SLOTS */}
-              {view.canManage && (
-                <Card>
-                  <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
-                    <div>
-                      <CardTitle className="text-base font-semibold">Blue team slots (1 Ludus range per team)</CardTitle>
-                      <p className="text-xs text-muted-foreground">
-                        Range IDs and blueprints are autopopulated from your live Ludus server.
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Button type="button" size="sm" variant="ghost" disabled={optionsLoading} onClick={() => void loadOptions()}>
-                        <RefreshCw className={cn("mr-1.5 h-3.5 w-3.5", optionsLoading && "animate-spin")} />
-                        Refresh
-                      </Button>
-                      <Button type="button" size="sm" variant="destructive" onClick={() => void deleteExercise()}>
-                        Delete exercise
-                      </Button>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="space-y-5">
-                    <div className="flex flex-wrap gap-2">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={slotMode === "hotclone" ? "default" : "outline"}
-                        disabled={hotcloneSources.length === 0}
-                        onClick={() => {
-                          setSlotMode("hotclone")
-                          setSlotRangeId(generateNextRangeId(allUsedRangeIds, "EX", view.slots.length + 1))
-                        }}
-                      >
-                        New from Hot Clone ({hotcloneSources.length} ready)
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={slotMode === "new" ? "default" : "outline"}
-                        onClick={() => {
-                          setSlotMode("new")
-                          setSlotRangeId(generateNextRangeId(allUsedRangeIds, "EX", view.slots.length + 1))
-                        }}
-                      >
-                        New from Blueprint
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={slotMode === "existing" ? "default" : "outline"}
-                        disabled={availableExistingRanges.length === 0}
-                        onClick={() => {
-                          setSlotMode("existing")
-                          setSlotRangeId(availableExistingRanges[0]?.rangeId || "")
-                        }}
-                      >
-                        Attach existing range ({availableExistingRanges.length} available)
-                      </Button>
-                    </div>
-
-                    <div className="grid gap-4 md:grid-cols-4">
-                      <div className="space-y-2">
-                        <Label htmlFor="slot-name">Team name</Label>
-                        <Input id="slot-name" value={slotName} onChange={(e) => setSlotName(e.target.value)} />
-                      </div>
-
-                      <div className="space-y-2">
-                        <Label htmlFor="slot-range">
-                          {slotMode === "existing" ? "Existing Ludus range" : "Range ID (auto-assigned)"}
-                        </Label>
-                        {slotMode !== "existing" ? (
-                          <div className="flex gap-1.5">
-                            <Input
-                              id="slot-range"
-                              className="font-mono"
-                              value={slotRangeId}
-                              onChange={(e) => setSlotRangeId(e.target.value.toUpperCase())}
-                            />
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="icon"
-                              title="Generate another available Range ID"
-                              onClick={() =>
-                                setSlotRangeId(
-                                  generateNextRangeId([...allUsedRangeIds, slotRangeId], "EX", view.slots.length + 2),
-                                )
-                              }
-                            >
-                              <RefreshCw className="h-4 w-4" />
-                            </Button>
-                          </div>
-                        ) : (
-                          <select
-                            id="slot-range"
-                            className={SELECT_CLASS}
-                            value={slotRangeId}
-                            onChange={(e) => setSlotRangeId(e.target.value)}
-                          >
-                            {availableExistingRanges.map((r) => (
-                              <option key={r.rangeId} value={r.rangeId}>
-                                {r.rangeId} — {r.name} ({r.rangeState}, {r.vmCount} VMs)
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                      </div>
-
-                      {slotMode === "hotclone" && (
-                        <div className="space-y-2">
-                          <Label htmlFor="slot-hc-source">Hot Clone source</Label>
-                          <select
-                            id="slot-hc-source"
-                            className={SELECT_CLASS}
-                            value={slotHotcloneSourceId}
-                            onChange={(e) => setSlotHotcloneSourceId(e.target.value)}
-                          >
-                            {hotcloneSources.map((src) => (
-                              <option key={src.id} value={src.id}>
-                                {src.recommended ? "★ " : ""}
-                                {src.label} ({src.vmCount} VMs)
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      )}
-
-                      {slotMode === "new" && (
-                        <div className="space-y-2">
-                          <Label htmlFor="slot-bp">Blueprint</Label>
-                          <select
-                            id="slot-bp"
-                            className={SELECT_CLASS}
-                            value={slotBlueprint}
-                            onChange={(e) => setSlotBlueprint(e.target.value)}
-                          >
-                            {(setupOptions?.blueprints || []).length === 0 ? (
-                              <option value="ryokubaka-ludus-source-meow/training-range">
-                                training-range (install in Blueprints)
-                              </option>
-                            ) : (
-                              setupOptions!.blueprints.map((bp) => (
-                                <option key={bp.id} value={bp.id}>
-                                  {bp.recommended ? "★ " : ""}
-                                  {bp.name}
-                                </option>
-                              ))
-                            )}
-                          </select>
-                        </div>
-                      )}
-
-                      {view.exercise.redOpsMode !== "manual" && (
-                        <div className="space-y-2">
-                          <Label htmlFor="slot-caldera-transport">Caldera transport</Label>
-                          <select
-                            id="slot-caldera-transport"
-                            className={SELECT_CLASS}
-                            value={slotCalderaTransport}
-                            onChange={(e) => setSlotCalderaTransport(e.target.value as ExerciseCalderaTransport)}
-                          >
-                            <option value="guest_agent">QEMU guest-agent relay (air-gapped)</option>
-                            <option value="direct">Direct HTTP(S)</option>
-                            <option value="ssh_tunnel">SSH tunnel via Ludus host</option>
-                          </select>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      {view.exercise.redOpsMode !== "manual" && (
-                        <button
-                          type="button"
-                          className="text-xs text-muted-foreground underline hover:text-foreground"
-                          onClick={() => setShowSlotCalderaAdv((v) => !v)}
-                        >
-                          {showSlotCalderaAdv ? "Hide Caldera override fields" : "Optional: custom per-slot Caldera URL / API key"}
-                        </button>
-                      )}
-                      <Button type="button" className="ml-auto" disabled={busy !== null || !slotName.trim() || !slotRangeId.trim()} onClick={() => void addSlot()}>
-                        Add blue-team slot
-                      </Button>
-                    </div>
-
-                    {view.exercise.redOpsMode !== "manual" && showSlotCalderaAdv && (
-                      <div className="grid gap-4 rounded-md border border-border bg-muted/20 p-3 md:grid-cols-2">
-                        <div className="space-y-2">
-                          <Label htmlFor="slot-caldera-url">Caldera URL override</Label>
-                          <Input
-                            id="slot-caldera-url"
-                            value={slotCalderaUrl}
-                            onChange={(e) => setSlotCalderaUrl(e.target.value)}
-                            placeholder="Leave blank to use Shared Control Range or VLAN 99 auto-discovery"
-                          />
-                        </div>
-                        <div className="space-y-2">
-                          <Label htmlFor="slot-caldera-key">Caldera red API key</Label>
-                          <Input
-                            id="slot-caldera-key"
-                            type="password"
-                            value={slotCalderaKey}
-                            onChange={(e) => setSlotCalderaKey(e.target.value)}
-                            placeholder="Encrypted at rest"
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    {view.slots.length > 0 && (
-                      <ul className="space-y-3 pt-2">
-                        {view.slots.map((slot) => (
-                          <li key={slot.id} className="rounded-md border border-border p-3 text-sm">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-medium">{slot.name}</span>
-                                <Badge variant="outline" className="font-mono">
-                                  {slot.rangeId}
-                                </Badge>
-                                <Badge className={statusBadge(slot.hotcloneSourceId ? "success" : "neutral")}>
-                                  {slot.hotcloneSourceId ? "Hot Clone" : "Blueprint"}
-                                </Badge>
-                                <Badge className={statusBadge(slot.testingEnabled ? "success" : "warning")}>
-                                  {slot.testingEnabled ? "Testing Mode (No Internet)" : "Testing Mode Off"}
-                                </Badge>
-                                {view.exercise.redOpsMode !== "manual" && (
-                                  <>
-                                    <Badge variant="secondary">{slot.calderaTransport}</Badge>
-                                    {slot.calderaUrl ? (
-                                      <span className="font-mono text-xs text-muted-foreground">{slot.calderaUrl}</span>
-                                    ) : view.exercise.controlCalderaUrl ? (
-                                      <Badge className={statusBadge("info")}>Shared Control Caldera</Badge>
-                                    ) : null}
-                                  </>
-                                )}
-                              </div>
-                              <div className="flex flex-wrap gap-1.5">
-                                <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void slotLifecycle(slot.id, "provision")}>
-                                  {slot.hotcloneSourceId ? "Hot Clone deploy" : "Build / deploy"}
-                                </Button>
-                                <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void slotLifecycle(slot.id, "sync_vms")}>
-                                  Sync VMs
-                                </Button>
-                                {!slot.testingEnabled && (
-                                  <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void slotLifecycle(slot.id, "enable_testing")}>
-                                    Enable Testing Mode
-                                  </Button>
-                                )}
-                                <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void slotLifecycle(slot.id, "clean_snapshot")}>
-                                  Clean snapshot
-                                </Button>
-                                <Button type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void slotLifecycle(slot.id, "reset")}>
-                                  Reset slot
-                                </Button>
-                                <Button type="button" size="sm" variant="ghost" onClick={() => void deleteSlot(slot.id)}>
-                                  Remove
-                                </Button>
-                              </div>
-                            </div>
-                            {slot.lastError && <p className="mt-1 text-xs text-destructive">{slot.lastError}</p>}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </CardContent>
-                </Card>
-              )}
-
-              {/* ASSIGN USERS TO CELLS */}
-              <Card>
-                <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
-                  <div>
-                    <CardTitle className="text-base font-semibold">Assign users to cells</CardTitle>
-                    <p className="text-xs text-muted-foreground">
-                      Select an existing Ludus user to grant cell-scoped access.{" "}
-                      <Link href="/users" className="text-primary underline">
-                        Create new Ludus users
-                      </Link>
-                    </p>
-                  </div>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  <div className="grid gap-4 md:grid-cols-4">
-                    <div className="space-y-2">
-                      <Label htmlFor="exercise-user">Ludus user</Label>
-                      <select
-                        id="exercise-user"
-                        className={SELECT_CLASS}
-                        disabled={unassignedUsersForExercise.length === 0}
-                        value={memberName}
-                        onChange={(e) => setMemberName(e.target.value)}
-                      >
-                        {unassignedUsersForExercise.length === 0 ? (
-                          <option value="">All Ludus users are already assigned</option>
-                        ) : (
-                          unassignedUsersForExercise.map((u) => (
-                            <option key={u.username} value={u.username}>
-                              {u.displayName}
-                              {u.isAdmin ? " (admin)" : ""}
-                            </option>
-                          ))
-                        )}
-                      </select>
-                    </div>
-                    <div className="space-y-2">
-                      <Label htmlFor="exercise-cell">Cell</Label>
-                      <select
-                        id="exercise-cell"
-                        className={SELECT_CLASS}
-                        value={memberCell}
-                        onChange={(e) => setMemberCell(e.target.value as ExerciseCell)}
-                      >
-                        <option value="blue">Blue (team defender)</option>
-                        <option value="white">White (trainer / assessor)</option>
-                        <option value="red">Red (offensive operator)</option>
-                        <option value="control">Exercise control</option>
-                      </select>
-                    </div>
-                    <div className="space-y-2">
-                      <Label htmlFor="exercise-member-slot">Team slot</Label>
-                      <select
-                        id="exercise-member-slot"
-                        disabled={Boolean(view.memberSlotId)}
-                        className={SELECT_CLASS}
-                        value={effectiveMemberSlotId}
-                        onChange={(e) => setMemberSlotId(e.target.value)}
-                      >
-                        {memberCell !== "blue" && !view.memberSlotId ? <option value="">All slots</option> : null}
-                        {memberCell === "blue" && view.slots.length === 0 ? (
-                          <option value="">Add a blue-team slot first</option>
-                        ) : null}
-                        {view.slots.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.name} ({s.rangeId})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="flex items-end">
-                      <Button
-                        type="button"
-                        disabled={busy !== null || !memberName || (memberCell === "blue" && !effectiveMemberSlotId)}
-                        onClick={() => void addMember()}
-                      >
-                        Assign user
-                      </Button>
-                    </div>
-                  </div>
-                  {view.members.length === 0 ? (
-                    <p className="text-sm text-muted-foreground">No users are assigned to this exercise yet.</p>
-                  ) : (
-                    <ul className="space-y-1.5 text-sm">
-                      {view.members.map((member) => (
-                        <li key={member.username} className="flex items-center justify-between rounded-md border border-border px-3 py-1.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <strong>{member.username}</strong>
-                            <Badge variant="outline">{cellLabel(member.cell)}</Badge>
-                            <span className="text-xs text-muted-foreground">
-                              {member.slotId ? slotById.get(member.slotId)?.name ?? member.slotId : "All slots"}
-                            </span>
-                          </div>
-                          <Button type="button" size="sm" variant="ghost" onClick={() => void removeMember(member.username)}>
-                            Remove
-                          </Button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </CardContent>
-              </Card>
-
-              {/* MANUAL VM MAPPING OVERRIDE */}
-              {view.canManage && view.slots.length > 0 && (
-                <Card>
-                  <CardHeader className="flex flex-row items-center justify-between space-y-0">
-                    <div>
-                      <CardTitle className="text-base font-semibold">Manual VM mapping override</CardTitle>
-                      <p className="text-xs text-muted-foreground">
-                        Sync VMs maps every VM automatically. Open this only to add an individual unmapped VM from Ludus.
-                      </p>
-                    </div>
-                    <Button type="button" size="sm" variant="outline" onClick={() => setShowManualVmOverride((v) => !v)}>
-                      {showManualVmOverride ? "Hide" : "Show override"}
-                    </Button>
-                  </CardHeader>
-                  {showManualVmOverride && (
-                    <CardContent className="grid gap-4 md:grid-cols-4">
-                      <div className="space-y-2">
-                        <Label htmlFor="exercise-vm-slot">Slot</Label>
-                        <select
-                          id="exercise-vm-slot"
-                          className={SELECT_CLASS}
-                          value={vmSlotId}
-                          onChange={(e) => setVmSlotId(e.target.value)}
-                        >
-                          {view.slots.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              {s.name} ({s.rangeId})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="space-y-2 md:col-span-2">
-                        <Label htmlFor="exercise-vm-picker">Unmapped VM in Ludus range</Label>
-                        <select
-                          id="exercise-vm-picker"
-                          className={SELECT_CLASS}
-                          disabled={unmappedVmsForSelectedSlot.length === 0}
-                          value={vmSelectedProxmoxId}
-                          onChange={(e) => {
-                            setVmSelectedProxmoxId(e.target.value)
-                            const picked = unmappedVmsForSelectedSlot.find((v) => String(v.proxmoxId) === e.target.value)
-                            if (picked) setVmCell(picked.cell)
-                          }}
-                        >
-                          {unmappedVmsForSelectedSlot.length === 0 ? (
-                            <option value="">All discovered VMs in this slot are already mapped</option>
-                          ) : (
-                            unmappedVmsForSelectedSlot.map((v) => (
-                              <option key={v.proxmoxId} value={v.proxmoxId}>
-                                {v.name} — VMID {v.proxmoxId}
-                                {v.ip ? ` (${v.ip})` : ""} · suggested: {v.cell}
-                              </option>
-                            ))
-                          )}
-                        </select>
-                      </div>
-                      <div className="flex items-end gap-2">
-                        <div className="flex-1 space-y-2">
-                          <Label htmlFor="exercise-vm-cell">Cell</Label>
-                          <select
-                            id="exercise-vm-cell"
-                            className={SELECT_CLASS}
-                            value={vmCell}
-                            onChange={(e) => setVmCell(e.target.value as ExerciseVmCell)}
-                          >
-                            <option value="blue">Blue</option>
-                            <option value="red">Red</option>
-                            <option value="control">Control Infra (Fake Internet / GHOSTS)</option>
-                          </select>
-                        </div>
-                        <Button type="button" disabled={busy !== null || !vmSelectedProxmoxId} onClick={() => void addDiscoveredVm()}>
-                          Map VM
-                        </Button>
-                      </div>
-                    </CardContent>
-                  )}
-                </Card>
-              )}
-            </div>
+          {view.canControl && (
+            <TabsContent value="setup" className="mt-0">
+            <TeamSetupPanel
+              key={view.exercise.id}
+              exercise={view.exercise}
+              controlZone={view.controlZone}
+              slots={view.slots}
+              vms={view.vms}
+              members={view.members}
+              memberSlotId={view.memberSlotId}
+              setupOptions={setupOptions}
+              canManage={view.canManage}
+              busy={busy}
+              pendingMembers={pendingMembers}
+              onSlotAction={(slotId, action) => void slotLifecycle([slotId], action)}
+              onAddTeam={addTeam}
+              onRenameTeam={renameTeam}
+              onRemoveTeam={(slotId) => void removeTeam(slotId)}
+              onMoveMember={(username, target) => void moveMember(username, target)}
+              onMapVm={(input) => void mapVm(input)}
+              onAttachControlZone={attachControlZone}
+              onDeployControlZone={() => void deployControlZone()}
+              onSaveCaldera={saveCalderaConnection}
+              onRediscoverCaldera={() =>
+                void saveCaldera("save-caldera", { discoverControlCaldera: true }, "Caldera connection updated")
+              }
+            />
+            </TabsContent>
           )}
 
-          {/* ── TAB: SCENARIOS ──────────────────────────────────────────────── */}
-          {tab === "scenarios" && view.canManageScenarios && (
+          {view.canManageScenarios && (
+            <TabsContent value="scenarios" className="mt-0" forceMount={scenariosOpened || undefined}>
             <ScenarioBuilderWizard
               key={view.exercise.id}
               scenarios={scenarios}
@@ -2811,10 +2073,11 @@ export function ExercisePageClient() {
               onReviewScenario={reviewScenario}
               onAttachScenario={attachScenario}
             />
+            </TabsContent>
           )}
 
-          {/* ── TAB: GATEWAY BRIDGE ─────────────────────────────────────────── */}
-          {tab === "gateway" && view.canManageScenarios && (
+          {view.canManageScenarios && (
+            <TabsContent value="gateway" className="mt-0">
             <GatewayBridgeCard
               gateways={gateways}
               work={gatewayWork}
@@ -2828,7 +2091,18 @@ export function ExercisePageClient() {
               onToggleGateway={toggleGatewayPlug}
               onDecideProposal={decideProposal}
             />
+            </TabsContent>
           )}
+          </Tabs>
+          <ExerciseEditDialog
+            exercise={view.exercise}
+            open={editing}
+            canDelete={view.canManage}
+            onOpenChange={setEditing}
+            onSave={saveExercise}
+            onDelete={deleteExercise}
+          />
+          <ScenarioViewerDialog scenario={viewedScenario} onClose={() => setViewedScenario(null)} />
         </>
       )}
     </div>

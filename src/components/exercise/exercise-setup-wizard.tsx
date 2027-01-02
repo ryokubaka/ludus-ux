@@ -1,27 +1,26 @@
 "use client"
 
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import Link from "next/link"
 import {
+  AlertTriangle,
   Check,
   ChevronLeft,
   ChevronRight,
-  ClipboardCheck,
   Flame,
   Loader2,
   RefreshCw,
   Rocket,
   Server,
   Shield,
-  Users,
-  CheckCircle2,
-  AlertTriangle,
-  Plus,
-  X,
 } from "lucide-react"
+import { CellBoard, type CellBoardTarget } from "@/components/exercise/cell-board"
+import { CELL_LABEL } from "@/components/exercise/exercise-status"
+import { RED_OPS_MODES } from "@/components/exercise/exercise-edit-dialog"
 import { HostCapacityBanner } from "@/components/host-resources/host-capacity-banner"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
+import { ExercisePrerequisites } from "@/components/exercise/exercise-prerequisites"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
@@ -35,23 +34,23 @@ import {
   type ExerciseSetupOptions,
 } from "@/lib/exercise/options-helpers"
 import type {
-  ExerciseCalderaTransport,
   ExerciseCell,
   ExerciseRecord,
   ExerciseRedOpsMode,
 } from "@/lib/exercise/types"
+import { SELECT_CLASS } from "@/components/exercise/select-class"
 
 const WIZARD_STEPS = [
-  { id: 0, label: "Exercise Details" },
-  { id: 1, label: "Blue Team Ranges" },
-  { id: 2, label: "Assign Cells" },
-  { id: 3, label: "Review & Launch" },
+  { id: 0, label: "Details" },
+  { id: 1, label: "Blue teams" },
+  { id: 2, label: "Users" },
+  { id: 3, label: "Review" },
 ] as const
 
 const STARTING_SCORE_PRESETS = [100, 200, 500, 1000] as const
 const CHECK_INTERVAL_PRESETS = [
   { value: 30, label: "Every 30 seconds" },
-  { value: 60, label: "Every 60 seconds (Recommended)" },
+  { value: 60, label: "Every minute" },
   { value: 120, label: "Every 2 minutes" },
   { value: 300, label: "Every 5 minutes" },
 ] as const
@@ -61,9 +60,6 @@ type RangeMode = "hotclone" | "new" | "existing"
 interface DraftSlot {
   name: string
   rangeId: string
-  calderaTransport: ExerciseCalderaTransport
-  calderaUrl: string
-  calderaApiKey: string
 }
 
 interface DraftMember {
@@ -91,9 +87,6 @@ interface ExerciseSetupWizardProps {
   onCancel?: () => void
   onRefreshOptions?: () => Promise<void> | void
 }
-
-const SELECT_CLASS =
-  "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
 
 const COMPACT_SELECT_CLASS =
   "flex h-8 w-full rounded-md border border-input bg-background px-2.5 py-1 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
@@ -150,26 +143,25 @@ export function ExerciseSetupWizard({
   const [blueprintId, setBlueprintId] = useState<string>(
     () => options.recommendedBlueprintId || options.blueprints[0]?.id || options.builtInDefaultScenario.blueprint,
   )
+  // An exercise blueprint installed from this wizard replaces whatever was preselected without it.
+  useEffect(() => {
+    const recommended = options.blueprints.find((b) => b.id === options.recommendedBlueprintId)
+    if (!recommended) return
+    setBlueprintId((current) => {
+      const selected = options.blueprints.find((b) => b.id === current)
+      return selected && (selected.recommended || !recommended.recommended) ? current : recommended.id
+    })
+  }, [options.blueprints, options.recommendedBlueprintId])
   const [hotcloneSourceId, setHotcloneSourceId] = useState<string>(
     () => options.hotclone.recommendedSourceId || options.hotclone.sources[0]?.id || "",
   )
   const [slots, setSlots] = useState<DraftSlot[]>(() => {
     const firstRangeId = generateNextRangeId(options.usedRangeIds, "EX", 1)
-    return [
-      {
-        name: "Blue Team 1",
-        rangeId: firstRangeId,
-        calderaTransport: "guest_agent",
-        calderaUrl: "",
-        calderaApiKey: "",
-      },
-    ]
+    return [{ name: "Blue Team 1", rangeId: firstRangeId }]
   })
-  const [showAdvancedCaldera, setShowAdvancedCaldera] = useState(false)
 
   // Step 3: Cell Assignments
   const [members, setMembers] = useState<DraftMember[]>([])
-  const [pickerSelection, setPickerSelection] = useState<Record<string, string>>({})
 
   const activeScenarioPreview = useMemo(() => {
     if (scenarioChoice === "__seed_default__") {
@@ -180,30 +172,27 @@ export function ExerciseSetupWizard({
         injectCount: options.builtInDefaultScenario.injectCount,
         startingScore: options.builtInDefaultScenario.startingScore,
         checkIntervalSeconds: options.builtInDefaultScenario.checkIntervalSeconds,
-        sourceNote: "Auto-seeds and approves the built-in IT + OT scenario on creation.",
       }
     }
     if (scenarioChoice === "__builtin__") {
       return {
-        label: "Built-in default effect catalog",
-        description: "Standard Windows + OT red effects with QEMU guest-agent checks and no pre-scheduled injects.",
+        label: "Built-in catalog",
+        description: "Standard Windows and OT attacks. No timed notifications.",
         effectCount: 5,
         injectCount: 0,
         startingScore: 100,
         checkIntervalSeconds: 60,
-        sourceNote: "Uses the default 5-effect catalog; add custom injects after creation.",
       }
     }
     const found = approvedScenarios.find((s) => s.id === scenarioChoice)
     if (!found) return null
     return {
-      label: `${found.name} (v${found.version})`,
+      label: found.name,
       description: found.description,
       effectCount: found.effectCount,
       injectCount: found.injectCount,
       startingScore: found.startingScore,
       checkIntervalSeconds: found.checkIntervalSeconds,
-      sourceNote: `Approved scenario version ${found.version}.`,
     }
   }, [scenarioChoice, approvedScenarios, options.builtInDefaultScenario])
 
@@ -214,7 +203,7 @@ export function ExerciseSetupWizard({
       setStartingScore(options.builtInDefaultScenario.startingScore)
       setCheckIntervalSeconds(options.builtInDefaultScenario.checkIntervalSeconds)
     } else if (nextChoice === "__builtin__") {
-      setDescription("Cyber defense exercise with built-in IT and OT red effects.")
+      setDescription("Cyber defense exercise with built-in IT and OT attacks.")
       setStartingScore(100)
       setCheckIntervalSeconds(60)
     } else {
@@ -235,9 +224,6 @@ export function ExerciseSetupWizard({
         picked.map((r, idx) => ({
           name: slots[idx]?.name || `Blue Team ${idx + 1}`,
           rangeId: r.rangeId,
-          calderaTransport: slots[idx]?.calderaTransport || "guest_agent",
-          calderaUrl: "",
-          calderaApiKey: "",
         })),
       )
     } else {
@@ -246,9 +232,6 @@ export function ExerciseSetupWizard({
         ids.map((rid, idx) => ({
           name: slots[idx]?.name || `Blue Team ${idx + 1}`,
           rangeId: rid,
-          calderaTransport: slots[idx]?.calderaTransport || "guest_agent",
-          calderaUrl: "",
-          calderaApiKey: "",
         })),
       )
     }
@@ -280,9 +263,6 @@ export function ExerciseSetupWizard({
           next.push({
             name: `Blue Team ${i + 1}`,
             rangeId: rid,
-            calderaTransport: "guest_agent",
-            calderaUrl: "",
-            calderaApiKey: "",
           })
         }
       } else {
@@ -294,9 +274,6 @@ export function ExerciseSetupWizard({
           next.push({
             name: `Blue Team ${i + 1}`,
             rangeId: candidate.rangeId,
-            calderaTransport: "guest_agent",
-            calderaUrl: "",
-            calderaApiKey: "",
           })
         }
       }
@@ -320,27 +297,12 @@ export function ExerciseSetupWizard({
     updateSlot(index, { rangeId: nextId })
   }
 
-  const assignedUsernames = useMemo(
-    () => new Set(members.map((m) => m.username.toLowerCase())),
-    [members],
-  )
-  const unassignedUsers = useMemo(
-    () => options.users.filter((u) => !assignedUsernames.has(u.username.toLowerCase())),
-    [options.users, assignedUsernames],
-  )
-
-  function addCellMember(pickerKey: string, cell: ExerciseCell, slotIndex: number | null) {
-    const selected = pickerSelection[pickerKey] || unassignedUsers[0]?.username || ""
-    if (!selected) return
+  function moveMember(username: string, target: CellBoardTarget) {
     setMembers((prev) => {
-      if (prev.some((m) => m.username.toLowerCase() === selected.toLowerCase())) return prev
-      return [...prev, { username: selected, cell, slotIndex }]
+      const others = prev.filter((m) => m.username.toLowerCase() !== username.toLowerCase())
+      if (!target) return others
+      return [...others, { username, cell: target.cell, slotIndex: target.slotId === null ? null : Number(target.slotId) }]
     })
-    setPickerSelection((prev) => ({ ...prev, [pickerKey]: "" }))
-  }
-
-  function removeCellMember(username: string) {
-    setMembers((prev) => prev.filter((m) => m.username !== username))
   }
 
   // Step validation
@@ -350,12 +312,12 @@ export function ExerciseSetupWizard({
   }, [name])
 
   const step1Error = useMemo(() => {
-    if (slots.length === 0) return "Configure at least one blue-team range slot."
+    if (slots.length === 0) return "Add at least one blue team."
     if (rangeMode === "new" && !blueprintId.trim()) {
-      return "Select a Ludus blueprint for the new blue-team ranges."
+      return "Choose a blueprint."
     }
     if (rangeMode === "hotclone" && !hotcloneSourceId.trim()) {
-      return "Select a ready Hot Clone source."
+      return "Choose a Hot Clone source."
     }
     const seenNames = new Set<string>()
     const seenRanges = new Set<string>()
@@ -363,14 +325,14 @@ export function ExerciseSetupWizard({
     for (const s of slots) {
       const n = s.name.trim()
       const rid = s.rangeId.trim()
-      if (!n) return "Every blue team needs a team name."
-      if (!rid) return `Select or generate a Range ID for ${n}.`
-      if (seenNames.has(n.toLowerCase())) return `Duplicate team name "${n}".`
+      if (!n) return "Every team needs a name."
+      if (!rid) return `Enter a range ID for ${n}.`
+      if (seenNames.has(n.toLowerCase())) return `Two teams are named ${n}.`
       seenNames.add(n.toLowerCase())
-      if (seenRanges.has(rid.toUpperCase())) return `Range "${rid}" is selected for more than one team.`
+      if (seenRanges.has(rid.toUpperCase())) return `Two teams use ${rid}.`
       seenRanges.add(rid.toUpperCase())
       if (rangeMode !== "existing" && usedLookup.has(rid.toUpperCase())) {
-        return `Range ID "${rid}" already exists on Ludus. Click Regenerate to pick a free ID.`
+        return `${rid} already exists on Ludus. Use another range ID.`
       }
     }
     return null
@@ -424,6 +386,20 @@ export function ExerciseSetupWizard({
   })
   const selectedControlZone = findControlZoneRange(options.controlZone.detectedRanges, controlRangeId)
 
+  // Shown on the last step. Everything that is fine stays out of the way.
+  const warnings = [
+    options.preflight.proxmoxServiceCredsReady
+      ? null
+      : "Consoles and automatic grading need the Proxmox SSH password. Add it under Settings.",
+    redOpsMode === "manual" || controlZoneState === "ready"
+      ? null
+      : controlZoneState === "deploying"
+        ? "The Control Zone is still deploying. LUX connects to Caldera when it finishes."
+        : controlRangeId
+          ? `Control Zone ${controlRangeId} is not ready (${selectedControlZone?.rangeState?.toLowerCase() ?? "not on Ludus"}).`
+          : "No Control Zone is selected. Red cell cannot run Caldera attacks until you attach one.",
+  ].filter((text): text is string => text !== null)
+
   async function handleDeployControlZone() {
     setDeployingControlZone(true)
     setControlZoneMessage(null)
@@ -440,7 +416,7 @@ export function ExerciseSetupWizard({
       if (!res.ok || !data.rangeId) {
         setControlZoneMessage({
           tone: "error",
-          text: data.error || "Could not start Control Zone deployment.",
+          text: data.error || "Could not deploy the Control Zone.",
         })
         return
       }
@@ -448,7 +424,7 @@ export function ExerciseSetupWizard({
       setStartedControlRangeId(data.rangeId)
       setControlZoneMessage({
         tone: "success",
-        text: `Control Zone ${data.rangeId} deploy started on Ludus and selected for this exercise.`,
+        text: `${data.rangeId} is deploying.`,
       })
       if (onRefreshOptions) await onRefreshOptions()
     } finally {
@@ -490,9 +466,6 @@ export function ExerciseSetupWizard({
                   ? selectedHotcloneSource?.blueprintId || undefined
                   : undefined,
             hotcloneSourceId: rangeMode === "hotclone" ? hotcloneSourceId : null,
-            calderaTransport: s.calderaTransport,
-            calderaUrl: redOpsMode === "manual" ? null : s.calderaUrl.trim() || null,
-            calderaApiKey: redOpsMode === "manual" ? null : s.calderaApiKey.trim() || null,
             mode: rangeMode,
           })),
           members: members.map((m) => ({
@@ -530,16 +503,13 @@ export function ExerciseSetupWizard({
       <CardHeader className="space-y-4 border-b border-border pb-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <CardTitle className="text-base font-semibold">New Exercise Setup</CardTitle>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              Follow the four steps below to configure details, blue-team ranges, and cell rosters. Nothing is deployed until the final step.
-            </p>
+            <CardTitle className="text-base font-semibold">New exercise</CardTitle>
+            <p className="mt-0.5 text-xs text-muted-foreground">Nothing is deployed until the last step.</p>
           </div>
           <div className="flex items-center gap-2">
             {onRefreshOptions && (
               <Button type="button" size="sm" variant="ghost" disabled={refreshing} onClick={() => void handleRefresh()}>
-                <RefreshCw className={cn("mr-1.5 h-3.5 w-3.5", refreshing && "animate-spin")} />
-                Refresh Ludus data
+                <RefreshCw className={cn(refreshing && "animate-spin")} /> Refresh from Ludus
               </Button>
             )}
             {onCancel && (
@@ -593,9 +563,19 @@ export function ExerciseSetupWizard({
 
       <CardContent className="space-y-6 pt-6">
         {submitError && (
-          <div className={cn("rounded-md border px-3 py-2 text-sm text-foreground", statusSurface("error"))}>
+          <div className={cn("rounded-md border px-3 py-2 text-sm", statusSurface("error"), "text-foreground")}>
             {submitError}
           </div>
+        )}
+
+        {((step === 0 && redOpsMode === "caldera" && !options.controlZone.blueprintInstalled) ||
+          (step === 1 && rangeMode === "new")) && (
+          <ExercisePrerequisites
+            blueprintId={blueprintId}
+            controlZone={redOpsMode === "caldera"}
+            hideWhenReady
+            onChanged={() => void onRefreshOptions?.()}
+          />
         )}
 
         {/* ── STEP 1: EXERCISE DETAILS & SCENARIO ─────────────────────────────── */}
@@ -613,7 +593,7 @@ export function ExerciseSetupWizard({
               </div>
 
               <div className="space-y-2">
-                <Label htmlFor="wiz-ex-scenario">Scenario &amp; effect catalog</Label>
+                <Label htmlFor="wiz-ex-scenario">Scenario</Label>
                 <select
                   id="wiz-ex-scenario"
                   className={SELECT_CLASS}
@@ -622,39 +602,32 @@ export function ExerciseSetupWizard({
                 >
                   {approvedScenarios.map((sc) => (
                     <option key={sc.id} value={sc.id}>
-                      {sc.name} (v{sc.version} · {sc.effectCount} effects, {sc.injectCount} injects)
+                      {sc.name} (version {sc.version})
                     </option>
                   ))}
                   {!approvedScenarios.some((s) => s.slug === "it-ot-cyber-defense-exercise") && (
                     <option value="__seed_default__">
-                      {options.builtInDefaultScenario.name} (Recommended — {options.builtInDefaultScenario.effectCount} effects, {options.builtInDefaultScenario.injectCount} injects)
+                      {options.builtInDefaultScenario.name}
                     </option>
                   )}
-                  <option value="__builtin__">Built-in default effect catalog (5 effects, manual injects)</option>
+                  <option value="__builtin__">Built-in catalog</option>
                 </select>
               </div>
             </div>
 
             {activeScenarioPreview && (
-              <div className="rounded-md border border-border bg-muted/30 p-3.5 text-sm">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-medium">{activeScenarioPreview.label}</span>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge variant="outline">{activeScenarioPreview.effectCount} red effects</Badge>
-                    <Badge variant="outline">{activeScenarioPreview.injectCount} timed injects</Badge>
-                    <Badge className={statusBadge("info")}>QEMU out-of-band checks</Badge>
-                  </div>
-                </div>
-                {activeScenarioPreview.description && (
-                  <p className="mt-1 text-xs text-muted-foreground">{activeScenarioPreview.description}</p>
-                )}
-                <p className="mt-1.5 text-xs text-muted-foreground">{activeScenarioPreview.sourceNote}</p>
-              </div>
+              <p className="text-xs text-muted-foreground">
+                {activeScenarioPreview.description} {activeScenarioPreview.effectCount} attacks
+                {activeScenarioPreview.injectCount > 0
+                  ? ` and ${activeScenarioPreview.injectCount} timed notifications`
+                  : ""}
+                .
+              </p>
             )}
 
             <div className="grid gap-4 md:grid-cols-3">
               <div className="space-y-2">
-                <Label htmlFor="wiz-starting-score">Starting blue-team score</Label>
+                <Label htmlFor="wiz-starting-score">Starting score</Label>
                 <select
                   id="wiz-starting-score"
                   className={SELECT_CLASS}
@@ -663,7 +636,7 @@ export function ExerciseSetupWizard({
                 >
                   {STARTING_SCORE_PRESETS.map((pts) => (
                     <option key={pts} value={pts}>
-                      {pts} points{pts === 100 ? " (Standard)" : ""}
+                      {pts} points
                     </option>
                   ))}
                   {!STARTING_SCORE_PRESETS.includes(startingScore as (typeof STARTING_SCORE_PRESETS)[number]) && (
@@ -673,7 +646,7 @@ export function ExerciseSetupWizard({
               </div>
 
               <div className="space-y-2">
-                <Label htmlFor="wiz-check-interval">Out-of-band grading sweep</Label>
+                <Label htmlFor="wiz-check-interval">Automatic grading</Label>
                 <select
                   id="wiz-check-interval"
                   className={SELECT_CLASS}
@@ -692,7 +665,7 @@ export function ExerciseSetupWizard({
               </div>
 
               <div className="space-y-2">
-                <Label htmlFor="wiz-description">Mission summary</Label>
+                <Label htmlFor="wiz-description">Description</Label>
                 <Input
                   id="wiz-description"
                   value={description}
@@ -701,68 +674,24 @@ export function ExerciseSetupWizard({
               </div>
             </div>
 
-            {/* Red Operations Mode + Control Zone Prerequisite */}
             <div className="space-y-3 rounded-md border border-border p-4">
-              <div>
-                <h3 className="text-sm font-semibold">Red Cell operations mode</h3>
-                <p className="text-xs text-muted-foreground">
-                  Choose whether Red Cell dispatches automated adversary actions through a dedicated Caldera Control Zone or runs human-led operations outside LUX with White Cell approval tracking.
-                </p>
-              </div>
+              <h3 className="text-sm font-semibold">How red cell attacks</h3>
               <div className="grid gap-3 md:grid-cols-2">
-                <button
-                  type="button"
-                  onClick={() => setRedOpsMode("caldera")}
-                  className={cn(
-                    "rounded-md border p-3 text-left transition-colors",
-                    redOpsMode === "caldera"
-                      ? "border-primary bg-accent"
-                      : "border-border bg-card hover:bg-accent/40",
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-2 text-sm font-medium">
-                      <Server className="h-4 w-4 text-primary" />
-                      Caldera Automated
-                    </span>
-                    <Badge
-                      className={statusBadge(
-                        controlZoneState === "ready" ? "success" : controlZoneState === "deploying" ? "info" : "warning",
-                      )}
-                    >
-                      {controlZoneState === "ready"
-                        ? "Control Zone ready"
-                        : controlZoneState === "deploying"
-                          ? "Control Zone deploying"
-                          : "Requires Control Zone"}
-                    </Badge>
-                  </div>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Uses a dedicated out-of-scope <code className="font-mono">training-control-zone</code> range hosting Caldera with two-stage White Cell approval and Sandcat execution.
-                  </p>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setRedOpsMode("manual")}
-                  className={cn(
-                    "rounded-md border p-3 text-left transition-colors",
-                    redOpsMode === "manual"
-                      ? "border-primary bg-accent"
-                      : "border-border bg-card hover:bg-accent/40",
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-2 text-sm font-medium">
-                      <ClipboardCheck className="h-4 w-4 text-primary" />
-                      Human-Led / Manual Red Cell
-                    </span>
-                    <Badge className={statusBadge("success")}>No Control Zone needed</Badge>
-                  </div>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Red Cell operates independently outside LUX; LUX provides White Cell deconfliction approvals, timestamped execution logging, QEMU grading checks, and AARs.
-                  </p>
-                </button>
+                {RED_OPS_MODES.map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    aria-pressed={redOpsMode === option.id}
+                    onClick={() => setRedOpsMode(option.id)}
+                    className={cn(
+                      "rounded-md border p-3 text-left transition-colors",
+                      redOpsMode === option.id ? "border-primary bg-accent" : "border-border bg-card hover:bg-accent/40",
+                    )}
+                  >
+                    <span className="text-sm font-medium">{option.title}</span>
+                    <span className="mt-1 block text-xs text-muted-foreground">{option.detail}</span>
+                  </button>
+                ))}
               </div>
 
               {redOpsMode === "caldera" ? (
@@ -774,16 +703,16 @@ export function ExerciseSetupWizard({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <p className="font-medium text-foreground">
-                        {options.controlZone.detectedRanges.length > 0 || controlRangeId
-                          ? "Shared Control Zone (Caldera prerequisite)"
-                          : "Prerequisite: no Control Zone range detected on Ludus"}
+                      <p className="text-sm font-medium text-foreground">
+                        {controlZoneState === "ready"
+                          ? `Caldera is ready in ${controlRangeId}`
+                          : controlZoneState === "deploying"
+                            ? `${controlRangeId || options.controlZone.suggestedNewRangeId} is deploying`
+                            : controlRangeId
+                              ? `${controlRangeId} is not ready`
+                              : "No Control Zone selected"}
                       </p>
-                      <p className="mt-0.5 text-muted-foreground">
-                        {options.controlZone.detectedRanges.length > 0
-                          ? "Caldera runs in an isolated Control Zone outside Blue Team subnets so defender recon never discovers it."
-                          : "Deploy a dedicated training-control-zone range once and share it across all Caldera-backed exercises."}
-                      </p>
+                      <p className="mt-0.5 text-muted-foreground">One Control Zone can serve several exercises.</p>
                     </div>
                     {options.controlZone.blueprintInstalled ? (
                       <Button
@@ -794,15 +723,15 @@ export function ExerciseSetupWizard({
                         onClick={() => void handleDeployControlZone()}
                       >
                         {deployingControlZone ? (
-                          <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                          <Loader2 className="animate-spin" />
                         ) : (
-                          <Rocket className="mr-1.5 h-3.5 w-3.5" />
+                          <Rocket />
                         )}
-                        Deploy Control Zone ({options.controlZone.suggestedNewRangeId})
+                        Deploy {options.controlZone.suggestedNewRangeId}
                       </Button>
                     ) : (
                       <Link href="/blueprints" className="font-medium text-primary underline">
-                        Install training-control-zone blueprint
+                        Install the training-control-zone blueprint
                       </Link>
                     )}
                   </div>
@@ -811,7 +740,7 @@ export function ExerciseSetupWizard({
                     <div className="grid gap-2 sm:grid-cols-2 sm:items-end">
                       <div className="space-y-1">
                         <Label htmlFor="wiz-control-range" className="text-xs">
-                          Attached Control Zone range
+                          Control Zone range
                         </Label>
                         <select
                           id="wiz-control-range"
@@ -819,15 +748,14 @@ export function ExerciseSetupWizard({
                           value={controlRangeId}
                           onChange={(e) => setControlRangeId(e.target.value)}
                         >
-                          <option value="">Attach later in Slots &amp; Cells</option>
+                          <option value="">Choose later</option>
                           {controlRangeId &&
                             !options.controlZone.detectedRanges.some((r) => r.rangeId === controlRangeId) && (
                               <option value={controlRangeId}>{controlRangeId} (deploying)</option>
                             )}
                           {options.controlZone.detectedRanges.map((r) => (
                             <option key={r.rangeId} value={r.rangeId}>
-                              {r.rangeId} — {r.name} ({r.rangeState}
-                              {r.calderaUrl ? ` · ${r.calderaUrl}` : ""})
+                              {r.rangeId}, {r.name}
                             </option>
                           ))}
                         </select>
@@ -846,11 +774,7 @@ export function ExerciseSetupWizard({
                     </p>
                   )}
                 </div>
-              ) : (
-                <div className={cn("rounded-md border px-3 py-2 text-xs text-foreground", statusSurface("info"))}>
-                  Control Zone is not required for Human-Led / Manual Red Cell mode. Red Cell can submit objectives for White Cell approval and log execution timestamps directly in LUX.
-                </div>
-              )}
+              ) : null}
             </div>
           </div>
         )}
@@ -873,18 +797,15 @@ export function ExerciseSetupWizard({
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-2 text-sm font-medium">
                     <Flame className="h-4 w-4 text-primary" />
-                    Deploy from Hot Clone
+                    Copy a Hot Clone
                   </span>
-                  <Badge className={statusBadge(hotcloneAvailable ? "success" : "neutral")}>
-                    {hotcloneAvailable ? `${options.hotclone.sources.length} ready` : "Not ready"}
-                  </Badge>
                 </div>
                 <p className="mt-1.5 text-xs text-muted-foreground">
                   {hotcloneAvailable
-                    ? "Instant clone from a warm Hot Clone source instead of waiting for full Ansible builds."
+                    ? "The fastest way. Copies a range that is already built."
                     : options.hotclone.pluginReady
-                      ? "No ready Hot Clone sources yet. Create one under Admin → Hot Clones."
-                      : options.hotclone.pluginProblem || "Enable Hot Clone under Admin → Hot Clones for instant deploys."}
+                      ? "No Hot Clone source is ready. Create one under Admin, Hot Clones."
+                      : options.hotclone.pluginProblem || "Turn on Hot Clones under Admin to use this."}
                 </p>
               </button>
 
@@ -901,14 +822,11 @@ export function ExerciseSetupWizard({
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-2 text-sm font-medium">
                     <Server className="h-4 w-4 text-primary" />
-                    Deploy from Blueprint
+                    Build from a blueprint
                   </span>
-                  {!hotcloneHasRecommended && (
-                    <Badge className={statusBadge("success")}>Recommended</Badge>
-                  )}
                 </div>
                 <p className="mt-1.5 text-xs text-muted-foreground">
-                  Creates one isolated Ludus range per blue team from an installed blueprint using service credentials.
+                  Each team gets its own new range. A full build takes a while.
                 </p>
               </button>
 
@@ -926,33 +844,20 @@ export function ExerciseSetupWizard({
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex items-center gap-2 text-sm font-medium">
                     <Shield className="h-4 w-4 text-primary" />
-                    Attach Existing Range
+                    Use ranges that exist
                   </span>
-                  <Badge variant="outline">{availableExistingRanges.length} available</Badge>
                 </div>
                 <p className="mt-1.5 text-xs text-muted-foreground">
                   {availableExistingRanges.length > 0
-                    ? "Bind already-created ranges (excluding Hot Clone sources) and sync their VMs automatically."
-                    : "No unassigned non-Hot-Clone Ludus ranges are available right now."}
+                    ? "Gives each team a range that is already on Ludus."
+                    : "No free range is on Ludus."}
                 </p>
               </button>
             </div>
 
-            {!hotcloneAvailable && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
-                <span>
-                  Want instant blue-team deploys? Configure a warm source in{" "}
-                  <Link href="/admin/hotclones" className="text-primary underline">
-                    Admin → Hot Clones
-                  </Link>
-                  .
-                </span>
-              </div>
-            )}
-
             <div className="grid gap-4 md:grid-cols-2">
               <div className="space-y-2">
-                <Label>Number of blue teams</Label>
+                <Label>Number of teams</Label>
                 <div className="flex flex-wrap gap-1.5">
                   {[1, 2, 3, 4, 5, 6].map((n) => {
                     const disabled = rangeMode === "existing" && n > availableExistingRanges.length
@@ -965,7 +870,7 @@ export function ExerciseSetupWizard({
                         disabled={disabled}
                         onClick={() => setTeamCount(n)}
                       >
-                        {n} {n === 1 ? "Team" : "Teams"}
+                        {n}
                       </Button>
                     )
                   })}
@@ -983,8 +888,7 @@ export function ExerciseSetupWizard({
                   >
                     {options.hotclone.sources.map((src) => (
                       <option key={src.id} value={src.id}>
-                        {src.recommended ? "★ " : ""}
-                        {src.label} ({src.vmCount} VMs · {Math.round(src.ramMb / 1024)} GB RAM · {src.kind})
+                        {src.label} ({src.vmCount} VMs, {Math.round(src.ramMb / 1024)} GB RAM)
                       </option>
                     ))}
                   </select>
@@ -993,7 +897,7 @@ export function ExerciseSetupWizard({
 
               {rangeMode === "new" && (
                 <div className="space-y-2">
-                  <Label htmlFor="wiz-blueprint">Range blueprint</Label>
+                  <Label htmlFor="wiz-blueprint">Blueprint</Label>
                   {options.blueprints.length > 0 ? (
                     <>
                       <select
@@ -1004,14 +908,13 @@ export function ExerciseSetupWizard({
                       >
                         {options.blueprints.map((bp) => (
                           <option key={bp.id} value={bp.id}>
-                            {bp.recommended ? "★ " : ""}
-                            {bp.name} ({bp.id})
+                            {bp.name}
                           </option>
                         ))}
                       </select>
                       {matchingHotcloneForBlueprint && (
                         <p className="text-xs text-muted-foreground">
-                          A ready Hot Clone source exists for this blueprint.{" "}
+                          A Hot Clone of this blueprint is ready and much faster.{" "}
                           <button
                             type="button"
                             className="text-primary underline"
@@ -1020,14 +923,14 @@ export function ExerciseSetupWizard({
                               handleModeChange("hotclone")
                             }}
                           >
-                            Switch to Hot Clone
+                            Use it
                           </button>
                         </p>
                       )}
                     </>
                   ) : (
-                    <div className={cn("rounded-md border px-3 py-2 text-xs text-foreground", statusSurface("warning"))}>
-                      No blueprints found on Ludus. Install the training blueprint under{" "}
+                    <div className={cn("rounded-md border px-3 py-2 text-xs", statusSurface("warning"), "text-foreground")}>
+                      No blueprints on Ludus. Install one under{" "}
                       <Link href="/blueprints" className="underline">
                         Blueprints
                       </Link>{" "}
@@ -1044,38 +947,18 @@ export function ExerciseSetupWizard({
 
             {/* Auto-populated Slot Table */}
             <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <Label>Blue team slot configuration</Label>
-                {redOpsMode === "caldera" && (
-                  <button
-                    type="button"
-                    className="text-xs text-muted-foreground underline hover:text-foreground"
-                    onClick={() => setShowAdvancedCaldera((v) => !v)}
-                  >
-                    {showAdvancedCaldera ? "Hide Caldera override fields" : "Optional: custom Caldera URL/key"}
-                  </button>
-                )}
-              </div>
-              <p className="text-xs text-muted-foreground sm:hidden">
-                {redOpsMode === "caldera"
-                  ? "Columns: Team name, Range ID, Caldera transport."
-                  : "Columns: Team name, Range ID."}
-              </p>
-
+              <Label>Teams</Label>
               <div className="rounded-md border border-border">
                 <div className="hidden grid-cols-12 gap-3 border-b border-border bg-muted/30 px-3 py-2 text-xs font-medium text-muted-foreground sm:grid">
-                  <div className={redOpsMode === "caldera" ? "col-span-4" : "col-span-6"}>Team name</div>
-                  <div className={redOpsMode === "caldera" ? "col-span-4" : "col-span-6"}>
-                    {rangeMode === "existing" ? "Existing Ludus range" : "Ludus range ID (auto-assigned)"}
-                  </div>
-                  {redOpsMode === "caldera" && <div className="col-span-4">Caldera transport</div>}
+                  <div className="col-span-6">Name</div>
+                  <div className="col-span-6">Range</div>
                 </div>
 
                 <div className="divide-y divide-border">
                   {slots.map((slot, idx) => (
                     <div key={idx} className="space-y-2.5 p-3">
                       <div className="grid gap-3 sm:grid-cols-12 sm:items-center">
-                        <div className={redOpsMode === "caldera" ? "sm:col-span-4" : "sm:col-span-6"}>
+                        <div className="sm:col-span-6">
                           <Input
                             aria-label={`Team ${idx + 1} name`}
                             className="h-8 text-sm"
@@ -1084,7 +967,7 @@ export function ExerciseSetupWizard({
                           />
                         </div>
 
-                        <div className={redOpsMode === "caldera" ? "sm:col-span-4" : "sm:col-span-6"}>
+                        <div className="sm:col-span-6">
                           {rangeMode !== "existing" ? (
                             <div className="flex items-center gap-1.5">
                               <Input
@@ -1098,7 +981,8 @@ export function ExerciseSetupWizard({
                                 size="sm"
                                 variant="outline"
                                 className="h-8 px-2"
-                                title="Generate another available Range ID"
+                                title="Use the next free range ID"
+                                aria-label={`Use the next free range ID for team ${idx + 1}`}
                                 onClick={() => regenerateSlotRangeId(idx)}
                               >
                                 <RefreshCw className="h-3.5 w-3.5" />
@@ -1117,7 +1001,7 @@ export function ExerciseSetupWizard({
                                 )
                                 return (
                                   <option key={r.rangeId} value={r.rangeId} disabled={usedByOther}>
-                                    {r.rangeId} — {r.name} ({r.rangeState}, {r.vmCount} VMs)
+                                    {r.rangeId}, {r.name} ({r.vmCount} VMs)
                                   </option>
                                 )
                               })}
@@ -1125,49 +1009,7 @@ export function ExerciseSetupWizard({
                           )}
                         </div>
 
-                        {redOpsMode === "caldera" && (
-                          <div className="sm:col-span-4">
-                            <select
-                              aria-label={`Team ${idx + 1} Caldera transport`}
-                              className={COMPACT_SELECT_CLASS}
-                              value={slot.calderaTransport}
-                              onChange={(e) =>
-                                updateSlot(idx, {
-                                  calderaTransport: e.target.value as ExerciseCalderaTransport,
-                                })
-                              }
-                            >
-                              <option value="direct">Direct HTTP(S) (auto-discovered on VLAN 99)</option>
-                              <option value="ssh_tunnel">SSH tunnel via Ludus host</option>
-                              <option value="guest_agent">QEMU guest-agent relay (air-gapped)</option>
-                            </select>
-                          </div>
-                        )}
                       </div>
-
-                      {redOpsMode === "caldera" && showAdvancedCaldera && (
-                        <div className="grid gap-3 rounded border border-border/60 bg-muted/20 p-2.5 sm:grid-cols-2">
-                          <div className="space-y-1">
-                            <Label className="text-xs">Caldera URL override (optional — auto-detected on Sync VMs)</Label>
-                            <Input
-                              className="h-8 font-mono text-xs"
-                              value={slot.calderaUrl}
-                              onChange={(e) => updateSlot(idx, { calderaUrl: e.target.value })}
-                              placeholder="Auto-detected from VLAN 99 Caldera VM"
-                            />
-                          </div>
-                          <div className="space-y-1">
-                            <Label className="text-xs">Caldera red API key (optional — can be set after deploy)</Label>
-                            <Input
-                              className="h-8 text-xs"
-                              type="password"
-                              value={slot.calderaApiKey}
-                              onChange={(e) => updateSlot(idx, { calderaApiKey: e.target.value })}
-                              placeholder="Stored encrypted at rest"
-                            />
-                          </div>
-                        </div>
-                      )}
                     </div>
                   ))}
                 </div>
@@ -1182,204 +1024,26 @@ export function ExerciseSetupWizard({
                 requiredCpus={slotCapacity.cpus}
                 vmCount={slotCapacity.vmCount}
                 multiplier={slots.length}
-                label={`${slots.length} blue-team range${slots.length === 1 ? "" : "s"}`}
+                label={`${slots.length} range${slots.length === 1 ? "" : "s"}`}
               />
             ) : null}
           </div>
         )}
 
-        {/* ── STEP 3: ASSIGN CELLS ────────────────────────────────────────────── */}
         {step === 2 && (
-          <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-3.5 py-2.5 text-xs text-muted-foreground">
-              <span>
-                <Users className="mr-1.5 inline h-3.5 w-3.5 align-text-bottom text-foreground" />
-                Select from your {options.users.length} Ludus account{options.users.length === 1 ? "" : "s"}. LUX admins always retain full oversight across every cell.
-              </span>
-              <Link href="/users" className="font-medium text-primary underline">
-                Manage Ludus users
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+              <p>Drag each user to a cell. You can also do this later.</p>
+              <Link href="/users" className="text-primary underline">
+                Create a user
               </Link>
             </div>
-
-            {options.preflight.nonAdminUsersCount === 0 && (
-              <div className={cn("rounded-md border px-3.5 py-2.5 text-xs text-foreground", statusSurface("info"))}>
-                Only admin accounts currently exist on Ludus. You can finish creating the exercise now and assign Blue, Red, and White participant accounts later in <strong>Slots &amp; Cells</strong> after creating them on{" "}
-                <Link href="/users" className="underline">
-                  Users
-                </Link>
-                .
-              </div>
-            )}
-
-            <div className="grid gap-4 lg:grid-cols-2">
-              {/* BLUE CELL — Per-team assignment */}
-              <div className="space-y-3 rounded-md border border-border p-4">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h3 className="text-sm font-semibold">Blue Cell (Defenders)</h3>
-                    <p className="text-xs text-muted-foreground">
-                      Interactive access to their assigned team&apos;s blue VMs only. No red, white, or grading access.
-                    </p>
-                  </div>
-                  <Badge className={statusBadge("info")}>
-                    {members.filter((m) => m.cell === "blue").length} assigned
-                  </Badge>
-                </div>
-
-                <div className="space-y-3 pt-1">
-                  {slots.map((slot, idx) => {
-                    const key = `blue-${idx}`
-                    const teamMembers = members.filter((m) => m.cell === "blue" && m.slotIndex === idx)
-                    const chosen = pickerSelection[key] || unassignedUsers[0]?.username || ""
-                    return (
-                      <div key={idx} className="space-y-2 rounded border border-border/70 bg-muted/20 p-2.5">
-                        <div className="flex items-center justify-between text-xs font-medium">
-                          <span>{slot.name}</span>
-                          <span className="font-mono text-muted-foreground">{slot.rangeId}</span>
-                        </div>
-                        <div className="flex gap-2">
-                          <select
-                            aria-label={`Select user for ${slot.name}`}
-                            className={COMPACT_SELECT_CLASS}
-                            disabled={unassignedUsers.length === 0}
-                            value={chosen}
-                            onChange={(e) => setPickerSelection((prev) => ({ ...prev, [key]: e.target.value }))}
-                          >
-                            {unassignedUsers.length === 0 ? (
-                              <option value="">All Ludus users assigned</option>
-                            ) : (
-                              unassignedUsers.map((u) => (
-                                <option key={u.username} value={u.username}>
-                                  {u.displayName}
-                                  {u.isAdmin ? " (admin)" : ""}
-                                </option>
-                              ))
-                            )}
-                          </select>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            className="h-8 shrink-0"
-                            disabled={!chosen || unassignedUsers.length === 0}
-                            onClick={() => addCellMember(key, "blue", idx)}
-                          >
-                            <Plus className="mr-1 h-3.5 w-3.5" />
-                            Add
-                          </Button>
-                        </div>
-                        {teamMembers.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5">
-                            {teamMembers.map((m) => (
-                              <Badge key={m.username} variant="secondary" className="gap-1 pr-1">
-                                {m.username}
-                                <button
-                                  type="button"
-                                  aria-label={`Remove ${m.username}`}
-                                  onClick={() => removeCellMember(m.username)}
-                                  className="rounded hover:bg-background/40"
-                                >
-                                  <X className="h-3 w-3" />
-                                </button>
-                              </Badge>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-
-              {/* RED, WHITE, CONTROL CELLS */}
-              <div className="space-y-3">
-                {(
-                  [
-                    {
-                      cell: "white" as const,
-                      title: "White Cell (Trainers / Assessors)",
-                      desc: "Server-enforced view-only consoles on all blue VMs, approves red effects, sends injects, views grading.",
-                      tone: "success" as const,
-                    },
-                    {
-                      cell: "red" as const,
-                      title: "Red Cell (Offensive Operators)",
-                      desc: "Interactive access to red VMs (Kali/Caldera) across all teams; queues offensive effects for approval.",
-                      tone: "error" as const,
-                    },
-                    {
-                      cell: "control" as const,
-                      title: "Exercise Control (Leads)",
-                      desc: "Manages cell rosters, exercise clock, injects, and scenario versions across the exercise.",
-                      tone: "warning" as const,
-                    },
-                  ] as const
-                ).map((group) => {
-                  const key = `cell-${group.cell}`
-                  const cellMembers = members.filter((m) => m.cell === group.cell)
-                  const chosen = pickerSelection[key] || unassignedUsers[0]?.username || ""
-                  return (
-                    <div key={group.cell} className="space-y-2 rounded-md border border-border p-3.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <h3 className="text-sm font-semibold">{group.title}</h3>
-                          <p className="text-xs text-muted-foreground">{group.desc}</p>
-                        </div>
-                        <Badge className={statusBadge(group.tone)}>{cellMembers.length}</Badge>
-                      </div>
-                      <div className="flex gap-2">
-                        <select
-                          aria-label={`Select user for ${group.title}`}
-                          className={COMPACT_SELECT_CLASS}
-                          disabled={unassignedUsers.length === 0}
-                          value={chosen}
-                          onChange={(e) => setPickerSelection((prev) => ({ ...prev, [key]: e.target.value }))}
-                        >
-                          {unassignedUsers.length === 0 ? (
-                            <option value="">All Ludus users assigned</option>
-                          ) : (
-                            unassignedUsers.map((u) => (
-                              <option key={u.username} value={u.username}>
-                                {u.displayName}
-                                {u.isAdmin ? " (admin)" : ""}
-                              </option>
-                            ))
-                          )}
-                        </select>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          className="h-8 shrink-0"
-                          disabled={!chosen || unassignedUsers.length === 0}
-                          onClick={() => addCellMember(key, group.cell, null)}
-                        >
-                          <Plus className="mr-1 h-3.5 w-3.5" />
-                          Add
-                        </Button>
-                      </div>
-                      {cellMembers.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {cellMembers.map((m) => (
-                            <Badge key={m.username} variant="secondary" className="gap-1 pr-1">
-                              {m.username}
-                              <button
-                                type="button"
-                                aria-label={`Remove ${m.username}`}
-                                onClick={() => removeCellMember(m.username)}
-                                className="rounded hover:bg-background/40"
-                              >
-                                <X className="h-3 w-3" />
-                              </button>
-                            </Badge>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
+            <CellBoard
+              users={options.users}
+              members={members.map((m) => ({ ...m, slotId: m.slotIndex === null ? null : String(m.slotIndex) }))}
+              teams={slots.map((slot, idx) => ({ id: String(idx), name: slot.name }))}
+              onMove={moveMember}
+            />
           </div>
         )}
 
@@ -1388,9 +1052,7 @@ export function ExerciseSetupWizard({
           <div className="space-y-5">
             <div className="grid gap-4 md:grid-cols-2">
               <div className="space-y-2 rounded-md border border-border p-4 text-sm">
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                  Exercise summary
-                </h3>
+                <h3 className="text-sm font-semibold">Exercise</h3>
                 <dl className="space-y-1.5 text-sm">
                   <div className="flex justify-between gap-2">
                     <dt className="text-muted-foreground">Name</dt>
@@ -1401,19 +1063,19 @@ export function ExerciseSetupWizard({
                     <dd className="font-medium text-right">{activeScenarioPreview?.label || "Default"}</dd>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <dt className="text-muted-foreground">Red operations</dt>
+                    <dt className="text-muted-foreground">Red cell</dt>
                     <dd className="font-medium text-right">
                       {redOpsMode === "manual"
-                        ? "Human-Led / Manual Red Cell"
+                        ? "Manual"
                         : controlRangeId
                           ? `Caldera (${controlRangeId})`
-                          : "Caldera (Control Zone pending)"}
+                          : "Caldera, no Control Zone yet"}
                     </dd>
                   </div>
                   <div className="flex justify-between gap-2">
                     <dt className="text-muted-foreground">Scoring</dt>
-                    <dd className="font-mono text-xs">
-                      {startingScore} pts · sweep every {checkIntervalSeconds}s
+                    <dd className="text-right">
+                      {startingScore} points, graded every {checkIntervalSeconds} seconds
                     </dd>
                   </div>
                   {rangeMode === "new" && (
@@ -1436,137 +1098,37 @@ export function ExerciseSetupWizard({
               </div>
 
               <div className="space-y-2 rounded-md border border-border p-4 text-sm">
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                  Environment pre-flight
-                </h3>
-                <ul className="space-y-2 text-xs">
-                  <li className="flex items-start gap-2">
-                    {options.preflight.ludusServiceKeyReady ? (
-                      <CheckCircle2 className={cn("mt-0.5 h-4 w-4 shrink-0", statusText("success"))} />
-                    ) : (
-                      <AlertTriangle className={cn("mt-0.5 h-4 w-4 shrink-0", statusText("warning"))} />
-                    )}
-                    <span>
-                      <strong>Ludus service API key:</strong>{" "}
-                      {options.preflight.ludusServiceKeyReady
-                        ? "Ready to broker exercise ranges."
-                        : "Will fall back to your admin session key."}
-                    </span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    {options.preflight.proxmoxServiceCredsReady ? (
-                      <CheckCircle2 className={cn("mt-0.5 h-4 w-4 shrink-0", statusText("success"))} />
-                    ) : (
-                      <AlertTriangle className={cn("mt-0.5 h-4 w-4 shrink-0", statusText("warning"))} />
-                    )}
-                    <span>
-                      <strong>Proxmox service credentials:</strong>{" "}
-                      {options.preflight.proxmoxServiceCredsReady ? (
-                        "Ready for brokered consoles & automatic QEMU grading."
-                      ) : (
-                        <>
-                          Not set yet — configure Proxmox SSH password in{" "}
-                          <Link href="/settings" className="underline">
-                            Settings
-                          </Link>{" "}
-                          (or <code>LUX_EXERCISE_PROXMOX_PASSWORD</code>) before running view-only consoles or auto-grading.
-                        </>
-                      )}
-                    </span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    {redOpsMode === "manual" || controlZoneState === "ready" ? (
-                      <CheckCircle2 className={cn("mt-0.5 h-4 w-4 shrink-0", statusText("success"))} />
-                    ) : (
-                      <AlertTriangle className={cn("mt-0.5 h-4 w-4 shrink-0", statusText("warning"))} />
-                    )}
-                    <span>
-                      <strong>Control Zone (Caldera):</strong>{" "}
-                      {redOpsMode === "manual"
-                        ? "Not required in Human-Led / Manual Red Cell mode."
-                        : controlRangeId
-                          ? controlZoneState === "ready"
-                            ? `Attached to ${controlRangeId}.`
-                            : controlZoneState === "deploying"
-                              ? `${controlRangeId} is still deploying. Run Auto-discover Caldera under User & Team Management when it finishes.`
-                              : `${controlRangeId} is not ready (${selectedControlZone?.rangeState ?? "not found on Ludus"}). Finish or repair its deploy before running automated Caldera ops.`
-                          : options.preflight.controlZoneReady
-                            ? "Ready on Ludus (select in Step 1 or attach in User & Team Management)."
-                            : "No Control Zone deployed yet — deploy one from Step 1 or the Launch Checklist before running automated Caldera ops."}
-                    </span>
-                  </li>
-                  <li className="flex items-start gap-2">
-                    {options.preflight.trainingBlueprintInstalled ? (
-                      <CheckCircle2 className={cn("mt-0.5 h-4 w-4 shrink-0", statusText("success"))} />
-                    ) : (
-                      <AlertTriangle className={cn("mt-0.5 h-4 w-4 shrink-0", statusText("info"))} />
-                    )}
-                    <span>
-                      <strong>Training range blueprint:</strong>{" "}
-                      {options.preflight.trainingBlueprintInstalled
-                        ? "Installed and selected."
-                        : "Using selected blueprint from Ludus."}
-                    </span>
-                  </li>
-                </ul>
+                <h3 className="text-sm font-semibold">Teams and users</h3>
+                <dl className="space-y-1.5">
+                  {[
+                    ...slots.map((slot, idx) => ({
+                      label: `${slot.name} (${slot.rangeId})`,
+                      people: members.filter((m) => m.cell === "blue" && m.slotIndex === idx),
+                    })),
+                    ...(["red", "white", "control"] as const).map((cell) => ({
+                      label: CELL_LABEL[cell],
+                      people: members.filter((m) => m.cell === cell),
+                    })),
+                  ].map((row) => (
+                    <div key={row.label} className="flex justify-between gap-2">
+                      <dt className="text-muted-foreground">{row.label}</dt>
+                      <dd className="text-right">{row.people.map((m) => m.username).join(", ") || "Nobody yet"}</dd>
+                    </div>
+                  ))}
+                </dl>
               </div>
             </div>
 
-            <div className="space-y-2 rounded-md border border-border p-4">
-              <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                Blue team slots ({slots.length}) &amp; cell roster ({members.length} assigned)
-              </h3>
-              <ul className="space-y-2 text-sm">
-                {slots.map((slot, idx) => {
-                  const blueList = members.filter((m) => m.cell === "blue" && m.slotIndex === idx)
-                  return (
-                    <li
-                      key={idx}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/70 px-3 py-2"
-                    >
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium">{slot.name}</span>
-                        <Badge variant="outline" className="font-mono">
-                          {slot.rangeId}
-                        </Badge>
-                        <Badge className={statusBadge(rangeMode === "hotclone" ? "success" : rangeMode === "new" ? "info" : "neutral")}>
-                          {rangeMode === "hotclone"
-                            ? "Hot Clone deploy"
-                            : rangeMode === "new"
-                              ? "Blueprint deploy"
-                              : "Attach existing range"}
-                        </Badge>
-                        {redOpsMode === "caldera" && <Badge variant="secondary">{slot.calderaTransport}</Badge>}
-                      </div>
-                      <span className="text-xs text-muted-foreground">
-                        Blue cell:{" "}
-                        {blueList.length > 0 ? blueList.map((m) => m.username).join(", ") : "assign later"}
-                      </span>
-                    </li>
-                  )
-                })}
+            {warnings.length > 0 && (
+              <ul className={cn("space-y-2 rounded-md border p-3 text-sm", statusSurface("warning"), "text-foreground")}>
+                {warnings.map((warning) => (
+                  <li key={warning} className="flex items-start gap-2">
+                    <AlertTriangle aria-hidden className={cn("mt-0.5 h-4 w-4 shrink-0", statusText("warning"))} />
+                    {warning}
+                  </li>
+                ))}
               </ul>
-              <div className="flex flex-wrap gap-4 pt-1 text-xs text-muted-foreground">
-                <span>
-                  White cell:{" "}
-                  <strong className="text-foreground">
-                    {members.filter((m) => m.cell === "white").map((m) => m.username).join(", ") || "none yet"}
-                  </strong>
-                </span>
-                <span>
-                  Red cell:{" "}
-                  <strong className="text-foreground">
-                    {members.filter((m) => m.cell === "red").map((m) => m.username).join(", ") || "none yet"}
-                  </strong>
-                </span>
-                <span>
-                  Exercise control:{" "}
-                  <strong className="text-foreground">
-                    {members.filter((m) => m.cell === "control").map((m) => m.username).join(", ") || "admins only"}
-                  </strong>
-                </span>
-              </div>
-            </div>
+            )}
 
             {slotCapacity ? (
               <HostCapacityBanner
@@ -1574,7 +1136,7 @@ export function ExerciseSetupWizard({
                 requiredCpus={slotCapacity.cpus}
                 vmCount={slotCapacity.vmCount}
                 multiplier={slots.length}
-                label={`${slots.length} blue-team range${slots.length === 1 ? "" : "s"}`}
+                label={`${slots.length} range${slots.length === 1 ? "" : "s"}`}
               />
             ) : null}
           </div>
@@ -1590,7 +1152,7 @@ export function ExerciseSetupWizard({
                 disabled={submitting !== null}
                 onClick={() => setStep((s) => Math.max(0, s - 1))}
               >
-                <ChevronLeft className="mr-1.5 h-4 w-4" />
+                <ChevronLeft />
                 Back
               </Button>
             )}
@@ -1605,7 +1167,7 @@ export function ExerciseSetupWizard({
                 onClick={() => setStep((s) => Math.min(WIZARD_STEPS.length - 1, s + 1))}
               >
                 Continue
-                <ChevronRight className="ml-1.5 h-4 w-4" />
+                <ChevronRight />
               </Button>
             ) : (
               <>
@@ -1616,8 +1178,8 @@ export function ExerciseSetupWizard({
                   disabled={submitting !== null}
                   onClick={() => void handleSubmit(false)}
                 >
-                  {submitting === "draft" && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
-                  Create Draft Only
+                  {submitting === "draft" && <Loader2 className="animate-spin" />}
+                  {rangeMode === "existing" ? "Create only" : "Create without deploying"}
                 </Button>
                 <Button
                   key="wizard-create-deploy"
@@ -1625,12 +1187,8 @@ export function ExerciseSetupWizard({
                   disabled={submitting !== null}
                   onClick={() => void handleSubmit(true)}
                 >
-                  {submitting === "deploy" && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
-                  {rangeMode === "hotclone"
-                    ? "Create Exercise & Hot Clone Ranges"
-                    : rangeMode === "new"
-                      ? "Create Exercise & Deploy Ranges"
-                      : "Create Exercise & Sync VMs"}
+                  {submitting === "deploy" && <Loader2 className="animate-spin" />}
+                  {rangeMode === "existing" ? "Create and find VMs" : "Create and deploy"}
                 </Button>
               </>
             )}

@@ -1,5 +1,5 @@
 # Operation IRON WATER — 5-Day Cyber Training Exercise Scenario
-# Import directly via LUX -> Cyber Exercise -> Scenarios & Gateway -> Import YAML
+# Import directly via LUX -> Exercise -> Scenarios -> Import .yml
 # Compatible with ryokubaka-ludus-source-meow/training-range (IT + SOC + OT).
 # Active exercise clock: 480 min/day (pause clock overnight & during lunch/Purple Time).
 

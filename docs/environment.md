@@ -49,6 +49,8 @@ Credentials LUX uses to broker exercise ranges, so cell users need no Ludus or P
 | `LUX_EXERCISE_PROXMOX_HOST` | Proxmox host for brokered exercise consoles, QEMU guest-agent grading checks, and the Caldera guest-agent relay. | `LUDUS_SSH_HOST` |
 | `LUX_EXERCISE_PROXMOX_USER` | PAM user for that Proxmox HTTP API login. | `PROXMOX_SSH_USER` (`root`) |
 | `LUX_EXERCISE_PROXMOX_PASSWORD` | Password for that user. Exercise consoles and grading fail without it. | `PROXMOX_SSH_PASSWORD` |
+| `LUX_EXERCISE_SOURCE_URL` | Git source that Exercise setup adds when the exercise blueprints are not installed on Ludus. | `https://github.com/ryokubaka/ludus-source-meow` |
+| `LUX_EXERCISE_SOURCE_REF` | Branch or tag of that source. | `main` if it holds `training-range`, else `cursor/cpt-range-blueprint-ffce` |
 
 ## GOAD
 

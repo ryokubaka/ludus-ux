@@ -14,6 +14,7 @@ import {
   snapshotExerciseSlotClean,
   syncSlotVmsFromLudus,
 } from "@/lib/exercise/slot-lifecycle"
+import { invalidateExercisePresence } from "@/lib/exercise/range-presence"
 import { isExerciseCalderaTransport, isExerciseSlotStatus } from "@/lib/exercise/types"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
@@ -99,7 +100,7 @@ export async function POST(
 
   try {
     if (action === "sync_vms") {
-      const result = await syncSlotVmsFromLudus(slot, fallbackKey)
+      const result = await syncSlotVmsFromLudus(slot, fallbackKey, { manual: true })
       logLuxRouteAction(request, admin.session, { detail: `slot=${slotId} sync_vms count=${result.synced.length}` })
       return finishAdminResponse(NextResponse.json(result), admin)
     }
@@ -162,6 +163,7 @@ export async function DELETE(
     return finishAdminResponse(NextResponse.json({ error: "Slot not found" }, { status: 404 }), admin)
   }
   deleteExerciseSlot(slotId)
+  invalidateExercisePresence(id)
   logLuxRouteAction(request, admin.session, { detail: `exercise=${id} slot=${slotId} deleted` })
   return finishAdminResponse(NextResponse.json({ ok: true }), admin)
 }

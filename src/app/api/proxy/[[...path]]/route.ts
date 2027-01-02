@@ -367,7 +367,12 @@ async function handler(
         console.info(formatAnsibleHomeRepairLogLine(linuxUser))
       }
       const poweredRangeID = request.nextUrl.searchParams.get("rangeID")?.trim() ?? ""
-      if (poweredRangeID && request.method === "PUT" && basePath === "/range/poweron" && effectiveApiKey) {
+      if (
+        poweredRangeID &&
+        ((request.method === "PUT" && basePath === "/range/poweron") ||
+          (request.method === "POST" && basePath === "/range/deploy")) &&
+        effectiveApiKey
+      ) {
         void ensureHubModeForPowerOn(poweredRangeID, effectiveApiKey).catch((err) => {
           console.error("[range-vnet] hub:", err instanceof Error ? err.message : String(err))
         })

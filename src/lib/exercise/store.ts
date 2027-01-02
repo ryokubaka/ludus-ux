@@ -93,6 +93,7 @@ type SlotRow = {
   caldera_vm_proxmox_id: number | null
   testing_enabled: number
   testing_checked_at: number | null
+  clean_snapshot_at: number | null
   status: string
   last_error: string | null
   created_at: number
@@ -119,6 +120,8 @@ type VmRow = {
   zone: string
   role_tag: string | null
   cell: string
+  removed_at: number | null
+  removed_reason: string | null
 }
 
 type EffectRow = {
@@ -265,7 +268,8 @@ function asSlot(row: SlotRow): ExerciseSlot {
     calderaVmProxmoxId: row.caldera_vm_proxmox_id,
     testingEnabled: row.testing_enabled === 1,
     testingCheckedAt: row.testing_checked_at ?? null,
-    status: isExerciseSlotStatus(row.status) ? row.status : "ready",
+    cleanSnapshotAt: row.clean_snapshot_at ?? null,
+    status: isExerciseSlotStatus(row.status) ? row.status : "not_deployed",
     lastError: row.last_error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -548,7 +552,7 @@ export function createExerciseRecord(input: {
       db.prepare(
         `INSERT INTO exercise_slots (
            id, exercise_id, name, range_id, blueprint_id, status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, 'ready', ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, 'not_deployed', ?, ?)`,
       ).run(
         `exsl_${randomUUID()}`,
         exercise.id,
@@ -824,40 +828,43 @@ export function createExerciseSlot(input: {
       ? input.calderaTransport
       : "guest_agent"
   const status: ExerciseSlotStatus =
-    input.status && isExerciseSlotStatus(input.status) ? input.status : "ready"
+    input.status && isExerciseSlotStatus(input.status) ? input.status : "not_deployed"
 
-  getDb()
-    .prepare(
-      `INSERT INTO exercise_slots (
-         id, exercise_id, name, range_id, range_number, blueprint_id,
-         hotclone_source_id, hotclone_job_id, clean_snapshot_name,
-         caldera_url, caldera_api_key_enc, caldera_transport, caldera_vm_proxmox_id,
-         status, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      id,
-      input.exerciseId,
-      name,
-      rangeId,
-      input.rangeNumber ?? null,
-      (input.blueprintId || "ryokubaka-ludus-source-meow/training-range").trim(),
-      input.hotcloneSourceId?.trim() || null,
-      input.hotcloneJobId?.trim() || null,
-      (input.cleanSnapshotName || "exercise_clean_snapshot").trim(),
-      input.calderaUrl?.trim() || null,
-      apiKeyEnc,
-      transport,
-      input.calderaVmProxmoxId ?? null,
-      status,
-      now,
-      now,
-    )
+  const insert = () => {
+    getDb()
+      .prepare(
+        `INSERT INTO exercise_slots (
+           id, exercise_id, name, range_id, range_number, blueprint_id,
+           hotclone_source_id, hotclone_job_id, clean_snapshot_name,
+           caldera_url, caldera_api_key_enc, caldera_transport, caldera_vm_proxmox_id,
+           status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.exerciseId,
+        name,
+        rangeId,
+        input.rangeNumber ?? null,
+        (input.blueprintId || "ryokubaka-ludus-source-meow/training-range").trim(),
+        input.hotcloneSourceId?.trim() || null,
+        input.hotcloneJobId?.trim() || null,
+        (input.cleanSnapshotName || "exercise_clean_snapshot").trim(),
+        input.calderaUrl?.trim() || null,
+        apiKeyEnc,
+        transport,
+        input.calderaVmProxmoxId ?? null,
+        status,
+        now,
+        now,
+      )
 
-  // Keep legacy exercises.range_id populated with the first slot if blank.
-  getDb()
-    .prepare("UPDATE exercises SET range_id = COALESCE(NULLIF(range_id, ''), ?), updated_at = ? WHERE id = ?")
-    .run(rangeId, now, input.exerciseId)
+    // Keep legacy exercises.range_id populated with the first slot if blank.
+    getDb()
+      .prepare("UPDATE exercises SET range_id = COALESCE(NULLIF(range_id, ''), ?), updated_at = ? WHERE id = ?")
+      .run(rangeId, now, input.exerciseId)
+  }
+  getDb().transaction(insert)()
 
   return getExerciseSlot(id)!
 }
@@ -877,6 +884,7 @@ export function updateExerciseSlot(
     calderaVmProxmoxId?: number | null
     testingEnabled?: boolean
     testingCheckedAt?: number | null
+    cleanSnapshotAt?: number | null
     status?: ExerciseSlotStatus
     lastError?: string | null
   },
@@ -908,6 +916,7 @@ export function updateExerciseSlot(
        caldera_vm_proxmox_id = ?,
        testing_enabled = ?,
        testing_checked_at = ?,
+       clean_snapshot_at = ?,
        status = ?,
        last_error = ?,
        updated_at = ?
@@ -929,6 +938,7 @@ export function updateExerciseSlot(
     patch.calderaVmProxmoxId !== undefined ? patch.calderaVmProxmoxId : existing.calderaVmProxmoxId,
     patch.testingEnabled !== undefined ? (patch.testingEnabled ? 1 : 0) : existing.testingEnabled ? 1 : 0,
     patch.testingCheckedAt !== undefined ? patch.testingCheckedAt : existing.testingCheckedAt,
+    patch.cleanSnapshotAt !== undefined ? patch.cleanSnapshotAt : existing.cleanSnapshotAt,
     patch.status !== undefined && isExerciseSlotStatus(patch.status) ? patch.status : existing.status,
     patch.lastError !== undefined ? patch.lastError : existing.lastError,
     Date.now(),
@@ -1022,27 +1032,48 @@ export function removeExerciseMember(exerciseId: string, username: string): void
 
 // ── VMs ───────────────────────────────────────────────────────────────────────
 
+/** VMs that exist on Ludus now. VMs marked removed are left out. */
 export function listExerciseVms(exerciseId: string, slotId?: string): ExerciseVm[] {
   const rows = slotId
     ? (getDb()
-        .prepare("SELECT * FROM exercise_vms WHERE exercise_id = ? AND slot_id = ? ORDER BY zone, name")
+        .prepare(
+          "SELECT * FROM exercise_vms WHERE exercise_id = ? AND slot_id = ? AND removed_at IS NULL ORDER BY zone, name",
+        )
         .all(exerciseId, slotId) as VmRow[])
     : (getDb()
-        .prepare("SELECT * FROM exercise_vms WHERE exercise_id = ? ORDER BY slot_id, zone, name")
+        .prepare("SELECT * FROM exercise_vms WHERE exercise_id = ? AND removed_at IS NULL ORDER BY slot_id, zone, name")
         .all(exerciseId) as VmRow[])
   return rows.map(asVm).filter((row): row is ExerciseVm => row !== null)
 }
 
+/** Every VM the exercise has had, including deleted ones. For names in reports and effect history only. */
+export function listExerciseVmHistory(exerciseId: string): ExerciseVm[] {
+  const rows = getDb()
+    .prepare("SELECT * FROM exercise_vms WHERE exercise_id = ? ORDER BY slot_id, zone, name")
+    .all(exerciseId) as VmRow[]
+  return rows.map(asVm).filter((row): row is ExerciseVm => row !== null)
+}
+
+/** VMIDs an admin took out of this slot by hand. An automatic sync must not add them back. */
+export function listUnmappedExerciseVms(slotId: string): Array<{ proxmoxId: number; name: string }> {
+  const rows = getDb()
+    .prepare(
+      "SELECT proxmox_id, name FROM exercise_vms WHERE slot_id = ? AND removed_at IS NOT NULL AND removed_reason = 'unmapped'",
+    )
+    .all(slotId) as Array<{ proxmox_id: number; name: string }>
+  return rows.map((row) => ({ proxmoxId: row.proxmox_id, name: row.name }))
+}
+
 export function getExerciseVmByProxmoxId(proxmoxId: number): ExerciseVm | null {
   const row = getDb()
-    .prepare("SELECT * FROM exercise_vms WHERE proxmox_id = ?")
+    .prepare("SELECT * FROM exercise_vms WHERE proxmox_id = ? AND removed_at IS NULL")
     .get(proxmoxId) as VmRow | undefined
   return row ? asVm(row) : null
 }
 
 export function getExerciseVmByName(rangeId: string, name: string): ExerciseVm | null {
   const row = getDb()
-    .prepare("SELECT * FROM exercise_vms WHERE range_id = ? AND lower(name) = ?")
+    .prepare("SELECT * FROM exercise_vms WHERE range_id = ? AND lower(name) = ? AND removed_at IS NULL")
     .get(rangeId.trim(), name.trim().toLowerCase()) as VmRow | undefined
   return row ? asVm(row) : null
 }
@@ -1059,6 +1090,12 @@ export function upsertExerciseVm(input: {
   zone?: ExerciseVmZone
   roleTag?: string | null
   cell: ExerciseVmCell
+  /**
+   * Set by authoritative Ludus range syncs: allows reclaiming a Proxmox VMID
+   * that Proxmox recycled after an older range was deleted (different rangeId
+   * and VM name, or an already-ended exercise).
+   */
+  allowReclaimRecycledVm?: boolean
 }): ExerciseVm {
   const exercise = getExerciseRecord(input.exerciseId)
   if (!exercise) throw new Error("Exercise not found.")
@@ -1076,10 +1113,27 @@ export function upsertExerciseVm(input: {
     throw new Error("Proxmox VM id is required.")
   }
 
-  // Enforce unique proxmox_id across exercises/slots
+  // A removed VM only keeps its VMID for reports. Proxmox may hand that VMID to another VM.
+  getDb()
+    .prepare("DELETE FROM exercise_vms WHERE proxmox_id = ? AND slot_id != ? AND removed_at IS NOT NULL")
+    .run(input.proxmoxId, slot.id)
+
+  // Enforce unique proxmox_id across active exercises/slots, while reclaiming stale
+  // rows when Proxmox recycles a VMID after a previous range is deleted.
   const conflict = getExerciseVmByProxmoxId(input.proxmoxId)
   if (conflict && (conflict.exerciseId !== exercise.id || conflict.slotId !== slot.id)) {
-    throw new Error(`Proxmox VM ${input.proxmoxId} is already mapped in another exercise slot.`)
+    const conflictExercise = getExerciseRecord(conflict.exerciseId)
+    const isEnded = conflictExercise?.status === "ended"
+    const isRecycledFromDeletedRange =
+      conflict.rangeId.trim().toUpperCase() !== slot.rangeId.trim().toUpperCase() &&
+      conflict.name.trim().toLowerCase() !== name.toLowerCase()
+    if (input.allowReclaimRecycledVm && (isEnded || isRecycledFromDeletedRange)) {
+      getDb()
+        .prepare("DELETE FROM exercise_vms WHERE slot_id = ? AND proxmox_id = ?")
+        .run(conflict.slotId, conflict.proxmoxId)
+    } else {
+      throw new Error(`Proxmox VM ${input.proxmoxId} is already mapped in another exercise slot.`)
+    }
   }
 
   const os: ExerciseVmOs = input.os && isExerciseVmOs(input.os) ? input.os : "unknown"
@@ -1099,7 +1153,9 @@ export function upsertExerciseVm(input: {
          os = excluded.os,
          zone = excluded.zone,
          role_tag = excluded.role_tag,
-         cell = excluded.cell`,
+         cell = excluded.cell,
+         removed_at = NULL,
+         removed_reason = NULL`,
     )
     .run(
       exercise.id,
@@ -1119,10 +1175,17 @@ export function upsertExerciseVm(input: {
   return getExerciseVmByProxmoxId(input.proxmoxId)!
 }
 
-export function removeExerciseVm(exerciseId: string, proxmoxId: number): void {
+/** `unmapped`: an admin took the VM out of the exercise. `gone`: the VM no longer exists on Ludus. */
+export function removeExerciseVm(
+  exerciseId: string,
+  proxmoxId: number,
+  reason: "unmapped" | "gone" = "unmapped",
+): void {
   getDb()
-    .prepare("DELETE FROM exercise_vms WHERE exercise_id = ? AND proxmox_id = ?")
-    .run(exerciseId, proxmoxId)
+    .prepare(
+      "UPDATE exercise_vms SET removed_at = ?, removed_reason = ? WHERE exercise_id = ? AND proxmox_id = ? AND removed_at IS NULL",
+    )
+    .run(Date.now(), reason, exerciseId, proxmoxId)
 }
 
 // ── Effects ───────────────────────────────────────────────────────────────────
@@ -1356,6 +1419,14 @@ export function killExerciseEffect(effectId: string, decidedBy: string, reason?:
  * Pending and rejected effects are strictly refused.
  */
 export function sendExerciseEffect(
+  effectId: string,
+  meta?: { sentBy?: string | null; calderaOperationId?: string | null; calderaLinkId?: string | null; note?: string },
+): ExerciseEffect {
+  // A sent effect always has its grade row.
+  return getDb().transaction(() => markExerciseEffectSent(effectId, meta))()
+}
+
+function markExerciseEffectSent(
   effectId: string,
   meta?: { sentBy?: string | null; calderaOperationId?: string | null; calderaLinkId?: string | null; note?: string },
 ): ExerciseEffect {

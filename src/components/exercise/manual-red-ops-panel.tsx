@@ -1,14 +1,13 @@
 "use client"
 
-import { useMemo, useState } from "react"
-import Link from "next/link"
-import { CheckCircle2, ClipboardCheck, ShieldAlert, XCircle } from "lucide-react"
+import { useMemo, useRef, useState } from "react"
+import { CheckCircle2 } from "lucide-react"
+import { EffectStatusBadge, EffectWaiting } from "@/components/exercise/exercise-status"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Badge } from "@/components/ui/badge"
-import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
+import { statusSurface } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
 import { formatActionDateTime } from "@/lib/exercise/format-time"
 import { AUTO_TARGET_VM, resolveTargetVmSelection } from "@/lib/exercise/options-helpers"
@@ -18,9 +17,8 @@ import type {
   ExerciseEffect,
   ExerciseSlot,
 } from "@/lib/exercise/types"
-
-const SELECT_CLASS =
-  "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+import { SELECT_CLASS } from "@/components/exercise/select-class"
+import { sameSeat, type ProposalTemplate } from "@/lib/exercise/proposal-history"
 
 const MITRE_TACTICS = [
   "Reconnaissance",
@@ -50,14 +48,15 @@ export interface ManualRedOpsPanelProps {
     zone: string
     roleTag: string | null
   }>
-  effects: ExerciseEffect[]
+  effects: Array<ExerciseEffect & { targetName?: string | null }>
   cell: ExerciseCell | "admin"
   canChooseEffect: boolean
   canApproveEffect: boolean
   canSendApprovedEffect: boolean
   canKillCaldera: boolean
-  canSeeGrading: boolean
   busy: string | null
+  /** Attacks proposed before, here or in earlier exercises. */
+  history?: readonly ProposalTemplate[]
   onProposeEffect: (input: {
     slotId: string | null
     catalogId: string
@@ -81,8 +80,8 @@ export function ManualRedOpsPanel({
   canApproveEffect,
   canSendApprovedEffect,
   canKillCaldera,
-  canSeeGrading,
   busy,
+  history = [],
   onProposeEffect,
   onEffectAction,
 }: ManualRedOpsPanelProps) {
@@ -97,6 +96,7 @@ export function ManualRedOpsPanel({
   const [targetVmId, setTargetVmId] = useState<string>(AUTO_TARGET_VM)
   const [statusFilter, setStatusFilter] = useState<"all" | "pending" | "approved" | "sent">("all")
 
+  const formRef = useRef<HTMLDivElement>(null)
   const slotTargets = useMemo(
     () => (selectedSlotId ? effectTargets.filter((t) => t.slotId === selectedSlotId) : effectTargets),
     [effectTargets, selectedSlotId],
@@ -130,6 +130,25 @@ export function ManualRedOpsPanel({
     for (const t of effectTargets) map.set(t.proxmoxId, t.name)
     return map
   }, [effectTargets])
+
+  /** Fill the form from an earlier attack. Nothing is sent until the person asks for approval. */
+  function reuse(template: Omit<ProposalTemplate, "exerciseName" | "usedAt">) {
+    const inCatalog = catalog.some((c) => c.id === template.catalogId)
+    setProposalMode(inCatalog ? "catalog" : "custom")
+    if (inCatalog) {
+      setCatalogId(template.catalogId)
+    } else {
+      setCustomTitle(template.label)
+      setCustomTactic(template.mitreTactic || "Execution")
+      setCustomTechnique(template.mitreTechnique ?? "")
+    }
+    setObjectiveNote(template.objectiveNote)
+    const target = template.targetName
+      ? slotTargets.find((t) => sameSeat(t.name, template.targetName!))
+      : undefined
+    setTargetVmId(target ? String(target.proxmoxId) : AUTO_TARGET_VM)
+    formRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" })
+  }
 
   async function handleSubmit() {
     if (proposalMode === "catalog" && activeCatalogItem) {
@@ -166,72 +185,86 @@ export function ManualRedOpsPanel({
 
   return (
     <div className="space-y-6">
-      <Card>
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
-          <div>
-            <CardTitle className="flex items-center gap-2 text-base font-semibold">
-              <ClipboardCheck className="h-4 w-4 text-muted-foreground" />
-              Human-Led Red Operations &amp; White Cell Deconfliction
-            </CardTitle>
-            <p className="mt-1 text-xs text-muted-foreground">
-              No Control Zone or Caldera server is required. Red Cell operators run their own range tools independently while logging planned objectives here for White Cell approval, timestamped execution tracking, out-of-band QEMU verification checks, and After-Action Reports.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {slots.length > 0 && (
-              <select
-                aria-label="Target blue team slot"
-                className="h-9 rounded-md border border-input bg-background px-2.5 text-sm"
-                value={selectedSlotId}
-                onChange={(e) => onSelectSlotId(e.target.value)}
-              >
-                {slots.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name} ({s.rangeId})
-                  </option>
-                ))}
-              </select>
-            )}
-            {canSeeGrading && (
-              <Button asChild size="sm" variant="outline">
-                <Link href="/exercise/grading">Open Grading &amp; AAR</Link>
-              </Button>
-            )}
-          </div>
-        </CardHeader>
-      </Card>
+      {slots.length > 1 && (
+        <div className="flex items-center gap-2">
+          <Label htmlFor="manual-team">Team</Label>
+          <select
+            id="manual-team"
+            className="h-9 min-w-56 rounded-md border border-input bg-background px-2.5 text-sm"
+            value={selectedSlotId}
+            onChange={(e) => onSelectSlotId(e.target.value)}
+          >
+            {slots.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {canChooseEffect && (
-        <Card>
+        <Card ref={formRef}>
           <CardHeader className="pb-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle className="text-base font-semibold">Propose Red Objective for White Cell Approval</CardTitle>
+              <div>
+                <CardTitle className="text-base font-semibold">Propose an attack</CardTitle>
+                <p className="text-xs text-muted-foreground">
+                  White cell approves it. Run it with your own tools, then mark it done here.
+                </p>
+              </div>
               <div className="flex gap-1.5">
+                {catalog.length > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={proposalMode === "catalog" ? "secondary" : "ghost"}
+                    aria-pressed={proposalMode === "catalog"}
+                    title="Graded automatically"
+                    onClick={() => setProposalMode("catalog")}
+                  >
+                    From the scenario
+                  </Button>
+                )}
                 <Button
                   type="button"
                   size="sm"
-                  variant={proposalMode === "catalog" ? "default" : "outline"}
-                  disabled={catalog.length === 0}
-                  onClick={() => setProposalMode("catalog")}
-                >
-                  Scenario Objective (with auto-check)
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={proposalMode === "custom" ? "default" : "outline"}
+                  variant={proposalMode === "custom" ? "secondary" : "ghost"}
+                  aria-pressed={proposalMode === "custom"}
+                  title="White cell grades it by hand"
                   onClick={() => setProposalMode("custom")}
                 >
-                  Custom Objective
+                  Something else
                 </Button>
               </div>
             </div>
           </CardHeader>
           <CardContent className="space-y-4">
+            {history.length > 0 && (
+              <div className="space-y-2">
+                <Label htmlFor="manual-reuse">Start from an earlier proposal</Label>
+                <select
+                  id="manual-reuse"
+                  className={SELECT_CLASS}
+                  value=""
+                  onChange={(e) => {
+                    const picked = history[Number(e.target.value)]
+                    if (e.target.value && picked) reuse(picked)
+                  }}
+                >
+                  <option value="">Choose one…</option>
+                  {history.map((t, index) => (
+                    <option key={`${t.usedAt}-${index}`} value={String(index)}>
+                      {[t.label, t.mitreTechnique, t.targetName, t.exerciseName].filter(Boolean).join(" · ")}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             {proposalMode === "catalog" && activeCatalogItem ? (
               <div className="grid gap-4 md:grid-cols-2">
                 <div className="space-y-2">
-                  <Label htmlFor="manual-cat-select">Scenario objective</Label>
+                  <Label htmlFor="manual-cat-select">Attack</Label>
                   <select
                     id="manual-cat-select"
                     className={SELECT_CLASS}
@@ -248,17 +281,17 @@ export function ManualRedOpsPanel({
                   <p className="text-xs text-muted-foreground">{activeCatalogItem.summary}</p>
                 </div>
                 <div className="space-y-2">
-                  <Label htmlFor="manual-cat-target">Target Blue VM</Label>
+                  <Label htmlFor="manual-cat-target">Target VM</Label>
                   <select
                     id="manual-cat-target"
                     className={SELECT_CLASS}
                     value={resolvedTargetId}
                     onChange={(e) => setTargetVmId(e.target.value)}
                   >
-                    <option value="">Slot-wide / unspecified</option>
+                    <option value="">Any VM</option>
                     {slotTargets.map((t) => (
                       <option key={t.proxmoxId} value={String(t.proxmoxId)}>
-                        {t.name} ({t.zone.toUpperCase()})
+                        {t.name}
                       </option>
                     ))}
                   </select>
@@ -267,12 +300,12 @@ export function ManualRedOpsPanel({
             ) : (
               <div className="grid gap-4 md:grid-cols-4">
                 <div className="space-y-2 md:col-span-2">
-                  <Label htmlFor="manual-custom-title">Planned objective / activity</Label>
+                  <Label htmlFor="manual-custom-title">What you plan to do</Label>
                   <Input
                     id="manual-custom-title"
                     value={customTitle}
                     onChange={(e) => setCustomTitle(e.target.value)}
-                    placeholder="e.g. Kerberoasting service accounts from WS01"
+                    placeholder="Kerberoast service accounts from WS01"
                   />
                 </div>
                 <div className="space-y-2">
@@ -296,21 +329,21 @@ export function ManualRedOpsPanel({
                     id="manual-custom-tech"
                     value={customTechnique}
                     onChange={(e) => setCustomTechnique(e.target.value)}
-                    placeholder="e.g. T1558.003"
+                    placeholder="T1558.003"
                   />
                 </div>
                 <div className="space-y-2 md:col-span-2">
-                  <Label htmlFor="manual-custom-target">Target Blue VM</Label>
+                  <Label htmlFor="manual-custom-target">Target VM</Label>
                   <select
                     id="manual-custom-target"
                     className={SELECT_CLASS}
                     value={resolvedTargetId}
                     onChange={(e) => setTargetVmId(e.target.value)}
                   >
-                    <option value="">Slot-wide / unspecified</option>
+                    <option value="">Any VM</option>
                     {slotTargets.map((t) => (
                       <option key={t.proxmoxId} value={String(t.proxmoxId)}>
-                        {t.name} ({t.zone.toUpperCase()})
+                        {t.name}
                       </option>
                     ))}
                   </select>
@@ -319,12 +352,12 @@ export function ManualRedOpsPanel({
             )}
 
             <div className="space-y-2">
-              <Label htmlFor="manual-objective-note">Deconfliction notes / expected observable artifacts</Label>
+              <Label htmlFor="manual-objective-note">Notes for white cell (optional)</Label>
               <Input
                 id="manual-objective-note"
                 value={objectiveNote}
                 onChange={(e) => setObjectiveNote(e.target.value)}
-                placeholder="Scope notes, expected Sysmon/Zeek telemetry, or rollback criteria for White Cell review"
+                placeholder="Scope, what blue should be able to see, how to undo it"
               />
             </div>
 
@@ -334,7 +367,7 @@ export function ManualRedOpsPanel({
                 disabled={busy !== null || (proposalMode === "custom" && !customTitle.trim())}
                 onClick={() => void handleSubmit()}
               >
-                Submit for White Cell Approval
+                Ask for approval
               </Button>
             </div>
           </CardContent>
@@ -344,13 +377,7 @@ export function ManualRedOpsPanel({
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
           <div className="flex flex-wrap items-center gap-2">
-            <CardTitle className="text-base font-semibold">Deconfliction &amp; Execution Log</CardTitle>
-            {pendingCount > 0 && (
-              <Badge className={statusBadge("warning")}>{pendingCount} awaiting White approval</Badge>
-            )}
-            {approvedCount > 0 && (
-              <Badge className={statusBadge("info")}>{approvedCount} approved · ready to log</Badge>
-            )}
+            <CardTitle className="text-base font-semibold">Attacks</CardTitle>
           </div>
           <div className="flex flex-wrap gap-1.5">
             {(["all", "pending", "approved", "sent"] as const).map((f) => (
@@ -358,21 +385,34 @@ export function ManualRedOpsPanel({
                 key={f}
                 type="button"
                 size="sm"
-                variant={statusFilter === f ? "default" : "outline"}
+                variant={statusFilter === f ? "secondary" : "ghost"}
+                aria-pressed={statusFilter === f}
                 onClick={() => setStatusFilter(f)}
               >
-                {f === "all" ? "All" : f === "pending" ? "Pending" : f === "approved" ? "Approved" : "Executed"}
+                {
+                  {
+                    all: "All",
+                    pending: pendingCount > 0 ? `To approve (${pendingCount})` : "To approve",
+                    approved: approvedCount > 0 ? `To run (${approvedCount})` : "To run",
+                    sent: "Done",
+                  }[f]
+                }
               </Button>
             ))}
           </div>
         </CardHeader>
         <CardContent>
           {slotEffects.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No exercise objectives logged for this filter yet.</p>
+            <p className="text-sm text-muted-foreground">
+              {statusFilter === "all" ? "None proposed yet." : "None match this filter."}
+            </p>
           ) : (
             <ul className="space-y-3">
               {slotEffects.map((fx) => {
-                const targetName = fx.targetProxmoxId ? targetNameById.get(fx.targetProxmoxId) : null
+                const targetName = fx.targetProxmoxId
+                  ? (targetNameById.get(fx.targetProxmoxId) ?? fx.targetName ?? null)
+                  : null
+                const facts = [targetName, fx.mitreTactic, fx.mitreTechnique].filter(Boolean)
                 const note = fx.params?.objectiveNote
                 return (
                   <li
@@ -390,42 +430,10 @@ export function ManualRedOpsPanel({
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-medium text-foreground">{fx.label}</span>
-                          <Badge
-                            className={statusBadge(
-                              fx.status === "sent"
-                                ? "success"
-                                : fx.status === "approved"
-                                  ? "info"
-                                  : fx.status === "pending"
-                                    ? "warning"
-                                    : fx.status === "rejected" || fx.status === "failed"
-                                      ? "error"
-                                      : "neutral",
-                            )}
-                          >
-                            {fx.status === "pending"
-                              ? "Pending White approval"
-                              : fx.status === "approved"
-                                ? "Approved — ready to execute"
-                                : fx.status === "sent"
-                                  ? "Executed & logged"
-                                  : fx.status === "killed"
-                                    ? "Ended"
-                                    : fx.status}
-                          </Badge>
-                          {fx.mitreTactic && <Badge variant="outline">{fx.mitreTactic}</Badge>}
-                          {fx.mitreTechnique && (
-                            <Badge variant="outline" className="font-mono">
-                              {fx.mitreTechnique}
-                            </Badge>
-                          )}
-                          {targetName && (
-                            <Badge variant="secondary" className="font-mono">
-                              {targetName}
-                            </Badge>
-                          )}
-                          {fx.checkSpec && <Badge variant="outline">Auto QEMU check</Badge>}
+                          <EffectStatusBadge status={fx.status} />
+                          <EffectWaiting effect={fx} />
                         </div>
+                        {facts.length > 0 && <p className="text-xs text-muted-foreground">{facts.join(" · ")}</p>}
                         {note && <p className="text-xs text-muted-foreground">{note}</p>}
                         <p className="text-xs text-muted-foreground">
                           Proposed by <strong>{fx.chosenBy}</strong> · {formatActionDateTime(fx.chosenAt)}
@@ -439,13 +447,33 @@ export function ManualRedOpsPanel({
                           {fx.sentAt ? (
                             <>
                               {" "}
-                              · Logged executed{fx.sentBy ? ` by ${fx.sentBy}` : ""} ({formatActionDateTime(fx.sentAt)})
+                              · Run{fx.sentBy ? ` by ${fx.sentBy}` : ""} ({formatActionDateTime(fx.sentAt)})
                             </>
                           ) : null}
                         </p>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {canChooseEffect && !fx.catalogId.startsWith("caldera:") && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            aria-label={`Use again: ${fx.label}`}
+                            onClick={() =>
+                              reuse({
+                                catalogId: fx.catalogId,
+                                label: fx.label,
+                                mitreTactic: fx.mitreTactic,
+                                mitreTechnique: fx.mitreTechnique,
+                                objectiveNote: fx.params?.objectiveNote ?? "",
+                                targetName: fx.targetName ?? null,
+                              })
+                            }
+                          >
+                            Use again
+                          </Button>
+                        )}
                         {fx.status === "pending" && canApproveEffect && (
                           <>
                             <Button
@@ -454,8 +482,7 @@ export function ManualRedOpsPanel({
                               disabled={busy !== null}
                               onClick={() => void onEffectAction(fx.id, "approve")}
                             >
-                              <CheckCircle2 className="mr-1 h-3.5 w-3.5" />
-                              Approve
+                              <CheckCircle2 /> Approve
                             </Button>
                             <Button
                               type="button"
@@ -464,7 +491,6 @@ export function ManualRedOpsPanel({
                               disabled={busy !== null}
                               onClick={() => void onEffectAction(fx.id, "reject")}
                             >
-                              <XCircle className="mr-1 h-3.5 w-3.5" />
                               Reject
                             </Button>
                           </>
@@ -476,7 +502,7 @@ export function ManualRedOpsPanel({
                             disabled={busy !== null}
                             onClick={() => void onEffectAction(fx.id, "send")}
                           >
-                            Log Executed
+                            Mark done
                           </Button>
                         )}
                         {fx.status === "sent" && canKillCaldera && (
@@ -487,8 +513,7 @@ export function ManualRedOpsPanel({
                             disabled={busy !== null}
                             onClick={() => void onEffectAction(fx.id, "kill")}
                           >
-                            <ShieldAlert className="mr-1 h-3.5 w-3.5" />
-                            Mark Ended
+                            Mark stopped
                           </Button>
                         )}
                       </div>

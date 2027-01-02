@@ -38,7 +38,7 @@
 - **`14:30` (`MSEL-106`):** Staged `C:\ProgramData\mmwa_healthcheck.ps1` on `WS02` (`T1105` / `T1036` masquerading).
 
 ### 2. What Blue Team Should Have Seen
-- **Security Onion 3.3 / Elastic Security (KQL):**
+- **Security Onion 3.5 / Elastic Security (KQL):**
   ```kql
   event.code: "1" AND host.name: ("WS01*" OR "WS02*") AND
   (process.name: ("whoami.exe" OR "ipconfig.exe" OR "powershell.exe") OR process.parent.executable: *ProgramData*)

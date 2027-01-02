@@ -34,7 +34,7 @@ Defend Meridian Municipal Water Authority's Enterprise IT domain (`meow.local`),
 ### Commander's Intent (Priority Order)
 1. **Protect Life-Safety & Water Process Integrity (VLAN 40 OT):** Keep the chemical dosing / tank setpoint (`Holding Register 2 = 50`) stable and uncorrupted. Never blindly reboot or wipe OT controllers (`plc`, `sim`, `hmi`) without assessing operational impact and notifying White Cell.
 2. **Protect Active Directory & Identity (`DC01` / `meow.local`):** Prevent or rapidly evict unauthorized accounts, rogue persistence, and privilege escalation.
-3. **Preserve Telemetry & Visibility:** Keep Sysmon, Elastic Agent, Security Onion 3.3, and Velociraptor operational—an adversary who blinds your sensors owns the battlespace.
+3. **Preserve Telemetry & Visibility:** Keep Sysmon, Elastic Agent, Security Onion 3.5, and Velociraptor operational—an adversary who blinds your sensors owns the battlespace.
 4. **Respond & Communicate Like Professionals:** Acknowledge White Cell / Utility Management notifications promptly in LUX's **Notifications** tab, submit structured Incident Reports (IRs) with concrete evidence (host, PID, file hash/path, account, timeline), and maintain disciplined shift handovers.
 
 ---
@@ -45,7 +45,7 @@ Defend Meridian Municipal Water Authority's Enterprise IT domain (`meow.local`),
 - Monitor, hunt, and investigate across all **Blue VMs** assigned to your slot (`DC01`, `WS01`, `WS02`, `ANALYST01`, `velo`, `openvas`, `so`, `hmi`, `plc`, `sim`).
 - Terminate malicious processes, delete unauthorized files, disable/remove rogue user accounts and scheduled tasks, remove malicious cron jobs, restart stopped defensive services (such as `Sysmon64`), and restore tampered OT Modbus setpoints back to baseline (`50`).
 - Apply host-based firewall hardening, password rotations for compromised *non-scoring* accounts, and Velociraptor / Security Onion detection rules inside your assigned VMs.
-- Use LUX's brokered **VMs & Consoles** tab to open web consoles and power-manage your own Blue VMs when operationally justified.
+- Use LUX's **VMs** tab to open web consoles and power-manage your own Blue VMs when operationally justified.
 
 ### Prohibited Actions (Blue Team MUST NOT)
 Violations of the Rules of Engagement below are automatically flagged to White Cell in LUX, incur grading penalties upon White Cell review, and can trigger **operational consequence branches** (such as forced plant outages):
@@ -54,7 +54,7 @@ Violations of the Rules of Engagement below are automatically flagged to White C
 - **No Uncoordinated OT Reboots / Shutdowns:** Never power off or reset `plc`, `sim`, or `hmi` without first coordinating with Plant Operations (White Cell)—uncoordinated power events trigger hospital pressure advisories and mandatory recovery procedures.
 - **No Counter-Attack / Hack-Back:** Never scan, exploit, or attack outside your Blue network zones (VLAN 10, 20, 40) or target LUX, Proxmox, WireGuard, or other Blue Teams.
 - **No Tampering with the Simulated Internet:** VLAN 50 is exercise infrastructure. Do not scan, log in to, reconfigure, or shut down the `*-inet` host.
-- **No Destroying Core Infrastructure:** Do not intentionally shut down `DC01` or `so33` to "prevent attacks" (availability matters, and offline VMs do not score as remediated!).
+- **No Destroying Core Infrastructure:** Do not intentionally shut down `DC01` or `so35` to "prevent attacks" (availability matters, and offline VMs do not score as remediated!).
 - **No Tampering with Virtualization Agents:** Do **not** disable, uninstall, or block `QEMU-GA` / `qemu-guest-agent` on any VM. Exercise Control uses the hypervisor guest agent strictly for out-of-band health and scoring telemetry.
 - **No Accessing VMs During PAUSEX or Bypassing LUX:** Do not attempt VM/console access during PAUSEX or direct range-wide API/snapshot/destroy calls.
 - **No Sharing Between Blue Teams:** If multiple Blue Teams are running simultaneously, do not share IOCs, alerts, or remediation steps across teams until Purple Time.
@@ -77,7 +77,7 @@ graph TB
         OVAS["openvas · 10.X.10.21<br/>Greenbone / OpenVAS :443"]
     end
     subgraph V20["VLAN 20 — Security Operations"]
-        SO["so33 · 10.X.20.20<br/>Security Onion 3.3 + Elastic :443"]
+        SO["so35 · 10.X.20.20<br/>Security Onion 3.5 + Elastic :443"]
     end
     subgraph V40["VLAN 40 — Water Treatment OT / ICS"]
         HMI["hmi · 10.X.40.10<br/>FUXA SCADA HMI :1881"]
@@ -109,7 +109,7 @@ graph TB
 | `ANALYST01` | `10.X.10.13` | Windows 11 Enterprise | **Primary Blue Team Console** — use its browser to reach Security Onion, Velociraptor, OpenVAS, and FUXA HMI |
 | `velo` | `10.X.10.20` | Debian 13 | Velociraptor Server (`https://10.X.10.20:8889`) — fleet-wide endpoint hunt, artifact collection, live VQL & remediation |
 | `openvas` | `10.X.10.21` | Debian 13 | Greenbone / OpenVAS (`https://10.X.10.21`) — vulnerability & exposure scanning |
-| `so33` | `10.X.20.20` | Security Onion 3.3 | SOC SIEM, Elastic Security, Zeek, Suricata (`https://10.X.20.20`) — sniffs VLAN 10 IT traffic + ingests Elastic/Sysmon logs |
+| `so35` | `10.X.20.20` | Security Onion 3.5 | SOC SIEM, Elastic Security, Zeek, Suricata (`https://10.X.20.20`) — sniffs VLAN 10 IT traffic + ingests Elastic/Sysmon logs |
 | `hmi` | `10.X.40.10` | Debian 13 | FUXA SCADA HMI (`http://10.X.40.10:1881`) — operator interface to water plant PLC & simulator |
 | `plc` | `10.X.40.20` | Debian 13 | OpenPLC Runtime v4 (`https://10.X.40.20:8443`, Modbus TCP `:502`) |
 | `sim` | `10.X.40.30` | Debian 13 | Water Tank & Pump Process Simulator (Modbus TCP `:502`) |
@@ -130,7 +130,7 @@ graph TB
 | LUX Web Portal | *(assigned by ExCon)* | *(assigned by ExCon)* | Your team's Blue Cell login |
 | Active Directory (`meow.local`) | `MEOW\domainadmin` | `password` | Domain Admin for incident response |
 | Windows Local Admin | `localuser` | `password` | Local admin on `DC01`, `WS01`, `WS02`, `ANALYST01` |
-| Security Onion 3.3 Web UI | `onion@ludus.local` | `MeowMeow123` | Open from `ANALYST01` at `https://10.X.20.20` |
+| Security Onion 3.5 Web UI | `onion@ludus.local` | `MeowMeow123` | Open from `ANALYST01` at `https://10.X.20.20` |
 | Security Onion SSH | `onion` | `onion` | Sensor/SIEM troubleshooting |
 | Velociraptor GUI | `admin` | `MeowMeow123` | Open from `ANALYST01` at `https://10.X.10.20:8889` |
 | OpenVAS / Greenbone | `admin` | `MeowMeow123` | Open from `ANALYST01` at `https://10.X.10.21` |
@@ -140,12 +140,12 @@ graph TB
 
 ## 5. Using the LUX Blue Team Portal
 
-Sign in to LUX with your assigned Blue account and open **Cyber Exercise** in the left navigation:
+Sign in to LUX with your assigned Blue account and open **Exercise** in the left navigation:
 
-1. **VMs & Consoles:** Lists all Blue VMs in your slot grouped by zone (`IT`, `SOC`, `OT`). Click **Console** to open a live interactive browser console (no local client required). You can also **Start**, **Restart**, or **Stop** your own Blue VMs if needed.
+1. **VMs:** Lists all Blue VMs in your slot grouped by zone (`IT`, `SOC`, `OT`). Click **Console** to open a live interactive browser console (no local client required). You can also **Start**, **Restart**, or **Stop** your own Blue VMs if needed.
 2. **Notifications:** Displays messages from MMWA Leadership, Plant Operations, IT Help Desk, and White Cell.
    - A highlighted badge on the **Notifications** tab means **unacknowledged messages are waiting**.
-   - Read each message carefully and click **Acknowledge** once your team has received and actioned it (if you clicked early by mistake, use **Rescind ack**). Response time is tracked as part of operational readiness!
+   - Read each message carefully and click **Mark as read** once your team has received and actioned it (if you clicked early by mistake, use **Mark as unread**). Response time is tracked as part of operational readiness!
 3. **Exercise Clock & PAUSEX:** Shows the current active exercise time (`RUNNING` or `PAUSED`). Whenever Exercise Control pauses the exercise (**PAUSEX** — for lunch, Purple Time, overnight, or a `NO DUFF` safety stop), Blue Team VM and console access is automatically suspended and any open Blue consoles are immediately disconnected until the exercise resumes.
 
 > **Note:** White Cell assessors may occasionally observe your consoles in **strict read-only mode**—they cannot move your mouse, type, or alter your work. Blue Team does not have visibility into Red Team tools or live grading scores during active play; detailed feedback is shared during daily **Purple Time**.
@@ -170,7 +170,7 @@ Sign in to LUX with your assigned Blue account and open **Cyber Exercise** in th
 
 ### Recommended Team Structure (Adapt for 2–6 Defenders)
 - **Team Lead / Incident Commander:** Owns prioritization, White Cell communications, Notification acknowledgements, and SITREPs.
-- **SOC / SIEM Analyst:** Monitors Security Onion 3.3 (Alerts, Hunt, Kibana/Elastic, Zeek/Suricata) and correlates network + Sysmon events.
+- **SOC / SIEM Analyst:** Monitors Security Onion 3.5 (Alerts, Hunt, Kibana/Elastic, Zeek/Suricata) and correlates network + Sysmon events.
 - **Endpoint / Threat Hunter:** Drives Velociraptor fleet hunts (`Windows.System.TaskScheduler`, `Windows.Sys.Users`, `Windows.System.Services`, `Windows.Detection.Autoruns`), acquires forensic artifacts, and executes host containment.
 - **OT / ICS Defender:** Monitors `hmi` (`FUXA`), `plc` (`OpenPLC`), and `sim` (`Modbus TCP :502`), watches for unauthorized VLAN 10 → VLAN 40 sessions, and validates process register stability.
 
@@ -184,7 +184,7 @@ Sign in to LUX with your assigned Blue account and open **Cyber Exercise** in th
 - [ ] Verify `hmi` (`10.X.40.10`) Linux baseline: `/etc/passwd` users, `/etc/cron.d/` entries, active SSH sessions, and FUXA HMI reading `sim` Holding Register `2 = 50`.
 - [ ] Baseline Active Directory: privileged and nested group membership, domain trusts, and Group Policy links.
 - [ ] Note which domain users are logged in to `WS01`/`WS02` and what their normal web and Office activity looks like.
-- [ ] Confirm Security Onion 3.3 shows fresh Sysmon Event ID 1 (Process Create) and Event ID 3 (Network Connect) logs from all Windows hosts.
+- [ ] Confirm Security Onion 3.5 shows fresh Sysmon Event ID 1 (Process Create) and Event ID 3 (Network Connect) logs from all Windows hosts.
 - [ ] Acknowledge the **STARTEX Welcome Notification** in LUX **Notifications** to verify comms.
 
 ---

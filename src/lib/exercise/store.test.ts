@@ -36,6 +36,7 @@ import {
   listExerciseGrades,
   listExerciseInjects,
   listExerciseSlots,
+  listExerciseVms,
   recordExerciseGrade,
   sendExerciseEffect,
   setExerciseMember,
@@ -508,5 +509,56 @@ describe("Red operations mode and shared Control Zone settings", () => {
       controlCalderaVmProxmoxId: 125,
     })
     expect(getExerciseControlCalderaApiKey(id)).toBe("old-zone-key")
+  })
+
+  it("reclaims a recycled Proxmox VMID during Ludus sync while still blocking active same-VM duplicates", () => {
+    const oldEx = createExerciseRecord({ name: "Old Range Exercise", rangeId: "EX1", createdBy: "admin" })
+    const oldSlot = listExerciseSlots(oldEx.id)[0]!
+    upsertExerciseVm({
+      exerciseId: oldEx.id,
+      slotId: oldSlot.id,
+      proxmoxId: 127,
+      name: "EX1-target01",
+      cell: "blue",
+    })
+
+    const newEx = createExerciseRecord({ name: "New Range Exercise", rangeId: "MAN1", createdBy: "admin" })
+    const newSlot = listExerciseSlots(newEx.id)[0]!
+
+    // Without allowReclaimRecycledVm, manual duplicate mapping still fails
+    expect(() =>
+      upsertExerciseVm({
+        exerciseId: newEx.id,
+        slotId: newSlot.id,
+        proxmoxId: 127,
+        name: "MAN1-target01",
+        cell: "blue",
+      }),
+    ).toThrow(/already mapped/)
+
+    // Same-range / same-name active conflict is still rejected even with allowReclaimRecycledVm
+    expect(() =>
+      upsertExerciseVm({
+        exerciseId: newEx.id,
+        slotId: newSlot.id,
+        proxmoxId: 127,
+        name: "EX1-target01",
+        cell: "blue",
+        allowReclaimRecycledVm: true,
+      }),
+    ).toThrow(/already mapped/)
+
+    // Recycled VMID (different rangeId + different VM name) is reclaimed cleanly on Ludus sync
+    const reclaimed = upsertExerciseVm({
+      exerciseId: newEx.id,
+      slotId: newSlot.id,
+      proxmoxId: 127,
+      name: "MAN1-target01",
+      cell: "blue",
+      allowReclaimRecycledVm: true,
+    })
+    expect(reclaimed.exerciseId).toBe(newEx.id)
+    expect(reclaimed.name).toBe("MAN1-target01")
+    expect(listExerciseVms(oldEx.id)).toHaveLength(0)
   })
 })

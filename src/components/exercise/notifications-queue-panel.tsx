@@ -1,13 +1,12 @@
 "use client"
 
 import { useEffect, useMemo, useState } from "react"
-import { Bell, Clock, RotateCcw } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
-import { statusBadge, statusSurface, statusText } from "@/lib/ui/status-colors"
+import { statusBadge, statusSurface } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
 import { formatActionDateTime, formatDurationShort } from "@/lib/exercise/format-time"
 import { canAcknowledgeInject } from "@/lib/exercise/access"
@@ -18,9 +17,7 @@ import type {
   ExerciseSlot,
   ExerciseStatus,
 } from "@/lib/exercise/types"
-
-const SELECT_CLASS =
-  "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+import { SELECT_CLASS } from "@/components/exercise/select-class"
 
 export interface NotificationTemplateOption {
   id: string
@@ -53,6 +50,13 @@ export interface NotificationsQueuePanelProps {
     injectId: string,
     action: "deliver" | "cancel" | "acknowledge" | "rescind_ack",
   ) => Promise<void>
+}
+
+const AUDIENCE_TEXT: Record<ExerciseInjectAudience, string> = {
+  blue: "blue cell",
+  red: "red cell",
+  white: "white cell",
+  all: "all cells",
 }
 
 export function isQueuedNotificationDue(
@@ -104,18 +108,10 @@ export function NotificationsQueuePanel({
 
   const slotById = useMemo(() => new Map(slots.map((s) => [s.id, s])), [slots])
 
-  const pendingCountBySlot = useMemo(() => {
-    const counts = new Map<string, number>()
-    let total = 0
-    for (const inj of injects) {
-      if (inj.status === "delivered" && !inj.acknowledgedBy) {
-        total++
-        const key = inj.slotId || "__global__"
-        counts.set(key, (counts.get(key) ?? 0) + 1)
-      }
-    }
-    return { counts, total }
-  }, [injects])
+  const pendingAckCount = useMemo(
+    () => injects.filter((i) => i.status === "delivered" && !i.acknowledgedBy).length,
+    [injects],
+  )
 
   const filteredInjects = useMemo(() => {
     return injects.filter((inj) => {
@@ -130,22 +126,10 @@ export function NotificationsQueuePanel({
     })
   }, [injects, filterSlotId, filterStatus])
 
-  const acknowledgedCount = useMemo(
-    () => injects.filter((i) => i.status === "delivered" && Boolean(i.acknowledgedBy)).length,
-    [injects],
-  )
   const scheduledCount = useMemo(
     () => injects.filter((i) => i.status === "scheduled").length,
     [injects],
   )
-  const dueQueuedCount = useMemo(
-    () =>
-      canManageClockAndInjects
-        ? injects.filter((i) => isQueuedNotificationDue(i, elapsedClockMs, exerciseStatus)).length
-        : 0,
-    [canManageClockAndInjects, injects, elapsedClockMs, exerciseStatus],
-  )
-
   function applyPreset(id: string) {
     setPresetId(id)
     const preset = templates.find((t) => t.id === id)
@@ -191,25 +175,22 @@ export function NotificationsQueuePanel({
       {canManageClockAndInjects && (
         <Card>
           <CardHeader>
-            <CardTitle className="text-base font-semibold">Send team notification</CardTitle>
-            <p className="text-xs text-muted-foreground">
-              Send immediately or queue with an optional target clock offset. Queued notifications are never sent automatically — White Cell and admins receive a due indicator when the target time arrives and can send early or hold as needed.
-            </p>
+            <CardTitle className="text-base font-semibold">Send a notification</CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid gap-4 md:grid-cols-4">
               <div className="space-y-2">
-                <Label htmlFor="inj-preset">Message template</Label>
+                <Label htmlFor="inj-preset">Template</Label>
                 <select
                   id="inj-preset"
                   className={SELECT_CLASS}
                   value={presetId}
                   onChange={(e) => applyPreset(e.target.value)}
                 >
-                  <option value="">Choose a template…</option>
+                  <option value="">None</option>
                   {templates.map((tpl) => (
                     <option key={tpl.id} value={tpl.id}>
-                      {tpl.label} ({tpl.audience})
+                      {tpl.label}
                     </option>
                   ))}
                 </select>
@@ -219,7 +200,7 @@ export function NotificationsQueuePanel({
                 <Input id="inj-title" value={title} onChange={(e) => setTitle(e.target.value)} />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="inj-audience">Audience</Label>
+                <Label htmlFor="inj-audience">Cell</Label>
                 <select
                   id="inj-audience"
                   className={SELECT_CLASS}
@@ -233,17 +214,17 @@ export function NotificationsQueuePanel({
                 </select>
               </div>
               <div className="space-y-2">
-                <Label htmlFor="inj-slot">Target team</Label>
+                <Label htmlFor="inj-slot">Team</Label>
                 <select
                   id="inj-slot"
                   className={SELECT_CLASS}
                   value={targetSlotId}
                   onChange={(e) => setTargetSlotId(e.target.value)}
                 >
-                  <option value="">All blue teams</option>
+                  <option value="">All teams</option>
                   {slots.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.name} ({s.rangeId})
+                      {s.name}
                     </option>
                   ))}
                 </select>
@@ -267,19 +248,19 @@ export function NotificationsQueuePanel({
                     checked={deliverNow}
                     onChange={(e) => setDeliverNow(e.target.checked)}
                   />
-                  Send immediately
+                  Send now
                 </label>
                 {!deliverNow && (
                   <div className="flex items-center gap-2">
                     <Label htmlFor="inj-offset" className="text-xs text-muted-foreground">
-                      Target clock (min, optional)
+                      Remind me at (minutes on the clock, optional)
                     </Label>
                     <Input
                       id="inj-offset"
                       type="number"
                       min={0}
                       max={10080}
-                      placeholder="e.g. 90"
+                      placeholder="90"
                       className="h-8 w-28 text-xs"
                       value={targetOffsetMin}
                       onChange={(e) => setTargetOffsetMin(e.target.value)}
@@ -288,7 +269,7 @@ export function NotificationsQueuePanel({
                 )}
               </div>
               <Button type="button" disabled={busy !== null || !title.trim()} onClick={() => void handleSubmit()}>
-                {deliverNow ? "Send notification" : "Add to send queue"}
+                {deliverNow ? "Send" : "Save for later"}
               </Button>
             </div>
           </CardContent>
@@ -298,20 +279,7 @@ export function NotificationsQueuePanel({
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 space-y-0">
           <div className="flex flex-wrap items-center gap-2">
-            <CardTitle className="flex items-center gap-2 text-base font-semibold">
-              <Bell className="h-4 w-4 text-muted-foreground" />
-              Notification queue
-            </CardTitle>
-            {dueQueuedCount > 0 && (
-              <Badge className={statusBadge("warning")}>
-                {dueQueuedCount} ready to send
-              </Badge>
-            )}
-            {pendingCountBySlot.total > 0 && (
-              <Badge className={statusBadge("warning")}>
-                {pendingCountBySlot.total} pending acknowledgement
-              </Badge>
-            )}
+            <CardTitle className="text-base font-semibold">Notifications</CardTitle>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {slots.length > 1 && (
@@ -321,73 +289,44 @@ export function NotificationsQueuePanel({
                 value={filterSlotId}
                 onChange={(e) => setFilterSlotId(e.target.value)}
               >
-                <option value="all">
-                  All teams{pendingCountBySlot.total > 0 ? ` (${pendingCountBySlot.total} pending)` : ""}
-                </option>
-                <option value="__global__">
-                  Exercise-wide
-                  {(pendingCountBySlot.counts.get("__global__") ?? 0) > 0
-                    ? ` (${pendingCountBySlot.counts.get("__global__")} pending)`
-                    : ""}
-                </option>
-                {slots.map((s) => {
-                  const p = pendingCountBySlot.counts.get(s.id) ?? 0
-                  return (
-                    <option key={s.id} value={s.id}>
-                      {s.name} ({s.rangeId}){p > 0 ? ` — ${p} pending` : ""}
-                    </option>
-                  )
-                })}
+                <option value="all">All teams</option>
+                <option value="__global__">Sent to every team</option>
+                {slots.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
               </select>
             )}
             <div className="flex flex-wrap gap-1">
-              <Button
-                type="button"
-                size="sm"
-                variant={filterStatus === "all" ? "default" : "outline"}
-                className="h-8 text-xs"
-                onClick={() => setFilterStatus("all")}
-              >
-                All ({injects.length})
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={filterStatus === "pending_ack" ? "default" : "outline"}
-                className="h-8 text-xs"
-                onClick={() => setFilterStatus("pending_ack")}
-              >
-                Pending ({pendingCountBySlot.total})
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={filterStatus === "acknowledged" ? "default" : "outline"}
-                className="h-8 text-xs"
-                onClick={() => setFilterStatus("acknowledged")}
-              >
-                Acknowledged ({acknowledgedCount})
-              </Button>
-              {scheduledCount > 0 && (
+              {(
+                [
+                  ["all", "All", 0],
+                  ["pending_ack", "Unread", pendingAckCount],
+                  ["acknowledged", "Read", 0],
+                  ...(scheduledCount > 0 ? ([["scheduled", "Saved", scheduledCount]] as const) : []),
+                ] as const
+              ).map(([id, label, count]) => (
                 <Button
+                  key={id}
                   type="button"
                   size="sm"
-                  variant={filterStatus === "scheduled" ? "default" : "outline"}
-                  className={cn(
-                    "h-8 text-xs",
-                    dueQueuedCount > 0 && filterStatus !== "scheduled" && statusSurface("warning"),
-                  )}
-                  onClick={() => setFilterStatus("scheduled")}
+                  variant={filterStatus === id ? "secondary" : "ghost"}
+                  aria-pressed={filterStatus === id}
+                  onClick={() => setFilterStatus(id)}
                 >
-                  Queued ({scheduledCount}{dueQueuedCount > 0 ? ` · ${dueQueuedCount} due` : ""})
+                  {label}
+                  {count > 0 ? ` (${count})` : ""}
                 </Button>
-              )}
+              ))}
             </div>
           </div>
         </CardHeader>
         <CardContent>
           {filteredInjects.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No notifications match the current filter.</p>
+            <p className="text-sm text-muted-foreground">
+              {injects.length === 0 ? "Nothing sent yet." : "None match this filter."}
+            </p>
           ) : (
             <ul className="space-y-3">
               {filteredInjects.map((inj) => {
@@ -420,45 +359,19 @@ export function NotificationsQueuePanel({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-medium text-foreground">{inj.title}</span>
-                        <Badge variant="outline">{inj.audience}</Badge>
-                        {slot ? (
-                          <Badge variant="secondary">{slot.name}</Badge>
-                        ) : (
-                          <Badge variant="outline">All teams</Badge>
-                        )}
                         {isAcknowledged ? (
-                          <Badge className={statusBadge("success")}>Acknowledged</Badge>
+                          <Badge className={statusBadge("success")}>Read</Badge>
                         ) : needsAck ? (
-                          <Badge className={statusBadge("warning")}>Pending acknowledgement</Badge>
+                          <Badge className={statusBadge("warning")}>Unread</Badge>
                         ) : isDueToSend ? (
-                          <Badge className={statusBadge("warning")}>
-                            Ready to send · T+{inj.offsetMinutes}m
-                            {minutesPastTarget != null && minutesPastTarget >= 1
-                              ? ` (due ${formatDurationShort(minutesPastTarget * 60_000)} ago)`
-                              : " (due now)"}
-                          </Badge>
+                          <Badge className={statusBadge("warning")}>Time to send</Badge>
                         ) : isQueued ? (
-                          <Badge className={statusBadge("info")}>
-                            {inj.offsetMinutes != null
-                              ? exerciseStatus === "draft"
-                                ? `Queued · Target T+${inj.offsetMinutes}m`
-                                : `Queued · Target T+${inj.offsetMinutes}m${minutesUntilTarget != null && minutesUntilTarget > 0 ? ` (in ${formatDurationShort(minutesUntilTarget * 60_000)})` : ""}`
-                              : "Queued (manual)"}
-                          </Badge>
+                          <Badge className={statusBadge("info")}>Saved</Badge>
                         ) : (
                           <Badge className={statusBadge("neutral")}>Cancelled</Badge>
                         )}
-                        {ackLatencyMs != null && (
-                          <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-                            <Clock className="h-3 w-3" />
-                            Ack in {formatDurationShort(ackLatencyMs)}
-                          </span>
-                        )}
                         {waitingMs != null && (
-                          <span className="inline-flex items-center gap-1 rounded bg-muted/80 px-1.5 py-0.5 font-mono text-xs text-foreground">
-                            <Clock className="h-3 w-3" />
-                            Waiting {formatDurationShort(waitingMs)}
-                          </span>
+                          <span className="text-xs text-muted-foreground">for {formatDurationShort(waitingMs)}</span>
                         )}
                       </div>
                       <div className="flex flex-wrap gap-2">
@@ -471,7 +384,7 @@ export function NotificationsQueuePanel({
                               disabled={busy !== null}
                               onClick={() => void onUpdateNotification(inj.id, "deliver")}
                             >
-                              {isDueToSend || inj.offsetMinutes == null ? "Send now" : "Send early"}
+                              Send now
                             </Button>
                             <Button
                               type="button"
@@ -491,7 +404,7 @@ export function NotificationsQueuePanel({
                             disabled={busy !== null}
                             onClick={() => void onUpdateNotification(inj.id, "acknowledge")}
                           >
-                            Acknowledge
+                            Mark as read
                           </Button>
                         )}
                         {isAcknowledged && canRescind(inj) && (
@@ -502,8 +415,7 @@ export function NotificationsQueuePanel({
                             disabled={busy !== null}
                             onClick={() => void onUpdateNotification(inj.id, "rescind_ack")}
                           >
-                            <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
-                            Rescind ack
+                            Mark as unread
                           </Button>
                         )}
                       </div>
@@ -511,16 +423,31 @@ export function NotificationsQueuePanel({
                     <p className="mt-2 whitespace-pre-wrap text-sm text-muted-foreground">{inj.body}</p>
                     <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
                       <span>
-                        Created by <strong>{inj.createdBy}</strong> · {formatActionDateTime(inj.createdAt)}
+                        To {AUDIENCE_TEXT[inj.audience]}, {slot ? slot.name : "all teams"}
                       </span>
-                      {inj.deliveredAt != null && (
+                      {inj.deliveredAt != null ? (
                         <span>
                           Sent{inj.deliveredBy ? ` by ${inj.deliveredBy}` : ""} · {formatActionDateTime(inj.deliveredAt)}
                         </span>
+                      ) : (
+                        <span>
+                          Written by {inj.createdBy} · {formatActionDateTime(inj.createdAt)}
+                        </span>
+                      )}
+                      {isQueued && inj.offsetMinutes != null && (
+                        <span>
+                          Planned for T+{inj.offsetMinutes}m
+                          {minutesPastTarget != null && minutesPastTarget >= 1
+                            ? `, ${formatDurationShort(minutesPastTarget * 60_000)} ago`
+                            : exerciseStatus !== "draft" && minutesUntilTarget != null && minutesUntilTarget > 0
+                              ? `, in ${formatDurationShort(minutesUntilTarget * 60_000)}`
+                              : ""}
+                        </span>
                       )}
                       {isAcknowledged && (
-                        <span className={statusText("success")}>
-                          Acknowledged by <strong>{inj.acknowledgedBy}</strong> · {formatActionDateTime(inj.acknowledgedAt)}
+                        <span>
+                          Read by {inj.acknowledgedBy} · {formatActionDateTime(inj.acknowledgedAt)}
+                          {ackLatencyMs != null ? ` (after ${formatDurationShort(ackLatencyMs)})` : ""}
                         </span>
                       )}
                     </div>

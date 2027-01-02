@@ -167,7 +167,14 @@ export interface CalderaLinkOutput {
 const CALDERA_SNAPSHOT_CACHE_TTL_MS = 5_000
 const calderaSnapshotCache = new Map<string, { at: number; snapshot: CalderaSlotSnapshot }>()
 
+/** One fetch per server at a time. Several open pages ask at once. */
+const calderaSnapshotInflight = new Map<string, Promise<CalderaSlotSnapshot>>()
+/** Moves on every invalidation, so a fetch that started before it is not cached. */
+let calderaSnapshotGeneration = 0
+
 export function invalidateCalderaSlotSnapshotCache(slotOrExerciseId?: string): void {
+  calderaSnapshotGeneration++
+  calderaSnapshotInflight.clear()
   if (!slotOrExerciseId) {
     calderaSnapshotCache.clear()
     return
@@ -655,6 +662,8 @@ export async function calderaFetchSlotSnapshot(
     if (cached && Date.now() - cached.at < CALDERA_SNAPSHOT_CACHE_TTL_MS) {
       return scopeSnapshotToSlot(slot, cached.snapshot)
     }
+    const running = calderaSnapshotInflight.get(cacheKey)
+    if (running) return scopeSnapshotToSlot(slot, await running)
   }
 
   let baseUrl: URL
@@ -671,6 +680,26 @@ export async function calderaFetchSlotSnapshot(
     }
   }
 
+  const generation = calderaSnapshotGeneration
+  const work = readCalderaSnapshot(slot, target, baseUrl).then((snapshot) => {
+    if (snapshot.reachable && generation === calderaSnapshotGeneration) {
+      calderaSnapshotCache.set(cacheKey, { at: Date.now(), snapshot })
+    }
+    return snapshot
+  })
+  calderaSnapshotInflight.set(cacheKey, work)
+  try {
+    return scopeSnapshotToSlot(slot, await work)
+  } finally {
+    if (calderaSnapshotInflight.get(cacheKey) === work) calderaSnapshotInflight.delete(cacheKey)
+  }
+}
+
+async function readCalderaSnapshot(
+  slot: ExerciseSlot,
+  target: NonNullable<ReturnType<typeof resolveCalderaTargetForSlot>>,
+  baseUrl: URL,
+): Promise<CalderaSlotSnapshot> {
   let snapshot: CalderaSlotSnapshot
   if (target.transport === "guest_agent") {
     snapshot = await calderaFetchSlotSnapshotViaGuestAgent(target.vmProxmoxId, baseUrl, target.apiKey)
@@ -696,10 +725,7 @@ export async function calderaFetchSlotSnapshot(
     }
   }
 
-  if (snapshot.reachable) {
-    calderaSnapshotCache.set(cacheKey, { at: Date.now(), snapshot })
-  }
-  return scopeSnapshotToSlot(slot, snapshot)
+  return snapshot
 }
 
 /**

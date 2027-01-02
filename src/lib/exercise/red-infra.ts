@@ -10,6 +10,7 @@ import {
   type AdaptixAgentSummary,
   type AdaptixListenerSummary,
 } from "@/lib/exercise/adaptix-client"
+import type { AdaptixState } from "@/lib/exercise/red-infra-readiness"
 import {
   findFakeInternetVm,
   inspectFakeInternetVm,
@@ -41,6 +42,8 @@ const REDIRECTOR_APPLY = "/usr/local/sbin/lux-redirector-apply"
 const REDIRECTOR_STATE_FILE = "/opt/lux-redirector/state.json"
 const REDIRECTOR_ARTIFACTS_DIR = "/opt/lux-redirector/artifacts"
 const ARTIFACT_CHUNK_SIZE = 128 * 1024
+// Writes travel in the guest agent's `input-data`: base64 of this, plus the JSON around it, must fit.
+const ARTIFACT_WRITE_CHUNK_SIZE = 45 * 1024
 const MAX_ARTIFACT_FILE_BYTES = 64 * 1024 * 1024
 
 export type RedInfraErrorCode = "invalid" | "conflict" | "not_found" | "upstream" | "not_published"
@@ -534,6 +537,8 @@ export interface SlotRedInfraInspection {
     vmName: string | null
     vmProxmoxId: number | null
     ip: string | null
+    state: AdaptixState
+    payloadBuilder: boolean | null
     reachable: boolean
     error: string | null
     listeners: AdaptixListenerSummary[]
@@ -692,7 +697,14 @@ export async function inspectSlotRedInfra(slot: ExerciseSlot): Promise<SlotRedIn
   const [adaptixSnapshot, redirector, fakeInternetRaw, manifests] = await Promise.all([
     kali
       ? adaptixInspect(kali)
-      : Promise.resolve({ reachable: false, error: "No Kali/Adaptix VM is mapped in this slot.", listeners: [], agents: [] }),
+      : Promise.resolve({
+          reachable: false,
+          installed: null,
+          payloadBuilder: null,
+          error: "No Kali/Adaptix VM is mapped in this slot.",
+          listeners: [],
+          agents: [],
+        }),
     inspectRedirector(redirectorVm),
     inetVm ? inspectFakeInternetVm(inetVm) : Promise.resolve(null),
     kali ? listPayloadManifests(kali, slot.id) : Promise.resolve([] as PayloadArtifactManifest[]),
@@ -733,6 +745,14 @@ export async function inspectSlotRedInfra(slot: ExerciseSlot): Promise<SlotRedIn
       vmName: kali?.name ?? null,
       vmProxmoxId: kali?.proxmoxId ?? null,
       ip: kali?.ip ?? null,
+      state: !kali
+        ? "no_vm"
+        : adaptixSnapshot.reachable
+          ? "ready"
+          : adaptixSnapshot.installed === false
+            ? "not_installed"
+            : "unreachable",
+      payloadBuilder: adaptixSnapshot.payloadBuilder,
       reachable: adaptixSnapshot.reachable,
       error: adaptixSnapshot.error,
       listeners: adaptixSnapshot.listeners,
@@ -1348,15 +1368,18 @@ export async function publishPayloadArtifact(
       await cleanupRedirectorTemp(redirectorVm, publishName)
       return failure("upstream", "Kali01 returned an empty artifact chunk.")
     }
-    const written = await execGuestPythonJson<{ written?: unknown }>(
-      redirectorVm.proxmoxId,
-      REDIRECTOR_WRITE_CHUNK_SCRIPT,
-      { fileName: publishName, offset, data: chunk.data.toString("base64") },
-      { timeoutMs: 20_000 },
-    )
-    if (!written.ok) {
-      await cleanupRedirectorTemp(redirectorVm, publishName)
-      return failure("upstream", written.error || "Could not write artifact chunk to redirector.")
+    for (let sent = 0; sent < chunk.data.length; sent += ARTIFACT_WRITE_CHUNK_SIZE) {
+      const part = chunk.data.subarray(sent, sent + ARTIFACT_WRITE_CHUNK_SIZE)
+      const written = await execGuestPythonJson<{ written?: unknown }>(
+        redirectorVm.proxmoxId,
+        REDIRECTOR_WRITE_CHUNK_SCRIPT,
+        { fileName: publishName, offset: offset + sent, data: part.toString("base64") },
+        { timeoutMs: 20_000 },
+      )
+      if (!written.ok) {
+        await cleanupRedirectorTemp(redirectorVm, publishName)
+        return failure("upstream", written.error || "Could not write artifact chunk to redirector.")
+      }
     }
     offset += chunk.data.length
   }

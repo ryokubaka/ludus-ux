@@ -1,14 +1,19 @@
 "use client"
 
 import { useState } from "react"
-import { Globe, Play, RefreshCw, RotateCcw, ShieldCheck, Square, Users } from "lucide-react"
+import { Copy, Eye, EyeOff, Globe, Play, RefreshCw, RotateCcw, ShieldCheck, Square, Users } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
+import { ConfirmBar } from "@/components/ui/confirm-bar"
+import { useConfirm } from "@/hooks/use-confirm"
+import { isSlotDeployed } from "@/components/exercise/exercise-status"
+import type { ExerciseSlotStatus } from "@/lib/exercise/types"
 import { statusBadge, statusSurface, statusText } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
+import { SELECT_CLASS } from "@/components/exercise/select-class"
 
 export type EmulationProfileId =
   | "office_worker"
@@ -38,11 +43,18 @@ export interface EmulationWorkstationStatus {
   ghostsInstalled: boolean
   ghostsRunning: boolean
   activeUser: string | null
+  autologon: { domain: string; username: string; password: string } | null
   profile: EmulationProfileId | null
   browseEnabled: boolean
   officeEnabled: boolean
   intervalMinutes: number | null
   error?: string
+}
+
+export interface EmulationDirectory {
+  domain: string | null
+  users: Array<{ username: string; name: string; title: string | null; department: string | null }>
+  error: string | null
 }
 
 export interface SlotEmulationStatus {
@@ -52,14 +64,16 @@ export interface SlotEmulationStatus {
   testingEnabled: boolean
   fakeInternet: FakeInternetStatus | null
   workstations: EmulationWorkstationStatus[]
+  directory: EmulationDirectory | null
   checkedAt: number
 }
 
 type CustomSitePayload = { domain: string; title: string; headline: string; body: string }
 
-type WorkstationActionPayload = {
+export type WorkstationActionPayload = {
   vmProxmoxId: number
-  action: "start" | "stop" | "update_profile"
+  action: "start" | "stop" | "update_profile" | "set_user"
+  username?: string
   profile?: EmulationProfileId
   browseEnabled?: boolean
   officeEnabled?: boolean
@@ -73,15 +87,12 @@ interface WorkstationSettings {
   intervalMinutes: number
 }
 
-const SELECT_CLASS =
-  "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
-
 const PROFILE_OPTIONS: ReadonlyArray<{ id: EmulationProfileId; label: string }> = [
-  { id: "office_worker", label: "Office Worker (Browser + Word/PPT)" },
-  { id: "executive", label: "Executive (Heavy Docs + News)" },
-  { id: "it_admin", label: "IT Admin (Docs + CLI + Web)" },
-  { id: "heavy_browser", label: "Heavy Web Browser" },
-  { id: "quiet", label: "Quiet (Low Noise)" },
+  { id: "office_worker", label: "Office worker (web, Word, PowerPoint)" },
+  { id: "executive", label: "Executive (documents, news)" },
+  { id: "it_admin", label: "IT admin (documents, command line, web)" },
+  { id: "heavy_browser", label: "Heavy web use" },
+  { id: "quiet", label: "Quiet" },
 ]
 
 const INTERVAL_OPTIONS = [2, 5, 10, 20]
@@ -94,22 +105,109 @@ const OS_LABELS: Record<EmulationWorkstationStatus["os"], string> = {
 
 function serviceBadge(inet: FakeInternetStatus) {
   if (!inet.reachable) return <Badge className={statusBadge("error")}>Unreachable</Badge>
-  if (inet.serviceActive) return <Badge className={statusBadge("success")}>Active</Badge>
+  if (inet.serviceActive) return <Badge className={statusBadge("success")}>Running</Badge>
   return <Badge className={statusBadge("warning")}>Stopped</Badge>
 }
 
 function workstationBadge(ws: EmulationWorkstationStatus) {
   if (!ws.reachable) return <Badge className={statusBadge("error")}>Unreachable</Badge>
-  if (!ws.ghostsInstalled) return <Badge className={statusBadge("neutral")}>Not Installed</Badge>
+  if (!ws.ghostsInstalled) return <Badge className={statusBadge("neutral")}>Not installed</Badge>
   if (ws.ghostsRunning) return <Badge className={statusBadge("success")}>Running</Badge>
   return <Badge className={statusBadge("warning")}>Stopped</Badge>
 }
 
-function Stat({ label, value }: { label: string; value: React.ReactNode }) {
+/** Who the workstation signs in as: pick another account from the range's directory, and read its password. */
+function WorkstationAccount({
+  workstation,
+  directory,
+  busy,
+  canManage,
+  onAction,
+}: {
+  workstation: EmulationWorkstationStatus
+  directory: EmulationDirectory | null
+  busy: boolean
+  canManage: boolean
+  onAction: (payload: WorkstationActionPayload) => Promise<boolean>
+}) {
+  const current = workstation.autologon
+  const [picked, setPicked] = useState<string | null>(null)
+  const [revealed, setRevealed] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const { pendingAction, confirm, cancelConfirm, commitConfirm } = useConfirm()
+  const users = directory?.users ?? []
+  const listed = users.find((u) => u.username.toLowerCase() === current?.username.toLowerCase())
+  const value = picked ?? listed?.username ?? current?.username ?? ""
+  const changed = Boolean(value) && value.toLowerCase() !== (current?.username ?? "").toLowerCase()
+  const id = `emu-ws-${workstation.vmProxmoxId}-user`
+  const account = current ? `${current.domain}\\${current.username}` : null
+
+  function signIn() {
+    confirm(
+      `Restart ${workstation.vmName} and sign it in as ${directory?.domain}\\${value}? Anyone using it is cut off.`,
+      () =>
+        void onAction({ vmProxmoxId: workstation.vmProxmoxId, action: "set_user", username: value }).then((ok) => {
+          if (ok) setPicked(null)
+        }),
+      id,
+    )
+  }
+
+  async function copyPassword(password: string) {
+    await navigator.clipboard.writeText(password)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 2_000)
+  }
+
   return (
-    <div className="rounded-md border border-border p-3">
-      <p className="text-xs text-muted-foreground">{label}</p>
-      <div className="mt-1 text-sm font-medium">{value}</div>
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="min-w-0 flex-1 space-y-2">
+          <Label htmlFor={id}>Signs in as</Label>
+          <select
+            id={id}
+            className={SELECT_CLASS}
+            value={value}
+            disabled={!canManage || busy || users.length === 0}
+            onChange={(e) => setPicked(e.target.value)}
+          >
+            {!current && <option value="">Nobody signs in automatically</option>}
+            {current && !listed && <option value={current.username}>{account}</option>}
+            {users.map((user) => (
+              <option key={user.username} value={user.username}>
+                {[`${user.name} (${user.username})`, user.title, user.department].filter(Boolean).join(" · ")}
+              </option>
+            ))}
+          </select>
+        </div>
+        {canManage && (
+          <Button type="button" size="sm" variant="outline" disabled={busy || !changed} onClick={signIn}>
+            Sign in as this user
+          </Button>
+        )}
+      </div>
+      <ConfirmBar pending={pendingAction} scope={id} onConfirm={commitConfirm} onCancel={cancelConfirm} />
+      {directory?.error && <p className={cn("text-xs", statusText("warning"))}>{directory.error}</p>}
+      {current && (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+          <span>
+            Account <code className="text-foreground">{account}</code>
+          </span>
+          {current.password && (
+            <>
+              <span>
+                Password <code className="text-foreground">{revealed ? current.password : "••••••••"}</code>
+              </span>
+              <Button type="button" size="sm" variant="ghost" aria-pressed={revealed} onClick={() => setRevealed((v) => !v)}>
+                {revealed ? <EyeOff /> : <Eye />} {revealed ? "Hide" : "Show"}
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onClick={() => void copyPassword(current.password)}>
+                <Copy /> {copied ? "Copied" : "Copy"}
+              </Button>
+            </>
+          )}
+        </div>
+      )}
     </div>
   )
 }
@@ -150,9 +248,9 @@ function PublishSiteForm({
     <div className="space-y-3 rounded-md border border-border p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <p className="text-sm font-medium">Publish Custom Website Overlay</p>
+          <p className="text-sm font-medium">Add a website</p>
           <p className="text-xs text-muted-foreground">
-            Put a scenario news article or watering-hole page on any domain. It goes live within 5 seconds.
+            Put a news article or a watering-hole page on any domain.
           </p>
         </div>
         <Button type="button" size="sm" variant="outline" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
@@ -192,7 +290,7 @@ function PublishSiteForm({
           </div>
           <div className="flex justify-end">
             <Button type="button" disabled={busy || !complete} onClick={() => void handlePublish()}>
-              Publish to Fake Internet
+              Publish
             </Button>
           </div>
         </div>
@@ -203,11 +301,13 @@ function PublishSiteForm({
 
 function WorkstationRow({
   workstation,
+  directory,
   busy,
   canManage,
   onAction,
 }: {
   workstation: EmulationWorkstationStatus
+  directory: EmulationDirectory | null
   busy: boolean
   canManage: boolean
   onAction: (payload: WorkstationActionPayload) => Promise<boolean>
@@ -246,14 +346,32 @@ function WorkstationRow({
     <li className="space-y-3 rounded-md border border-border p-3 text-sm">
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-medium">{workstation.vmName}</span>
-        <span className="font-mono text-xs text-muted-foreground">{workstation.ip ?? "No IP"}</span>
-        <Badge className={statusBadge("info")}>{OS_LABELS[workstation.os]}</Badge>
         {workstationBadge(workstation)}
         <span className="text-xs text-muted-foreground">
-          Logged in: <span className="font-mono text-foreground">{workstation.activeUser ?? "none"}</span>
+          {[
+            workstation.ip,
+            workstation.os === "unknown" ? null : OS_LABELS[workstation.os],
+            workstation.activeUser ? `${workstation.activeUser} is logged in` : null,
+          ]
+            .filter(Boolean)
+            .join(" · ")}
         </span>
       </div>
       {workstation.error && <p className={cn("text-xs", statusText("error"))}>{workstation.error}</p>}
+      {workstation.reachable && !workstation.ghostsInstalled && (
+        <p className={cn("text-xs", statusText("warning"))}>
+          The simulated-user client is not on this VM yet. The range deploy installs it.
+        </p>
+      )}
+      {workstation.os === "windows" && workstation.reachable && (
+        <WorkstationAccount
+          workstation={workstation}
+          directory={directory}
+          busy={busy}
+          canManage={canManage}
+          onAction={onAction}
+        />
+      )}
       <div className="grid gap-3 md:grid-cols-[2fr_2fr_1fr]">
         <div className="space-y-2">
           <Label htmlFor={`${idPrefix}-profile`}>Profile</Label>
@@ -279,7 +397,7 @@ function WorkstationRow({
               disabled={controlsDisabled}
               onChange={(e) => edit({ browseEnabled: e.target.checked })}
             />
-            Web browsing (Fake Internet)
+            Browse the web
           </label>
           <label className="flex items-center gap-2">
             <input
@@ -288,11 +406,11 @@ function WorkstationRow({
               disabled={controlsDisabled}
               onChange={(e) => edit({ officeEnabled: e.target.checked })}
             />
-            Office apps (Word / PowerPoint)
+            Use Word and PowerPoint
           </label>
         </div>
         <div className="space-y-2">
-          <Label htmlFor={`${idPrefix}-interval`}>Interval</Label>
+          <Label htmlFor={`${idPrefix}-interval`}>How often</Label>
           <select
             id={`${idPrefix}-interval`}
             className={SELECT_CLASS}
@@ -311,27 +429,22 @@ function WorkstationRow({
       {canManage && (
         <div className="flex flex-wrap justify-end gap-2">
           <Button type="button" size="sm" disabled={actionsDisabled} onClick={() => void applyProfile()}>
-            Apply Profile
+            Save
           </Button>
           <Button
             type="button"
             size="sm"
             variant="outline"
             disabled={actionsDisabled}
-            onClick={() => void onAction({ vmProxmoxId: workstation.vmProxmoxId, action: "start" })}
+            onClick={() =>
+              void onAction({
+                vmProxmoxId: workstation.vmProxmoxId,
+                action: workstation.ghostsRunning ? "stop" : "start",
+              })
+            }
           >
-            <Play className="mr-1.5 h-3.5 w-3.5" />
-            Start
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={actionsDisabled}
-            onClick={() => void onAction({ vmProxmoxId: workstation.vmProxmoxId, action: "stop" })}
-          >
-            <Square className="mr-1.5 h-3.5 w-3.5" />
-            Stop
+            {workstation.ghostsRunning ? <Square /> : <Play />}
+            {workstation.ghostsRunning ? "Stop" : "Start"}
           </Button>
         </div>
       )}
@@ -357,7 +470,8 @@ export function EmulationPanel({
     id: string
     name: string
     rangeId: string
-    status: string
+    status: ExerciseSlotStatus
+    vmCount: number
     testingEnabled?: boolean
   }>
   selectedSlotId: string
@@ -373,17 +487,7 @@ export function EmulationPanel({
     slotId: string,
     payload: { domain: string; title: string; headline: string; body: string },
   ) => Promise<boolean>
-  onWorkstationAction: (
-    slotId: string,
-    payload: {
-      vmProxmoxId: number
-      action: "start" | "stop" | "update_profile"
-      profile?: EmulationProfileId
-      browseEnabled?: boolean
-      officeEnabled?: boolean
-      intervalMinutes?: number
-    },
-  ) => Promise<boolean>
+  onWorkstationAction: (slotId: string, payload: WorkstationActionPayload) => Promise<boolean>
 }) {
   const slot = slots.find((s) => s.id === selectedSlotId)
   // A late response for a previously selected team must not drive this team's controls.
@@ -391,7 +495,8 @@ export function EmulationPanel({
   const testingEnabled = status?.testingEnabled ?? slot?.testingEnabled
   const busy = busyAction !== null
   const inet = status?.fakeInternet ?? null
-  const pendingStatusText = loading ? "Checking status…" : "No status yet. Select a team and refresh."
+  const pendingStatusText = loading ? "Checking…" : "Not checked yet."
+  const deployed = slot ? isSlotDeployed(slot, slot.vmCount) : false
 
   return (
     <div className="space-y-6">
@@ -408,7 +513,7 @@ export function EmulationPanel({
               {!slot && <option value={selectedSlotId}>Choose a team…</option>}
               {slots.map((s) => (
                 <option key={s.id} value={s.id}>
-                  {s.name} ({s.rangeId})
+                  {s.name}
                 </option>
               ))}
             </select>
@@ -416,11 +521,10 @@ export function EmulationPanel({
           <Button
             type="button"
             variant="outline"
-            disabled={!slot || loading || busy}
+            disabled={!deployed || loading || busy}
             onClick={() => void onRefresh(selectedSlotId)}
           >
-            <RefreshCw className={cn("mr-1.5 h-4 w-4", loading && "animate-spin")} />
-            Refresh status
+            <RefreshCw className={cn(loading && "animate-spin")} /> Refresh
           </Button>
           {status && (
             <span className="pb-3 text-xs text-muted-foreground">
@@ -428,32 +532,34 @@ export function EmulationPanel({
             </span>
           )}
         </div>
-        {slot && testingEnabled !== undefined && (
+        {deployed && testingEnabled === false && (
           <div className="flex flex-wrap items-center gap-2">
-            <Badge className={statusBadge(testingEnabled ? "success" : "warning")}>
-              <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />
-              {testingEnabled
-                ? "Testing Mode: Active (No external internet)"
-                : "Testing Mode: Off (External internet not blocked)"}
-            </Badge>
-            {!testingEnabled && canManage && (
+            <Badge className={statusBadge("warning")}>Testing mode off</Badge>
+            {canManage && (
               <Button type="button" size="sm" disabled={busy} onClick={() => void onEnableTesting(selectedSlotId)}>
-                Enable Testing Mode
+                <ShieldCheck /> Block the real internet
               </Button>
             )}
           </div>
         )}
       </div>
 
+      {slot && !deployed ? (
+        <p className="text-sm text-muted-foreground">
+          {slot.status === "provisioning"
+            ? `${slot.name} is still deploying.`
+            : `${slot.name} has no VMs. Deploy its range first.`}
+        </p>
+      ) : (
+      <>
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base font-semibold">
             <Globe className="h-4 w-4 text-muted-foreground" />
-            Fake Internet (Hollownet)
+            Fake internet
           </CardTitle>
           <p className="text-xs text-muted-foreground">
-            Hollownet provides an isolated offline internet inside VLAN 50: DNS, HTTPS with auto-issued lab CA
-            certificates, and 360+ predefined websites, while Ludus testing mode blocks the real Internet.
+            Websites the VMs can open while the real internet is blocked.
           </p>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -461,15 +567,26 @@ export function EmulationPanel({
             <p className="text-sm text-muted-foreground">{pendingStatusText}</p>
           ) : !inet ? (
             <p className={cn("rounded-md border p-3 text-sm", statusSurface("info"))}>
-              This team&apos;s range has no <code>*-inet</code> (Hollownet) VM. It is included in{" "}
-              <code>training-range</code> v0.4.0 and later.
+              This range has no fake internet VM. The training-range blueprint includes one.
             </p>
           ) : (
             <>
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2 text-sm">
                   <span className="font-medium">{inet.vmName}</span>
-                  <span className="font-mono text-xs text-muted-foreground">{inet.ip ?? "No IP"}</span>
+                  {serviceBadge(inet)}
+                  <span className="text-xs text-muted-foreground">
+                    {[
+                      inet.ip,
+                      inet.siteCount != null ? `${inet.siteCount} sites` : null,
+                      inet.customSiteCount ? `${inet.customSiteCount} added by you` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                  {inet.reachable && !inet.caReady && (
+                    <Badge className={statusBadge("warning")}>HTTPS certificate not ready</Badge>
+                  )}
                 </div>
                 {canManage && (
                   <Button
@@ -479,25 +596,11 @@ export function EmulationPanel({
                     disabled={busy}
                     onClick={() => void onRestartFakeInternet(selectedSlotId)}
                   >
-                    <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
-                    Restart Fake Internet
+                    <RotateCcw /> Restart
                   </Button>
                 )}
               </div>
               {inet.error && <p className={cn("text-xs", statusText("error"))}>{inet.error}</p>}
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                <Stat label="Service" value={serviceBadge(inet)} />
-                <Stat label="Predefined sites" value={inet.siteCount ?? "Unknown"} />
-                <Stat label="Custom overlays" value={inet.customSiteCount ?? "Unknown"} />
-                <Stat
-                  label="Root CA"
-                  value={
-                    <Badge className={statusBadge(inet.caReady ? "success" : "warning")}>
-                      {inet.caReady ? "Ready" : "Not ready"}
-                    </Badge>
-                  }
-                />
-              </div>
               {canManage && (
                 <PublishSiteForm
                   key={selectedSlotId}
@@ -514,11 +617,10 @@ export function EmulationPanel({
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base font-semibold">
             <Users className="h-4 w-4 text-muted-foreground" />
-            Constant User Emulation (CMU SEI GHOSTS)
+            Simulated users
           </CardTitle>
           <p className="text-xs text-muted-foreground">
-            Domain users log in to workstations automatically, browse the Fake Internet continuously, and open and
-            edit Word (.docx) and PowerPoint (.pptx) documents to produce realistic background telemetry.
+            They browse and edit documents so blue cell sees normal activity around the attacks.
           </p>
         </CardHeader>
         <CardContent>
@@ -526,8 +628,7 @@ export function EmulationPanel({
             <p className="text-sm text-muted-foreground">{pendingStatusText}</p>
           ) : status.workstations.length === 0 ? (
             <p className="text-sm text-muted-foreground">
-              No emulation workstations found. Add the <code>ryokubaka.ludus_ghosts_client</code> role to the
-              Windows or Linux workstations in this range and deploy it.
+              This range has no workstations to simulate users on. The training-range blueprint includes two.
             </p>
           ) : (
             <ul className="space-y-3">
@@ -535,6 +636,7 @@ export function EmulationPanel({
                 <WorkstationRow
                   key={`${selectedSlotId}:${ws.vmProxmoxId}`}
                   workstation={ws}
+                  directory={status.directory}
                   busy={busy}
                   canManage={canManage}
                   onAction={(payload) => onWorkstationAction(selectedSlotId, payload)}
@@ -544,6 +646,8 @@ export function EmulationPanel({
           )}
         </CardContent>
       </Card>
+      </>
+      )}
     </div>
   )
 }

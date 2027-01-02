@@ -1,0 +1,181 @@
+"use client"
+
+import { useEffect, useMemo, useState } from "react"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Button } from "@/components/ui/button"
+import { Badge } from "@/components/ui/badge"
+import { SlotStatusBadge } from "@/components/exercise/exercise-status"
+import { statusBadge, statusSurface, statusText } from "@/lib/ui/status-colors"
+import { cn } from "@/lib/core/utils"
+import { formatActionDateTime, formatDurationShort } from "@/lib/exercise/format-time"
+import { ACK_TARGET_MS, runOfShow, teamBoard } from "@/lib/exercise/live-ops"
+import type {
+  ExerciseEffect,
+  ExerciseInject,
+  ExerciseSlot,
+  ExerciseStatus,
+  SlotScoreSummary,
+} from "@/lib/exercise/types"
+
+export interface LiveOpsPanelProps {
+  slots: Array<Pick<ExerciseSlot, "id" | "name" | "status">>
+  scoreboard: readonly SlotScoreSummary[]
+  effects: readonly Pick<ExerciseEffect, "slotId" | "status">[]
+  injects: readonly ExerciseInject[]
+  elapsedClockMs: number
+  exerciseStatus: ExerciseStatus
+  canSend: boolean
+  busy: string | null
+  onSend: (injectId: string) => void
+}
+
+const minutesText = (minutes: number) =>
+  minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+
+const clockText = (offsetMinutes: number) =>
+  `T+${String(Math.floor(offsetMinutes / 60)).padStart(2, "0")}:${String(offsetMinutes % 60).padStart(2, "0")}`
+
+/** The running exercise on one screen, for the people facilitating it. */
+export function LiveOpsPanel({
+  slots,
+  scoreboard,
+  effects,
+  injects,
+  elapsedClockMs,
+  exerciseStatus,
+  canSend,
+  busy,
+  onSend,
+}: LiveOpsPanelProps) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 5_000)
+    return () => clearInterval(timer)
+  }, [])
+
+  const teams = useMemo(() => teamBoard(scoreboard, effects, now), [scoreboard, effects, now])
+  const rows = useMemo(
+    () => runOfShow(injects, elapsedClockMs, exerciseStatus),
+    [injects, elapsedClockMs, exerciseStatus],
+  )
+  const slotById = useMemo(() => new Map(slots.map((s) => [s.id, s])), [slots])
+  const overdue = rows.filter((row) => row.state === "overdue").length
+  const next = rows.find((row) => row.state === "upcoming")
+
+  return (
+    <div className="space-y-6">
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base font-semibold">Teams</CardTitle>
+        </CardHeader>
+        <CardContent className="overflow-x-auto">
+          {teams.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No blue teams yet.</p>
+          ) : (
+            <table className="w-full text-left text-sm" aria-label="Team status">
+              <thead className="text-xs text-muted-foreground">
+                <tr className="border-b border-border">
+                  <th className="py-2 pr-4 font-medium">Team</th>
+                  <th className="py-2 pr-4 font-medium">Score</th>
+                  <th className="py-2 pr-4 font-medium">Attacks</th>
+                  <th className="py-2 pr-4 font-medium">Unread</th>
+                  <th className="py-2 font-medium">Time to acknowledge</th>
+                </tr>
+              </thead>
+              <tbody>
+                {teams.map(({ score, proposalsWaiting, readyToRun, unreadForMs }) => {
+                  const slot = slotById.get(score.slotId)
+                  const late = unreadForMs != null && unreadForMs >= ACK_TARGET_MS
+                  const attacks = [
+                    proposalsWaiting && `${proposalsWaiting} to approve`,
+                    readyToRun && `${readyToRun} to run`,
+                    score.effectsInEffect && `${score.effectsInEffect} in effect`,
+                    score.effectsBlocked && `${score.effectsBlocked} blocked`,
+                  ].filter(Boolean)
+                  return (
+                    <tr key={score.slotId} className="border-b border-border align-top last:border-0">
+                      <td className="py-2 pr-4">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium">{score.slotName}</span>
+                          {slot && slot.status !== "ready" && <SlotStatusBadge status={slot.status} />}
+                        </div>
+                      </td>
+                      <td className="py-2 pr-4 tabular-nums">
+                        {score.currentScore} / {score.startingScore}
+                      </td>
+                      <td className="py-2 pr-4">{attacks.length ? attacks.join(", ") : "None"}</td>
+                      <td className={cn("py-2 pr-4", late && statusText("warning"))}>
+                        {unreadForMs == null
+                          ? "None"
+                          : `${score.notificationsPending}, oldest ${formatDurationShort(unreadForMs)}`}
+                      </td>
+                      <td className="py-2">
+                        {score.meanTimeToAckMs == null
+                          ? "—"
+                          : `${formatDurationShort(score.meanTimeToAckMs)} average of ${score.notificationsAcknowledged}`}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-3">
+          <CardTitle className="text-base font-semibold">Run of show</CardTitle>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            {overdue > 0 && <Badge className={statusBadge("warning")}>{overdue} overdue</Badge>}
+            {next?.minutes != null && <span>Next in {minutesText(next.minutes)}</span>}
+          </div>
+        </CardHeader>
+        <CardContent>
+          {rows.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No notifications are planned or sent.</p>
+          ) : (
+            <ol className="max-h-[28rem] space-y-1.5 overflow-y-auto" aria-label="Run of show">
+              {rows.map(({ inject, state, minutes }) => (
+                <li
+                  key={inject.id}
+                  className={cn(
+                    "flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm",
+                    state === "overdue" ? statusSurface("warning") : "border-border",
+                  )}
+                >
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+                    <span className="w-14 shrink-0 font-mono text-xs text-muted-foreground">
+                      {inject.offsetMinutes == null ? "Ad hoc" : clockText(inject.offsetMinutes)}
+                    </span>
+                    <span className={cn("font-medium", state === "sent" && "text-muted-foreground")}>
+                      {inject.title}
+                    </span>
+                    {inject.slotId && (
+                      <span className="text-xs text-muted-foreground">{slotById.get(inject.slotId)?.name}</span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                    {state === "overdue" && <span className={statusText("warning")}>{minutesText(minutes!)} late</span>}
+                    {state === "upcoming" && <span>in {minutesText(minutes!)}</span>}
+                    {state === "sent" && (
+                      <span>
+                        Sent {inject.deliveredAt != null && formatActionDateTime(inject.deliveredAt)}
+                        {inject.acknowledgedBy ? ` · acknowledged by ${inject.acknowledgedBy}` : ""}
+                      </span>
+                    )}
+                    {state === "overdue" && canSend && (
+                      <Button type="button" size="sm" disabled={busy !== null} onClick={() => onSend(inject.id)}>
+                        Send now
+                      </Button>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  )
+}

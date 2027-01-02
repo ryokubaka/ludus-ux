@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { bustAdminCache } from "@/lib/admin/admin-data"
 import { invalidateCalderaSlotSnapshotCache } from "@/lib/exercise/caldera-client"
 import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
+import { invalidateExercisePresence } from "@/lib/exercise/range-presence"
 import { resolveExerciseLudusApiKey } from "@/lib/exercise/service-auth"
 import { discoverControlRangeCaldera } from "@/lib/exercise/slot-lifecycle"
 import { getExerciseRecord, updateExerciseSettings } from "@/lib/exercise/store"
@@ -159,6 +160,7 @@ export async function POST(request: NextRequest) {
         controlCalderaVmProxmoxId: discovered?.calderaVmProxmoxId ?? null,
       })
       invalidateCalderaSlotSnapshotCache(exerciseId)
+      invalidateExercisePresence(exerciseId)
     }
 
     bustAdminCache()

@@ -158,16 +158,13 @@ describe("Control Zone readiness", () => {
     expect(detectedRanges.map((r) => r.rangeId)).toEqual(["SHARED"])
   })
 
-  it("completes the exercise step only for a saved Caldera URL or a ready attached zone", () => {
-    const { detectedRanges } = detectControlZoneRanges([zone("CTRL1", "DEPLOYING"), zone("CTRL2", "SUCCESS")], [])
-    const ready = (controlRangeId: string | null, controlCalderaUrl: string | null = null) =>
-      isExerciseControlZoneReady({ controlRangeId, controlCalderaUrl }, detectedRanges)
-    expect(ready("CTRL1")).toBe(false)
-    expect(ready("ctrl2")).toBe(true)
-    expect(ready("GONE")).toBe(false)
-    expect(ready(null)).toBe(false)
-    expect(ready(null, "http://10.1.99.10:8888")).toBe(true)
-    expect(isExerciseControlZoneReady({ controlRangeId: "CTRL2", controlCalderaUrl: null }, undefined)).toBe(false)
+  it("needs a live Control Zone, not a saved URL", () => {
+    expect(isExerciseControlZoneReady({ state: "ready" })).toBe(true)
+    expect(isExerciseControlZoneReady({ state: "custom" })).toBe(true)
+    for (const state of ["none", "unknown", "missing", "deploying", "failed", "no_caldera", "stopped"] as const) {
+      expect(isExerciseControlZoneReady({ state })).toBe(false)
+    }
+    expect(isExerciseControlZoneReady(null)).toBe(false)
   })
 
   it("reports the wizard state of the selected zone, not of another ready one", () => {

@@ -1138,6 +1138,26 @@ function runMigrations(db: BetterSqlite3.Database): void {
         db.exec(`ALTER TABLE exercises ADD COLUMN red_ops_mode TEXT NOT NULL DEFAULT 'caldera'`)
       }
     },
+
+    // v32 — Follow deleted ranges: a VM that left Ludus keeps its row (for reports) but is
+    // marked removed, and a slot remembers when its clean snapshot was taken.
+    (db) => {
+      const vmCols = db.prepare("PRAGMA table_info(exercise_vms)").all() as Array<{ name: string }>
+      if (!vmCols.some((c) => c.name === "removed_at")) {
+        db.exec(`ALTER TABLE exercise_vms ADD COLUMN removed_at INTEGER`)
+      }
+      if (!vmCols.some((c) => c.name === "removed_reason")) {
+        db.exec(`ALTER TABLE exercise_vms ADD COLUMN removed_reason TEXT`)
+      }
+      const slotCols = db.prepare("PRAGMA table_info(exercise_slots)").all() as Array<{ name: string }>
+      if (!slotCols.some((c) => c.name === "clean_snapshot_at")) {
+        db.exec(`ALTER TABLE exercise_slots ADD COLUMN clean_snapshot_at INTEGER`)
+      }
+    },
+    // v33 — Grades are listed per exercise on every view
+    (db) => {
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_exercise_grades_exercise ON exercise_grades(exercise_id)`)
+    },
   ]
 
   for (let v = current; v < migrations.length; v++) {

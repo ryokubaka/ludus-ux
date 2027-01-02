@@ -10,6 +10,7 @@ import {
   type ExerciseVmAction,
 } from "@/lib/exercise/access"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
+import { getLiveExerciseVm } from "@/lib/exercise/range-presence"
 import { getSettings } from "@/lib/settings/settings-store"
 import {
   getExerciseMember,
@@ -393,7 +394,7 @@ export async function denyExerciseConsoleIfNeeded(
   cell: ExerciseCell | null
 }> {
   const actor = await resolveExerciseActor(session, request)
-  const vm = getExerciseVmByProxmoxId(proxmoxId)
+  const vm = await getLiveExerciseVm(proxmoxId, actor.isAdmin ? session.apiKey : undefined)
   if (vm && !actor.isAdmin && !getSettings().exerciseEnabled) {
     return {
       response: NextResponse.json({ error: "The exercise module is disabled." }, { status: 403 }),

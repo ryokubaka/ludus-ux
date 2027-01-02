@@ -1,7 +1,7 @@
 "use client"
 
 import { useState } from "react"
-import { ArrowLeftRight, ChevronDown, Copy, Loader2, Network, Plug, Router, ShieldCheck, Unplug } from "lucide-react"
+import { ChevronDown, Copy, Loader2, Plug, Unplug } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -62,24 +62,6 @@ const WORK_TONE: Record<ExerciseGatewayWork["status"], StatusKind> = {
   completed: "success",
   cancelled: "neutral",
 }
-
-const BRIDGE_STEPS = [
-  {
-    icon: Network,
-    title: "Isolated range",
-    text: "The range VMs stay air-gapped. They get no internet access from the bridge.",
-  },
-  {
-    icon: Router,
-    title: "Gateway mini PC",
-    text: "A separate machine that can reach outside sources. It asks LUX for approved work and sends back proposals.",
-  },
-  {
-    icon: ShieldCheck,
-    title: "LUX Control",
-    text: "Proposals wait in this inbox. Nothing is used until someone accepts it here.",
-  },
-] as const
 
 const QUICKSTART = `export LUX_URL="https://<your-lux-host>"
 export GATEWAY_TOKEN="<token shown when the gateway was registered>"
@@ -210,55 +192,12 @@ export function GatewayBridgeCard({
   return (
     <Card>
       <CardHeader className="space-y-1">
-        <CardTitle className="text-base font-semibold">Gateway Bridge</CardTitle>
+        <CardTitle className="text-base font-semibold">Gateway</CardTitle>
         <p className="text-xs text-muted-foreground">
-          One controlled inbox between an isolated range and the outside.
+          Lets a machine with internet access propose scenarios, notifications, and abilities. Nothing is used until you accept it.
         </p>
       </CardHeader>
       <CardContent className="space-y-6 text-sm">
-        <section className="space-y-3 rounded-md border border-border bg-muted/30 p-4">
-          <h3 className="text-sm font-semibold">What is the Gateway Bridge?</h3>
-          <ol className="grid gap-3 md:grid-cols-[1fr_auto_1fr_auto_1fr] md:items-center">
-            {BRIDGE_STEPS.map((item, idx) => (
-              <li key={item.title} className="contents">
-                {idx > 0 && <ArrowLeftRight aria-hidden className="mx-auto hidden h-4 w-4 text-muted-foreground md:block" />}
-                <div className="h-full space-y-1 rounded-md border border-border bg-card p-3">
-                  <p className="flex items-center gap-2 font-medium">
-                    <item.icon aria-hidden className="h-4 w-4 shrink-0 text-primary" />
-                    {idx + 1}. {item.title}
-                  </p>
-                  <p className="text-xs text-muted-foreground">{item.text}</p>
-                </div>
-              </li>
-            ))}
-          </ol>
-          <p className="text-xs text-muted-foreground">
-            Use it to bring new scenarios, notifications, and Caldera abilities into an exercise without connecting the range to the internet. Each gateway has its own token, an hourly proposal limit, and a size limit. Unplug blocks a gateway at once. LUX refuses its token until you replug it.
-          </p>
-          <Button type="button" size="sm" variant="ghost" aria-expanded={showApi} onClick={() => setShowApi((v) => !v)}>
-            <ChevronDown className={cn("transition-transform", !showApi && "-rotate-90")} /> API / Quickstart
-          </Button>
-          {showApi && (
-            <div className="space-y-3">
-              <ul className="space-y-1 text-xs">
-                <li>
-                  <code className="font-mono">POST /api/exercise/gateway/pull</code> returns up to 10 queued work items and marks them pulled.
-                </li>
-                <li>
-                  <code className="font-mono">POST /api/exercise/gateway/proposals</code> puts one proposal in this inbox.
-                </li>
-                <li>
-                  Both need <code className="font-mono">Authorization: Bearer &lt;token&gt;</code>. An unplugged gateway gets a 403.
-                </li>
-              </ul>
-              <pre className="overflow-x-auto rounded-md border border-border bg-background p-3 font-mono text-xs">{QUICKSTART}</pre>
-              <Button type="button" size="sm" variant="outline" onClick={() => void copy("api", QUICKSTART)}>
-                <Copy /> {copyLabel("api", "Copy example")}
-              </Button>
-            </div>
-          )}
-        </section>
-
         {error && (
           <div role="alert" className={cn("rounded-md border px-3 py-2", statusSurface("error"), "text-foreground")}>
             {error}
@@ -294,7 +233,6 @@ export function GatewayBridgeCard({
         )}
 
         <section className="space-y-3">
-          <h3 className="text-sm font-semibold">Gateways ({gateways.length})</h3>
           {isAdmin && (
             <form
               className="flex flex-wrap items-end gap-2"
@@ -315,7 +253,7 @@ export function GatewayBridgeCard({
               </div>
               <Button type="submit" disabled={busy !== null || !name.trim()}>
                 {busy === "create-gw" && <Loader2 className="animate-spin" />}
-                Register &amp; issue token
+                Register
               </Button>
             </form>
           )}
@@ -333,16 +271,12 @@ export function GatewayBridgeCard({
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-medium">{gw.name}</span>
                         <Badge className={statusBadge(active ? "success" : "error")}>{active ? "Active" : "Unplugged"}</Badge>
-                        {gw.allowedKinds.map((kind) => (
-                          <Badge key={kind} variant="outline">
-                            {KIND_LABEL[kind]}
-                          </Badge>
-                        ))}
                       </div>
                       <p className="text-xs text-muted-foreground">
                         {gw.lastSeenAt === null ? "Has not connected yet" : `Last seen ${formatActionDateTime(gw.lastSeenAt)}`}
-                        {`. Registered ${formatActionDateTime(gw.createdAt)} by ${gw.createdBy}. `}
-                        Limit {gw.maxProposalsPerHour} proposals an hour, {Math.round(gw.maxPayloadBytes / 1024)} KiB each.
+                        {`. Registered by ${gw.createdBy}. `}
+                        May send {gw.allowedKinds.map((kind) => KIND_LABEL[kind].toLowerCase()).join(", ")}, up to{" "}
+                        {gw.maxProposalsPerHour} an hour.
                       </p>
                       {!active && gw.unpluggedAt !== null && (
                         <p className="text-xs text-muted-foreground">
@@ -372,7 +306,7 @@ export function GatewayBridgeCard({
         </section>
 
         <section className="space-y-3">
-          <h3 className="text-sm font-semibold">Proposals to review ({pending.length})</h3>
+          <h3 className="text-sm font-semibold">Proposals{pending.length > 0 ? ` (${pending.length})` : ""}</h3>
           {pending.length === 0 ? (
             <p className="text-muted-foreground">No proposals are waiting.</p>
           ) : (
@@ -381,16 +315,35 @@ export function GatewayBridgeCard({
           {decided.length > 0 && (
             <details>
               <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
-                Decided proposals ({decided.length})
+                Already decided ({decided.length})
               </summary>
               <ul className="mt-2 space-y-2">{decided.map(renderProposal)}</ul>
             </details>
           )}
         </section>
 
+        {isAdmin && (
+          <section className="space-y-3">
+            <Button type="button" size="sm" variant="ghost" aria-expanded={showApi} onClick={() => setShowApi((v) => !v)}>
+              <ChevronDown className={cn("transition-transform", !showApi && "-rotate-90")} /> How to connect a gateway
+            </Button>
+            {showApi && (
+              <div className="space-y-3">
+                <p className="text-xs text-muted-foreground">
+                  The gateway calls LUX with its token. An unplugged gateway is refused.
+                </p>
+                <pre className="overflow-x-auto rounded-md border border-border bg-background p-3 font-mono text-xs">{QUICKSTART}</pre>
+                <Button type="button" size="sm" variant="outline" onClick={() => void copy("api", QUICKSTART)}>
+                  <Copy /> {copyLabel("api", "Copy example")}
+                </Button>
+              </div>
+            )}
+          </section>
+        )}
+
         {work.length > 0 && (
           <section className="space-y-3">
-            <h3 className="text-sm font-semibold">Work for gateways ({work.length})</h3>
+            <h3 className="text-sm font-semibold">Work for gateways</h3>
             <ul className="divide-y divide-border rounded-md border border-border">
               {work.map((item) => (
                 <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 p-3">

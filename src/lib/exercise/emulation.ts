@@ -1,5 +1,6 @@
 import "server-only"
 
+import { listSlotEmulationUsers, type EmulationDirectory } from "@/lib/exercise/emulation-users"
 import { resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import { listExerciseVms } from "@/lib/exercise/store"
 import type { ExerciseSlot, ExerciseVm } from "@/lib/exercise/types"
@@ -39,6 +40,8 @@ export interface EmulationWorkstationStatus {
   ghostsInstalled: boolean
   ghostsRunning: boolean
   activeUser: string | null
+  /** The account Windows signs in with by itself, and its password. White cell and admins only. */
+  autologon: { domain: string; username: string; password: string } | null
   profile: EmulationProfileId | null
   browseEnabled: boolean
   officeEnabled: boolean
@@ -53,6 +56,8 @@ export interface SlotEmulationStatus {
   testingEnabled: boolean
   fakeInternet: FakeInternetStatus | null
   workstations: EmulationWorkstationStatus[]
+  /** Accounts a workstation can be signed in as. Null when nobody asked for them. */
+  directory: EmulationDirectory | null
   checkedAt: number
 }
 
@@ -316,6 +321,16 @@ export async function inspectFakeInternetVm(vm: ExerciseVm): Promise<FakeInterne
   }
 }
 
+function parseAutologon(raw: unknown): EmulationWorkstationStatus["autologon"] {
+  const value = raw as { domain?: unknown; username?: unknown; password?: unknown } | null | undefined
+  if (!value || typeof value.username !== "string" || !value.username) return null
+  return {
+    domain: typeof value.domain === "string" ? value.domain : "",
+    username: value.username,
+    password: typeof value.password === "string" ? value.password : "",
+  }
+}
+
 export async function inspectWorkstationEmulation(vm: ExerciseVm): Promise<EmulationWorkstationStatus> {
   const base: EmulationWorkstationStatus = {
     vmProxmoxId: vm.proxmoxId,
@@ -326,6 +341,7 @@ export async function inspectWorkstationEmulation(vm: ExerciseVm): Promise<Emula
     ghostsInstalled: false,
     ghostsRunning: false,
     activeUser: null,
+    autologon: null,
     profile: null,
     browseEnabled: true,
     officeEnabled: vm.os === "windows",
@@ -335,7 +351,8 @@ export async function inspectWorkstationEmulation(vm: ExerciseVm): Promise<Emula
     const creds = resolveExerciseProxmoxCredentials()
     if (vm.os === "windows") {
       const ps = [
-        "$out = [ordered]@{ ghostsInstalled=$false; ghostsRunning=$false; activeUser=$null; profile=$null; browseEnabled=$true; officeEnabled=$true; intervalMinutes=5 }",
+        "$out = [ordered]@{ ghostsInstalled=$false; ghostsRunning=$false; activeUser=$null; autologon=$null; profile=$null; browseEnabled=$true; officeEnabled=$true; intervalMinutes=5 }",
+        "try { $al = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'; if ($al.AutoAdminLogon -eq '1' -and $al.DefaultUserName) { $out.autologon = [ordered]@{ domain = [string]$al.DefaultDomainName; username = [string]$al.DefaultUserName; password = [string]$al.DefaultPassword } } } catch {}",
         "$out.ghostsInstalled = (Test-Path 'C:\\opt\\ghosts\\ghosts.exe') -or (Test-Path 'C:\\ludus\\ghosts-client\\ghosts.exe')",
         "$proc = Get-Process -Name 'ghosts' -ErrorAction SilentlyContinue | Select-Object -First 1",
         "$out.ghostsRunning = $null -ne $proc",
@@ -361,6 +378,7 @@ export async function inspectWorkstationEmulation(vm: ExerciseVm): Promise<Emula
         ghostsInstalled: parsed.ghostsInstalled === true,
         ghostsRunning: parsed.ghostsRunning === true,
         activeUser: typeof parsed.activeUser === "string" && parsed.activeUser.trim() ? parsed.activeUser.trim() : null,
+        autologon: parseAutologon(parsed.autologon),
         profile: isEmulationProfileId(parsed.profile) ? parsed.profile : null,
         browseEnabled: parsed.browseEnabled !== false,
         officeEnabled: parsed.officeEnabled !== false,
@@ -405,14 +423,18 @@ export async function inspectWorkstationEmulation(vm: ExerciseVm): Promise<Emula
   }
 }
 
-export async function inspectSlotEmulation(slot: ExerciseSlot): Promise<SlotEmulationStatus> {
+export async function inspectSlotEmulation(
+  slot: ExerciseSlot,
+  options: { withDirectory?: boolean } = {},
+): Promise<SlotEmulationStatus> {
   const vms = listExerciseVms(slot.exerciseId, slot.id)
   const inetVm = findFakeInternetVm(vms)
   const workstations = findEmulationWorkstations(vms)
 
-  const [fakeInternet, wsStatuses] = await Promise.all([
+  const [fakeInternet, wsStatuses, directory] = await Promise.all([
     inetVm ? inspectFakeInternetVm(inetVm) : Promise.resolve(null),
     Promise.all(workstations.map((vm) => inspectWorkstationEmulation(vm))),
+    options.withDirectory && workstations.length > 0 ? listSlotEmulationUsers(slot) : Promise.resolve(null),
   ])
 
   return {
@@ -422,6 +444,7 @@ export async function inspectSlotEmulation(slot: ExerciseSlot): Promise<SlotEmul
     testingEnabled: slot.testingEnabled,
     fakeInternet,
     workstations: wsStatuses,
+    directory,
     checkedAt: Date.now(),
   }
 }
@@ -616,4 +639,43 @@ export async function controlWorkstationEmulation(
     return { ok: false, error: res.error || res.stderr || "GHOSTS command failed on Linux workstation." }
   }
   return { ok: true }
+}
+
+/** What red cell may know: how much cover traffic there is, not which VMs make it. */
+export interface EmulationSummary {
+  fakeInternet: {
+    running: boolean
+    siteCount: number | null
+    customSiteCount: number | null
+  } | null
+  workstations: number
+  activeUsers: number
+}
+
+export function summarizeEmulation(status: SlotEmulationStatus): EmulationSummary {
+  const inet = status.fakeInternet
+  return {
+    fakeInternet: inet
+      ? {
+          running: inet.reachable && inet.serviceActive,
+          siteCount: inet.siteCount,
+          customSiteCount: inet.customSiteCount,
+        }
+      : null,
+    workstations: status.workstations.length,
+    activeUsers: status.workstations.filter((ws) => ws.ghostsRunning).length,
+  }
+}
+
+const SUMMARY_TTL_MS = 30_000
+const summaries = new Map<string, { at: number; summary: Promise<EmulationSummary> }>()
+
+/** Each read runs commands inside several VMs, so repeat requests share one. */
+export function readSlotEmulationSummary(slot: ExerciseSlot, now = Date.now()): Promise<EmulationSummary> {
+  const cached = summaries.get(slot.id)
+  if (cached && now - cached.at < SUMMARY_TTL_MS) return cached.summary
+  const summary = inspectSlotEmulation(slot).then(summarizeEmulation)
+  summaries.set(slot.id, { at: now, summary })
+  summary.catch(() => summaries.delete(slot.id))
+  return summary
 }

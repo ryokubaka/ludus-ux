@@ -14,18 +14,32 @@ import { setOwnership } from "@/lib/range/range-ownership-store"
 import { substituteRangeIdInConfig } from "@/lib/templates/range-config-templates"
 import { startHotcloneDeploy } from "@/lib/hotclone/deploy-service"
 import { getRange, rangeExists } from "@/lib/hotclone/ludus-range"
+import { readLudusRange, type PresentLudusRange } from "@/lib/exercise/range-read"
 import { getJob } from "@/lib/hotclone/store"
 import { isTerminalJobStatus } from "@/lib/hotclone/job-stream-parse"
 import { resolveExerciseLudusApiKey, resolveExerciseProxmoxCredentials } from "@/lib/exercise/service-auth"
 import { calderaKillAllOperations } from "@/lib/exercise/caldera-client"
 import {
+  getExerciseRecord,
+  getExerciseSlot,
   listExerciseVms,
+  listUnmappedExerciseVms,
+  removeExerciseVm,
   updateExerciseSlot,
   upsertExerciseVm,
 } from "@/lib/exercise/store"
-import type { ExerciseSlot, ExerciseVm, ExerciseVmCell, ExerciseVmOs, ExerciseVmZone } from "@/lib/exercise/types"
+import {
+  extractPrivateIpv4FromUrl,
+  hasControlZonePlaceholder,
+  patchSlotBlueprintYamlForExercise,
+  resolveControlCalderaUrl,
+} from "@/lib/exercise/slot-blueprint-patch"
+import type { ExerciseRedOpsMode, ExerciseSlot, ExerciseVm, ExerciseVmCell, ExerciseVmOs, ExerciseVmZone } from "@/lib/exercise/types"
 import { proxmoxGuestExec, proxmoxVmPowerAction } from "@/lib/proxmox/proxmox-guest-agent"
 import { runTestingStartEfiEnrollPreflight } from "@/lib/proxmox/proxmox-testing-stop-preflight"
+import { ensureHubModeForPowerOn } from "@/lib/sdn/range-vnet-control"
+
+export const DEPLOY_FAILED_MESSAGE = "Ludus reports the range deploy failed."
 
 export interface ClassifiedVm {
   cell: ExerciseVmCell
@@ -109,6 +123,62 @@ export function classifyLudusVmForExercise(vm: {
   return { cell, zone, os, roleTag, vlan }
 }
 
+async function resolveExerciseControlCalderaTarget(
+  exerciseId: string,
+  apiKey: string,
+): Promise<{
+  redOpsMode: ExerciseRedOpsMode
+  controlCalderaUrl: string | null
+  controlRangeNumber: number | null
+}> {
+  const exercise = getExerciseRecord(exerciseId)
+  if (!exercise) {
+    return { redOpsMode: "caldera", controlCalderaUrl: null, controlRangeNumber: null }
+  }
+  let controlRangeNumber: number | null = null
+  let controlCalderaUrl = exercise.controlCalderaUrl
+  if (!resolveControlCalderaUrl({ controlCalderaUrl }) && exercise.controlRangeId) {
+    try {
+      const ctrlRange = await getRange(apiKey, exercise.controlRangeId)
+      if (typeof ctrlRange.rangeNumber === "number" && ctrlRange.rangeNumber > 0) {
+        controlRangeNumber = ctrlRange.rangeNumber
+      }
+      const rawVms: VMObject[] = Array.isArray(ctrlRange.VMs)
+        ? ctrlRange.VMs
+        : Array.isArray(ctrlRange.vms)
+          ? ctrlRange.vms
+          : []
+      const calVm = rawVms.find((v) => /caldera/i.test((v.name || v.vmName || "").trim()))
+      if (calVm?.ip && calVm.ip.trim() && calVm.ip.trim().toLowerCase() !== "null") {
+        controlCalderaUrl = `http://${calVm.ip.trim()}:8888`
+      }
+    } catch {
+      // Best-effort lookup; caller checks unresolvedControlPlaceholder
+    }
+  }
+  return {
+    redOpsMode: exercise.redOpsMode,
+    controlCalderaUrl: resolveControlCalderaUrl({ controlCalderaUrl, controlRangeNumber }),
+    controlRangeNumber,
+  }
+}
+
+async function allowControlZoneCalderaInTestingMode(
+  slot: ExerciseSlot,
+  apiKey: string,
+): Promise<void> {
+  const target = await resolveExerciseControlCalderaTarget(slot.exerciseId, apiKey)
+  if (target.redOpsMode !== "caldera") return
+  const calderaIp = extractPrivateIpv4FromUrl(target.controlCalderaUrl)
+  if (!calderaIp) return
+  await ludusRequest(`/testing/allow?rangeID=${encodeURIComponent(slot.rangeId)}`, {
+    method: "POST",
+    apiKey,
+    body: { ips: [calderaIp] },
+    timeout: 30_000,
+  }).catch(() => null)
+}
+
 /**
  * Ensure a deployed Blue exercise slot range is placed into Ludus testing mode
  * (`PUT /testing/start`, blocking external Internet for all VMs with `testing.block_internet: true`).
@@ -146,6 +216,7 @@ export async function ensureExerciseSlotTestingMode(
 
   if (range.testingEnabled === true) {
     updateExerciseSlot(slot.id, { testingEnabled: true, testingCheckedAt: now })
+    await allowControlZoneCalderaInTestingMode(slot, apiKey)
     return { ok: true, testingEnabled: true, alreadyEnabled: true }
   }
 
@@ -184,131 +255,256 @@ export async function ensureExerciseSlotTestingMode(
     }
   }
 
+  await allowControlZoneCalderaInTestingMode(slot, apiKey)
   updateExerciseSlot(slot.id, { testingEnabled: true, testingCheckedAt: Date.now() })
   return { ok: true, testingEnabled: true, alreadyEnabled: false }
 }
 
-/**
- * Sync all non-router VMs from Ludus for a slot into `exercise_vms`.
- * Automatically discovers the slot's Caldera VM and populates `calderaUrl` +
- * `calderaVmProxmoxId` when not already manually overridden.
- * When a provisioning slot finishes deploying (`rangeState === "SUCCESS"`), automatically
- * places the Blue range into Ludus testing mode (no external Internet).
- */
-export async function syncSlotVmsFromLudus(
-  slot: ExerciseSlot,
-  fallbackAdminKey?: string,
-  opts?: { autoEnableTesting?: boolean },
-): Promise<{
+export interface SlotSyncResult {
   synced: ExerciseVm[]
   rangeNumber: number | null
+  /** The range does not exist on Ludus. */
+  missing: boolean
   calderaDetected: boolean
   testingEnabled: boolean
   testingAutoStarted: boolean
   testingError?: string
-}> {
+}
+
+/** A range LUX just asked Ludus to create may not be in its database yet. */
+const PROVISION_GRACE_MS = 5 * 60_000
+
+function calderaUrlForIp(ip: string): string {
+  return `http://${ip}:8888`
+}
+
+/**
+ * Record that a slot's range no longer exists on Ludus: its VMs, testing mode, clean snapshot,
+ * and the Caldera connection that ran inside it are gone with it.
+ * Returns null while a deploy that LUX started may still be creating the range.
+ */
+export function markSlotRangeMissing(slot: ExerciseSlot, now = Date.now()): ExerciseSlot | null {
+  const job = slot.hotcloneJobId ? getJob(slot.hotcloneJobId) : null
+  if (slot.status === "provisioning") {
+    if (job && !isTerminalJobStatus(job.status)) return null
+    if (!job && now - slot.updatedAt < PROVISION_GRACE_MS) return null
+  }
+  const vms = listExerciseVms(slot.exerciseId, slot.id)
+  const deployFailed = slot.status === "provisioning" && !!job && job.status !== "succeeded"
+  // A slot that never had a range is simply waiting for its first deploy.
+  const wasDeployed = vms.length > 0 || slot.testingEnabled || slot.rangeNumber != null
+  // The range was never created. Keep the error that says why.
+  if (slot.status === "error" && !wasDeployed) return slot
+  const status = deployFailed ? "error" : "not_deployed"
+  const lastError = deployFailed
+    ? (job?.error || "Hot Clone deploy did not succeed.").slice(0, 500)
+    : wasDeployed
+      ? `Range ${slot.rangeId} was deleted on Ludus.`
+      : slot.status === "not_deployed"
+        ? slot.lastError
+        : null
+  const clearCaldera = slot.calderaVmProxmoxId != null
+  if (
+    slot.status === status &&
+    slot.lastError === lastError &&
+    vms.length === 0 &&
+    slot.rangeNumber == null &&
+    !slot.testingEnabled &&
+    !clearCaldera
+  ) {
+    return slot
+  }
+  for (const vm of vms) removeExerciseVm(slot.exerciseId, vm.proxmoxId, "gone")
+  return updateExerciseSlot(slot.id, {
+    status,
+    lastError,
+    rangeNumber: null,
+    hotcloneJobId: null,
+    testingEnabled: false,
+    testingCheckedAt: now,
+    cleanSnapshotAt: null,
+    ...(clearCaldera ? { calderaUrl: null, calderaApiKey: null, calderaVmProxmoxId: null } : {}),
+  })
+}
+
+/**
+ * Make a slot match the range Ludus reports: add and update VMs, mark VMs that left the range as
+ * removed, and follow deploy state, testing mode, and the slot's own Caldera VM.
+ * Nothing is removed while Ludus returns fewer VMs than it says the range has.
+ *
+ * `manual` is an admin pressing Sync: it re-adds VMs an admin had unmapped and re-derives their cell.
+ */
+export function applyLudusRangeToSlot(
+  slot: ExerciseSlot,
+  read: PresentLudusRange,
+  opts?: { manual?: boolean },
+): { slot: ExerciseSlot; synced: ExerciseVm[]; calderaVm: ExerciseVm | null; transitionedToReady: boolean } {
+  const { range } = read
+  const now = Date.now()
+  const rangeState = String(range.rangeState ?? "").toUpperCase()
+  const existing = new Map(listExerciseVms(slot.exerciseId, slot.id).map((vm) => [vm.proxmoxId, vm]))
+  const unmapped = opts?.manual
+    ? new Set<string>()
+    : new Set(listUnmappedExerciseVms(slot.id).map((vm) => `${vm.proxmoxId}|${vm.name.toLowerCase()}`))
+
+  const synced: ExerciseVm[] = []
+  const liveIds = new Set<number>()
+  let calderaVm: ExerciseVm | null = null
+  for (const raw of read.vms) {
+    liveIds.add(raw.proxmoxId)
+    if (unmapped.has(`${raw.proxmoxId}|${raw.name.toLowerCase()}`)) continue
+    const info = classifyLudusVmForExercise({ name: raw.name, ip: raw.ip ?? undefined, os: raw.os })
+    const known = existing.get(raw.proxmoxId)
+    const sameVm = known && known.name.toLowerCase() === raw.name.toLowerCase()
+    let saved: ExerciseVm
+    if (sameVm && !opts?.manual) {
+      // Keep the cell, zone, and role an admin may have changed. A powered-off VM reports no IP.
+      const ip = raw.ip ?? known.ip
+      saved =
+        ip === known.ip && raw.name === known.name
+          ? known
+          : upsertExerciseVm({ ...known, name: raw.name, ip, vlan: info.vlan ?? known.vlan, allowReclaimRecycledVm: true })
+    } else {
+      saved = upsertExerciseVm({
+        exerciseId: slot.exerciseId,
+        slotId: slot.id,
+        proxmoxId: raw.proxmoxId,
+        ludusId: raw.ludusId,
+        name: raw.name,
+        ip: raw.ip,
+        vlan: info.vlan,
+        os: info.os,
+        zone: info.zone,
+        roleTag: info.roleTag,
+        cell: info.cell,
+        allowReclaimRecycledVm: true,
+      })
+    }
+    synced.push(saved)
+    if (info.roleTag === "caldera") calderaVm = saved
+  }
+  if (read.complete) {
+    for (const vm of existing.values()) {
+      if (!liveIds.has(vm.proxmoxId)) removeExerciseVm(slot.exerciseId, vm.proxmoxId, "gone")
+    }
+  }
+
+  const patch: NonNullable<Parameters<typeof updateExerciseSlot>[1]> = {}
+  const rangeNumber =
+    typeof range.rangeNumber === "number" && range.rangeNumber > 0 ? range.rangeNumber : slot.rangeNumber
+  if (rangeNumber !== slot.rangeNumber) patch.rangeNumber = rangeNumber
+  const testingEnabled = range.testingEnabled === true
+  if (testingEnabled !== slot.testingEnabled) patch.testingEnabled = testingEnabled
+
+  const job = slot.hotcloneJobId ? getJob(slot.hotcloneJobId) : null
+  const hotcloneFailed = !!job && isTerminalJobStatus(job.status) && job.status !== "succeeded"
+  const deploying = rangeState === "DEPLOYING" || rangeState === "WAITING"
+  const empty = read.complete && read.vms.length === 0
+  let transitionedToReady = false
+
+  if (slot.status === "provisioning") {
+    if (hotcloneFailed) {
+      patch.status = "error"
+      patch.lastError = (job.error || "Hot Clone deploy did not succeed.").slice(0, 500)
+    } else if (rangeState === "SUCCESS" && (!job || job.status === "succeeded")) {
+      patch.status = "ready"
+      patch.lastError = null
+      transitionedToReady = true
+    } else if (rangeState === "ERROR") {
+      patch.status = "error"
+      patch.lastError = DEPLOY_FAILED_MESSAGE
+    }
+  } else if (slot.status !== "resetting") {
+    if (empty && !deploying) {
+      const keepError = rangeState === "ERROR" && slot.status === "error"
+      if (!keepError && slot.status !== "not_deployed") {
+        patch.status = "not_deployed"
+        patch.lastError = existing.size > 0 ? `The VMs in ${slot.rangeId} were deleted on Ludus.` : null
+      }
+      if (slot.cleanSnapshotAt != null) patch.cleanSnapshotAt = null
+    } else if (slot.status === "not_deployed") {
+      if (deploying) patch.status = "provisioning"
+      else if (rangeState === "ERROR") {
+        patch.status = "error"
+        patch.lastError = DEPLOY_FAILED_MESSAGE
+      } else if (read.vms.length > 0) patch.status = "ready"
+      if (patch.status && patch.status !== "error") patch.lastError = null
+    } else if (slot.status === "error" && slot.lastError === DEPLOY_FAILED_MESSAGE && rangeState === "SUCCESS") {
+      patch.status = "ready"
+      patch.lastError = null
+    }
+  }
+
+  const previousCaldera = slot.calderaVmProxmoxId != null ? existing.get(slot.calderaVmProxmoxId) : undefined
+  const calderaGone =
+    read.complete && slot.calderaVmProxmoxId != null && !liveIds.has(slot.calderaVmProxmoxId)
+  if (calderaVm && (calderaGone || slot.calderaVmProxmoxId == null)) {
+    patch.calderaVmProxmoxId = calderaVm.proxmoxId
+    if (calderaGone) patch.calderaApiKey = null
+    if (calderaVm.ip && (calderaGone || !slot.calderaUrl)) patch.calderaUrl = calderaUrlForIp(calderaVm.ip)
+  } else if (calderaGone) {
+    patch.calderaUrl = null
+    patch.calderaApiKey = null
+    patch.calderaVmProxmoxId = null
+  } else if (calderaVm?.ip) {
+    const movedWithVm = previousCaldera?.ip && slot.calderaUrl === calderaUrlForIp(previousCaldera.ip)
+    const url = calderaUrlForIp(calderaVm.ip)
+    if ((!slot.calderaUrl || movedWithVm) && slot.calderaUrl !== url) patch.calderaUrl = url
+  }
+
+  const changed = Object.keys(patch).length > 0
+  const updated = changed || opts?.manual ? updateExerciseSlot(slot.id, { ...patch, testingCheckedAt: now }) : slot
+  return { slot: updated, synced, calderaVm, transitionedToReady }
+}
+
+/**
+ * Read a slot's range from Ludus and apply it (see `applyLudusRangeToSlot`).
+ * A provisioning slot whose deploy just finished is placed into Ludus testing mode (no external
+ * Internet). A range that is not on Ludus is recorded as not deployed rather than thrown.
+ */
+export async function syncSlotVmsFromLudus(
+  slot: ExerciseSlot,
+  fallbackAdminKey?: string,
+  opts?: { autoEnableTesting?: boolean; manual?: boolean },
+): Promise<SlotSyncResult> {
   const apiKey = resolveExerciseLudusApiKey(fallbackAdminKey)
   if (!apiKey) {
     throw new Error("No service or admin Ludus API key is configured to read exercise ranges.")
   }
 
-  const range: RangeObject = await getRange(apiKey, slot.rangeId)
-  const rawVms: VMObject[] = Array.isArray(range.VMs)
-    ? range.VMs
-    : Array.isArray(range.vms)
-      ? range.vms
-      : []
-
-  const synced: ExerciseVm[] = []
-  let calderaVm: ExerciseVm | null = null
-
-  for (const raw of rawVms) {
-    const ext = raw as VMObject & { vmid?: number; os?: string }
-    const name = (raw.name || raw.vmName || "").trim()
-    if (!name || isLudusRangeRouterVmName(name)) continue
-    const proxmoxId = Number(raw.proxmoxID ?? ext.vmid)
-    if (!Number.isInteger(proxmoxId) || proxmoxId <= 0) continue
-
-    const rawIp =
-      typeof raw.ip === "string" && raw.ip.trim() && raw.ip.trim().toLowerCase() !== "null"
-        ? raw.ip.trim()
-        : null
-    const info = classifyLudusVmForExercise({ name, ip: rawIp ?? undefined, os: ext.os })
-    const saved = upsertExerciseVm({
-      exerciseId: slot.exerciseId,
-      slotId: slot.id,
-      proxmoxId,
-      ludusId: typeof raw.ID === "number" ? raw.ID : null,
-      name,
-      ip: rawIp,
-      vlan: info.vlan,
-      os: info.os,
-      zone: info.zone,
-      roleTag: info.roleTag,
-      cell: info.cell,
-    })
-    synced.push(saved)
-    if (info.roleTag === "caldera") calderaVm = saved
-  }
-
-  const rangeNumber =
-    typeof range.rangeNumber === "number" && range.rangeNumber > 0 ? range.rangeNumber : slot.rangeNumber
-
-  const rangeState = String(range.rangeState ?? "").toUpperCase()
-  const now = Date.now()
-  let testingEnabled = range.testingEnabled === true
-  let testingAutoStarted = false
-  let testingError: string | undefined
-
-  const patch: Parameters<typeof updateExerciseSlot>[1] = {
-    rangeNumber,
-    testingEnabled,
-    testingCheckedAt: now,
-  }
-  if (slot.status !== "error") patch.lastError = null
-  const hotcloneJob = slot.hotcloneJobId ? getJob(slot.hotcloneJobId) : null
-  const hotcloneFailed =
-    !!hotcloneJob && isTerminalJobStatus(hotcloneJob.status) && hotcloneJob.status !== "succeeded"
-  const transitionedToReady =
-    rangeState === "SUCCESS" &&
-    slot.status === "provisioning" &&
-    (!hotcloneJob || hotcloneJob.status === "succeeded")
-
-  if (slot.status === "provisioning" && hotcloneFailed) {
-    patch.status = "error"
-    patch.lastError = (hotcloneJob.error || "Hot Clone deploy did not succeed.").slice(0, 500)
-  } else if (transitionedToReady) {
-    patch.status = "ready"
-  } else if (rangeState === "ERROR" && slot.status === "provisioning") {
-    patch.status = "error"
-    patch.lastError = "Ludus reports the range deploy failed."
-  }
-  if (calderaVm) {
-    if (!slot.calderaVmProxmoxId) patch.calderaVmProxmoxId = calderaVm.proxmoxId
-    if (!slot.calderaUrl && calderaVm.ip) patch.calderaUrl = `http://${calderaVm.ip}:8888`
-  }
-  const updatedSlot = updateExerciseSlot(slot.id, patch)
-
-  // Automatically place Blue exercise ranges into Ludus testing mode (no external Internet)
-  // once deployment succeeds (or when explicitly requested on sync).
-  const shouldAutoEnableTesting =
-    !testingEnabled &&
-    rangeState === "SUCCESS" &&
-    !hotcloneFailed &&
-    (transitionedToReady || opts?.autoEnableTesting === true)
-  if (shouldAutoEnableTesting) {
-    const testingRes = await ensureExerciseSlotTestingMode(updatedSlot, apiKey, { currentRange: range })
-    testingEnabled = testingRes.testingEnabled
-    testingAutoStarted = testingRes.ok && !testingRes.alreadyEnabled
-    if (!testingRes.ok && testingRes.error) {
-      testingError = testingRes.error
+  const read = await readLudusRange(apiKey, slot.rangeId)
+  if (read.state === "unknown") throw new Error(read.error)
+  const current = getExerciseSlot(slot.id)
+  if (!current) throw new Error("Slot not found.")
+  if (read.state === "missing") {
+    const marked = markSlotRangeMissing(current)
+    return {
+      synced: [],
+      rangeNumber: null,
+      missing: marked !== null,
+      calderaDetected: false,
+      testingEnabled: false,
+      testingAutoStarted: false,
     }
   }
 
+  const applied = applyLudusRangeToSlot(current, read, { manual: opts?.manual })
+  let testingEnabled = read.range.testingEnabled === true
+  let testingAutoStarted = false
+  let testingError: string | undefined
+  const deployed = String(read.range.rangeState ?? "").toUpperCase() === "SUCCESS" && applied.slot.status === "ready"
+  if (!testingEnabled && deployed && (applied.transitionedToReady || opts?.autoEnableTesting === true)) {
+    const testingRes = await ensureExerciseSlotTestingMode(applied.slot, apiKey, { currentRange: read.range })
+    testingEnabled = testingRes.testingEnabled
+    testingAutoStarted = testingRes.ok && !testingRes.alreadyEnabled
+    if (!testingRes.ok && testingRes.error) testingError = testingRes.error
+  }
+
   return {
-    synced,
-    rangeNumber,
-    calderaDetected: !!calderaVm,
+    synced: applied.synced,
+    rangeNumber: applied.slot.rangeNumber,
+    missing: false,
+    calderaDetected: !!applied.calderaVm,
     testingEnabled,
     testingAutoStarted,
     ...(testingError ? { testingError } : {}),
@@ -414,7 +610,12 @@ export async function provisionExerciseSlotRange(
     throw new Error("No service or admin Ludus API key is configured.")
   }
 
-  updateExerciseSlot(slot.id, { status: "provisioning", hotcloneJobId: null, lastError: null })
+  updateExerciseSlot(slot.id, {
+    status: "provisioning",
+    hotcloneJobId: null,
+    cleanSnapshotAt: null,
+    lastError: null,
+  })
   let created = false
   let blueprintApplied = false
   let deployStarted = false
@@ -494,6 +695,7 @@ export async function provisionExerciseSlotRange(
     }
 
     if (slot.blueprintId) {
+      const controlTarget = await resolveExerciseControlCalderaTarget(slot.exerciseId, apiKey)
       const applyPath = `${ludusBlueprintApiPath(slot.blueprintId, "apply")}?rangeID=${encodeURIComponent(slot.rangeId)}`
       const apply = await ludusRequest(applyPath, {
         method: "POST",
@@ -506,7 +708,7 @@ export async function provisionExerciseSlotRange(
           throw new Error(`Could not apply blueprint ${slot.blueprintId}: ${apply.error}`)
         }
         // Fallback for older Ludus servers without /blueprints/{id}/apply:
-        // fetch blueprint YAML, substitute {{ range_id }}, and upload to /range/config.
+        // fetch blueprint YAML, substitute {{ range_id }}, patch Control Zone URL, and upload.
         const cfgRes = await ludusRequest<{ result?: string } | string>(
           ludusBlueprintApiPath(slot.blueprintId, "config"),
           { apiKey, timeout: 30_000 },
@@ -521,8 +723,14 @@ export async function provisionExerciseSlotRange(
           throw new Error(`Could not apply blueprint ${slot.blueprintId}: ${apply.error}`)
         }
         const resolvedYaml = substituteRangeIdInConfig(rawYaml, slot.rangeId)
+        const patched = patchSlotBlueprintYamlForExercise(resolvedYaml, controlTarget)
+        if (patched.unresolvedControlPlaceholder && controlTarget.redOpsMode === "caldera") {
+          throw new Error(
+            "Blueprint requires a shared Control Zone Caldera server (10.CTRL.99.10). Deploy or attach a Control Zone range first.",
+          )
+        }
         const formData = new FormData()
-        formData.append("file", new Blob([resolvedYaml], { type: "application/x-yaml" }), "range-config.yml")
+        formData.append("file", new Blob([patched.yaml], { type: "application/x-yaml" }), "range-config.yml")
         formData.append("force", "true")
         const upload = await ludusRequest(`/range/config?rangeID=${encodeURIComponent(slot.rangeId)}`, {
           method: "PUT",
@@ -532,6 +740,41 @@ export async function provisionExerciseSlotRange(
         })
         if (upload.error) {
           throw new Error(`Could not upload blueprint config for ${slot.rangeId}: ${upload.error}`)
+        }
+      } else {
+        // Post-apply check: substitute 10.CTRL.99.10 with the real Control Zone Caldera URL
+        // (or strip placeholder Caldera agent in non-Caldera modes) before starting deploy.
+        const appliedCfg = await ludusRequest<{ result?: string } | string>(
+          `/range/config?rangeID=${encodeURIComponent(slot.rangeId)}`,
+          { apiKey, timeout: 30_000 },
+        )
+        const appliedYaml =
+          typeof appliedCfg.data === "string"
+            ? appliedCfg.data
+            : typeof appliedCfg.data?.result === "string"
+              ? appliedCfg.data.result
+              : ""
+        if (appliedYaml && hasControlZonePlaceholder(appliedYaml)) {
+          const patched = patchSlotBlueprintYamlForExercise(appliedYaml, controlTarget)
+          if (patched.unresolvedControlPlaceholder && controlTarget.redOpsMode === "caldera") {
+            throw new Error(
+              "Blueprint requires a shared Control Zone Caldera server (10.CTRL.99.10). Deploy or attach a Control Zone range first.",
+            )
+          }
+          if (patched.changed) {
+            const formData = new FormData()
+            formData.append("file", new Blob([patched.yaml], { type: "application/x-yaml" }), "range-config.yml")
+            formData.append("force", "true")
+            const upload = await ludusRequest(`/range/config?rangeID=${encodeURIComponent(slot.rangeId)}`, {
+              method: "PUT",
+              apiKey,
+              body: formData,
+              timeout: 60_000,
+            })
+            if (upload.error) {
+              throw new Error(`Could not update Control Zone Caldera URL in ${slot.rangeId}: ${upload.error}`)
+            }
+          }
         }
       }
       blueprintApplied = true
@@ -547,6 +790,7 @@ export async function provisionExerciseSlotRange(
       throw new Error(`Could not start deploy for ${slot.rangeId}: ${deploy.error}`)
     }
     deployStarted = true
+    void ensureHubModeForPowerOn(slot.rangeId, apiKey).catch(() => null)
 
     const updated = updateExerciseSlot(slot.id, { status: "provisioning", lastError: null })
     return { slot: updated, created, blueprintApplied, deployStarted }
@@ -589,7 +833,7 @@ export async function snapshotExerciseSlotClean(
     throw new Error(`Clean snapshot failed for ${slot.rangeId}: ${res.error}`)
   }
 
-  const updated = updateExerciseSlot(slot.id, { status: "ready", lastError: null })
+  const updated = updateExerciseSlot(slot.id, { status: "ready", lastError: null, cleanSnapshotAt: Date.now() })
   return { slot: updated, snapshotName: slot.cleanSnapshotName, vmids }
 }
 

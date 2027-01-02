@@ -3,6 +3,7 @@ import { exerciseDisabledResponse } from "@/lib/exercise/enabled"
 import { finishAdminResponse, requireAdmin } from "@/lib/session/require-admin"
 import { parseJsonBody } from "@/lib/session/require-session"
 import { createExerciseSlot, getExerciseRecord } from "@/lib/exercise/store"
+import { invalidateExercisePresence } from "@/lib/exercise/range-presence"
 import { isExerciseCalderaTransport } from "@/lib/exercise/types"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
@@ -47,6 +48,8 @@ export async function POST(
           ? Number(body.calderaVmProxmoxId)
           : null,
     })
+    // The next view reads the new slot's range from Ludus.
+    invalidateExercisePresence(id)
     logLuxRouteAction(request, admin.session, { detail: `exercise=${id} slot=${slot.id} range=${slot.rangeId}` })
     return finishAdminResponse(NextResponse.json({ slot }), admin)
   } catch (err) {

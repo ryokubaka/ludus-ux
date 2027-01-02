@@ -59,6 +59,10 @@ export interface AdaptixAgentSummary {
 
 export interface AdaptixSnapshot {
   reachable: boolean
+  /** False when the VM has no Adaptix profile; null when LUX could not look. */
+  installed: boolean | null
+  /** Whether the Reflectra wrapper that builds payloads is on the VM; null when LUX could not look. */
+  payloadBuilder: boolean | null
   error: string | null
   listeners: AdaptixListenerSummary[]
   agents: AdaptixAgentSummary[]
@@ -126,28 +130,61 @@ export function parseAdaptixProfileYaml(raw: string): AdaptixConnectionProfile {
 }
 
 const PROFILE_READ_SCRIPT = [
-  "import json, pathlib, sys",
+  "import json, os, pathlib, sys",
   `p = pathlib.Path(${JSON.stringify(ADAPTIX_PROFILE_PATH)})`,
+  `builder = os.path.exists(${JSON.stringify(REFLECTRA_WRAPPER)})`,
   "try:",
   "  raw = p.read_text('utf-8', 'replace')",
-  "except OSError:",
-  "  print(json.dumps({'ok': False, 'error': 'Adaptix profile not found at /opt/adaptix/profile.yaml on this host. Deploy the ludus_adaptix_c2_fix role first.'}))",
+  "except FileNotFoundError:",
+  "  raw = None",
+  "except OSError as e:",
+  `  print(json.dumps({'ok': False, 'error': ${JSON.stringify(`Could not read ${ADAPTIX_PROFILE_PATH}: `)} + str(e)}))`,
   "  sys.exit(0)",
-  "print(json.dumps({'ok': True, 'raw': raw}))",
+  "print(json.dumps({'ok': True, 'raw': raw, 'builder': builder}))",
 ].join("\n")
 
-export async function readAdaptixProfile(
-  vm: ExerciseVm,
-): Promise<{ ok: true; profile: AdaptixConnectionProfile } | { ok: false; error: string }> {
-  const res = await execGuestPythonJson<{ raw?: unknown }>(vm.proxmoxId, PROFILE_READ_SCRIPT, undefined, {
-    timeoutMs: 15_000,
-  })
-  if (!res.ok) return { ok: false, error: res.error || "Could not read the Adaptix profile from kali01." }
+type ProfileRead =
+  | { ok: true; profile: AdaptixConnectionProfile; payloadBuilder: boolean | null }
+  | { ok: false; error: string; installed: boolean | null; payloadBuilder: boolean | null }
+
+const PROFILE_TTL_MS = 60_000
+const profileCache = new Map<number, { at: number; profile: AdaptixConnectionProfile; payloadBuilder: boolean | null }>()
+
+export function resetAdaptixProfileCacheForTests(): void {
+  profileCache.clear()
+}
+
+export async function readAdaptixProfile(vm: ExerciseVm): Promise<ProfileRead> {
+  const hit = profileCache.get(vm.proxmoxId)
+  if (hit && Date.now() - hit.at < PROFILE_TTL_MS) {
+    return { ok: true, profile: hit.profile, payloadBuilder: hit.payloadBuilder }
+  }
+  const res = await execGuestPythonJson<{ raw?: unknown; builder?: unknown }>(
+    vm.proxmoxId,
+    PROFILE_READ_SCRIPT,
+    undefined,
+    { timeoutMs: 15_000 },
+  )
+  if (!res.ok) {
+    const error = res.error || `Could not read the Adaptix profile from ${vm.name}.`
+    return { ok: false, error, installed: null, payloadBuilder: null }
+  }
+  const payloadBuilder = typeof res.data?.builder === "boolean" ? res.data.builder : null
+  if (res.data?.raw === null) {
+    return {
+      ok: false,
+      error: `Adaptix is not installed on ${vm.name} (no ${ADAPTIX_PROFILE_PATH}). The range deploy installs it.`,
+      installed: false,
+      payloadBuilder,
+    }
+  }
   const raw = typeof res.data?.raw === "string" ? res.data.raw : ""
   try {
-    return { ok: true, profile: parseAdaptixProfileYaml(raw) }
+    const profile = parseAdaptixProfileYaml(raw)
+    profileCache.set(vm.proxmoxId, { at: Date.now(), profile, payloadBuilder })
+    return { ok: true, profile, payloadBuilder }
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    return { ok: false, error: err instanceof Error ? err.message : String(err), installed: true, payloadBuilder }
   }
 }
 
@@ -315,18 +352,25 @@ function normalizeAgentSummaries(raw: unknown): AdaptixAgentSummary[] {
 }
 
 export async function adaptixInspect(vm: ExerciseVm): Promise<AdaptixSnapshot> {
-  const empty: AdaptixSnapshot = { reachable: false, error: null, listeners: [], agents: [] }
+  const empty = { reachable: false, listeners: [], agents: [] }
   const profileRes = await readAdaptixProfile(vm)
-  if (!profileRes.ok) return { ...empty, error: profileRes.error }
-  const { profile } = profileRes
+  if (!profileRes.ok) {
+    const { error, installed, payloadBuilder } = profileRes
+    return { ...empty, error, installed, payloadBuilder }
+  }
+  const { profile, payloadBuilder } = profileRes
   const res = await execGuestPythonJson<{ listeners?: unknown; agents?: unknown }>(
     vm.proxmoxId,
     AX_INSPECT_SCRIPT,
     { base: profile.baseUrl, password: profile.password },
     { timeoutMs: 30_000 },
   )
-  if (!res.ok) return { ...empty, error: res.error || "Adaptix guest-agent relay failed." }
+  if (!res.ok) {
+    return { ...empty, error: res.error || "Adaptix guest-agent relay failed.", installed: true, payloadBuilder }
+  }
   return {
+    installed: true,
+    payloadBuilder,
     reachable: true,
     error: null,
     listeners: normalizeListenerSummaries(res.data?.listeners),

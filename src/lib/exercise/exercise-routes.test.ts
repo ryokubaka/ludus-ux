@@ -23,6 +23,12 @@ const sessionState = vi.hoisted(() => ({
 }))
 
 const fetchMock = vi.hoisted(() => vi.fn())
+const inspectEmulationMock = vi.hoisted(() => vi.fn())
+
+vi.mock("@/lib/exercise/emulation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/exercise/emulation")>()),
+  readSlotEmulationSummary: (...args: unknown[]) => inspectEmulationMock(...args),
+}))
 
 vi.mock("@/lib/session/require-session", () => ({
   requireSession: async () => ({
@@ -58,6 +64,9 @@ import { POST as postEffect } from "@/app/api/exercise/[id]/effects/route"
 import { POST as postEffectDecision } from "@/app/api/exercise/[id]/effects/[effectId]/route"
 import { PATCH as patchInject } from "@/app/api/exercise/[id]/injects/route"
 import { GET as getCaldera, POST as postCaldera } from "@/app/api/exercise/[id]/slots/[slotId]/caldera/route"
+
+import { GET as getProposalHistory } from "@/app/api/exercise/[id]/proposal-history/route"
+import { GET as getEmulation } from "@/app/api/exercise/[id]/slots/[slotId]/emulation/route"
 
 const prevData = process.env.DATA_DIR
 const dirs: string[] = []
@@ -548,5 +557,59 @@ describe("Manual Red Cell objectives and Control Zone settings over the API", ()
     }
     expect(fetchMock).not.toHaveBeenCalled()
     expect(listExerciseEffects(ex.id, slot.id)).toHaveLength(0)
+  })
+})
+
+describe("Red cell reads: earlier proposals and cover traffic", () => {
+  function asUser(username: string) {
+    sessionState.username = username
+    sessionState.isAdmin = false
+  }
+
+  it("offers red cell only the proposals from exercises where it is red cell", async () => {
+    const mine = createExerciseRecord({ name: "Mine", createdBy: "admin" })
+    const other = createExerciseRecord({ name: "Other", createdBy: "admin" })
+    for (const [ex, label] of [[mine, "Kerberoast"], [other, "Not for red1"]] as const) {
+      const slot = createExerciseSlot({ exerciseId: ex.id, name: "Blue", rangeId: ex === mine ? "R1" : "R2" })
+      chooseExerciseEffect({ exerciseId: ex.id, slotId: slot.id, catalogId: "manual:x", label, chosenBy: "red2" })
+    }
+    setExerciseMember(mine.id, "red1", "red", null)
+    setExerciseMember(mine.id, "blue1", "blue", null)
+    setExerciseMember(other.id, "red1", "white", null)
+
+    const read = (id: string) =>
+      getProposalHistory(jsonReq(`http://localhost/api/exercise/${id}/proposal-history`, "GET"), {
+        params: Promise.resolve({ id }),
+      })
+
+    asUser("red1")
+    const res = await read(mine.id)
+    expect(res.status).toBe(200)
+    const { proposals } = (await res.json()) as { proposals: Array<{ label: string }> }
+    expect(proposals.map((p) => p.label)).toEqual(["Kerberoast"])
+    expect((await read(other.id)).status).toBe(403)
+
+    asUser("blue1")
+    expect((await read(mine.id)).status).toBe(403)
+  })
+
+  it("gives red cell a summary of the cover traffic and gives blue cell nothing", async () => {
+    const ex = createExerciseRecord({ name: "Emulation", createdBy: "admin" })
+    const slot = createExerciseSlot({ exerciseId: ex.id, name: "Blue", rangeId: "R1" })
+    setExerciseMember(ex.id, "red1", "red", null)
+    setExerciseMember(ex.id, "blue1", "blue", slot.id)
+    inspectEmulationMock.mockResolvedValue({ fakeInternet: null, workstations: 2, activeUsers: 1 })
+    const read = () =>
+      getEmulation(jsonReq(`http://localhost/api/exercise/${ex.id}/slots/${slot.id}/emulation`, "GET"), {
+        params: Promise.resolve({ id: ex.id, slotId: slot.id }),
+      })
+
+    asUser("red1")
+    const res = await read()
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ summary: { fakeInternet: null, workstations: 2, activeUsers: 1 } })
+
+    asUser("blue1")
+    expect((await read()).status).toBe(403)
   })
 })

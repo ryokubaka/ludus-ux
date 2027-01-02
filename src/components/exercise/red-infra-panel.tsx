@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState, useRef } from "react"
 import { Download, Loader2, RefreshCw, Rocket, ShieldAlert, Square, Trash2, Upload } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -12,6 +12,18 @@ import { statusBadge, statusSurface, statusText } from "@/lib/ui/status-colors"
 import { cn } from "@/lib/core/utils"
 import { formatActionDateTime } from "@/lib/exercise/format-time"
 import type { ExerciseSlot } from "@/lib/exercise/types"
+import { useVisibleInterval } from "@/lib/ui/use-visible-interval"
+import { SELECT_CLASS } from "@/components/exercise/select-class"
+import {
+  ADAPTIX_BADGE,
+  adaptixDetail,
+  agentsEmptyText,
+  listenersEmptyText,
+  payloadBlock,
+  redirectorBlock,
+  type AdaptixState,
+  type RedInfraReadiness,
+} from "@/lib/exercise/red-infra-readiness"
 
 interface ListenerSummary {
   name: string
@@ -93,6 +105,8 @@ interface Inspection {
     vmName: string | null
     vmProxmoxId: number | null
     ip: string | null
+    state: AdaptixState
+    payloadBuilder: boolean | null
     reachable: boolean
     error: string | null
     listeners: ListenerSummary[]
@@ -130,16 +144,16 @@ interface Inspection {
   }>
 }
 
-const SELECT_CLASS =
-  "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+/** One inspection runs commands on three VMs. */
+const INSPECT_POLL_MS = 30_000
 
 const BUSY_LABELS: Record<string, string> = {
-  apply_redirector: "Deploying redirector certificate, DNS pin, nginx state, and Adaptix listener…",
-  remove_redirector: "Removing redirector domain and unpinning Hollownet DNS…",
-  stop_listener: "Stopping Adaptix listener…",
-  generate_payload: "Generating Adaptix DLL and running the Reflectra loader (this can take a few minutes)…",
-  publish_artifact: "Copying artifact from kali01 to the redirector and verifying SHA256…",
-  deliver_payload: "Downloading payload from the redirector on the target box and verifying SHA256…",
+  apply_redirector: "Adding the redirector…",
+  remove_redirector: "Removing the redirector…",
+  stop_listener: "Stopping the listener…",
+  generate_payload: "Building the payload. This can take a few minutes…",
+  publish_artifact: "Publishing to the redirector…",
+  deliver_payload: "Delivering to the target…",
 }
 
 function formatBytes(size: number): string {
@@ -169,10 +183,12 @@ function statusBadgeForListener(status: string) {
 }
 
 function DeployRedirectorForm({
+  readiness,
   busy,
   canAct,
   onDeploy,
 }: {
+  readiness: RedInfraReadiness
   busy: boolean
   canAct: boolean
   onDeploy: (payload: Record<string, unknown>, title: string) => Promise<boolean>
@@ -190,6 +206,7 @@ function DeployRedirectorForm({
   const [decoyBody, setDecoyBody] = useState("")
 
   const disabled = busy || !canAct
+  const blocked = redirectorBlock(readiness, mode, createListener)
 
   async function handleSubmit() {
     if (!domain.trim()) return
@@ -213,24 +230,21 @@ function DeployRedirectorForm({
     }
     const ok = await onDeploy(
       payload,
-      mode === "https-terminate" ? "Redirector domain and Adaptix listener deployed" : "Redirector domain deployed",
+      mode === "https-terminate" ? "Redirector and listener added" : "Redirector added",
     )
     if (ok) setDomain("")
   }
 
   return (
     <div className="space-y-4 rounded-md border border-border p-3">
-      <div>
-        <p className="text-sm font-medium">Deploy Redirector Domain</p>
-        <p className="text-xs text-muted-foreground">
-          Issues a Hollownet-trusted certificate, pins the domain to this slot&apos;s redirector (<code>cdn01</code>) on
-          Fake Internet DNS, configures nginx, and optionally starts a BeaconHTTP listener on kali01. The redirector
-          forwards only the exact allowed beacon paths over HTTPS to Adaptix, and serves decoy content everywhere else.
-        </p>
-      </div>
+      <p className="text-xs text-muted-foreground">
+        {mode === "https-terminate"
+          ? "Sends the paths you allow to Adaptix and shows a decoy page for everything else."
+          : "Sends visitors of the domain on to another site. No Adaptix listener is involved."}
+      </p>
       <div className="grid gap-3 md:grid-cols-3">
         <div className="space-y-2">
-          <Label htmlFor="ri-domain">Grey-space domain</Label>
+          <Label htmlFor="ri-domain">Domain</Label>
           <Input
             id="ri-domain"
             placeholder="cdn-updates.example"
@@ -248,13 +262,13 @@ function DeployRedirectorForm({
             disabled={disabled}
             onChange={(e) => setMode(e.target.value as "https-terminate" | "redirect")}
           >
-            <option value="https-terminate">HTTPS terminate / beacon proxy</option>
-            <option value="redirect">301 redirect</option>
+            <option value="https-terminate">Forward to a listener</option>
+            <option value="redirect">Redirect to another site</option>
           </select>
         </div>
         {mode === "https-terminate" ? (
           <div className="space-y-2">
-            <Label htmlFor="ri-port">Adaptix listener port (8080–8099)</Label>
+            <Label htmlFor="ri-port">Listener port (8080 to 8099)</Label>
             <Input
               id="ri-port"
               type="number"
@@ -283,7 +297,7 @@ function DeployRedirectorForm({
         <>
           <div className="grid gap-3 md:grid-cols-2">
             <div className="space-y-2">
-              <Label htmlFor="ri-listener-name">Adaptix listener name</Label>
+              <Label htmlFor="ri-listener-name">Listener name</Label>
               <Input
                 id="ri-listener-name"
                 placeholder="cdn-edge"
@@ -293,7 +307,7 @@ function DeployRedirectorForm({
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="ri-paths">Allowed beacon paths (comma or newline separated)</Label>
+              <Label htmlFor="ri-paths">Allowed paths, separated by commas</Label>
               <Input
                 id="ri-paths"
                 placeholder="/api/v1/status, /updates/check.php"
@@ -310,16 +324,16 @@ function DeployRedirectorForm({
               disabled={disabled}
               onChange={(e) => setCreateListener(e.target.checked)}
             />
-            Create (or replace) the matching BeaconHTTP listener on kali01
+            Create the listener too
           </label>
           {createListener && (
             <div className="space-y-2">
-              <Label htmlFor="ri-user-agents">Listener User-Agent rotation (optional, one per line)</Label>
+              <Label htmlFor="ri-user-agents">User-Agents (optional, one per line)</Label>
               <textarea
                 id="ri-user-agents"
                 rows={2}
                 className="w-full rounded-md border border-input bg-background px-3 py-2 text-xs"
-                placeholder="Leave blank for built-in browser User-Agent rotation"
+                placeholder="Uses common browsers"
                 value={userAgents}
                 disabled={disabled}
                 onChange={(e) => setUserAgents(e.target.value)}
@@ -331,7 +345,7 @@ function DeployRedirectorForm({
 
       <details className="rounded-md border border-border p-3">
         <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
-          Decoy page (shown for every path except allowed beacon paths and <code>/_dl/</code>)
+          Decoy page
         </summary>
         <div className="mt-3 space-y-3">
           <div className="grid gap-3 md:grid-cols-2">
@@ -371,10 +385,14 @@ function DeployRedirectorForm({
         </div>
       </details>
 
-      <div className="flex justify-end">
-        <Button type="button" disabled={disabled || !domain.trim()} onClick={() => void handleSubmit()}>
-          <Rocket className="mr-1.5 h-3.5 w-3.5" />
-          {mode === "https-terminate" ? "Deploy redirector + listener" : "Deploy redirector"}
+      <div className="flex flex-wrap items-center justify-end gap-3">
+        {blocked && <p className={cn("text-xs", statusText("warning"))}>{blocked}</p>}
+        <Button
+          type="button"
+          disabled={disabled || Boolean(blocked) || !domain.trim()}
+          onClick={() => void handleSubmit()}
+        >
+          <Rocket /> Add redirector
         </Button>
       </div>
     </div>
@@ -383,11 +401,13 @@ function DeployRedirectorForm({
 
 function GeneratePayloadForm({
   listeners,
+  blocked,
   busy,
   canAct,
   onGenerate,
 }: {
   listeners: ListenerSummary[]
+  blocked: string | null
   busy: boolean
   canAct: boolean
   onGenerate: (payload: Record<string, unknown>, title: string) => Promise<boolean>
@@ -420,26 +440,20 @@ function GeneratePayloadForm({
         jitter: Number(jitter),
         userAgent: userAgent.trim(),
       },
-      "Reflectra payload generated",
+      "Payload built",
     )
   }
 
   return (
     <div className="space-y-4 rounded-md border border-border p-3">
       <div>
-        <p className="text-sm font-medium">Generate Reflectra-Loaded Payload</p>
+        <p className="text-sm font-medium">Build a payload</p>
         <p className="text-xs text-muted-foreground">
-          Builds a Windows x64 DLL beacon in Adaptix for the selected listener, runs it through Reflectra on kali01, and
-          stores <code>stub.exe</code>, <code>out.x64.bin</code>, and <code>rules.yar</code> under this slot&apos;s
-          artifact directory.
+          Windows x64, for the listener you pick. Files appear under Payloads below.
         </p>
       </div>
-      {listeners.length === 0 ? (
-        <p className="text-xs text-muted-foreground">
-          No Adaptix listeners exist yet. Deploy a redirector with <code>Create listener</code> enabled, or create a
-          BeaconHTTP listener above.
-        </p>
-      ) : (
+      {blocked && <p className={cn("text-xs", statusText("warning"))}>{blocked}</p>}
+      {listeners.length === 0 ? null : (
         <>
           <div className="grid gap-3 md:grid-cols-4">
             <div className="space-y-2 md:col-span-2">
@@ -458,9 +472,9 @@ function GeneratePayloadForm({
                   </option>
                 ))}
               </select>
-              {notRunning && (
+              {notRunning && !blocked && (
                 <p className={cn("text-xs", statusText("warning"))}>
-                  This listener is not in the Listen state. Adaptix payload generation requires a running listener.
+                  This listener is not running. Add its redirector again to restart it.
                 </p>
               )}
             </div>
@@ -490,30 +504,28 @@ function GeneratePayloadForm({
             </div>
           </div>
           <div className="space-y-2">
-            <Label htmlFor="ri-gen-ua">Beacon User-Agent override (optional)</Label>
+            <Label htmlFor="ri-gen-ua">User-Agent (optional)</Label>
             <Input
               id="ri-gen-ua"
-              placeholder="Leave blank to rotate the listener User-Agents"
+              placeholder="Uses the listener's"
               value={userAgent}
               disabled={disabled}
               onChange={(e) => setUserAgent(e.target.value)}
             />
           </div>
           <div className="flex justify-end">
-            <Button type="button" disabled={disabled || !listenerName} onClick={() => void handleGenerate()}>
-              <Rocket className="mr-1.5 h-3.5 w-3.5" />
-              Generate payload via Reflectra
+            <Button
+              type="button"
+              disabled={disabled || Boolean(blocked) || notRunning || !listenerName}
+              onClick={() => void handleGenerate()}
+            >
+              <Rocket /> Build payload
             </Button>
           </div>
         </>
       )}
     </div>
   )
-}
-
-function formatNumber(value: unknown): number | null {
-  const num = Number(value)
-  return Number.isFinite(num) ? num : null
 }
 
 export function RedInfraPanel({
@@ -524,7 +536,7 @@ export function RedInfraPanel({
   canAct,
 }: {
   exerciseId: string
-  slots: Array<Pick<ExerciseSlot, "id" | "name" | "rangeId">>
+  slots: Array<Pick<ExerciseSlot, "id" | "name" | "rangeId" | "status">>
   selectedSlotId: string
   onSelectSlotId: (slotId: string) => void
   canAct: boolean
@@ -539,38 +551,54 @@ export function RedInfraPanel({
 
   const apiUrl = `/api/exercise/${encodeURIComponent(exerciseId)}/slots/${encodeURIComponent(selectedSlotId)}/red-infra`
 
+  const loadSeqRef = useRef(0)
   const load = useCallback(
     async (slotId: string, silent = false) => {
       if (!slotId) return
-      if (!silent) setLoading(true)
-      setLoadError(null)
+      const seq = ++loadSeqRef.current
+      setLoading(!silent)
+      if (!silent) setLoadError(null)
       try {
         const res = await fetch(`/api/exercise/${encodeURIComponent(exerciseId)}/slots/${encodeURIComponent(slotId)}/red-infra`, {
           cache: "no-store",
         })
         const json = (await res.json().catch(() => ({}))) as Partial<Inspection> & { error?: string }
+        // Another team was picked while this one was being read.
+        if (seq !== loadSeqRef.current) return
         if (!res.ok) {
           setLoadError(json.error || `Could not inspect red infrastructure (HTTP ${res.status}).`)
           if (!silent) setData(null)
           return
         }
         setData(json as Inspection)
+        setLoadError(null)
       } catch (err) {
+        if (seq !== loadSeqRef.current) return
         setLoadError(err instanceof Error ? err.message : String(err))
         if (!silent) setData(null)
       } finally {
-        if (!silent) setLoading(false)
+        if (seq === loadSeqRef.current) setLoading(false)
       }
     },
     [exerciseId],
   )
 
+  const slot = slots.find((s) => s.id === selectedSlotId)
+  const notDeployed = slot?.status === "not_deployed" || slot?.status === "provisioning"
+
   useEffect(() => {
     setData(null)
     setTargetProxmoxId("")
     setDeliveryDomain("")
-    if (selectedSlotId) void load(selectedSlotId)
-  }, [selectedSlotId, load])
+    setLoadError(null)
+    if (selectedSlotId && !notDeployed) void load(selectedSlotId)
+  }, [selectedSlotId, notDeployed, load])
+
+  // Agents check in on their own, so "seen" times go stale without this.
+  useVisibleInterval(
+    () => load(selectedSlotId, true),
+    selectedSlotId && !notDeployed && !loading && busy === null ? INSPECT_POLL_MS : null,
+  )
 
   const httpsDomains = useMemo(
     () => (data?.redirector.domains ?? []).filter((d) => d.mode === "https-terminate"),
@@ -626,163 +654,142 @@ export function RedInfraPanel({
     }
   }
 
-  const slotSelect = (
-    <div className="flex flex-wrap items-center gap-2">
-      <Label htmlFor="ri-slot" className="text-xs text-muted-foreground">
-        Blue team slot
-      </Label>
-      <select
-        id="ri-slot"
-        className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
-        value={selectedSlotId}
-        disabled={busy !== null}
-        onChange={(e) => onSelectSlotId(e.target.value)}
-      >
-        {slots.map((slot) => (
-          <option key={slot.id} value={slot.id}>
-            {slot.name} ({slot.rangeId})
-          </option>
-        ))}
-      </select>
-    </div>
-  )
-
   return (
     <div className="space-y-4">
-      <Card>
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
-          <div>
-            <CardTitle className="text-base font-semibold">Red Infrastructure — Adaptix, Redirector &amp; Reflectra</CardTitle>
-            <p className="mt-1 text-xs text-muted-foreground">
-              Deploy grey-space redirectors backed by Hollownet Fake Internet DNS/TLS, stand up Adaptix BeaconHTTP
-              listeners, generate Reflectra-loaded payloads, and deliver them to a blue-team exercise box.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {slotSelect}
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={loading || busy !== null || !selectedSlotId}
-              onClick={() => selectedSlotId && void load(selectedSlotId)}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {slots.length > 1 ? (
+          <div className="flex items-center gap-2">
+            <Label htmlFor="ri-slot">Team</Label>
+            <select
+              id="ri-slot"
+              className="h-9 min-w-56 rounded-md border border-input bg-background px-2.5 text-sm"
+              value={selectedSlotId}
+              disabled={busy !== null}
+              onChange={(e) => onSelectSlotId(e.target.value)}
             >
-              <RefreshCw className={cn("mr-1.5 h-3.5 w-3.5", loading && "animate-spin")} />
-              Refresh
-            </Button>
+              {slots.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
           </div>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          {!canAct && (
-            <div className={cn("flex items-start gap-2 rounded-md border px-3 py-2 text-xs", statusSurface("info"))}>
-              <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              Read-only view. Only Red Cell members or LUX admins can deploy redirectors, manage listeners, or generate
-              and deliver payloads.
-            </div>
-          )}
-          {busy && (
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              {BUSY_LABELS[busy] ?? "Working…"}
-            </div>
-          )}
-          {loadError && (
-            <div className={cn("rounded-md border px-3 py-2 text-xs", statusSurface("error"))}>{loadError}</div>
-          )}
-          {loading && !data && (
-            <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              Inspecting Adaptix, redirector, Hollownet, and payload artifacts…
-            </div>
-          )}
-        </CardContent>
-      </Card>
+        ) : (
+          <span />
+        )}
+        {slot && !notDeployed && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={loading || busy !== null}
+            onClick={() => void load(selectedSlotId)}
+          >
+            <RefreshCw className={cn(loading && "animate-spin")} /> Refresh
+          </Button>
+        )}
+      </div>
+
+      {!slot && <p className="text-sm text-muted-foreground">No blue teams yet.</p>}
+      {slot && notDeployed && (
+        <p className="text-sm text-muted-foreground">
+          {slot.status === "provisioning"
+            ? `${slot.name} is still deploying.`
+            : `${slot.name} has no VMs. Its range must be deployed first.`}
+        </p>
+      )}
+      {busy && (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          {BUSY_LABELS[busy] ?? "Working…"}
+        </div>
+      )}
+      {loadError && (
+        <div className={cn("rounded-md border px-3 py-2 text-sm", statusSurface("error"), "text-foreground")}>{loadError}</div>
+      )}
+      {loading && !data && (
+        <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          Checking the red VMs…
+        </div>
+      )}
 
       {data && (
         <>
           <div className="grid gap-3 md:grid-cols-3">
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-semibold">Adaptix C2 (kali01)</CardTitle>
+                <CardTitle className="text-sm font-semibold">Adaptix</CardTitle>
               </CardHeader>
               <CardContent className="space-y-2 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{data.adaptix.vmName ?? "Not mapped"}</span>
+                  <span className="font-medium">{data.adaptix.vmName ?? "No VM"}</span>
                   {data.adaptix.ip && <span className="font-mono text-muted-foreground">{data.adaptix.ip}</span>}
-                  {data.adaptix.reachable ? (
-                    <Badge className={statusBadge("success")}>Reachable</Badge>
-                  ) : (
-                    <Badge className={statusBadge("error")}>Unreachable</Badge>
-                  )}
+                  <Badge className={statusBadge(ADAPTIX_BADGE[data.adaptix.state].tone)}>
+                    {ADAPTIX_BADGE[data.adaptix.state].label}
+                  </Badge>
                 </div>
-                {data.adaptix.error && <p className={cn("text-xs", statusText("error"))}>{data.adaptix.error}</p>}
-                <div className="grid grid-cols-2 gap-2 pt-1">
-                  <Stat label="Listeners" value={data.adaptix.listeners.length} />
-                  <Stat label="Agents" value={data.adaptix.agents.length} />
-                </div>
+                {data.adaptix.state !== "ready" && slot && (
+                  <p className={cn("text-xs", statusText(ADAPTIX_BADGE[data.adaptix.state].tone))}>
+                    {adaptixDetail(data, slot.status)}
+                  </p>
+                )}
               </CardContent>
             </Card>
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-semibold">Grey-Space Redirector (cdn01)</CardTitle>
+                <CardTitle className="text-sm font-semibold">Redirector</CardTitle>
               </CardHeader>
               <CardContent className="space-y-2 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{data.redirector.vmName ?? "Not mapped"}</span>
+                  <span className="font-medium">{data.redirector.vmName ?? "No VM"}</span>
                   {data.redirector.ip && <span className="font-mono text-muted-foreground">{data.redirector.ip}</span>}
                   {data.redirector.reachable ? (
                     <Badge className={statusBadge(data.redirector.nginxActive ? "success" : "warning")}>
-                      {data.redirector.nginxActive ? "nginx active" : "nginx stopped"}
+                      {data.redirector.nginxActive ? "Running" : "Stopped"}
                     </Badge>
                   ) : (
                     <Badge className={statusBadge("error")}>Unreachable</Badge>
                   )}
                 </div>
                 {data.redirector.error && <p className={cn("text-xs", statusText("error"))}>{data.redirector.error}</p>}
-                <div className="grid grid-cols-2 gap-2 pt-1">
-                  <Stat label="Domains" value={data.redirector.domains.length} />
-                  <Stat label="Published files" value={data.redirector.artifacts.length} />
-                </div>
               </CardContent>
             </Card>
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-semibold">Fake Internet / Hollownet</CardTitle>
+                <CardTitle className="text-sm font-semibold">Fake internet</CardTitle>
               </CardHeader>
               <CardContent className="space-y-2 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{data.fakeInternet.vmName ?? "Not mapped"}</span>
+                  <span className="font-medium">{data.fakeInternet.vmName ?? "No VM"}</span>
                   {data.fakeInternet.ip && (
                     <span className="font-mono text-muted-foreground">{data.fakeInternet.ip}</span>
                   )}
                   {data.fakeInternet.reachable && data.fakeInternet.serviceActive ? (
-                    <Badge className={statusBadge("success")}>Active</Badge>
+                    <Badge className={statusBadge("success")}>Running</Badge>
                   ) : (
                     <Badge className={statusBadge(data.fakeInternet.reachable ? "warning" : "error")}>
-                      {data.fakeInternet.reachable ? "Service stopped" : "Unreachable"}
+                      {data.fakeInternet.reachable ? "Stopped" : "Unreachable"}
                     </Badge>
                   )}
                 </div>
                 {data.fakeInternet.error && (
                   <p className={cn("text-xs", statusText("error"))}>{data.fakeInternet.error}</p>
                 )}
-                <div className="grid grid-cols-2 gap-2 pt-1">
-                  <Stat label="CA ready" value={data.fakeInternet.caReady ? "Yes" : "No"} />
-                  <Stat label="Payload artifacts" value={data.artifacts.length} />
-                </div>
+                {data.fakeInternet.reachable && !data.fakeInternet.caReady && (
+                  <p className={cn("text-xs", statusText("warning"))}>Its HTTPS certificate is not ready.</p>
+                )}
               </CardContent>
             </Card>
           </div>
 
           <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="text-sm font-semibold">Adaptix Listeners &amp; Agents</CardTitle>
+              <CardTitle className="text-base font-semibold">Listeners</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3 text-xs">
               {data.adaptix.listeners.length === 0 ? (
-                <p className="text-muted-foreground">
-                  No Adaptix listeners are configured. Deploy a redirector with listener creation enabled to start one.
-                </p>
+                <p className="text-muted-foreground">{listenersEmptyText(data.adaptix.state, canAct)}</p>
               ) : (
                 <ul className="space-y-2">
                   {data.adaptix.listeners.map((listener) => (
@@ -790,13 +797,6 @@ export function RedInfraPanel({
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-medium">{listener.name}</span>
                         {statusBadgeForListener(listener.status)}
-                        <Badge variant="outline" className="font-mono">
-                          {listener.regName || listener.type || "listener"}
-                        </Badge>
-                        {listener.ssl && <Badge className={statusBadge("info")}>TLS</Badge>}
-                        {listener.httpMethod && (
-                          <span className="font-mono text-muted-foreground">{listener.httpMethod}</span>
-                        )}
                         <span className="font-mono text-muted-foreground">
                           {listener.bindHost || "0.0.0.0"}:{listener.bindPort ?? "?"}
                         </span>
@@ -815,7 +815,7 @@ export function RedInfraPanel({
                               )
                             }
                           >
-                            <Square className="mr-1.5 h-3 w-3" />
+                            <Square />
                             Stop
                           </Button>
                         )}
@@ -846,9 +846,9 @@ export function RedInfraPanel({
               )}
 
               <div className="space-y-2">
-                <p className="font-medium">Connected Agents ({data.adaptix.agents.length})</p>
+                <h3 className="text-sm font-medium">Agents</h3>
                 {data.adaptix.agents.length === 0 ? (
-                  <p className="text-muted-foreground">No Adaptix agents have checked in yet.</p>
+                  <p className="text-muted-foreground">{agentsEmptyText(data.adaptix.listeners.length)}</p>
                 ) : (
                   <ul className="space-y-1.5">
                     {data.adaptix.agents.map((agent) => (
@@ -875,7 +875,7 @@ export function RedInfraPanel({
                           </span>
                         )}
                         {agent.lastTick > 0 && (
-                          <span className="text-muted-foreground">last tick {formatActionDateTime(agent.lastTick * 1000)}</span>
+                          <span className="text-muted-foreground">seen {formatActionDateTime(agent.lastTick * 1000)}</span>
                         )}
                       </li>
                     ))}
@@ -887,33 +887,28 @@ export function RedInfraPanel({
 
           <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="text-sm font-semibold">Redirector Domains &amp; Published Files</CardTitle>
+              <CardTitle className="text-base font-semibold">Redirector domains</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3 text-xs">
               {data.redirector.domains.length === 0 ? (
-                <p className="text-muted-foreground">
-                  No redirector domains are configured in this slot.
-                </p>
+                <p className="text-muted-foreground">{canAct ? "None yet. Add a redirector below." : "None yet."}</p>
               ) : (
                 <ul className="space-y-2">
                   {data.redirector.domains.map((dom) => (
                     <li key={dom.domain} className="rounded-md border border-border p-3">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-medium font-mono">{dom.domain}</span>
-                        <Badge className={statusBadge(dom.mode === "https-terminate" ? "info" : "neutral")}>
-                          {dom.mode}
-                        </Badge>
                         <span className="text-muted-foreground">
                           {dom.mode === "https-terminate" ? (
                             <>
-                              upstream{" "}
+                              forwards to{" "}
                               <span className="font-mono text-foreground">
                                 {dom.upstream_scheme ?? "https"}://{dom.upstream_host ?? "?"}:{dom.upstream_port ?? "?"}
                               </span>
                             </>
                           ) : (
                             <>
-                              → <span className="font-mono text-foreground">{dom.redirect_url ?? "?"}</span>
+                              redirects to <span className="font-mono text-foreground">{dom.redirect_url ?? "?"}</span>
                             </>
                           )}
                         </span>
@@ -932,7 +927,7 @@ export function RedInfraPanel({
                               )
                             }
                           >
-                            <Trash2 className="mr-1.5 h-3 w-3" />
+                            <Trash2 />
                             Remove
                           </Button>
                         )}
@@ -940,13 +935,13 @@ export function RedInfraPanel({
                       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
                         {dom.mode === "https-terminate" && (
                           <span>
-                            Allowed paths:{" "}
+                            Paths:{" "}
                             <span className="font-mono text-foreground">{dom.allowed_paths.join(", ")}</span>
                           </span>
                         )}
                         {dom.mode === "https-terminate" && (
                           <span>
-                            Payload URL base:{" "}
+                            Downloads:{" "}
                             <span className="font-mono text-foreground">https://{dom.domain}/_dl/</span>
                           </span>
                         )}
@@ -956,11 +951,9 @@ export function RedInfraPanel({
                 </ul>
               )}
 
-              <div className="space-y-2">
-                <p className="font-medium">Artifacts on redirector ({data.redirector.artifacts.length})</p>
-                {data.redirector.artifacts.length === 0 ? (
-                  <p className="text-muted-foreground">No payload files have been published to the redirector.</p>
-                ) : (
+              {data.redirector.artifacts.length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="text-sm font-medium">Published files</h3>
                   <ul className="space-y-1">
                     {data.redirector.artifacts.map((art) => (
                       <li key={art.name} className="flex flex-wrap items-center gap-2 font-mono">
@@ -969,18 +962,18 @@ export function RedInfraPanel({
                       </li>
                     ))}
                   </ul>
-                )}
-              </div>
+                </div>
+              )}
             </CardContent>
           </Card>
 
           {canAct && (
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-semibold">Deploy Redirector</CardTitle>
+                <CardTitle className="text-base font-semibold">Add a redirector</CardTitle>
               </CardHeader>
               <CardContent>
-                <DeployRedirectorForm key={`deploy-${data.slotId}`} busy={busy !== null} canAct={canAct} onDeploy={(payload, title) => postAction(String(payload.action), payload, title, (res) => {
+                <DeployRedirectorForm key={`deploy-${data.slotId}`} readiness={data} busy={busy !== null} canAct={canAct} onDeploy={(payload, title) => postAction(String(payload.action), payload, title, (res) => {
                   const domain = typeof res.domain === "string" ? res.domain : ""
                   const base = typeof res.httpsBase === "string" ? res.httpsBase : ""
                   return domain ? `${domain} is live at ${base}/ (payloads under ${base}/_dl/)` : undefined
@@ -991,13 +984,11 @@ export function RedInfraPanel({
 
           {canAct && (
             <Card>
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-semibold">Payload Generation</CardTitle>
-              </CardHeader>
-              <CardContent>
+              <CardContent className="pt-6">
                 <GeneratePayloadForm
                   key={`generate-${data.slotId}`}
                   listeners={data.adaptix.listeners}
+                  blocked={payloadBlock(data)}
                   busy={busy !== null}
                   canAct={canAct}
                   onGenerate={(payload, title) =>
@@ -1017,12 +1008,12 @@ export function RedInfraPanel({
 
           <Card>
             <CardHeader className="pb-2">
-              <CardTitle className="text-sm font-semibold">Payload Artifacts &amp; Delivery</CardTitle>
+              <CardTitle className="text-base font-semibold">Payloads</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3 text-xs">
               {data.artifacts.length === 0 ? (
                 <p className="text-muted-foreground">
-                  No Reflectra payload artifacts exist for this slot yet.
+                  None built yet.
                 </p>
               ) : (
                 <ul className="space-y-3">
@@ -1039,28 +1030,7 @@ export function RedInfraPanel({
                           </Badge>
                         )}
                         <span className="text-muted-foreground">{formatActionDateTime(artifact.createdAt)}</span>
-                        {artifact.reflectra && (
-                          <span className="text-muted-foreground">
-                            Reflectra {(artifact.reflectra.durationMs / 1000).toFixed(1)}s
-                          </span>
-                        )}
                       </div>
-                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
-                        {artifact.adaptixFileName && (
-                          <span>
-                            Adaptix output: <span className="font-mono text-foreground">{artifact.adaptixFileName}</span>
-                          </span>
-                        )}
-                        {artifact.source && (
-                          <span>
-                            Source payload.dll:{" "}
-                            <span className="font-mono text-foreground" title={artifact.source.sha256}>
-                              {formatBytes(artifact.source.size)} · {shortHash(artifact.source.sha256)}
-                            </span>
-                          </span>
-                        )}
-                      </div>
-
                       <div className="overflow-x-auto">
                         <table className="w-full text-left text-xs">
                           <thead className="text-muted-foreground">
@@ -1090,14 +1060,14 @@ export function RedInfraPanel({
                                         <span className="font-mono text-muted-foreground">/_dl/{file.publishName}</span>
                                       </span>
                                     ) : (
-                                      <Badge className={statusBadge("neutral")}>Not published</Badge>
+                                      <span className="text-muted-foreground">Not published</span>
                                     )}
                                   </td>
                                   <td className="py-1.5">
                                     <div className="flex flex-wrap gap-1.5">
                                       <Button asChild size="sm" variant="outline">
                                         <a href={downloadUrl} download={file.name}>
-                                          <Download className="mr-1 h-3 w-3" />
+                                          <Download />
                                           Download
                                         </a>
                                       </Button>
@@ -1119,7 +1089,7 @@ export function RedInfraPanel({
                                             )
                                           }
                                         >
-                                          <Upload className="mr-1 h-3 w-3" />
+                                          <Upload />
                                           Publish
                                         </Button>
                                       )}
@@ -1133,9 +1103,9 @@ export function RedInfraPanel({
                                             !file.published
                                               ? "Publish this file to the redirector first"
                                               : !targetProxmoxId
-                                                ? "Select a blue-team target box"
+                                                ? "Choose a target VM"
                                                 : !deliveryDomain
-                                                  ? "Configure an https-terminate redirector domain"
+                                                  ? "Add an HTTPS redirector first"
                                                   : undefined
                                           }
                                           onClick={() =>
@@ -1155,12 +1125,12 @@ export function RedInfraPanel({
                                                 const target = res.target as { name?: string } | undefined
                                                 const path = typeof res.path === "string" ? res.path : ""
                                                 const tls = res.tlsVerified === false ? " (target did not trust the Hollownet CA; downloaded without TLS verification)" : ""
-                                                return `${target?.name ?? "Target"}: ${path} — SHA256 verified${tls}`
+                                                return `${target?.name ?? "Target"}: ${path}${tls}`
                                               },
                                             )
                                           }
                                         >
-                                          Deliver to target
+                                          Deliver
                                         </Button>
                                       )}
                                     </div>
@@ -1179,7 +1149,7 @@ export function RedInfraPanel({
               {canAct && data.artifacts.length > 0 && (
                 <div className="grid gap-3 rounded-md border border-border p-3 md:grid-cols-2">
                   <div className="space-y-2">
-                    <Label htmlFor="ri-target">Delivery target (blue exercise box)</Label>
+                    <Label htmlFor="ri-target">Deliver to</Label>
                     <select
                       id="ri-target"
                       className={SELECT_CLASS}
@@ -1188,18 +1158,19 @@ export function RedInfraPanel({
                       onChange={(e) => setTargetProxmoxId(e.target.value)}
                     >
                       {data.targets.length === 0 ? (
-                        <option value="">No blue VMs mapped yet</option>
+                        <option value="">This team has no VMs yet</option>
                       ) : (
                         data.targets.map((target) => (
                           <option key={target.proxmoxId} value={String(target.proxmoxId)}>
-                            {target.name} · {target.zone}/{target.roleTag ?? target.os} · {target.ip ?? "no IP"}
+                            {target.name}
+                            {target.ip ? ` (${target.ip})` : ""}
                           </option>
                         ))
                       )}
                     </select>
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="ri-delivery-domain">Redirector domain for delivery URL</Label>
+                    <Label htmlFor="ri-delivery-domain">From</Label>
                     <select
                       id="ri-delivery-domain"
                       className={SELECT_CLASS}
@@ -1208,7 +1179,7 @@ export function RedInfraPanel({
                       onChange={(e) => setDeliveryDomain(e.target.value)}
                     >
                       {httpsDomains.length === 0 ? (
-                        <option value="">No https-terminate redirector domain</option>
+                        <option value="">Add an HTTPS redirector first</option>
                       ) : (
                         httpsDomains.map((dom) => (
                           <option key={dom.domain} value={dom.domain}>
@@ -1219,9 +1190,7 @@ export function RedInfraPanel({
                     </select>
                   </div>
                   <p className="text-muted-foreground md:col-span-2">
-                    Delivery downloads from <code>https://&lt;domain&gt;/_dl/&lt;file&gt;</code> on the selected blue box:
-                    Windows saves under <code>C:\Users\Public\Downloads\</code> via PowerShell; Linux saves under{" "}
-                    <code>/tmp/</code>. SHA256 is verified before success is reported.
+                    Saved to <code>C:\Users\Public\Downloads\</code> on Windows or <code>/tmp/</code> on Linux, then checked against its SHA256. LUX does not run it.
                   </p>
                 </div>
               )}
@@ -1232,6 +1201,3 @@ export function RedInfraPanel({
     </div>
   )
 }
-
-// Keep unused helper referenced so TS does not flag it if the UI trims it later.
-void formatNumber

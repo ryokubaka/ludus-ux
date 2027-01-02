@@ -39,8 +39,8 @@ Each event in the scenario is one objective with a weight. A team's score is the
 - The certificate review is a **hardening** objective. The weakness exists from the start, and a team that fixed it earlier is credited as prevented automatically.
 - **Void** an objective that went wrong through no fault of the team. **Cannot tell** also leaves it out of the score.
 - A grade set by hand stays until **Return to automatic**.
-- Direct Caldera abilities and file deliveries from **Red infrastructure** never score. They do stay open in the time-to-fix average, so avoid them.
-- Free-form events (**Something else**) and the extra **Exercise marker** entries from the blueprint score with weight 10. Keep to the scenario's events.
+- The extra **Exercise marker** entries from the blueprint, direct Caldera abilities, and file deliveries from **Red infrastructure** are unscored. You can use an extra marker as a warm-up or an optional find without affecting scores or timing.
+- Free-form events (**Something else**) score with weight 10, so give every team the same ones.
 - The two setpoint changes share one register. Once the second is sent, the first keeps its result if it was already recovered. If it was still open, both recover together.
 
 ### What counts as recovered
@@ -61,7 +61,7 @@ A powered-off VM or a silent guest agent is a check error and earns nothing.
 
 All times use the exercise clock, so pauses and team holds are excluded.
 
-- **Time to fix** runs from the first sighting to recovery. Open objectives count with the time they have been open.
+- **Time to fix** runs from the first sighting to recovery. Open objectives count with the time they have been open. Unscored effects are left out.
 - **Time to report** runs from the event to the first report white matches to it.
 - **Time to acknowledge** runs from sending a notification to the team marking it read.
 

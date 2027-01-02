@@ -15,7 +15,7 @@ import { useViewLoader, viewPollMs } from "@/components/exercise/exercise-client
 import { ReasonForm } from "@/components/exercise/effect-flow-actions"
 import { checkChanges, ScoreChart } from "@/components/exercise/score-chart"
 import { isPrevented } from "@/lib/exercise/objective-score"
-import { isAdhocEffect, roePenalty, type ScenarioScoring } from "@/lib/exercise/scoring-model"
+import { objectiveWeight, roePenalty, type ScenarioScoring } from "@/lib/exercise/scoring-model"
 import { EXERCISE_ROE_RULES, getExerciseRoeRule } from "@/lib/exercise/roe"
 import { calderaLinkOutcome, effectHasAutoCheck } from "@/lib/exercise/types"
 import type {
@@ -471,7 +471,7 @@ export function ExerciseGradingPageClient() {
   const objectives = view?.scoring?.model === "objectives"
   const pointsText = (fx: ExerciseEffect) => {
     if (!objectives) return `-${fx.pointsPenalty} / +${fx.pointsRecovery} points`
-    const weight = isAdhocEffect(fx.catalogId) ? 0 : (view?.catalog.find((c) => c.id === fx.catalogId)?.weight ?? fx.pointsPenalty)
+    const weight = objectiveWeight(fx.catalogId, view?.catalog.find((c) => c.id === fx.catalogId), fx.pointsPenalty)
     return weight > 0 ? `weight ${weight}` : "not scored"
   }
   const showOnly = (id: string, filter: typeof effectFilter) => {

@@ -3,7 +3,7 @@
 import { createContext, useContext } from "react"
 import { formatOffset } from "@/lib/exercise/clock-format"
 import type { EffectEvent } from "@/lib/exercise/flow-types"
-import { isAdhocEffect, type ScenarioScoring } from "@/lib/exercise/scoring-model"
+import { objectiveWeight, type ScenarioScoring } from "@/lib/exercise/scoring-model"
 import { effectScoringText, effectSendBlock, type ExerciseCatalogItem, type ExerciseRecord, type ExerciseSlot } from "@/lib/exercise/types"
 
 export interface ExerciseFlow {
@@ -43,6 +43,6 @@ export function useScoringText() {
   return (effect: Parameters<typeof effectScoringText>[0] & { catalogId: string }) => {
     if (flow?.scoring?.model !== "objectives") return effectScoringText(effect)
     const item = flow.catalog.find((c) => c.id === effect.catalogId)
-    return effectScoringText({ ...effect, objectiveWeight: isAdhocEffect(effect.catalogId) ? 0 : (item?.weight ?? effect.pointsPenalty) })
+    return effectScoringText({ ...effect, objectiveWeight: objectiveWeight(effect.catalogId, item, effect.pointsPenalty) })
   }
 }

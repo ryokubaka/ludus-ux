@@ -8,6 +8,12 @@ export type ScenarioVariants = Record<string, string[]>
 
 const KEY_RE = /^[a-z][a-z0-9_]{0,39}$/
 const VALUE_RE = /^[A-Za-z0-9_-]{1,40}$/
+
+/** The Caldera fact the stock named markers read. */
+export const MARKER_NAME_FACT = "exercise.marker"
+
+/** Names go into shell and PowerShell commands, so only plain characters pass. */
+export const isMarkerName = (value: string) => VALUE_RE.test(value)
 const TOKEN_RE = /\[\[([a-z][a-z0-9_]{0,39})\]\]/g
 
 export function parseScenarioVariants(raw: unknown): ScenarioVariants | undefined {
@@ -16,10 +22,10 @@ export function parseScenarioVariants(raw: unknown): ScenarioVariants | undefine
   const out: ScenarioVariants = {}
   for (const [key, list] of Object.entries(raw as Record<string, unknown>)) {
     if (!KEY_RE.test(key)) throw new Error(`variants.${key}: use lowercase letters, digits, and '_'.`)
-    const choices = (Array.isArray(list) ? list : [list]).map((v) => String(v ?? "").trim())
+    const choices = (Array.isArray(list) ? list : [list]).map((v) => (typeof v === "string" || typeof v === "number" ? String(v).trim() : ""))
     if (choices.length === 0) throw new Error(`variants.${key} needs at least one choice.`)
     for (const choice of choices) {
-      if (!VALUE_RE.test(choice)) throw new Error(`variants.${key}: "${choice}" must be 1-40 letters, digits, '_' or '-'.`)
+      if (!isMarkerName(choice)) throw new Error(`variants.${key}: ${choice ? `"${choice}"` : "each choice"} must be 1-40 letters, digits, '_' or '-'.`)
     }
     out[key] = choices
   }

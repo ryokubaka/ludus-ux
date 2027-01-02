@@ -174,6 +174,19 @@ export function recoveryCredit(scoring: ObjectiveScoring, ms: number): number {
   return scoring.recoveryCredit * (1 - progress * (1 - scoring.lateCredit))
 }
 
+/** Prefix of the extra marker effects a blueprint manifest offers. */
+export const MARKER_EFFECT_PREFIX = "manifest-"
+
+/**
+ * Weight of an effect under objective scoring. Zero means unscored. `item` is its catalog entry;
+ * extra blueprint markers carry weight 0 there and stay unscored after they leave the catalog.
+ */
+export function objectiveWeight(catalogId: string, item: { weight?: number; pointsPenalty: number } | undefined, fallback = 10): number {
+  if (isAdhocEffect(catalogId)) return 0
+  if (item) return item.weight ?? item.pointsPenalty
+  return catalogId.startsWith(MARKER_EFFECT_PREFIX) ? 0 : fallback
+}
+
 /** Steps that carry out or prepare an objective. They are not objectives themselves. */
 export function isAdhocEffect(catalogId: string): boolean {
   return catalogId.startsWith("caldera:") || catalogId.startsWith("delivery:")

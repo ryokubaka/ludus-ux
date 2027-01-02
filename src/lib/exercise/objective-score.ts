@@ -1,4 +1,4 @@
-import { isAdhocEffect, recoveryCredit, type ObjectiveScoring } from "@/lib/exercise/scoring-model"
+import { objectiveWeight, recoveryCredit, type ObjectiveScoring } from "@/lib/exercise/scoring-model"
 import { activeDurationMs, type ExerciseCatalogItem, type ExerciseEffect, type ExerciseGrade, type ExercisePause, type SlotScoreSummary } from "@/lib/exercise/types"
 
 export function isPrevented(fx: ExerciseEffect, grade: ExerciseGrade | undefined): boolean {
@@ -18,7 +18,7 @@ export function computeObjectiveScore(input: {
   penalties: ReadonlyArray<{ timestamp: number; points: number; event: string }>
   pauses: readonly ExercisePause[]
 }): { score: number; scored: number; timeline: SlotScoreSummary["timeline"] } {
-  const weights = new Map(input.catalog.map((c) => [c.id, c.weight ?? c.pointsPenalty]))
+  const items = new Map(input.catalog.map((c) => [c.id, c]))
   type Step = { timestamp: number; event: string; effectId?: string; status?: "in_effect" | "blocked"; apply: () => void }
   const steps: Step[] = []
   const credit = new Map<string, { weight: number; earned: number }>()
@@ -26,12 +26,11 @@ export function computeObjectiveScore(input: {
   const seen = new Set<string>()
 
   for (const fx of input.effects) {
-    if (isAdhocEffect(fx.catalogId)) continue
     const grade = input.grades.get(fx.id)
     const status = grade?.status ?? "in_effect"
     if (status === "awaiting" || status === "unknown") continue
     const key = fx.catalogId.startsWith("manual:") ? fx.id : fx.catalogId
-    const weight = weights.get(fx.catalogId) ?? fx.pointsPenalty
+    const weight = objectiveWeight(fx.catalogId, items.get(fx.catalogId), fx.pointsPenalty)
     if (weight <= 0 || seen.has(key)) continue
     seen.add(key)
     const sent = fx.sentAt ?? fx.chosenAt

@@ -1,9 +1,11 @@
 import "server-only"
 
 import { getDb } from "@/lib/core/db"
+import { MARKER_NAME_FACT } from "@/lib/exercise/scenario-variants"
 import type { ExerciseManifest } from "@/lib/exercise/platform/manifest"
 import { cachedManifest } from "@/lib/exercise/platform/manifest-cache"
 import { getSlotPlan } from "@/lib/exercise/platform/slot-plans"
+import { MARKER_EFFECT_PREFIX } from "@/lib/exercise/scoring-model"
 import type { SeatCost } from "@/lib/exercise/platform/types"
 import type { ExerciseCatalogItem, ExerciseCheckSpec, ExerciseSlot } from "@/lib/exercise/types"
 
@@ -28,13 +30,15 @@ export function markerEffects(m: ExerciseManifest): ExerciseCatalogItem[] {
       const from = sim && marker.runFrom ? ` from ${marker.runFrom}` : ""
       return [
         {
-          id: `manifest-${marker.key}${split ? `-${check.os}` : ""}`,
+          id: `${MARKER_EFFECT_PREFIX}${marker.key}${split ? `-${check.os}` : ""}`,
           label: split ? `${marker.name} (${os})` : marker.name,
           summary: `A training marker from the ${m.blueprint} blueprint. Caldera ${describe(check)}${from}.`,
           ...(marker.technique ? { mitreTechnique: marker.technique } : {}),
           ...(targetHost ? { targetHost } : { targetRoles: [...new Set(agents.map((v) => v.role))] }),
           pointsPenalty: 10,
           pointsRecovery: 5,
+          // Extras sit outside the scenario's objectives.
+          weight: 0,
           calderaAbilityId: marker.abilityId,
           ...(marker.nameFact && marker.defaultName ? { calderaFacts: { [marker.nameFact]: marker.defaultName } } : {}),
           ...(sim && marker.runFrom && marker.runFrom !== sim.name ? { calderaHost: marker.runFrom } : {}),
@@ -67,6 +71,14 @@ export function withMarkerEffects(exerciseId: string, catalog: readonly Exercise
     }
   }
   return extra.size > 0 ? [...catalog, ...extra.values()] : catalog
+}
+
+/** Facts that carry a marker name: the stock one and any a known manifest declares. */
+export function markerNameFacts(): Set<string> {
+  const facts = new Set([MARKER_NAME_FACT])
+  const rows = getDb().prepare("SELECT blueprint_id AS id FROM exercise_manifests WHERE manifest_json LIKE '%nameFact%'").all() as Array<{ id: string }>
+  for (const { id } of rows) for (const m of cachedManifest(id)?.manifest?.markers ?? []) if (m.nameFact) facts.add(m.nameFact)
+  return facts
 }
 
 /** What a team's extra analyst seats add to the stock blueprint. */

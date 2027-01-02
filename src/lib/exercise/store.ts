@@ -1,5 +1,5 @@
 import { assertExerciseOpen } from "@/lib/exercise/platform/closure-state"
-import { withMarkerEffects } from "@/lib/exercise/platform/manifest-extras"
+import { markerNameFacts, withMarkerEffects } from "@/lib/exercise/platform/manifest-extras"
 import { withManifestTargets } from "@/lib/exercise/platform/manifest-cache"
 import { isParticipantCell, isParticipantName } from "@/lib/exercise/platform/access-policy"
 import "server-only"
@@ -14,7 +14,7 @@ import { canonicalExerciseUsername } from "@/lib/exercise/identity"
 import { getExerciseRoeRule } from "@/lib/exercise/roe"
 import { parseScenarioYaml, type ParsedScenarioDocument } from "@/lib/exercise/scenario"
 import { DEFAULT_SCORING, isAdhocEffect, roePenalty } from "@/lib/exercise/scoring-model"
-import { applyScenarioVariants } from "@/lib/exercise/scenario-variants"
+import { applyScenarioVariants, isMarkerName } from "@/lib/exercise/scenario-variants"
 import {
   decryptSettingsValueAtRest,
   encryptSettingsValueAtRest,
@@ -1448,6 +1448,7 @@ function resolveCalderaFacts(
 ): Record<string, string> | null {
   if (!item?.calderaFacts) return null
   const out: Record<string, string> = {}
+  const nameFacts = markerNameFacts()
   for (const [trait, template] of Object.entries(item.calderaFacts)) {
     out[trait] = template.replace(/\{([A-Za-z0-9_]+)\}/g, (_, key: string) => {
       const value = String(params[key] ?? (check as Record<string, unknown> | null)?.[key] ?? "").trim()
@@ -1456,6 +1457,9 @@ function resolveCalderaFacts(
       if (!SAFE_FACT_VALUE_RE.test(value)) throw new Error(`${key} contains characters Caldera cannot be given.`)
       return value
     })
+    if (nameFacts.has(trait) && !isMarkerName(out[trait]!)) {
+      throw new Error(`${trait} must be 1-40 letters, digits, '_' or '-'.`)
+    }
   }
   return out
 }

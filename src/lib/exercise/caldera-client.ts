@@ -1064,7 +1064,7 @@ export function pickCalderaExecutor(ability: CalderaAbility, agent: CalderaAgent
 }
 
 export function fillCalderaFacts(command: string, facts: Record<string, string> | null | undefined): string {
-  return command.replace(/#\{([^}]+)\}/g, (whole, trait: string) => facts?.[trait] ?? whole)
+  return command.replace(/#\{([^}]+)\}/g, (whole, trait: string) => (facts && Object.hasOwn(facts, trait) ? facts[trait]! : whole))
 }
 
 /** Placeholders Caldera has to fill from its own facts. */

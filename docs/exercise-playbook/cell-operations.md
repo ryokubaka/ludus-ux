@@ -58,7 +58,7 @@ For one team, select it, pick the event under **From the scenario**, and click *
 
 **Corrections.** Red can **Withdraw** before an event runs. **Try again** reopens a failed one. White uses **Void** with a reason to drop one that should not count.
 
-Stay with the scenario's events. **Any Caldera ability**, **Something else**, **Red infrastructure**, and the extra **Exercise marker** rows are outside this plan and distort scores or timing.
+The extra **Exercise marker** rows below the plan are unscored and stay out of the time-to-fix average, so they work as optional practice. **Any Caldera ability** and **Red infrastructure** deliveries are unscored too, though this plan does not rely on them. **Something else** scores with weight 10.
 
 ## White cell
 

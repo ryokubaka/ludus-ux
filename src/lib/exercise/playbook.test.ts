@@ -4,12 +4,14 @@ import path from "path"
 import yaml from "js-yaml"
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest"
 import { resetDbForTests } from "@/lib/core/db"
+import { fillCalderaFacts } from "@/lib/exercise/caldera-client"
 import { buildGuestAgentCheckCommand } from "@/lib/exercise/checks"
 import { allowedEffectTargets, findVmForHost, suggestEffectTarget } from "@/lib/exercise/effect-targets"
 import { FIXTURE_BLUEPRINTS, fixtureManifest } from "@/lib/exercise/fixtures/manifests"
 import { createExerciseScenarioVersion } from "@/lib/exercise/gateway-store"
 import { computeSlotScore, runExerciseCheckSweep } from "@/lib/exercise/grading-engine"
 import { parseExerciseManifest } from "@/lib/exercise/platform/manifest"
+import { storeManifest } from "@/lib/exercise/platform/manifest-cache"
 import { markerEffects } from "@/lib/exercise/platform/manifest-extras"
 import { EXERCISE_ROE_RULES } from "@/lib/exercise/roe"
 import { parseScenarioYaml, type ParsedScenarioDocument } from "@/lib/exercise/scenario"
@@ -302,6 +304,53 @@ injects:
   it("gives named blueprint markers their default name", () => {
     const item = markerEffects(parseExerciseManifest(fixtureManifest("training-range"))).find((i) => i.id === "manifest-named-task")!
     expect(item.calderaFacts).toEqual({ "exercise.marker": item.check!.taskName })
+  })
+
+  it("leaves extra markers and other unscored effects out of score and time to fix", () => {
+    const doc = parseScenarioYaml(read("lite-marker-scenario.yml"))
+    const extra = markerEffects(parseExerciseManifest(fixtureManifest("training-range-lite")))[0]!
+    expect(extra.weight).toBe(0)
+    const catalog = [...doc.effects, { ...doc.effects[1]!, id: "zero", weight: 0 }]
+    const fx = (id: string, catalogId: string, points = 10) => ({ id, catalogId, label: id, slotId: "s", status: "sent", sentAt: 0, chosenAt: 0, pointsPenalty: points, pointsRecovery: points }) as ExerciseEffect
+    const grade = (effectId: string, at: number | null) => ({ effectId, status: at == null ? "in_effect" : "blocked", firstInEffectAt: 0, blockedAt: at, recordedAt: 0 }) as ExerciseGrade
+    const effects = [fx("a", doc.effects[0]!.id), fx("b", extra.id), fx("c", "zero"), fx("d", "caldera:x")]
+    const grades = [grade("a", 5 * MIN), grade("b", 90 * MIN), grade("c", null), grade("d", null)]
+    const team = { id: "s", name: "S", rangeId: "R" }
+    const score = computeSlotScore({ startingScore: 100 }, team, effects, grades, [], [], [], { now: 100 * MIN, scoring: doc.scoring, catalog })
+    expect(score).toMatchObject({ currentScore: 100, objectivesScored: 1, meanTimeToRemediateMs: 5 * MIN })
+    const points = computeSlotScore({ startingScore: 100 }, team, [fx("a", "one"), fx("d", "caldera:x", 0)], grades, [], [], [], { now: 100 * MIN })
+    expect(points.meanTimeToRemediateMs).toBe(5 * MIN)
+  })
+
+  it("refuses names that could change a command", () => {
+    const bad = ["a;id", "$(id)", "`id`", "a'b", 'a"b', "a b", "a|b", "a&b", "../a", "a\\b", "a\nb", "a\u2019b", "#{x}", "x".repeat(41)]
+    const scenario = (extra: object) => JSON.stringify({ name: "N", ...extra })
+    for (const v of [...bad, ["ok"], { a: 1 }, null]) {
+      expect(() => parseScenarioYaml(scenario({ variants: { a: [v] } })), JSON.stringify(v)).toThrow(/variants.a/)
+    }
+    const manifest = fixtureManifest("training-range-lite")
+    for (const v of bad) {
+      expect(() => parseExerciseManifest(manifest.replace("default_name: hostinfo", `default_name: ${JSON.stringify(v)}`))).toThrow(/default_name/)
+      expect(() => parseExerciseManifest(manifest.replace("name_fact: exercise.marker", `name_fact: ${JSON.stringify(v + ";")}`))).toThrow(/name_fact/)
+    }
+    const custom = parseExerciseManifest(manifest.replaceAll("exercise.marker", "custom.name"))
+    storeManifest("src/custom", custom, null)
+    let vmid = 700
+    for (const trait of ["exercise.marker", "custom.name"]) {
+      const effect = (value: string) => ({ id: "fx", label: "F", default_params: { n: "fine" }, caldera: { ability_id: "ab", facts: { [trait]: value } } })
+      const open = (value: string) => {
+        const ex = createExerciseRecord({ name: "N", scenarioId: save(scenario({ effects: [effect(value)] })), createdBy: "admin" }).id
+        const slot = createExerciseSlot({ exerciseId: ex, name: "A", rangeId: `R${ex.slice(-8)}` })
+        const id = ++vmid
+        upsertExerciseVm({ exerciseId: ex, slotId: slot.id, proxmoxId: id, name: "t", hostname: "t", cell: "blue", os: "linux" })
+        return (n?: string) => chooseExerciseEffect({ exerciseId: ex, slotId: slot.id, catalogId: "fx", chosenBy: "r", targetProxmoxId: id, params: n ? { n } : null })
+      }
+      const choose = open("{n}")
+      expect(choose().calderaFacts).toEqual({ [trait]: "fine" })
+      for (const v of bad) expect(() => choose(v), v).toThrow(/must be 1-40|cannot be given/)
+      expect(() => open("x'; id; '")()).toThrow(/must be 1-40/)
+    }
+    expect(fillCalderaFacts("#{constructor}", {})).toBe("#{constructor}")
   })
 
   it("does not reopen an earlier effect on the same register", async () => {

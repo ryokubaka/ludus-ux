@@ -12,7 +12,7 @@ import {
   type GuestCheckResult,
 } from "@/lib/exercise/checks"
 import { computeObjectiveScore, isPrevented } from "@/lib/exercise/objective-score"
-import type { ScenarioScoring } from "@/lib/exercise/scoring-model"
+import { objectiveWeight, type ScenarioScoring } from "@/lib/exercise/scoring-model"
 import type { RubricScore } from "@/lib/exercise/submission-types"
 import { listRubricScores } from "@/lib/exercise/submissions"
 import { supersededEffectIds } from "@/lib/exercise/superseded-checks"
@@ -118,6 +118,13 @@ export function computeSlotScore(
   }
   const events: TimelineEvent[] = []
 
+  const catalogById = new Map((clock.catalog ?? []).map((c) => [c.id, c]))
+  // Unscored effects, such as discovery steps, often stay open and would swamp the average.
+  const timed = (fx: ExerciseEffect) =>
+    clock.scoring?.model === "objectives"
+      ? objectiveWeight(fx.catalogId, catalogById.get(fx.catalogId), fx.pointsPenalty) > 0
+      : fx.pointsPenalty > 0 || fx.pointsRecovery > 0
+
   for (const fx of sentEffects) {
     const grade = gradeByEffect.get(fx.id)
     const status = grade?.status ?? "in_effect"
@@ -159,7 +166,7 @@ export function computeSlotScore(
     if (status === "blocked") {
       effectsBlocked++
       const blockedTs = grade?.blockedAt ?? grade?.recordedAt ?? sentTs
-      if (blockedTs >= startTs) {
+      if (blockedTs >= startTs && timed(fx)) {
         remediationDurations.push(activeDurationMs(startTs, blockedTs, pauses))
       }
       events.push({
@@ -174,7 +181,7 @@ export function computeSlotScore(
     } else {
       effectsInEffect++
       // An open effect counts at the time it has been open so far.
-      if (clock.now != null && clock.now >= startTs) {
+      if (clock.now != null && clock.now >= startTs && timed(fx)) {
         remediationDurations.push(activeDurationMs(startTs, clock.now, pauses))
       }
       if (effectHasAutoCheck(fx)) {

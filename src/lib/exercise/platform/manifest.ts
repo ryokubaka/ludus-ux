@@ -276,7 +276,7 @@ export function parseExerciseManifest(text: string): ExerciseManifest {
       fail(`${p}.run_from`, `names ${runFrom}, which has no agent`)
     }
     const named = k.name_fact == null ? {} : {
-      nameFact: str(k.name_fact, `${p}.name_fact`, NAME),
+      nameFact: str(k.name_fact, `${p}.name_fact`, /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/),
       defaultName: str(k.default_name, `${p}.default_name`, /^[A-Za-z0-9_-]{1,40}$/),
     }
     return {

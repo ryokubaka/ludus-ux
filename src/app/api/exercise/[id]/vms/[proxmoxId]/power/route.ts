@@ -4,7 +4,7 @@ import { parseJsonBody, requireSession } from "@/lib/session/require-session"
 import { resolveExerciseActor } from "@/lib/exercise/actor"
 import { decideExerciseVmAccess, isBlueAccessClosed, isBlueAccessPaused, teamAccessStatus } from "@/lib/exercise/access"
 import { EXERCISE_CLOSED_BLUE_DENY_MESSAGE, EXERCISE_PAUSED_BLUE_DENY_MESSAGE, EXERCISE_UNCONFIRMED_VM_MESSAGE } from "@/lib/exercise/guard"
-import { getLiveExerciseVm, isSlotConfirmedLive } from "@/lib/exercise/range-presence"
+import { getLiveExerciseVm, isSlotConfirmedLive, noteExerciseVmPower } from "@/lib/exercise/range-presence"
 import { brokerExerciseVmPower } from "@/lib/exercise/slot-lifecycle"
 import {
   getExerciseMember,
@@ -12,6 +12,7 @@ import {
   getExerciseSlot,
   raiseExerciseRoeViolation,
 } from "@/lib/exercise/store"
+import { isVmPowerAction, powerActionRule, VM_POWER_ACTIONS } from "@/lib/exercise/vm-power"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 export async function POST(
@@ -84,20 +85,20 @@ export async function POST(
 
   const body = await parseJsonBody<{ action?: unknown }>(request)
   const action = body.action
-  if (action !== "start" && action !== "stop" && action !== "shutdown" && action !== "reset") {
-    return NextResponse.json({ error: "action must be start, stop, shutdown, or reset." }, { status: 400 })
+  if (!isVmPowerAction(action)) {
+    return NextResponse.json({ error: `action must be one of ${VM_POWER_ACTIONS.join(", ")}.` }, { status: 400 })
   }
 
   const result = await brokerExerciseVmPower(slot, vm, action, actor.isAdmin ? gate.session.apiKey : undefined)
-  if (result.ok && !actor.isAdmin && member?.cell === "blue" && action !== "start") {
-    const isOt = vm.zone === "ot" || vm.roleTag === "plc" || vm.roleTag === "sim" || vm.roleTag === "hmi"
-    const isCore = vm.roleTag === "dc" || vm.roleTag === "so"
-    if (isOt || isCore) {
+  if (result.ok) noteExerciseVmPower(id, proxmoxId, action !== "stop" && action !== "shutdown")
+  if (result.ok && !actor.isAdmin && member?.cell === "blue") {
+    const rule = powerActionRule(vm, action)
+    if (rule) {
       try {
         raiseExerciseRoeViolation({
           exerciseId: id,
           slotId: vm.slotId,
-          ruleId: isOt ? "unauthorized_ot_reboot" : "core_infra_disruption",
+          ruleId: rule.id,
           source: "auto",
           actorUsername: actor.username,
           targetHost: vm.name,

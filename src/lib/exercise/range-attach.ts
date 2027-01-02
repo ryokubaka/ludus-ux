@@ -3,6 +3,7 @@ import "server-only"
 import { getAdminData, type AdminData } from "@/lib/admin/admin-data"
 import type { RangeObject, UserObject } from "@/lib/core/types"
 import { extractArray } from "@/lib/core/utils"
+import { groupHolders } from "@/lib/exercise/group-access"
 import { detectControlZoneRanges, isInternalExerciseSystemUser } from "@/lib/exercise/options-helpers"
 import { normalizeLudusRangeVms } from "@/lib/exercise/range-read"
 import { resolveExerciseLudusApiKey } from "@/lib/exercise/service-auth"
@@ -61,6 +62,7 @@ export async function assertRangesAttachable(
   if (!apiKey) return
   const data = await getAdminData(apiKey, { bypassCache: true }).catch(() => null)
   if (!data) throw new Error("Could not check who has access to these ranges. Try again in a moment.")
+  let viaGroup: Awaited<ReturnType<typeof groupHolders>> | null = null
   for (const id of wanted) {
     const range = data.ranges.find((r) => lower(r.rangeID) === lower(id))
     if (!range) continue
@@ -77,5 +79,8 @@ export async function assertRangesAttachable(
     if (detectedRanges.length > 0) throw new Error(controlZoneMessage(range.rangeID))
     const holder = knownRangeHolder(data, range) ?? (await grantedHolder(apiKey, range.rangeID, data.users))
     if (holder) throw new Error(holderMessage(range.rangeID, holder))
+    viaGroup ??= await groupHolders(apiKey, wanted, new Map(data.users.filter(isOrdinaryUser).map((u) => [lower(u.userID), u.userID])))
+    const grouped = viaGroup.get(lower(range.rangeID))
+    if (grouped) throw new Error(holderMessage(range.rangeID, `${grouped.user} (through group ${grouped.group})`))
   }
 }

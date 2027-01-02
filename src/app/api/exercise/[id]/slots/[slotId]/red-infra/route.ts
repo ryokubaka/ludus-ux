@@ -16,6 +16,7 @@ import {
 } from "@/lib/exercise/red-infra"
 import { proposeDelivery } from "@/lib/exercise/effect-actions"
 import { getExerciseMember, getExerciseRecord, getExerciseSlot } from "@/lib/exercise/store"
+import { sharedRead } from "@/lib/exercise/shared-read"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
 
 function statusForCode(code: RedInfraErrorCode): number {
@@ -39,6 +40,9 @@ function safeLogToken(value: unknown, max = 80): string {
     .replace(/[^A-Za-z0-9._-]/g, "_")
     .slice(0, max)
 }
+
+// Each inspection runs commands in several VMs.
+const inspections = sharedRead<Awaited<ReturnType<typeof inspectSlotRedInfra>>>(15_000)
 
 export async function GET(
   request: NextRequest,
@@ -90,11 +94,19 @@ export async function GET(
     })
   }
 
-  const inspection = await inspectSlotRedInfra(slot)
+  const inspection = await inspections.get(slot.id, () => inspectSlotRedInfra(slot), request.nextUrl.searchParams.get("fresh") === "1")
   return NextResponse.json(inspection)
 }
 
-export async function POST(
+export async function POST(request: NextRequest, context: { params: Promise<{ id: string; slotId: string }> }) {
+  try {
+    return await act(request, context)
+  } finally {
+    inspections.drop((await context.params).slotId)
+  }
+}
+
+async function act(
   request: NextRequest,
   context: { params: Promise<{ id: string; slotId: string }> },
 ) {

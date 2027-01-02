@@ -584,7 +584,7 @@ function schedulerState(): SchedulerState {
  * manual and background sweeps so concurrent sweeps cannot pile up PowerShell
  * processes on a single guest.
  */
-async function withVmGuestExecLock<T>(proxmoxId: number, fn: () => Promise<T>): Promise<T> {
+export async function withVmGuestExecLock<T>(proxmoxId: number, fn: () => Promise<T>): Promise<T> {
   const locks = schedulerState().vmLocks!
   const prev = locks.get(proxmoxId) ?? Promise.resolve()
   let release!: () => void

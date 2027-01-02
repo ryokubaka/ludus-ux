@@ -63,6 +63,7 @@ export async function PATCH(
   const exerciseWide = canActExerciseWide(actor.isAdmin, member)
   const body = await parseJsonBody<{
     clockAction?: unknown
+    preflightOverride?: unknown
     pauseReason?: unknown
     pauseResumeAt?: unknown
     name?: unknown
@@ -91,6 +92,9 @@ export async function PATCH(
       }
       const before = getExerciseRecord(id)!
       let exercise = updateExerciseLifecycle(id, action)
+      if (action === "start" && typeof body.preflightOverride === "string") {
+        logLuxRouteAction(request, gate.session, { detail: `exercise=${id} started despite readiness check: ${body.preflightOverride.slice(0, 300)}` })
+      }
       if (action === "pause" && (body.pauseReason !== undefined || body.pauseResumeAt !== undefined)) {
         exercise = setPauseDetails(
           id,

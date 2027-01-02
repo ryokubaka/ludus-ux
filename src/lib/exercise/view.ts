@@ -21,7 +21,7 @@ import { EXERCISE_EFFECT_CATALOG } from "@/lib/exercise/catalog"
 import { listEffectEvents } from "@/lib/exercise/flow-store"
 import { getExerciseScenario } from "@/lib/exercise/gateway-store"
 import { exerciseDisplayNames } from "@/lib/exercise/identity"
-import { getControlZoneStatus } from "@/lib/exercise/range-presence"
+import { exerciseVmPoweredOn, getControlZoneStatus } from "@/lib/exercise/range-presence"
 import { computeExerciseScoreboard, ensureExerciseCheckScheduler } from "@/lib/exercise/grading-engine"
 import { listRubricScores, listSubmissions } from "@/lib/exercise/submissions"
 import { injectTextForTeam } from "@/lib/exercise/team-text"
@@ -191,6 +191,7 @@ export function exerciseView(actor: ExerciseActor, exerciseId: string) {
     )
     .map((vm) => ({
       ...vm,
+      poweredOn: exerciseVmPoweredOn(vm.proxmoxId),
       viewOnly: decideExerciseVmAccess({
         isAdmin: actor.isAdmin,
         cell,

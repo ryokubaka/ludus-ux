@@ -141,7 +141,7 @@ describe("Red infrastructure API route permissions and inspection", () => {
     sessionState.username = "red1"
     sessionState.isAdmin = false
     redInfraMock.inspectSlotRedInfra.mockResolvedValue({ slotId: slot.id, slotName: "Blue Team 1", rangeId: "REX1" })
-    const ok = await GET(new NextRequest(`http://localhost/api/exercise/${ex.id}/slots/${slot.id}/red-infra`), ctx(ex.id, slot.id))
+    const ok = await GET(new NextRequest(`http://localhost/api/exercise/${ex.id}/slots/${slot.id}/red-infra?fresh=1`), ctx(ex.id, slot.id))
     expect(ok.status).toBe(200)
     const body = await ok.json()
     expect(body).toMatchObject({ slotId: slot.id, rangeId: "REX1" })

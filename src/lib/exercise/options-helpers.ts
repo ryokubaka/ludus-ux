@@ -89,6 +89,19 @@ export interface ExerciseScenarioSummary {
   checkIntervalSeconds: number
   effectCount: number
   injectCount: number
+  scoringModel?: "points" | "objectives"
+}
+
+export function isControlZoneBlueprint(bp: { id: string; name?: string }): boolean {
+  return /control-zone/i.test(bp.id) || /control zone/i.test(bp.name ?? "")
+}
+
+/** The installed blueprint a scenario names. The source prefix may differ between installs. */
+export function matchScenarioBlueprint<T extends { id: string }>(blueprints: readonly T[], wanted: string | null | undefined): T | null {
+  const id = (wanted || "").trim().toLowerCase()
+  if (!id) return null
+  const tail = (v: string) => v.toLowerCase().split("/").pop()
+  return blueprints.find((b) => b.id.toLowerCase() === id) ?? blueprints.find((b) => tail(b.id) === tail(id)) ?? null
 }
 
 export interface ExerciseInjectTemplate {

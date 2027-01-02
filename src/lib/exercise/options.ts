@@ -20,6 +20,7 @@ import {
   EXERCISE_INJECT_TEMPLATES,
   detectControlZoneRanges,
   generateNextRangeId,
+  isControlZoneBlueprint,
   isHotcloneRangeId,
   isInternalExerciseSystemUser,
   rankExerciseBlueprints,
@@ -108,6 +109,7 @@ function summarizeScenario(raw: {
       checkIntervalSeconds: parsed.checkIntervalSeconds,
       effectCount: parsed.effects.length,
       injectCount: parsed.injects.length,
+      scoringModel: parsed.scoring.model,
     }
   } catch {
     return {
@@ -132,7 +134,7 @@ type ResourceEstimate = NonNullable<ReturnType<typeof estimateRangeConfigResourc
 const BLUEPRINT_ESTIMATE_TTL_MS = 5 * 60_000
 const blueprintEstimates = new Map<string, { at: number; estimate: ResourceEstimate }>()
 
-async function blueprintEstimate(id: string, apiKey: string): Promise<ResourceEstimate | null> {
+export async function blueprintEstimate(id: string, apiKey: string): Promise<ResourceEstimate | null> {
   const hit = blueprintEstimates.get(id)
   if (hit && Date.now() - hit.at < BLUEPRINT_ESTIMATE_TTL_MS) return hit.estimate
   const cfg = await ludusRequest<unknown>(ludusBlueprintPath(id, "config"), { apiKey })
@@ -150,6 +152,8 @@ export async function loadExerciseSetupOptions(opts: {
   isAdmin: boolean
   actorUsername?: string
   fallbackAdminApiKey?: string
+  /** A background refresh. It may reuse a recent listing. */
+  background?: boolean
 }): Promise<ExerciseSetupOptions> {
   const existingExercises = listExerciseRecords()
   const suggestedExerciseName = suggestExerciseName(existingExercises.map((e) => e.name))
@@ -182,7 +186,7 @@ export async function loadExerciseSetupOptions(opts: {
     const actorUser = (opts.actorUsername || "admin").trim() || "admin"
     const [adminData, bpRes, hcPlugin, hcCatalog] = await Promise.all([
       // A cached list would still offer ranges that were just deleted.
-      opts.isAdmin ? getAdminData(serviceApiKey, { bypassCache: true }).catch(() => null) : Promise.resolve(null),
+      getAdminData(serviceApiKey, { bypassCache: opts.isAdmin && !opts.background }).catch(() => null),
       opts.isAdmin
         ? ludusRequest<unknown>("/blueprints", { apiKey: serviceApiKey }).catch(() => ({
             data: null,
@@ -206,6 +210,8 @@ export async function loadExerciseSetupOptions(opts: {
       rememberExerciseIdentities(adminData.users)
       users = adminData.users
         .filter((u) => u.userID && !isInternalExerciseSystemUser(u.userID))
+        // Exercise control assigns participants. Admins already see everything.
+        .filter((u) => opts.isAdmin || (!u.isAdmin && u.userID.trim().toUpperCase() !== "ROOT"))
         .map((u) => {
           const username = u.userID.trim()
           const label = u.name && u.name.trim() && u.name.trim() !== username ? `${u.name.trim()} (${username})` : username
@@ -285,8 +291,11 @@ export async function loadExerciseSetupOptions(opts: {
           sourceID: c.blueprint.sourceID,
         })),
       )
+      const named = new Set(listExerciseScenarios().map((s) => summarizeScenario(s).blueprint.split("/").pop()))
       blueprints = await Promise.all(
-        blueprints.map(async (bp) => {
+        blueprints.map(async (bp, i) => {
+          // Other blueprints are estimated when someone picks one.
+          if (!bp.recommended && !isControlZoneBlueprint(bp) && !named.has(bp.id.split("/").pop()) && i > 0) return bp
           try {
             const estimate = await blueprintEstimate(bp.id, serviceApiKey)
             if (!estimate) return bp
@@ -325,8 +334,9 @@ export async function loadExerciseSetupOptions(opts: {
 
   const parsedDefault = parseScenarioYaml(DEFAULT_TRAINING_SCENARIO_YAML)
   const scenarios = listExerciseScenarios().map(summarizeScenario)
-  const recommendedBlueprint = blueprints.find((b) => b.recommended) ?? blueprints[0] ?? null
-  const hostResources = await summarizeHostResources()
+  const teamBlueprints = blueprints.filter((b) => !isControlZoneBlueprint(b))
+  const recommendedBlueprint = teamBlueprints.find((b) => b.recommended) ?? teamBlueprints[0] ?? null
+  const hostResources = opts.isAdmin ? await summarizeHostResources() : null
 
   // Detect Control Zone blueprint and any existing Control Zone range (dedicated Caldera range
   // without Blue IT VMs, or already linked as an exercise's controlRangeId).
@@ -339,7 +349,7 @@ export async function loadExerciseSetupOptions(opts: {
     if (detectedControlRanges.some((c) => c.rangeId === range.rangeId)) range.attachBlocked = controlZoneMessage(range.rangeId)
   }
   const controlZoneBlueprint =
-    blueprints.find((b) => /training-control-zone|control-zone/i.test(b.id) || /control zone/i.test(b.name)) ?? null
+    blueprints.find(isControlZoneBlueprint) ?? null
   const usedRangeIdList = [...usedRangeIds].sort()
   const controlZone = {
     blueprintInstalled: Boolean(controlZoneBlueprint),
@@ -353,7 +363,7 @@ export async function loadExerciseSetupOptions(opts: {
     suggestedExerciseName,
     recommendedBlueprintId: recommendedBlueprint?.id ?? null,
     users,
-    blueprints,
+    blueprints: teamBlueprints,
     hotclone,
     controlZone,
     existingRanges,

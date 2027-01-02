@@ -52,6 +52,7 @@ interface PresenceState {
   /** Last time Ludus confirmed each slot's VMs. */
   confirmedAt: Map<string, number>
   keyCheckedAt: Map<string, number>
+  poweredOn?: Map<number, boolean>
 }
 
 // Instrumentation and the route handlers are separate bundles, so module state is not shared.
@@ -69,6 +70,18 @@ function presenceState(): PresenceState {
     keyCheckedAt: new Map(),
   }
   return g.__luxExercisePresence
+}
+
+/** Whether Ludus last saw this VM powered on. Null when unknown. */
+export function exerciseVmPoweredOn(proxmoxId: number): boolean | null {
+  return presenceState().poweredOn?.get(proxmoxId) ?? null
+}
+
+/** Record the expected result of a power action until Ludus is asked again. */
+export function noteExerciseVmPower(exerciseId: string, proxmoxId: number, on: boolean): void {
+  const state = presenceState()
+  ;(state.poweredOn ??= new Map()).set(proxmoxId, on)
+  state.checkedAt.delete(exerciseId)
 }
 
 /** Forget the last check so the next one reads Ludus again. */
@@ -119,6 +132,11 @@ async function refreshSlot(slotId: string, apiKey: string): Promise<void> {
   }
   const after = applyLudusRangeToSlot(slot, read, { config }).slot
   presenceState().confirmedAt.set(slotId, Date.now())
+  const power = (presenceState().poweredOn ??= new Map())
+  for (const vm of read.vms) {
+    if (vm.poweredOn == null) power.delete(vm.proxmoxId)
+    else power.set(vm.proxmoxId, vm.poweredOn)
+  }
   if (after.calderaUrl !== slot.calderaUrl) invalidateCalderaSlotSnapshotCache(slotId)
 }
 

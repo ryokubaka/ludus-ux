@@ -14,7 +14,11 @@ import {
 } from "@/lib/exercise/emulation"
 import { setWorkstationUser } from "@/lib/exercise/emulation-users"
 import { ensureExerciseSlotTestingMode } from "@/lib/exercise/slot-lifecycle"
+import { sharedRead } from "@/lib/exercise/shared-read"
 import { logLuxRouteAction } from "@/lib/lux/lux-api-audit"
+
+// Each inspection runs commands in several VMs.
+const inspections = sharedRead<Awaited<ReturnType<typeof inspectSlotEmulation>>>(15_000)
 
 export async function GET(
   request: NextRequest,
@@ -47,11 +51,19 @@ export async function GET(
     return NextResponse.json({ summary: await readSlotEmulationSummary(slot) })
   }
 
-  const status = await inspectSlotEmulation(slot, { withDirectory: true })
+  const status = await inspections.get(slot.id, () => inspectSlotEmulation(slot, { withDirectory: true }), request.nextUrl.searchParams.get("fresh") === "1")
   return NextResponse.json({ status })
 }
 
-export async function POST(
+export async function POST(request: NextRequest, context: { params: Promise<{ id: string; slotId: string }> }) {
+  try {
+    return await act(request, context)
+  } finally {
+    inspections.drop((await context.params).slotId)
+  }
+}
+
+async function act(
   request: NextRequest,
   context: { params: Promise<{ id: string; slotId: string }> },
 ) {

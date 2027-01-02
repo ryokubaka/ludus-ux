@@ -169,7 +169,7 @@ function configText(data: unknown): string {
   return typeof result === "string" ? result : ""
 }
 
-async function readRangeConfig(apiKey: string, rangeId: string): Promise<{ yaml: string; error: string | null; status: number }> {
+export async function readRangeConfig(apiKey: string, rangeId: string): Promise<{ yaml: string; error: string | null; status: number }> {
   const res = await ludusRequest<unknown>(`/range/config?rangeID=${encodeURIComponent(rangeId)}`, { apiKey, timeout: 30_000 }).catch(
     (err: unknown) => ({ data: undefined, status: 0, error: err instanceof Error ? err.message : String(err) }),
   )
@@ -1089,7 +1089,7 @@ export async function resetExerciseSlotToClean(
 export async function brokerExerciseVmPower(
   slot: ExerciseSlot,
   vm: ExerciseVm,
-  action: "start" | "stop" | "shutdown" | "reset",
+  action: "start" | "stop" | "shutdown" | "reset" | "reboot",
   fallbackAdminKey?: string,
 ): Promise<{ ok: boolean; error?: string }> {
   // Prefer Proxmox HTTP API with service credentials (supports start/stop/shutdown/reset directly)
@@ -1098,9 +1098,9 @@ export async function brokerExerciseVmPower(
     const res = await proxmoxVmPowerAction(creds, vm.proxmoxId, action)
     if (res.ok) return { ok: true }
     // If start/stop fails via Proxmox, fall back to Ludus API for start/stop
-    if (action === "reset" || action === "shutdown") return res
+    if (action !== "start" && action !== "stop") return res
   } catch (err) {
-    if (action === "reset" || action === "shutdown") {
+    if (action !== "start" && action !== "stop") {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
   }

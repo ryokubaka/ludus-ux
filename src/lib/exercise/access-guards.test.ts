@@ -36,6 +36,7 @@ const world = vi.hoisted(() => ({
   session: {} as Record<string, unknown>,
   defaults: {} as Record<string, string>,
   granted: [] as string[],
+  groups: {} as Record<string, unknown>,
   down: false,
 }))
 const JANE = { userID: "JD", name: "Jane Doe", proxmoxUsername: "jane-doe", isAdmin: false }
@@ -51,6 +52,7 @@ vi.mock("@/lib/ludus/ludus-client", async (importOriginal) => ({
       const rangeID = url.searchParams.get("rangeID") ?? world.defaults[opts.apiKey]
       return rangeID ? { status: 200, data: { rangeID, rangeState: "SUCCESS", VMs: [{ proxmoxID: 101, name: "EX1-ws01" }] } } : { status: 404, error: "no range" }
     }
+    if (url.pathname in world.groups) return { status: 200, data: world.groups[url.pathname] }
     if (url.pathname.endsWith("/users")) return { status: 200, data: world.granted }
     return { status: 404, error: "nope" }
   },
@@ -158,6 +160,11 @@ describe("guards", () => {
     await expect(assertRangesAttachable(["OWNED"], admin.apiKey)).rejects.toThrow(/JD has direct access/)
     await expect(assertRangesAttachable(["CTRL9"], admin.apiKey)).rejects.toThrow(/Control Zone/)
     await expect(assertRangesAttachable(["LAB"], admin.apiKey, "lab")).rejects.toThrow(/Control Zone/)
+    world.groups = { "/groups": [{ name: "class", numRanges: 1 }], "/groups/class/ranges": [{ rangeID: "LAB" }], "/groups/class/users": [{ userID: "ADM" }] }
+    await expect(assertRangesAttachable(["LAB"], admin.apiKey)).resolves.toBeUndefined()
+    world.groups["/groups/class/users"] = [{ userID: "JD" }]
+    await expect(assertRangesAttachable(["LAB"], admin.apiKey)).rejects.toThrow(/JD \(through group class\)/)
+    world.groups = {}
     world.granted = ["ADM", "JD"]
     await expect(assertRangesAttachable(["LAB"], admin.apiKey)).rejects.toThrow(/JD has direct access/)
   })

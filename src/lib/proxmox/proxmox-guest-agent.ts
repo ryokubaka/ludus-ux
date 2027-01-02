@@ -292,7 +292,7 @@ export async function proxmoxGuestExec(
 export async function proxmoxVmPowerAction(
   creds: ExerciseProxmoxCredentials,
   vmid: number,
-  action: "start" | "stop" | "shutdown" | "reset",
+  action: "start" | "stop" | "shutdown" | "reset" | "reboot",
 ): Promise<{ ok: boolean; upid?: string; error?: string }> {
   try {
     const auth = await proxmoxLogin(creds.host, creds.user, creds.password)
